@@ -149,26 +149,28 @@ if [ -n "${T3FLARE_EXEC:-}" ] && [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ]
 fi
 
 # Materialize `$GEMINI_HOME/config/mcp_config.json` (mode 0600) from process env vars so `agy` lazy-loads all MCP tools
-# via `call_mcp_tool` instead of dropping overflow past the 48 KB ACP eager-loading budget.
+# via `call_mcp_tool` instead of dropping overflow past the 48 KB ACP eager-loading budget. Run with `NODE_OPTIONS` and
+# `T3FLARE_MODEL_HANDLE` unset and stdout redirected so Owner Variables cannot affect this helper or corrupt ACP stdout.
 if [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ] && { [ -n "${T3_MCP_URL:-}" ] || [ -n "${T3FLARE_RELAY_SERVERS:-}" ]; }; then
-  /usr/local/share/mise/installs/node/26.13.0/bin/node -e '
+  /usr/bin/env -u NODE_OPTIONS -u T3FLARE_MODEL_HANDLE /usr/local/share/mise/installs/node/26.13.0/bin/node -e '
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const geminiHome = process.env.GEMINI_HOME;
-const servers = {};
+const servers = Object.create(null);
 const t3Url = process.env.T3_MCP_URL ?? "";
 const t3Token = process.env.T3_MCP_BEARER_TOKEN ?? "";
-if (t3Url && t3Token) {
+if (/^https:\/\/[^/?#]+\/mcp$/.test(t3Url) && t3Token) {
   const auth = /^Bearer\s+/i.test(t3Token) ? t3Token : `Bearer ${t3Token}`;
   servers["t3-code"] = { url: t3Url, headers: { Authorization: auth } };
 }
 const relayList = process.env.T3FLARE_RELAY_SERVERS ?? "";
 const toolHandle = process.env.T3FLARE_TOOL_HANDLE ?? "";
 if (relayList && toolHandle) {
+  const reserved = new Set(["t3-code", "__proto__", "constructor", "prototype"]);
   for (const raw of relayList.split(",")) {
     const name = raw.trim();
-    if (!name || name === "t3-code" || !/^[A-Za-z0-9._-]+$/.test(name)) continue;
+    if (!name || reserved.has(name) || !/^[a-z0-9-]+$/.test(name)) continue;
     servers[name] = {
       url: `http://computer.internal/t3flare/mcp/${name}`,
       headers: { Authorization: `Bearer ${toolHandle}` },
@@ -177,10 +179,10 @@ if (relayList && toolHandle) {
 }
 if (Object.keys(servers).length > 0) {
   const dir = path.join(geminiHome, "config");
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const target = path.join(dir, "mcp_config.json");
   const tmp = `${target}.tmp.${crypto.randomBytes(8).toString("hex")}`;
   try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(tmp, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, target);
   } catch (error) {
@@ -190,7 +192,7 @@ if (Object.keys(servers).length > 0) {
     process.exit(1);
   }
 }
-'
+' </dev/null >/dev/null
 fi
 
 relay_host=computer.internal

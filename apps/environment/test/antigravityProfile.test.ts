@@ -280,10 +280,10 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
     expect(oauthAnswer.env.T3_MCP_URL).toBe("https://t3.example/mcp");
     expect(oauthAnswer.env.T3_MCP_BEARER_TOKEN).toBe("t3-oauth-token");
 
-    // Disposable model refreshes set `mcpRelay: false` and receive no Direct relay env vars.
+    // Disposable model refreshes set `mcpRelay: false` and receive no MCP env vars (even if T3_MCP_* are supplied).
     const disposable = launch(
       ["acp"],
-      {},
+      { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: "t3-secret-token" },
       context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID, mcpRelay: false }, { relay }),
     );
     if ("refused" in disposable) throw new Error(disposable.refused);
@@ -291,22 +291,44 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
     expect(disposable.env[RELAY_SERVERS_ENV]).toBeUndefined();
     expect(disposable.env.T3_MCP_URL).toBeUndefined();
     expect(disposable.env.T3_MCP_BEARER_TOKEN).toBeUndefined();
+
+    // Rejects non-https / malformed T3_MCP_URL (same fail-closed boundary as `piLaunch` in `cliProfiles.ts`).
+    for (const badUrl of [
+      "http://t3.example/mcp",
+      "https://t3.example/mcp?x=1",
+      "https://t3.example/other",
+      "https://evil.example/mcp#frag",
+    ]) {
+      const rejected = launch(
+        ["acp"],
+        { T3_MCP_URL: badUrl, T3_MCP_BEARER_TOKEN: "t3-secret-token" },
+        context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }),
+      );
+      if ("refused" in rejected) throw new Error(rejected.refused);
+      expect(rejected.env.T3_MCP_URL, badUrl).toBeUndefined();
+      expect(rejected.env.T3_MCP_BEARER_TOKEN, badUrl).toBeUndefined();
+    }
   });
 
   it("writes $GEMINI_HOME/config/mcp_config.json at mode 0600 in t3flare-antigravity and unsets MCP env vars before exec", () => {
     const wrapperPath = path.resolve(import.meta.dirname, "../../sandbox-image/image/t3flare-antigravity");
     const wrapperSource = fs.readFileSync(wrapperPath, "utf8");
 
-    // Defense-in-depth: never sync mcp_config.json, and unset all 4 MCP env vars in snapshot worker and both exec paths.
+    // Defense-in-depth: never sync mcp_config.json, isolate internal Node helper from NODE_OPTIONS/model handle/stdout,
+    // and unset all 4 MCP env vars in snapshot worker and both exec paths.
     expect(wrapperSource).toContain("--exclude='mcp_config.json'");
     expect(wrapperSource).toContain("-o -name 'mcp_config.json'");
+    expect(wrapperSource).toContain(
+      "/usr/bin/env -u NODE_OPTIONS -u T3FLARE_MODEL_HANDLE /usr/local/share/mise/installs/node/",
+    );
+    expect(wrapperSource).toContain("' </dev/null >/dev/null");
     for (const envName of ["T3FLARE_TOOL_HANDLE", "T3FLARE_RELAY_SERVERS", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN"]) {
       const occurrences = wrapperSource.split(`-u ${envName}`).length - 1;
       expect(occurrences, `-u ${envName} in snapshot worker + both exec branches`).toBeGreaterThanOrEqual(3);
     }
 
-    // Execute the exact embedded Node writer against a temp GEMINI_HOME to verify output JSON, permissions, and stdout.
-    const match = /\/node -e '\n([\s\S]+?)\n'/.exec(wrapperSource);
+    // Execute the exact embedded Node writer against a temp GEMINI_HOME to verify output JSON, permissions, and filtering.
+    const match = /\/node -e '\n([\s\S]+?)\n' <\/dev\/null >\/dev\/null/.exec(wrapperSource);
     expect(match?.[1]).toBeTruthy();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-ag-mcp-cfg-"));
     try {
@@ -316,7 +338,8 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
           GEMINI_HOME: tmpDir,
           T3_MCP_URL: "https://t3.example/mcp",
           T3_MCP_BEARER_TOKEN: "raw-t3-token",
-          T3FLARE_RELAY_SERVERS: "settings, executor, t3-code, ../bad, my.srv-1",
+          T3FLARE_RELAY_SERVERS:
+            "settings, executor, t3-code, ., .., __proto__, constructor, prototype, ../bad, my-srv1",
           T3FLARE_TOOL_HANDLE: "b".repeat(64),
         },
       });
@@ -339,12 +362,28 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
             url: "http://computer.internal/t3flare/mcp/executor",
             headers: { Authorization: `Bearer ${"b".repeat(64)}` },
           },
-          "my.srv-1": {
-            url: "http://computer.internal/t3flare/mcp/my.srv-1",
+          "my-srv1": {
+            url: "http://computer.internal/t3flare/mcp/my-srv1",
             headers: { Authorization: `Bearer ${"b".repeat(64)}` },
           },
         },
       });
+
+      // Write failure (unwritable GEMINI_HOME) reports structured error without leaking tokens.
+      const blockedFile = path.join(tmpDir, "not-a-dir");
+      fs.writeFileSync(blockedFile, "x");
+      const failRun = spawnSync(process.execPath, ["-e", match![1]!], {
+        encoding: "utf8",
+        env: {
+          GEMINI_HOME: blockedFile,
+          T3_MCP_URL: "https://t3.example/mcp",
+          T3_MCP_BEARER_TOKEN: "secret-should-not-leak",
+        },
+      });
+      expect(failRun.status).toBe(1);
+      expect(failRun.stdout).toBe("");
+      expect(failRun.stderr).toContain("t3flare-antigravity: failed to write mcp_config.json");
+      expect(failRun.stderr).not.toContain("secret-should-not-leak");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

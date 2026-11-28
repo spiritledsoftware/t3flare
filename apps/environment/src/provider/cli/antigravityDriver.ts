@@ -88,7 +88,7 @@ import {
   makeAntigravityAcpRuntime,
 } from "t3/src/provider/acp/AntigravityAcpSupport.ts";
 
-import type { AntigravityLaunchConfig } from "../../agents/acpProfiles.ts";
+import { type AntigravityLaunchConfig, T3_MCP_URL_PATTERN } from "../../agents/acpProfiles.ts";
 import { type AuthRunnerHandle, type AuthRunnerRunInput, startAuthRunnerSession } from "../../agents/authRunner.ts";
 import { environmentServices } from "../../agents/bindings.ts";
 import type { CliSignInStore } from "../../credentials/cliSignIn.ts";
@@ -218,7 +218,12 @@ const sameHttpMcpServer = (
   b: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
 ): boolean => a.name === b.name && a.url === b.url && normalizeHeaders(a.headers) === normalizeHeaders(b.headers);
 
-/** Extracts the spawn-time `t3-code` HTTP MCP server (and its raw bearer token for `T3_MCP_BEARER_TOKEN`). */
+/**
+ * Extracts the spawn-time `t3-code` HTTP MCP server (and its raw bearer token for `T3_MCP_BEARER_TOKEN`).
+ * Enforces the same `T3_MCP_URL_PATTERN` boundary as `acpProfiles.ts` and normalizes `server.headers` to
+ * `Authorization` alone (matching what `t3flare-antigravity` writes into `mcp_config.json`), so any activation carrying
+ * an unsupported URL or extra headers is not silently stripped from ACP.
+ */
 export const resolveAntigravityT3Mcp = (
   inputHttpMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
   processEnvironment: NodeJS.ProcessEnv | undefined,
@@ -228,29 +233,38 @@ export const resolveAntigravityT3Mcp = (
   readonly bearerToken: string;
 } | null => {
   const fromInput = inputHttpMcpServers?.find((server) => isHttpMcpServer(server) && server.name === "t3-code");
-  if (fromInput !== undefined && isHttpMcpServer(fromInput)) {
+  if (fromInput !== undefined && isHttpMcpServer(fromInput) && T3_MCP_URL_PATTERN.test(fromInput.url)) {
     const auth = fromInput.headers?.find((header) => header.name.toLowerCase() === "authorization")?.value;
-    if (typeof auth === "string" && auth !== "") {
+    const bearerToken = typeof auth === "string" ? auth.replace(/^Bearer\s+/i, "") : "";
+    if (typeof auth === "string" && bearerToken !== "") {
       return {
-        server: fromInput,
+        server: {
+          type: "http",
+          name: "t3-code",
+          url: fromInput.url,
+          headers: [{ name: "Authorization", value: auth }],
+        } as Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
         url: fromInput.url,
-        bearerToken: auth.replace(/^Bearer\s+/i, ""),
+        bearerToken,
       };
     }
   }
   const endpoint = processEnvironment?.T3_ACP_MCP_ENDPOINT;
   const authorization = processEnvironment?.T3_ACP_MCP_AUTHORIZATION;
-  if (typeof endpoint === "string" && endpoint !== "" && typeof authorization === "string" && authorization !== "") {
-    return {
-      server: {
-        type: "http",
-        name: "t3-code",
+  if (typeof endpoint === "string" && T3_MCP_URL_PATTERN.test(endpoint) && typeof authorization === "string") {
+    const bearerToken = authorization.replace(/^Bearer\s+/i, "");
+    if (bearerToken !== "") {
+      return {
+        server: {
+          type: "http",
+          name: "t3-code",
+          url: endpoint,
+          headers: [{ name: "Authorization", value: authorization }],
+        } as Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
         url: endpoint,
-        headers: [{ name: "Authorization", value: authorization }],
-      } as Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
-      url: endpoint,
-      bearerToken: authorization.replace(/^Bearer\s+/i, ""),
-    };
+        bearerToken,
+      };
+    }
   }
   return null;
 };

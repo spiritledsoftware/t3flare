@@ -69,7 +69,12 @@ const LAUNCHES = {
   ],
   claude: [{ args: [] }],
   opencode: [{ args: ["acp"] }],
-  antigravity: [{ args: ["acp"] }],
+  antigravity: [
+    {
+      args: ["acp"],
+      env: { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: "bearer" },
+    },
+  ],
   probe: [{ args: [] }],
 } satisfies Record<
   CliName,

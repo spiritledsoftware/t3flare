@@ -90,7 +90,7 @@ const makeTestLayer = (onSpawn?: () => void) => {
 const bindMinimalServices = (servers: ReadonlyArray<string> = []) => {
   bindEnvironmentServices({
     relayServers: () => servers,
-    t3McpUrl: () => "http://computer.internal/t3flare/t3-mcp",
+    t3McpUrl: () => "https://t3.example/mcp",
     turnLimitMinutes: () => 0,
     parkAfterMinutes: () => 0,
     parkedCards: () => undefined,
@@ -1165,13 +1165,13 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
     const initialT3: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> = {
       type: "http",
       name: "t3-code",
-      url: "http://computer.internal/t3flare/t3-mcp",
+      url: "https://t3.example/mcp",
       headers: [{ name: "Authorization", value: "Bearer source-thread-token" }],
     };
     const targetT3: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> = {
       type: "http",
       name: "t3-code",
-      url: "http://computer.internal/t3flare/t3-mcp",
+      url: "https://t3.example/mcp",
       headers: [
         { name: "Authorization", value: "Bearer target-thread-token" },
         { name: "Mcp-Tool-Exposure", value: "deferred" },
@@ -1212,12 +1212,31 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
     expect(merged.httpMcpServers).toEqual([targetT3]);
     expect(merged.mcpServers).toEqual([targetT3]);
 
-    // `resolveAntigravityT3Mcp` prefers inputHttpMcpServers and strips the Bearer prefix for T3_MCP_BEARER_TOKEN.
+    // `resolveAntigravityT3Mcp` enforces https `/mcp` URLs, strips the Bearer prefix, and rejects blank tokens.
     expect(resolveAntigravityT3Mcp([initialT3], undefined)).toEqual({
       server: initialT3,
-      url: "http://computer.internal/t3flare/t3-mcp",
+      url: "https://t3.example/mcp",
       bearerToken: "source-thread-token",
     });
+    expect(
+      resolveAntigravityT3Mcp(
+        [
+          {
+            type: "http",
+            name: "t3-code",
+            url: "http://evil.example/mcp",
+            headers: [{ name: "Authorization", value: "Bearer nope" }],
+          },
+        ],
+        undefined,
+      ),
+    ).toBeNull();
+    expect(
+      resolveAntigravityT3Mcp(undefined, {
+        T3_ACP_MCP_ENDPOINT: "https://t3.example/mcp",
+        T3_ACP_MCP_AUTHORIZATION: "Bearer ",
+      }),
+    ).toBeNull();
     expect(
       resolveAntigravityT3Mcp(undefined, {
         T3_ACP_MCP_ENDPOINT: "https://t3.example/mcp",
@@ -1403,7 +1422,7 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
     }>;
     const t3 = httpServers.find((server) => server.name === "t3-code");
     expect(httpServers).toHaveLength(1);
-    expect(t3?.url).toBe("http://computer.internal/t3flare/t3-mcp");
+    expect(t3?.url).toBe("https://t3.example/mcp");
     expect(t3?.headers?.find((h) => h.name === "Authorization")?.value).toBe("Bearer target-token");
   });
 

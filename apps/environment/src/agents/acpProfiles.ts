@@ -565,19 +565,23 @@ export const antigravityProfileSettings = (
   return `${JSON.stringify({ auth: { type: config.authMethod }, ...(Object.keys(gcp).length > 0 ? { gcp } : {}) }, null, 1)}\n`;
 };
 
+/** Matches t3's public `/mcp` URL (same fail-closed boundary as `piLaunch` in `cliProfiles.ts`). */
+export const T3_MCP_URL_PATTERN = /^https:\/\/[^/?#]+\/mcp$/;
+
 /**
  * Process-scoped MCP environment variables handed to `t3flare-antigravity`, which writes them into ephemeral
  * `$GEMINI_HOME/config/mcp_config.json` (mode 0600) and unsets all four before execing `antigravity`. Keeping the
  * tokens in env rather than `launch.files` keeps them out of `processCommand` argv, and using `mcp_config.json` avoids
- * `agy` 1.5.19's 48 KB ACP eager-loading drop cutoff.
+ * `agy` 1.5.19's 48 KB ACP eager-loading drop cutoff. Disposable spawns (`includeRelay: false`) receive no MCP vars.
  */
 const antigravityMcpEnv = (
   inputEnv: LaunchInput["env"],
   relay: ProfileContext["relay"],
   includeRelay: boolean,
 ): Readonly<Record<string, string>> => {
+  if (!includeRelay) return {};
   const out: Record<string, string> = {};
-  if (includeRelay && relay !== undefined && relay.handle !== "") {
+  if (relay !== undefined && relay.handle !== "") {
     const servers = relay.servers.filter((name) => name !== "" && name !== "t3-code");
     if (servers.length > 0) {
       out[TOOL_HANDLE_ENV] = relay.handle;
@@ -586,7 +590,7 @@ const antigravityMcpEnv = (
   }
   const t3Url = inputEnv.T3_MCP_URL;
   const t3Token = inputEnv.T3_MCP_BEARER_TOKEN;
-  if (typeof t3Url === "string" && t3Url !== "" && typeof t3Token === "string" && t3Token !== "") {
+  if (typeof t3Url === "string" && T3_MCP_URL_PATTERN.test(t3Url) && typeof t3Token === "string" && t3Token !== "") {
     out.T3_MCP_URL = t3Url;
     out.T3_MCP_BEARER_TOKEN = t3Token;
   }
