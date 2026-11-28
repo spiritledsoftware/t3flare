@@ -65,6 +65,14 @@ const ACTIVE_KEY = "t3flare:auth-runner:active";
 const START_READY_TIMEOUT_MS = 60_000;
 /** Poll interval while waiting for the Container to answer its first exec (ms). */
 const START_READY_POLL_MS = 250;
+/** Timeout for each readiness probe exec while waiting for a newly started Auth runner Container (ms). */
+const START_PROBE_TIMEOUT_MS = 5_000;
+/** Maximum time to wait for stdout/stderr readers to drain after process exit (guards broken pipes, ms). */
+const STREAM_DRAIN_TIMEOUT_MS = 5_000;
+/** TERM-before-KILL grace period passed to `killArgv` when signalling an Auth runner process (ms). */
+const KILL_GRACE_MS = 2_000;
+/** Timeout for the kill-script exec inside the Auth runner Container (guards unresponsive Containers, ms). */
+const KILL_EXEC_TIMEOUT_MS = 10_000;
 /** How long `materialize` or `capture` execs may take inside the Container (ms). */
 const FILE_OP_TIMEOUT_MS = 30_000;
 /** Retry delay when an alarm's Container destroy fails (ms). */
@@ -130,7 +138,10 @@ export const platformAuthRunnerContainer = (ctx: DurableObjectState): AuthRunner
         const [output, exitCode] = await Promise.race([
           Promise.all([proc.output(), proc.exitCode.catch(() => null)]),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`the Auth runner exec ran past ${timeoutMs} ms`)), timeoutMs);
+            timer = setTimeout(
+              () => reject(new Error(`the Auth runner exec ran past its timeoutMs (${timeoutMs} ms)`)),
+              timeoutMs,
+            );
           }),
         ]);
         return {
@@ -365,11 +376,13 @@ export class AuthRunner {
       session.timeoutTimer = setTimeout(() => {
         if (session.phase !== "running") return;
         session.timedOut = true;
+        const limitLabel =
+          timeoutMs === AUTH_TIMEOUT_MS
+            ? `AUTH_TIMEOUT_MS (${AUTH_TIMEOUT_MS} ms)`
+            : `configured timeoutMs (${timeoutMs} ms, max AUTH_TIMEOUT_MS = ${AUTH_TIMEOUT_MS} ms)`;
         this.#frame(session, {
           stream: "stderr",
-          data: utf8.encode(
-            `t3flare: Auth runner operation timed out after ${Math.round(timeoutMs / 1000)} s (AUTH_TIMEOUT_MS)\n`,
-          ),
+          data: utf8.encode(`t3flare: Auth runner operation timed out after ${limitLabel}\n`),
         });
         void this.signal(session.key).catch(() => undefined);
       }, timeoutMs);
@@ -385,7 +398,7 @@ export class AuthRunner {
           () => 129,
         )
         .then(async (code) => {
-          await Promise.race([reads, this.#sleep(5_000)]);
+          await Promise.race([reads, this.#sleep(STREAM_DRAIN_TIMEOUT_MS)]);
           await this.#finishSession(session, session.timedOut ? 124 : code);
         });
 
@@ -404,7 +417,7 @@ export class AuthRunner {
     let lastError: unknown;
     for (;;) {
       try {
-        const res = await this.#deps.container.exec(["/usr/bin/true"], { timeoutMs: 5_000 });
+        const res = await this.#deps.container.exec(["/usr/bin/true"], { timeoutMs: START_PROBE_TIMEOUT_MS });
         if (res.exitCode === 0) return;
         lastError = new Error(`readiness probe exited ${String(res.exitCode)}`);
       } catch (error) {
@@ -412,7 +425,7 @@ export class AuthRunner {
       }
       if (this.#deps.now() >= deadline) {
         throw new Error(
-          `t3flare: the Auth runner Container did not become ready within ${START_READY_TIMEOUT_MS / 1000} s: ${String(lastError)}`,
+          `t3flare: the Auth runner Container did not become ready within START_READY_TIMEOUT_MS (${START_READY_TIMEOUT_MS} ms): ${String(lastError)}`,
         );
       }
       await this.#sleep(START_READY_POLL_MS);
@@ -488,8 +501,11 @@ export class AuthRunner {
     try {
       captured = await this.#captureAuthFiles(session);
     } finally {
-      // Destroy the Auth runner Container unconditionally in `finally`.
-      await this.#destroyAndClear();
+      // Destroy the Auth runner Container unconditionally in `finally` unless `stop()`/`alarm()` already aborted this
+      // session (in which case it owns destruction and a newer session may already have launched a fresh Container).
+      if (!session.aborted && this.#session === session) {
+        await this.#destroyAndClear();
+      }
     }
     // If `stop()` or `alarm()` aborted this session while capture/destroy was in flight, never repopulate `#results`
     // or emit a duplicate `exit` frame.
@@ -592,9 +608,9 @@ export class AuthRunner {
       await this.#finishSession(session, 129);
       return this.#answer([]);
     }
-    const argv = killArgv([key], 2_000);
+    const argv = killArgv([key], KILL_GRACE_MS);
     if (argv.length > 0) {
-      await this.#deps.container.exec(argv, { timeoutMs: 10_000 }).catch(() => undefined);
+      await this.#deps.container.exec(argv, { timeoutMs: KILL_EXEC_TIMEOUT_MS }).catch(() => undefined);
     }
     return this.#answer([]);
   }

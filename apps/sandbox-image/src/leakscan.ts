@@ -40,11 +40,14 @@ export interface LeakScanInput {
  * Known CLI sign-in auth filenames blocked by the sync guard (ADR-0051, SPI-1461) so accidental copies never sync
  * into `/workspace` or git checkpoints:
  * - Claude Code (Linux): `.credentials.json`
- * - Antigravity / Gemini CLI: `oauth_creds.json`, `google_accounts.json`, `mcp-oauth-tokens.json`,
+ * - Antigravity / Gemini CLI (confirmed by SPI-1460 M0 probe + Gemini CLI defaults): `antigravity-oauth-token`,
+ *   `plugin-secrets.json`, `oauth_creds.json`, `google_accounts.json`, `mcp-oauth-tokens.json`,
  *   `mcp-oauth-tokens-v2.json`, `antigravity_oauth_creds.json`, `agy_oauth_creds.json`
  */
 export const CLI_AUTH_BLOCKED_FILENAMES: ReadonlyArray<string> = [
   ".credentials.json",
+  "antigravity-oauth-token",
+  "plugin-secrets.json",
   "oauth_creds.json",
   "google_accounts.json",
   "mcp-oauth-tokens.json",

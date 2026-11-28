@@ -152,7 +152,7 @@ const readSafeFile = (relPath) => {
   const buf = fs.readFileSync(cur);
   totalBytes += buf.length;
   if (maxBytes > 0 && totalBytes > maxBytes) {
-    throw new Error("captured CLI sign-in files exceed MAX_CLI_SIGN_IN_BYTES (" + maxBytes + " bytes / 1 MiB)");
+    throw new Error("captured CLI sign-in files exceed MAX_CLI_SIGN_IN_BYTES (" + maxBytes + " bytes)");
   }
   Object.defineProperty(files, normalized, {
     value: buf.toString("base64"),
@@ -222,7 +222,7 @@ const finish = (obj) => {
   process.exit(0);
 };
 if (!Number.isFinite(rawTimeout) || rawTimeout < ${MIN_CALLBACK_TIMEOUT_MS} || rawTimeout > ${MAX_CALLBACK_TIMEOUT_MS}) {
-  finish({ ok: false, error: "loopback callback timeoutMs must be between ${MIN_CALLBACK_TIMEOUT_MS} and ${MAX_CALLBACK_TIMEOUT_MS} ms" });
+  finish({ ok: false, error: "loopback callback timeoutMs must be between MIN_CALLBACK_TIMEOUT_MS (${MIN_CALLBACK_TIMEOUT_MS} ms) and MAX_CALLBACK_TIMEOUT_MS (${MAX_CALLBACK_TIMEOUT_MS} ms)" });
 }
 const timeoutMs = Math.floor(rawTimeout);
 if (rawUrl.includes("#") || !/^http:\\/\\/127\\.0\\.0\\.1:(\\d+)(\\/|$|\\?)/i.test(rawUrl)) {

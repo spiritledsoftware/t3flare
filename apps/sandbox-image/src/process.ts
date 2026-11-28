@@ -233,22 +233,31 @@ const keepLines = (keep: ProcessCommandInput["keep"]): ReadonlyArray<string> => 
   );
 };
 
-/** Maximum decoded bytes allowed in `authFiles` (1 MiB; matches `MAX_CLI_SIGN_IN_BYTES` in `@t3flare/harness-registry`). */
+/**
+ * Maximum decoded bytes allowed in `authFiles` (1 MiB; matches `MAX_CLI_SIGN_IN_BYTES` in `@t3flare/harness-registry`).
+ * Guards Container launch script size and ephemeral auth materialization memory.
+ */
 const MAX_AUTH_FILE_BYTES = 1024 * 1024;
+/**
+ * Maximum UTF-16 length of a single relative path inside `authFiles` (1024 characters; matches
+ * `MAX_CLI_SIGN_IN_PATH_LENGTH` in `@t3flare/harness-registry`). Guards against pathological path lengths well below
+ * Linux's 4096-byte PATH_MAX.
+ */
+const MAX_AUTH_PATH_LENGTH = 1024;
 // oxlint-disable-next-line no-control-regex -- control characters and NUL bytes are explicitly forbidden in paths
 const AUTH_PATH_CONTROL = /[\x00-\x1f\x7f]/;
 const AUTH_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 const normalizeAuthRelPath = (raw: string): string => {
-  if (
-    typeof raw !== "string" ||
-    raw.length === 0 ||
-    raw.length > 1024 ||
-    AUTH_PATH_CONTROL.test(raw) ||
-    raw.includes("\\") ||
-    raw.startsWith("/") ||
-    raw.endsWith("/")
-  ) {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new Error(`t3flare: invalid ephemeral auth file path ${JSON.stringify(raw)}`);
+  }
+  if (raw.length > MAX_AUTH_PATH_LENGTH) {
+    throw new Error(
+      `t3flare: ephemeral auth file path exceeds MAX_AUTH_PATH_LENGTH (${MAX_AUTH_PATH_LENGTH} characters, got ${raw.length})`,
+    );
+  }
+  if (AUTH_PATH_CONTROL.test(raw) || raw.includes("\\") || raw.startsWith("/") || raw.endsWith("/")) {
     throw new Error(`t3flare: invalid ephemeral auth file path ${JSON.stringify(raw)}`);
   }
   const parts: Array<string> = [];
@@ -276,7 +285,7 @@ const authFileLines = (home: string, authFiles: Readonly<Record<string, string>>
     const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
     totalBytes += b64.length === 0 ? 0 : (b64.length / 4) * 3 - pad;
     if (totalBytes > MAX_AUTH_FILE_BYTES) {
-      throw new Error(`t3flare: auth files exceed ${MAX_AUTH_FILE_BYTES} bytes (1 MiB)`);
+      throw new Error(`t3flare: auth files exceed MAX_AUTH_FILE_BYTES (${MAX_AUTH_FILE_BYTES} bytes)`);
     }
     entries.push([rel, b64]);
   }

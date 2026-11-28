@@ -56,6 +56,7 @@ interface SealedRecord {
 }
 
 const encoder = new TextEncoder();
+/** Chunk size for `String.fromCharCode` during base64 encoding; avoids call-stack overflow on large payloads (e.g. 1 MiB CLI sign-in bundles). */
 const BASE64_CHUNK = 0x8000;
 const base64 = (bytes: Uint8Array): string => {
   let binary = "";

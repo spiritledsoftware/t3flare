@@ -124,7 +124,7 @@ export const normalizeCliSignInPath = (raw: string): string => {
   }
   if (raw.length > MAX_CLI_SIGN_IN_PATH_LENGTH) {
     throw new Error(
-      `t3flare: CLI sign-in file path exceeds ${MAX_CLI_SIGN_IN_PATH_LENGTH} characters (got ${raw.length})`,
+      `t3flare: CLI sign-in file path exceeds MAX_CLI_SIGN_IN_PATH_LENGTH (${MAX_CLI_SIGN_IN_PATH_LENGTH} characters, got ${raw.length})`,
     );
   }
   if (CONTROL_CHARS.test(raw)) {

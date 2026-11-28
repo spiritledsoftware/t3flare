@@ -92,8 +92,11 @@ describe("the leak scanner", () => {
     try {
       fs.mkdirSync(path.join(synced, ".gemini"), { recursive: true });
       fs.mkdirSync(path.join(synced, ".claude"), { recursive: true });
+      fs.mkdirSync(path.join(synced, ".config", "antigravity"), { recursive: true });
       fs.writeFileSync(path.join(synced, ".gemini", "oauth_creds.json"), '{"access_token":"opaque"}');
       fs.writeFileSync(path.join(synced, ".gemini", "google_accounts.json"), '{"active":"user@example.com"}');
+      fs.writeFileSync(path.join(synced, ".gemini", "antigravity-oauth-token"), '{"access_token":"agy"}');
+      fs.writeFileSync(path.join(synced, ".config", "antigravity", "plugin-secrets.json"), '{"secret":"s"}');
       fs.writeFileSync(path.join(synced, ".claude", ".credentials.json"), '{"claudeAiOauth":{}}');
       fs.writeFileSync(path.join(synced, "README.md"), "# ordinary repo file\n");
 
@@ -107,14 +110,18 @@ describe("the leak scanner", () => {
 
       expect(answer.hits.map((hit) => hit.name).toSorted()).toEqual([
         "cli-auth-file:.credentials.json",
+        "cli-auth-file:antigravity-oauth-token",
         "cli-auth-file:google_accounts.json",
         "cli-auth-file:oauth_creds.json",
+        "cli-auth-file:plugin-secrets.json",
       ]);
       expect(fs.existsSync(path.join(synced, ".gemini", "oauth_creds.json"))).toBe(false);
       expect(fs.existsSync(path.join(synced, ".gemini", "google_accounts.json"))).toBe(false);
+      expect(fs.existsSync(path.join(synced, ".gemini", "antigravity-oauth-token"))).toBe(false);
+      expect(fs.existsSync(path.join(synced, ".config", "antigravity", "plugin-secrets.json"))).toBe(false);
       expect(fs.existsSync(path.join(synced, ".claude", ".credentials.json"))).toBe(false);
       expect(fs.existsSync(path.join(synced, "README.md"))).toBe(true);
-      expect(fs.readdirSync(quarantine)).toHaveLength(3);
+      expect(fs.readdirSync(quarantine)).toHaveLength(5);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

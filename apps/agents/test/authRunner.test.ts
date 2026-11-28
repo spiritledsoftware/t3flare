@@ -395,6 +395,59 @@ describe("AuthRunner", () => {
     expect(exits[0]!.code).toBe(129);
   });
 
+  it("does not destroy a newly started session's Container when an earlier aborted #finishSession settles late", async () => {
+    let releaseCapture!: () => void;
+    const captureGate = new Promise<void>((resolve) => (releaseCapture = resolve));
+    const h = makeHarness({ captureGate });
+
+    // Session 1 starts and exits into slow capture
+    expect(
+      (
+        await h.runner.start({
+          key: "proc-auth-s1",
+          environmentEpoch: 1,
+          argv: ["/bin/true"],
+          env: {},
+          capture: { root: ".gemini" },
+        })
+      ).ok,
+    ).toBe(true);
+    h.procs[0]!.exit(0);
+    await tick();
+
+    // stop() interrupts session 1 mid-capture and destroys session 1's Container
+    await h.runner.stop("proc-auth-s1");
+    expect(h.running()).toBe(false);
+    expect(h.destroys()).toBe(1);
+
+    // Session 2 starts immediately before session 1's capture promise settles
+    expect(
+      (
+        await h.runner.start({
+          key: "proc-auth-s2",
+          environmentEpoch: 1,
+          argv: ["/bin/sleep", "60"],
+          env: {},
+        })
+      ).ok,
+    ).toBe(true);
+    expect(h.running()).toBe(true);
+    expect(h.kv.size).toBe(1);
+
+    // Session 1's stale capture now settles: must NOT destroy session 2's Container or clear its active mark!
+    releaseCapture();
+    await tick();
+
+    expect(h.running()).toBe(true);
+    expect(h.destroys()).toBe(1);
+    expect(h.kv.size).toBe(1);
+    expect(h.runner.result("proc-auth-s2")).toEqual({ done: false, epoch: 1 });
+
+    await h.runner.stop("proc-auth-s2");
+    expect(h.running()).toBe(false);
+    expect(h.destroys()).toBe(2);
+  });
+
   it("keeps key known across multi-batch reads when stdout exceeds READ_BYTES before exit", async () => {
     const h = makeHarness();
     await h.runner.start({
