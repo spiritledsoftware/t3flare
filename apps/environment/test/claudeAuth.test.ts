@@ -16,12 +16,13 @@ import {
   CLAUDE_AUTH_CAPTURE_FILES,
   CLAUDE_LOGIN_CODE_FIELD,
   CLAUDE_SIGN_IN_DRIVER,
+  MAX_CLAUDE_CODE_LENGTH,
   claudeAuthRunnerInput,
   extractClaudeAccountHint,
   extractClaudeAuthorizationUrl,
   makeClaudeCliAuth,
   normalizeClaudeLoginCode,
-  normalizeClaudeLoopbackCallback,
+  parseClaudeLoginCode,
 } from "../src/provider/cli/claudeAuth.ts";
 
 const KEY = "a".repeat(64);
@@ -148,11 +149,13 @@ describe("claudeAuth pure helpers", () => {
     expect(normalizeClaudeLoginCode("   ")).toBeUndefined();
   });
 
-  it("normalizes localhost loopback callback URLs to 127.0.0.1 and rejects non-loopback hosts", () => {
-    expect(normalizeClaudeLoopbackCallback("http://localhost:38425/callback?code=c&state=s")).toBe(
-      "http://127.0.0.1:38425/callback?code=c&state=s",
-    );
-    expect(() => normalizeClaudeLoopbackCallback("https://example.com/callback?code=c")).toThrow();
+  it("names MAX_CLAUDE_CODE_LENGTH and its value when a pasted login code exceeds the limit (ADR-0049)", () => {
+    const oversized = parseClaudeLoginCode("a".repeat(MAX_CLAUDE_CODE_LENGTH + 1));
+    expect(oversized.ok).toBe(false);
+    if (!oversized.ok) {
+      expect(oversized.detail).toContain("MAX_CLAUDE_CODE_LENGTH");
+      expect(oversized.detail).toContain(String(MAX_CLAUDE_CODE_LENGTH));
+    }
   });
 
   it("extracts an optional non-secret email hint from stdout", () => {
@@ -368,6 +371,50 @@ describe("makeClaudeCliAuth", () => {
       expect(controller.isLogoutPrompt?.("hello", false)).toBe(false);
 
       await Effect.runPromise(Fiber.interrupt(subFiber));
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.runSyncExit(Effect.void)));
+    }
+  });
+
+  it("stops the Auth runner immediately if cancelled while startSession is still pending, and rejects complete()", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const kv = memoryKv();
+    const store = cliSignInStore({ kv, sealed: sealedStore(kv, KEY) });
+    let resolveStart: ((handle: AuthRunnerHandle) => void) | undefined;
+    const delayedRunner = makeFakeRunner("proc-abort");
+
+    const scope = Scope.makeUnsafe();
+    try {
+      const controller = await Effect.runPromise(
+        makeClaudeCliAuth({
+          instanceId: INSTANCE_ID,
+          onChanged: Effect.void,
+          cliSignIns: () => store,
+          newKey: () => "proc-abort",
+          startSession: () =>
+            new Promise<AuthRunnerHandle>((resolve) => {
+              resolveStart = resolve;
+            }),
+        }).pipe(Effect.provide(SecureRandom.layerWebCrypto), Scope.provide(scope)),
+      );
+
+      const started = await Effect.runPromise(controller.start("client-1", Effect.void));
+      await waitUntil(() => resolveStart !== undefined);
+
+      // Cancel while startSession is still pending, then resolve startSession: handle.stop() must run immediately.
+      const cancelPromise = Effect.runPromise(controller.cancel("client-1", started.flowId!));
+      resolveStart!(delayedRunner.handle);
+      await cancelPromise;
+      await waitUntil(() => delayedRunner.stopped.count >= 1);
+      expect(delayedRunner.stopped.count).toBeGreaterThanOrEqual(1);
+
+      const completeExit = await Effect.runPromiseExit(
+        controller.complete!("client-1", {
+          flowId: started.flowId!,
+          callbackUrl: "http://127.0.0.1:12345/callback?code=a&state=b",
+        }),
+      );
+      expect(completeExit._tag).toBe("Failure");
     } finally {
       await Effect.runPromise(Scope.close(scope, Effect.runSyncExit(Effect.void)));
     }

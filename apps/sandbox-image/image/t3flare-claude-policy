@@ -1,0 +1,20 @@
+#!/bin/sh
+# Per-process Claude Code policy helper (SPI-1466): invoked by the native `claude` binary via the static
+# `/etc/claude-code/managed-settings.json` `policyHelper` entry so concurrent CLI sign-in and Model-relay Claude Code
+# processes in the same Workspace Container never clobber each other's managed settings.
+# SPI-1209: every program is named by its absolute path (the rest are shell builtins).
+set -eu
+case "${T3FLARE_EXEC:-}" in
+  ""|*[!A-Za-z0-9._-]*|*..*)
+    printf '{"managedSettings":{}}\n'
+    exit 0
+    ;;
+esac
+file="/var/lib/t3flare/cli/${T3FLARE_EXEC}/managed-settings.json"
+if [ -r "$file" ]; then
+  printf '{"managedSettings":'
+  /usr/bin/cat "$file"
+  printf '}\n'
+else
+  printf '{"managedSettings":{}}\n'
+fi

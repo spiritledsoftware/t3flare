@@ -531,6 +531,34 @@ export const wrapCliAdapter = (
             capabilities: cliCapabilities(runtime.providerSession.capabilities),
           },
           events,
+          ensureThread: (threadInput) => {
+            if (threadInput.modelSelection?.model !== undefined) {
+              session.model = threadInput.modelSelection.model;
+            }
+            return runtime.ensureThread(threadInput).pipe(Effect.provideService(CliSpawn, session));
+          },
+          resumeThread: (resumeInput) => {
+            if (resumeInput.modelSelection?.model !== undefined) {
+              session.model = resumeInput.modelSelection.model;
+            }
+            return runtime.resumeThread(resumeInput).pipe(Effect.provideService(CliSpawn, session));
+          },
+          ...(runtime.applyModelSelection === undefined
+            ? {}
+            : {
+                applyModelSelection: (
+                  selectionInput: Parameters<NonNullable<typeof runtime.applyModelSelection>>[0],
+                ) => {
+                  session.model = selectionInput.modelSelection.model;
+                  return runtime.applyModelSelection!(selectionInput).pipe(Effect.provideService(CliSpawn, session));
+                },
+              }),
+          ...(runtime.readThreadSnapshot === undefined
+            ? {}
+            : {
+                readThreadSnapshot: (snapshotInput: Parameters<NonNullable<typeof runtime.readThreadSnapshot>>[0]) =>
+                  runtime.readThreadSnapshot!(snapshotInput).pipe(Effect.provideService(CliSpawn, session)),
+              }),
           startTurn: (turn) =>
             Effect.gen(function* () {
               const cwd = turn.runtimePolicy.cwd ?? null;
@@ -538,6 +566,9 @@ export const wrapCliAdapter = (
               yield* takeEnvironmentSkills(cwd);
               session.runtimeMode = turn.runtimePolicy.runtimeMode;
               session.interactionMode = turn.runtimePolicy.interactionMode;
+              if (turn.modelSelection?.model !== undefined) {
+                session.model = turn.modelSelection.model;
+              }
               session.turnActive = true;
               live = {
                 threadId: turn.threadId,
@@ -581,6 +612,7 @@ export const wrapCliAdapter = (
               const sent = text === turn.message.text ? turn : { ...turn, message: { ...turn.message, text } };
               // A turn that never started ends here: no `turn.terminal` follows, and the hold and the Turn limit's timer would stay.
               yield* runtime.startTurn(sent).pipe(
+                Effect.provideService(CliSpawn, session),
                 Effect.provideService(CliTurn, { cwd }),
                 Effect.onError(() => turnEnded(session)),
               );
@@ -589,9 +621,9 @@ export const wrapCliAdapter = (
           steerTurn: (steer) =>
             Effect.gen(function* () {
               const text = yield* park.answerText(steer.message, true);
-              yield* runtime.steerTurn(
-                text === steer.message.text ? steer : { ...steer, message: { ...steer.message, text } },
-              );
+              yield* runtime
+                .steerTurn(text === steer.message.text ? steer : { ...steer, message: { ...steer.message, text } })
+                .pipe(Effect.provideService(CliSpawn, session));
             }),
           respondToRuntimeRequest: (response) => {
             if (!response.requestId.startsWith(cardRequestPrefix(adapter.driver)))
@@ -624,7 +656,7 @@ export const wrapCliAdapter = (
                 }),
               );
             }
-            return runtime.forkThread(fork);
+            return runtime.forkThread(fork).pipe(Effect.provideService(CliSpawn, session));
           },
           // t3's ACP adapter rolls back by starting a replacement agent process (SPI-1037): it is spawned as the session's,
           // with its thread and tool handle, as `openSession`'s is.

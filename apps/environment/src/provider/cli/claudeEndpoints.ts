@@ -19,11 +19,11 @@ import { endpointsOfApi } from "@t3flare/models/relay";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
 
-import type { ClaudeRelay } from "../../agents/acpProfiles.ts";
+import { type ClaudeRelay, isClaudeRelayEndpointSlug } from "../../agents/acpProfiles.ts";
 import { relayPickerModels, relayTextModel } from "./relayModels.ts";
 
-/** Label grouping direct CLI sign-in models when Model endpoint models are also offered in the picker. */
-export const CLAUDE_DIRECT_SUBPROVIDER = "Claude subscription";
+/** Label grouping Claude Code CLI sign-in models when Model endpoint models are also offered in the picker. */
+export const CLAUDE_DIRECT_SUBPROVIDER = "Claude CLI sign-in";
 
 export interface ClaudeModelOptions {
   readonly directSignedIn?: boolean;
@@ -109,11 +109,11 @@ export const claudeRelayOf = (
  * Whether `slug` selects a model on one of the configured Anthropic Messages Model endpoints (as opposed to a direct
  * Claude Code CLI sign-in model).
  */
-export const isClaudeRelayModel = (slug: string, endpoints: ModelEndpoints | undefined): boolean => {
-  const parsed = parseEndpointSlug(slug);
-  if (parsed === undefined) return false;
-  return claudeEndpoints(endpoints).some((endpoint) => endpoint.id === parsed.endpointId);
-};
+export const isClaudeRelayModel = (slug: string, endpoints: ModelEndpoints | undefined): boolean =>
+  isClaudeRelayEndpointSlug(
+    slug,
+    claudeEndpoints(endpoints).map((endpoint) => endpoint.id),
+  );
 
 /**
  * Stock Claude Code's native models for a direct CLI sign-in (resolved from t3's bundled Claude model catalog for the

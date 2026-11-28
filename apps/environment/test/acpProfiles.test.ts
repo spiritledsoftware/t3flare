@@ -298,7 +298,11 @@ describe("Claude Code on direct CLI sign-in (ADR-0051, SPI-1466)", () => {
       CLAUDE_AGENT_ACP_EXPERIMENTAL_V2: "1",
     });
     const { json } = fileOf(answer, "/managed-settings.json");
-    for (const key of ["apiKeyHelper", "allowedProviders", "availableModels", "model"]) {
+    expect(json).toMatchObject({
+      apiKeyHelper: "",
+      allowedProviders: ["anthropic"],
+    });
+    for (const key of ["availableModels", "model"]) {
       expect(json, key).not.toHaveProperty(key);
     }
     const env = json.env as Record<string, string>;
@@ -317,7 +321,10 @@ describe("Claude Code on direct CLI sign-in (ADR-0051, SPI-1466)", () => {
     if ("refused" in directAnswer) throw new Error(directAnswer.refused);
     expect(directAnswer.modelRelay).toBeUndefined();
     expect(directAnswer.authFiles).toEqual(authFiles);
-    expect(fileOf(directAnswer, "/managed-settings.json").json).not.toHaveProperty("apiKeyHelper");
+    expect(fileOf(directAnswer, "/managed-settings.json").json).toMatchObject({
+      apiKeyHelper: "",
+      allowedProviders: ["anthropic"],
+    });
 
     const relayAnswer = profileLaunch(
       { cli: "claude", args: [], key: "proc-11", cwd: "/w/demo", env: {}, allowProbe: false },

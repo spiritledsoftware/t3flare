@@ -120,6 +120,27 @@
       "hash": "20e359401bd50318",
       "ourFile": "apps/environment/src/shims/node-fs.ts",
       "entry": "U93"
+    },
+    {
+      "file": "apps/server/src/provider/ClaudeModelCatalog.ts",
+      "symbol": "BUNDLED_CLAUDE_MODEL_CATALOG",
+      "hash": "d24094724bfb8222",
+      "ourFile": "apps/environment/src/provider/cli/claudeEndpoints.ts",
+      "entry": "U116"
+    },
+    {
+      "file": "apps/server/src/provider/ClaudeModelCatalog.ts",
+      "symbol": "resolveClaudeModelsForVersion",
+      "hash": "531b47357434b08c",
+      "ourFile": "apps/environment/src/provider/cli/claudeEndpoints.ts",
+      "entry": "U116"
+    },
+    {
+      "file": "apps/server/src/provider/ClaudeModelCatalog.ts",
+      "symbol": "stripClaudeContextWindowSuffix",
+      "hash": "d66d61fc2ae79e04",
+      "ourFile": "apps/environment/src/provider/cli/claudeUsage.ts",
+      "entry": "U116"
     }
   ],
   "literals": [
@@ -308,6 +329,12 @@
       "literal": "`provider-config-${encode(instanceId)}-${encode(instance.driver)}-${encode(field)}`",
       "ourFile": "apps/environment/src/endpoints/antigravityRelay.ts",
       "entry": "U115"
+    },
+    {
+      "file": "apps/web/src/components/settings/ProviderSettingsPanel.tsx",
+      "literal": "liveProvider.setup?.canAuthenticate",
+      "ourFile": "apps/environment/src/provider/cli/acpDriver.ts",
+      "entry": "U116"
     }
   ],
   "files": {
@@ -316,12 +343,14 @@
     "apps/server/src/environmentTheme.ts": "4be3c6aa9f31afdb0831b61fad8a59ebcb0fe522",
     "apps/server/src/mcp/OrchestratorMcpService.ts": "5c80c95805dea2ca0b72d942a7daf8e45cfd3a9b",
     "apps/server/src/peer/PeerLinks.ts": "859266c469c70e78c5e7c77b6bd53825274e0b8f",
+    "apps/server/src/provider/ClaudeModelCatalog.ts": "0eef865fa56c5e58ecb8148a69592302ecba65a8",
     "apps/server/src/server.ts": "491669209f7bf5e4e149f378720a9ab2bb11c64b",
     "apps/server/src/settingsSecrets.ts": "e0b49c1ba457d585bef687d3c1699354a8a8ea3d",
     "apps/server/src/sourceControl/SourceControlDiscovery.ts": "2261ea4f9924d0aa4c0fe0d521591a4caf445bf3",
     "apps/server/src/sourceControl/SourceControlRepositoryService.ts": "49a9edfdde0f787f8e00a5bda18bc8980821dcb7",
     "apps/server/src/terminal/Manager.ts": "744a288e83220007e617de23b5d0f7e1fb49d58a",
     "apps/server/src/vcs/GitVcsDriverCore.ts": "20e31077f46442c75a169fe1f02c94e69f198932",
+    "apps/web/src/components/settings/ProviderSettingsPanel.tsx": "fea2b1258c8423d339e95727de520e957c770801",
     "packages/contracts/src/peerLink.ts": "3ff0fe93228d8dc6e06edf7d535541567c878b3c",
     "packages/source-control-github/src/server/GitHubCredentials.ts": "a490da112a28eeffc5b0d1eb8ec60ce257df8c21",
     "packages/source-control-github/src/server/GitHubHttpClient.ts": "ed394d1d49c4a5cb515cc143065d6e4d2c057bbd",

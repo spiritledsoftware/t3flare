@@ -12,7 +12,13 @@ import type * as EffectAcpSchema from "effect-acp/compat";
  */
 export const CLAUDE_CLI_SIGN_IN_ENDPOINT = "cli-sign-in";
 
-const stripContextWindowSuffix = (model: string): string => model.replace(/\[[^\]]*\]$/, "").trim();
+/** Linear suffix strip matching t3's non-exported `stripClaudeContextWindowSuffix` (`ClaudeModelCatalog.ts`, U116). */
+const stripContextWindowSuffix = (model: string): string => {
+  const trimmed = model.trim();
+  if (!trimmed.endsWith("]")) return trimmed;
+  const open = trimmed.lastIndexOf("[");
+  return open > 0 ? trimmed.slice(0, open).trim() : trimmed;
+};
 
 interface QuotaTokenCount {
   readonly inputTokens?: unknown;
@@ -49,21 +55,13 @@ export interface ClaudeUsageContext {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const entryFromQuotaCount = (
+const buildClaudeUsageEntry = (
   modelId: string,
-  count: QuotaTokenCount,
+  tokens: ReturnType<typeof tokensOf>,
   context: ClaudeUsageContext,
 ): UsageEntry | undefined => {
   const cleanModel = stripContextWindowSuffix(modelId);
-  if (cleanModel === "" || cleanModel === "default") return undefined;
-  const tokens = tokensOf({
-    input: count.inputTokens,
-    cacheRead: count.cachedInputTokens,
-    cacheWrite: count.cachedWriteTokens,
-    output: count.outputTokens,
-    reasoning: count.reasoningOutputTokens,
-  });
-  if (!hasTokens(tokens)) return undefined;
+  if (cleanModel === "" || cleanModel === "default" || !hasTokens(tokens)) return undefined;
   return {
     agent: "claude",
     endpointId: CLAUDE_CLI_SIGN_IN_ENDPOINT,
@@ -75,31 +73,39 @@ const entryFromQuotaCount = (
   };
 };
 
+const entryFromQuotaCount = (
+  modelId: string,
+  count: QuotaTokenCount,
+  context: ClaudeUsageContext,
+): UsageEntry | undefined =>
+  buildClaudeUsageEntry(
+    modelId,
+    tokensOf({
+      input: count.inputTokens,
+      cacheRead: count.cachedInputTokens,
+      cacheWrite: count.cachedWriteTokens,
+      output: count.outputTokens,
+      reasoning: count.reasoningOutputTokens,
+    }),
+    context,
+  );
+
 const entryFromAcpUsage = (
   modelId: string,
   usage: AcpUsagePayload,
   context: ClaudeUsageContext,
-): UsageEntry | undefined => {
-  const cleanModel = stripContextWindowSuffix(modelId);
-  if (cleanModel === "" || cleanModel === "default") return undefined;
-  const tokens = tokensOf({
-    input: usage.inputTokens,
-    cacheRead: usage.cachedReadTokens,
-    cacheWrite: usage.cachedWriteTokens,
-    output: usage.outputTokens,
-    reasoning: usage.thoughtTokens,
-  });
-  if (!hasTokens(tokens)) return undefined;
-  return {
-    agent: "claude",
-    endpointId: CLAUDE_CLI_SIGN_IN_ENDPOINT,
-    modelId: cleanModel,
-    at: context.now,
-    session: context.session,
-    ...tokens,
-    costUsd: null,
-  };
-};
+): UsageEntry | undefined =>
+  buildClaudeUsageEntry(
+    modelId,
+    tokensOf({
+      input: usage.inputTokens,
+      cacheRead: usage.cachedReadTokens,
+      cacheWrite: usage.cachedWriteTokens,
+      output: usage.outputTokens,
+      reasoning: usage.thoughtTokens,
+    }),
+    context,
+  );
 
 const extractFromMetaAndUsage = (
   meta: unknown,

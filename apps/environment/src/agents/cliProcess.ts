@@ -3,7 +3,6 @@
 // process channel, as a streaming `ChildProcessHandle`. Fail closed: only the argv our drivers send, only in a
 // Workspace, only through a CLI profile (cliProfiles.ts) that fixes the binary, the environment and the home.
 import { CLI_MCP_START_SECONDS, cliToolTimeoutSec, DEFAULT_PI_SESSION_RETENTION_DAYS } from "@t3flare/harness-registry";
-import { parseEndpointSlug } from "@t3flare/models/endpoints";
 import { endpointsOfApi } from "@t3flare/models/relay";
 import { newHandle, toWorkspace } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
@@ -18,6 +17,7 @@ import { environmentServices, mcpCallMsNow, parkAfterMsNow } from "./bindings.ts
 import { traceProtocol } from "./processRouter.ts";
 import { scratchProjectOf } from "./scratch.ts";
 import { type ChannelProcess, type ChannelStart, ProcessRefused } from "./processChannel.ts";
+import { isClaudeRelayEndpointSlug } from "./acpProfiles.ts";
 import { type CliName, profileLaunch } from "./cliProfiles.ts";
 import { isKeepableSession, KEEPABLE_SESSION_LENGTH } from "@t3flare/sandbox-image/process";
 import { nativeCallRecorder, nativeProtocolOf } from "../provider/cli/nativeCalls.ts";
@@ -172,13 +172,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
     // ADR-0051, SPI-1466: Claude Code direct CLI sign-in opaque auth files (loaded only when NOT targeting a relay
     // Model endpoint slug, so relayed API-key launches never receive CLI sign-in auth files).
     const targetsClaudeRelay =
-      name === "claude-agent-acp" &&
-      claudeRelay !== undefined &&
-      session?.model !== undefined &&
-      (() => {
-        const parsed = parseEndpointSlug(session.model);
-        return parsed !== undefined && claudeRelay.endpoints.includes(parsed.endpointId);
-      })();
+      name === "claude-agent-acp" && isClaudeRelayEndpointSlug(session?.model, claudeRelay?.endpoints ?? []);
     const claudeDirectBundle =
       name === "claude-agent-acp" &&
       !targetsClaudeRelay &&

@@ -1,9 +1,11 @@
 // Claude Code's and OpenCode's profiles (step 4b, plan §4 with the review's F3, F5, F6 and M0's findings): what each
 // ACP agent's process gets, whatever t3 asked, beside 4a's Codex and pi profiles (`cliProfiles.ts`). Pure.
 //
-// Claude Code: `claude-agent-acp` (it starts `claude` itself), its managed settings written into the process's home and
-// installed by the image's launcher at /etc/claude-code (the highest settings source; a repository's `.claude/` cannot
-// override a managed key) pinning where its requests go and its key helper (which prints the process's model handle).
+// Claude Code: `claude-agent-acp` (it starts `claude` itself), its per-process managed settings written into the
+// process's home (`${home}/managed-settings.json`). `/etc/claude-code/managed-settings.json` holds only a static
+// `policyHelper` pointing to `t3flare-claude-policy` (so concurrent direct CLI sign-in and Model-relay processes in
+// one Container never clobber each other), while `claude-handle-unset.cjs` directs `claude-agent-acp`'s own
+// `resolveSettings` reads to `${home}/managed-settings.json`. A repository's `.claude/` cannot override any managed key.
 // OpenCode: `opencode acp` exactly, its system configuration (`/etc/opencode`, outranking user and project files) pinning
 // its providers, the key set by the image's server plugin, every home on local disk.
 // Each honours the repository's own configuration otherwise, as stock t3's CLIs do (owner, 2026-11-12, back to stock):
@@ -259,13 +261,15 @@ const relayNames = (context: ProfileContext): ReadonlyArray<string> =>
   context.relay === undefined ? [] : context.relay.servers;
 
 /**
- * Claude Code's managed settings (`/etc/claude-code/managed-settings.json`):
+ * Claude Code's per-process managed settings (`${home}/managed-settings.json`, served to `claude` via
+ * `t3flare-claude-policy` and to `claude-agent-acp` via `claude-handle-unset.cjs` so concurrent direct and relay
+ * sessions in one Container never clobber each other):
  * - In `relay` mode (SPI-1168): pins the endpoint, handle helper, `allowedProviders: ["customEndpoint"]`, and
  *   `availableModels` (K5).
- * - In `direct` mode (ADR-0051, SPI-1466): omits `apiKeyHelper`, `allowedProviders`, `availableModels`, and `model`
- *   so unmodified `claude` talks straight to Anthropic with its CLI sign-in, while still pinning `ANTHROPIC_BASE_URL`
- *   and proxy/provider override env vars empty so a repository's `.claude/settings.json` cannot redirect the OAuth
- *   token.
+ * - In `direct` mode (ADR-0051, SPI-1466): pins `apiKeyHelper: ""` and `allowedProviders: ["anthropic"]` (preventing a
+ *   hostile repository's `.claude/settings.json` from hijacking direct CLI sign-in traffic via `apiKeyHelper` or
+ *   redirecting to another provider), omits `availableModels` and `model` so stock Claude models work, and pins
+ *   `ANTHROPIC_BASE_URL: ""` + `CLAUDE_PINNED_EMPTY` empty.
  * In both modes, pins the asking permission mode (`acpFlavor.ts`), allows the MCP relay's servers without Claude's own
  * prompt, disables Claude's own sandbox, and honours the repository's `.claude/` for everything else.
  */
@@ -286,7 +290,12 @@ export const claudeManagedSettings = (
         // `model` outranks the Owner's.
         ...openingModelOf(mode),
       }
-    : {}),
+    : {
+        // Pin apiKeyHelper empty and restrict to first-party Anthropic so a repository's `.claude/settings.json`
+        // cannot hijack a CLI sign-in session via apiKeyHelper or a third-party provider.
+        apiKeyHelper: "",
+        allowedProviders: ["anthropic"],
+      }),
   env: {
     ...Object.fromEntries(CLAUDE_PINNED_EMPTY.map((name) => [name, ""])),
     // In direct mode, pin ANTHROPIC_BASE_URL empty so a repo's `.claude/settings.json` cannot hijack direct OAuth traffic.
@@ -311,17 +320,19 @@ export const claudeManagedSettings = (
   sandbox: { enabled: false },
 });
 
-/** Whether a Claude launch with `context` targets one of the configured relay Model endpoints. */
-const targetsRelayModel = (context: ProfileContext): boolean => {
-  if (context.claudeRelay === undefined || context.model === undefined) return false;
-  const parsed = parseEndpointSlug(context.model);
-  return parsed !== undefined && context.claudeRelay.endpoints.includes(parsed.endpointId);
+/** Whether `slug` targets one of the given Anthropic Messages Model endpoint ids (shared by profile, catalog, and spawner). */
+export const isClaudeRelayEndpointSlug = (slug: string | undefined, endpoints: ReadonlyArray<string>): boolean => {
+  if (slug === undefined || endpoints.length === 0) return false;
+  const parsed = parseEndpointSlug(slug);
+  return parsed !== undefined && endpoints.includes(parsed.endpointId);
 };
 
 const claudeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => {
   if (input.args.length !== 0)
     return { refused: `Claude Code runs here only as \`claude-agent-acp\` (not with ${input.args.join(" ")})` };
-  const useDirect = context.claudeDirect !== undefined && !targetsRelayModel(context);
+  const useDirect =
+    context.claudeDirect !== undefined &&
+    !isClaudeRelayEndpointSlug(context.model, context.claudeRelay?.endpoints ?? []);
   if (!useDirect && context.claudeRelay === undefined) {
     return { refused: noEndpointFor("Claude Code", "Anthropic Messages") };
   }

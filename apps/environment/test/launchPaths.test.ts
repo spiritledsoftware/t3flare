@@ -21,6 +21,7 @@ const SCRIPTS = [
   "t3flare-pi-handle",
   "t3flare-claude-agent-acp",
   "t3flare-claude-handle",
+  "t3flare-claude-policy",
   "t3flare-opencode",
   "t3flare-antigravity",
   "t3flare-antigravity-browser",

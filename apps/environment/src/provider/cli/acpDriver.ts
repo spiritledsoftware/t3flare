@@ -239,27 +239,27 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
     const models = claudeModelsOf(endpoints, { directSignedIn, version: spec.version });
     const readyNote =
       directSignedIn && hasRelay
-        ? "Runs Claude Code in the Workspace's Container using your Claude subscription (direct to Anthropic) or Anthropic Messages Model endpoints; the binary, home, launch arguments and custom models settings are not used."
+        ? "Runs Claude Code in the Workspace's Container using your Claude CLI sign-in (direct to Anthropic) or Anthropic Messages Model endpoints; the binary, home, launch arguments and custom models settings are not used."
         : directSignedIn
-          ? "Runs Claude Code in the Workspace's Container using your Claude subscription directly to Anthropic; the binary, home, launch arguments and custom models settings are not used."
+          ? "Runs Claude Code in the Workspace's Container using your Claude CLI sign-in directly to Anthropic; the binary, home, launch arguments and custom models settings are not used."
           : IGNORED_SETTINGS.claude;
     const setupNote =
       cliSignIns?.available === true
-        ? "Sign in with your Claude subscription above, or add an Anthropic Messages Model endpoint on the Settings page (/_t3flare/settings), under Model endpoints."
+        ? "Sign in with your Claude account above (CLI sign-in), or add an Anthropic Messages Model endpoint on the Settings page (/_t3flare/settings), under Model endpoints."
         : NEEDS_SETUP.claude;
     const baseProbe = readinessOf(models, spec.version, setupNote, readyNote);
+    // Keep `auth.status: "unauthenticated"` whenever no Claude CLI sign-in is stored (even if Model endpoints keep the
+    // provider `status: "ready"`), so stock t3's `ProviderAuthenticationSection` offers "Sign in" instead of "Signed in.".
     const auth =
       cliSignIns?.available === true
         ? directSignedIn
           ? {
               status: "authenticated" as const,
               canLogout: true,
-              label: "Claude subscription",
+              label: "Claude CLI sign-in",
               ...(signIn.accountHint === null ? {} : { email: signIn.accountHint }),
             }
-          : hasRelay
-            ? { status: "authenticated" as const, canLogout: false, label: "Model endpoints" }
-            : { status: "unauthenticated" as const, canLogout: false }
+          : { status: "unauthenticated" as const, canLogout: false }
         : baseProbe.auth;
     const draft = buildServerProvider({
       presentation: spec.presentation,

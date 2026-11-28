@@ -1,7 +1,10 @@
 #!/bin/sh
-# Claude Code over ACP (step 4b, plan §4.1 with M0 P1): installs the managed settings the profile wrote into this
-# process's home (/etc/claude-code is the highest settings source, so a repository's .claude/ cannot override a managed
-# key), then becomes claude-agent-acp, run by the image's own Node. Nothing goes to stdout: it is the ACP stream.
+# Claude Code over ACP (step 4b, plan §4.1 with M0 P1; SPI-1466 per-process isolation): keeps the static policyHelper
+# descriptor at /etc/claude-code/managed-settings.json (identical for every process, never overwritten with per-process
+# data) so concurrent direct CLI sign-in and Model-relay sessions in one Container never clobber each other. The native
+# `claude` binary reads each process's `$home/managed-settings.json` via `t3flare-claude-policy`; `claude-agent-acp`
+# reads it via the `claude-handle-unset.cjs` preload (because `@anthropic-ai/claude-agent-sdk`'s `resolveSettings` does
+# not execute `policyHelper`). Nothing goes to stdout: it is the ACP stream.
 # SPI-1168: a process on the model relay has its model handle in T3FLARE_MODEL_HANDLE. It stays only in the environment
 # this process starts with: the preload drops it from claude-agent-acp's own before it starts claude, so neither claude
 # nor its Bash, hooks or helpers inherit it, and no file holds it. The handle helper (t3flare-claude-handle) reads it
@@ -17,6 +20,7 @@ umask 077
 # reading its environment.
 printf '%s %s\n' "$$" "$(/usr/bin/sed 's/.*) //' /proc/$$/stat | /usr/bin/cut -d' ' -f20)" > "$home/acp.pid"
 /usr/bin/mkdir -p /etc/claude-code
-/usr/bin/install -m 644 "$home/managed-settings.json" "/etc/claude-code/.managed-settings.$$"
+printf '{"policyHelper":{"path":"/opt/t3flare/bin/t3flare-claude-policy","timeoutMs":5000,"refreshIntervalMs":0}}\n' > "$home/policy-pointer.json"
+/usr/bin/install -m 644 "$home/policy-pointer.json" "/etc/claude-code/.managed-settings.$$"
 /usr/bin/mv -f "/etc/claude-code/.managed-settings.$$" /etc/claude-code/managed-settings.json
 exec /usr/local/share/mise/installs/node/26.13.0/bin/node --require /opt/t3flare/share/claude-handle-unset.cjs /opt/t3flare/claude/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js

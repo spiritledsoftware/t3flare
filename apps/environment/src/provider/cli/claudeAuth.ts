@@ -4,7 +4,7 @@
 // Container (zero Projects/Workspaces required), captures Claude Code's opaque auth files under `CLAUDE_CONFIG_DIR`
 // (`claude/.credentials.json`, `claude/.claude.json`), and seals them in `cliSignInStore` under
 // `cli-sign-in/claude/<instanceId>` without ever parsing, refreshing, or sharing vendor tokens.
-import { AUTH_TIMEOUT_MS, MAX_CLI_SIGN_IN_HINT_LENGTH, validateLoopbackCallbackUrl } from "@t3flare/harness-registry";
+import { AUTH_TIMEOUT_MS, MAX_CLI_SIGN_IN_HINT_LENGTH } from "@t3flare/harness-registry";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import { ProviderSetupError, type ProviderAuthState, type ProviderInstanceId } from "@t3tools/contracts";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
@@ -53,64 +53,158 @@ export const CLAUDE_LOGOUT_TIMEOUT_MS = 60_000;
  * Maximum character length of a pasted Claude login code or callback URL (16 KiB; matches `MAX_CALLBACK_URL_LENGTH`).
  * Guards against oversized stdin writes into the Auth runner Container.
  */
-const MAX_CLAUDE_CODE_LENGTH = 16_384;
+export const MAX_CLAUDE_CODE_LENGTH = 16_384;
 
-/** Maximum stdout/stderr characters kept while scanning for the authorize URL and non-secret login hint (64 KiB). */
+/**
+ * Maximum stdout/stderr characters kept in memory in the Environment DO while scanning Auth runner streams for the
+ * authorize URL and non-secret email hint (64 KiB). Guards DO memory against unbounded CLI output during sign-in.
+ */
 const MAX_AUTH_OUTPUT_CHARS = 65_536;
 
 const isSetupError = Schema.is(ProviderSetupError);
 const encoder = new TextEncoder();
 
-const LEADING_QUOTE = /^["'`\u2018\u201C]/;
-const TRAILING_QUOTE = /["'`\u2019\u201D]$/;
-// oxlint-disable-next-line no-control-regex -- control characters and newlines are refused in pasted login codes
-const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
-const CLAUDE_AUTH_URL_PATTERN = /https:\/\/(?:claude\.ai|claude\.com)\/[^\s"'<>]*oauth\/authorize\?[^\s"'<>]+/i;
+const QUOTE_CHARS = new Set(['"', "'", "`", "\u2018", "\u2019", "\u201C", "\u201D"]);
+const TRAILING_URL_PUNCT = new Set([")", ".", ",", ";"]);
+const URL_PREFIXES = ["https://claude.ai/", "https://claude.com/"];
 const CLAUDE_CALLBACK_HOST = "platform.claude.com";
 const CLAUDE_CALLBACK_PATH = "/oauth/code/callback";
-const CLAUDE_EMAIL_HINT = /(?:logged|signed)\s+in(?:\s+as)?\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/i;
+
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
+const hasWhitespace = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\v" || ch === "\f") return true;
+  }
+  return false;
+};
+
+const isUrlTerminator = (ch: string): boolean => ch <= " " || ch === '"' || ch === "'" || ch === "<" || ch === ">";
+
+const stripTrailingChars = (value: string, chars: ReadonlySet<string>): string => {
+  let end = value.length;
+  while (end > 0 && chars.has(value[end - 1]!)) end--;
+  return value.slice(0, end);
+};
+
+const stripSurroundingQuotes = (value: string): string => {
+  let start = 0;
+  let end = value.length;
+  if (start < end && QUOTE_CHARS.has(value[start]!)) start++;
+  if (end > start && QUOTE_CHARS.has(value[end - 1]!)) end--;
+  return value.slice(start, end);
+};
+
+const isEmailLike = (value: string): boolean => {
+  const at = value.indexOf("@");
+  if (at <= 0 || at !== value.lastIndexOf("@") || at >= value.length - 3) return false;
+  const local = value.slice(0, at);
+  const domain = value.slice(at + 1);
+  const lastDot = domain.lastIndexOf(".");
+  if (lastDot <= 0 || domain.length - lastDot - 1 < 2) return false;
+  const isLocalChar = (c: number) =>
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    c === 0x2e ||
+    c === 0x5f ||
+    c === 0x25 ||
+    c === 0x2b ||
+    c === 0x2d;
+  const isDomainChar = (c: number) =>
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x2e || c === 0x2d;
+  const isAlpha = (c: number) => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+  for (let i = 0; i < local.length; i++) if (!isLocalChar(local.charCodeAt(i))) return false;
+  for (let i = 0; i < domain.length; i++) if (!isDomainChar(domain.charCodeAt(i))) return false;
+  for (let i = lastDot + 1; i < domain.length; i++) if (!isAlpha(domain.charCodeAt(i))) return false;
+  return true;
+};
 
 /**
  * Extracts a validated Anthropic OAuth authorize URL (`https://claude.ai/.../oauth/authorize?...` or
- * `https://claude.com/.../oauth/authorize?...`) from `claude auth login` stdout. Returns undefined until present.
+ * `https://claude.com/.../oauth/authorize?...`) from `claude auth login` stdout using linear scanning (no backtracking
+ * regex). Returns undefined until present.
  */
 export const extractClaudeAuthorizationUrl = (output: string): string | undefined => {
-  const match = CLAUDE_AUTH_URL_PATTERN.exec(output);
-  if (match === null) return undefined;
-  const candidate = match[0].replace(/[).,;]+$/, "");
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== "https:") return undefined;
-    if (parsed.hostname !== "claude.ai" && parsed.hostname !== "claude.com") return undefined;
-    return parsed.toString();
-  } catch {
-    return undefined;
+  const lower = output.toLowerCase();
+  let cursor = 0;
+  while (cursor < lower.length) {
+    let next = -1;
+    for (const prefix of URL_PREFIXES) {
+      const idx = lower.indexOf(prefix, cursor);
+      if (idx !== -1 && (next === -1 || idx < next)) next = idx;
+    }
+    if (next === -1) return undefined;
+    let end = next;
+    while (end < output.length && !isUrlTerminator(output[end]!)) end++;
+    const candidate = stripTrailingChars(output.slice(next, end), TRAILING_URL_PUNCT);
+    cursor = end;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== "https:") continue;
+      if (parsed.hostname !== "claude.ai" && parsed.hostname !== "claude.com") continue;
+      if (!parsed.pathname.endsWith("/oauth/authorize") || parsed.search.length <= 1) continue;
+      return parsed.toString();
+    } catch {
+      continue;
+    }
   }
+  return undefined;
 };
 
 /**
  * Extracts an optional non-secret email hint printed on stdout by `claude auth login` (never reads or parses
- * `.credentials.json`). Returns null when none is present.
+ * `.credentials.json`). Uses linear tokenization to avoid regex backtracking. Returns null when none is present.
  */
 export const extractClaudeAccountHint = (output: string): string | null => {
-  const match = CLAUDE_EMAIL_HINT.exec(output);
-  const email = match?.[1]?.trim();
-  if (email === undefined || email.length === 0 || email.length > MAX_CLI_SIGN_IN_HINT_LENGTH) return null;
-  return email;
+  const tokens = output.split(/\s+/).filter((token) => token.length > 0);
+  for (let i = 0; i + 2 < tokens.length; i++) {
+    const first = tokens[i]!.toLowerCase();
+    if ((first !== "logged" && first !== "signed") || tokens[i + 1]!.toLowerCase() !== "in") continue;
+    const candidateIndex = tokens[i + 2]!.toLowerCase() === "as" ? i + 3 : i + 2;
+    if (candidateIndex >= tokens.length) continue;
+    const candidate = stripTrailingChars(stripSurroundingQuotes(tokens[candidateIndex]!), TRAILING_URL_PUNCT);
+    if (candidate.length > 0 && candidate.length <= MAX_CLI_SIGN_IN_HINT_LENGTH && isEmailLike(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 };
 
+export type ClaudeLoginCodeResult =
+  | { readonly ok: true; readonly code: string }
+  | { readonly ok: false; readonly detail: string };
+
 /**
- * Normalizes the Owner's pasted login code for `claude auth login`'s stdin (`Paste code here if prompted >`):
- * strips whitespace and surrounding quotes, and accepts either `code#state` or Anthropic's full
- * `https://platform.claude.com/oauth/code/callback?code=...&state=...` URL. Never logs or echoes the code.
+ * Parses and validates the Owner's pasted login code for `claude auth login`'s stdin (`Paste code here if prompted >`),
+ * returning a specific limit error naming `MAX_CLAUDE_CODE_LENGTH` when exceeded. Never logs or echoes the code.
  */
-export const normalizeClaudeLoginCode = (raw: string): string | undefined => {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim().replace(LEADING_QUOTE, "").replace(TRAILING_QUOTE, "").trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_CLAUDE_CODE_LENGTH || CONTROL_CHARS.test(trimmed)) {
-    return undefined;
+export const parseClaudeLoginCode = (raw: string): ClaudeLoginCodeResult => {
+  if (typeof raw !== "string") {
+    return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
   }
-  if (/^https?:\/\//i.test(trimmed)) {
+  const trimmed = stripSurroundingQuotes(raw.trim()).trim();
+  if (trimmed.length === 0) {
+    return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
+  }
+  if (trimmed.length > MAX_CLAUDE_CODE_LENGTH) {
+    return {
+      ok: false,
+      detail: `Sign-in code exceeds MAX_CLAUDE_CODE_LENGTH (${MAX_CLAUDE_CODE_LENGTH} characters). Copy only the code or callback URL from the Claude sign-in page.`,
+    };
+  }
+  if (hasControlChar(trimmed)) {
+    return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) {
     try {
       const parsed = new URL(trimmed);
       if (
@@ -120,26 +214,30 @@ export const normalizeClaudeLoginCode = (raw: string): string | undefined => {
       ) {
         const code = parsed.searchParams.get("code")?.trim();
         const state = parsed.searchParams.get("state")?.trim();
-        if (!code || !state || CONTROL_CHARS.test(code) || CONTROL_CHARS.test(state)) return undefined;
-        return `${code}#${state}`;
+        if (!code || !state || hasControlChar(code) || hasControlChar(state)) {
+          return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
+        }
+        return { ok: true, code: `${code}#${state}` };
       }
     } catch {
-      return undefined;
+      return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
     }
-    return undefined;
+    return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
   }
-  if (/\s/.test(trimmed)) return undefined;
-  return trimmed;
+  if (hasWhitespace(trimmed)) {
+    return { ok: false, detail: "Paste the code from the Claude page (or that page's full URL)." };
+  }
+  return { ok: true, code: trimmed };
 };
 
 /**
- * Normalizes a pasted loopback callback URL (`http://localhost:<port>/callback?...` or
- * `http://127.0.0.1:<port>/callback?...`) into the strict `http://127.0.0.1:<port>/...` form the Auth runner accepts.
+ * Normalizes the Owner's pasted login code for `claude auth login`'s stdin (`Paste code here if prompted >`):
+ * strips whitespace and surrounding quotes, and accepts either `code#state` or Anthropic's full
+ * `https://platform.claude.com/oauth/code/callback?code=...&state=...` URL. Never logs or echoes the code.
  */
-export const normalizeClaudeLoopbackCallback = (rawUrl: string): string => {
-  const trimmed = rawUrl.trim();
-  const normalized = trimmed.replace(/^http:\/\/localhost:(\d+)(\/|$|\?)/i, "http://127.0.0.1:$1$2");
-  return validateLoopbackCallbackUrl(normalized).url.toString();
+export const normalizeClaudeLoginCode = (raw: string): string | undefined => {
+  const parsed = parseClaudeLoginCode(raw);
+  return parsed.ok ? parsed.code : undefined;
 };
 
 /** Builds the Auth runner invocation input for `claude auth login --claudeai` or `claude auth logout`. */
@@ -182,6 +280,7 @@ interface AuthFlow {
   state: ProviderAuthState;
   authorizationUrl: string | undefined;
   submitted: boolean;
+  aborted: boolean;
   handle: AuthRunnerHandle | undefined;
   fiber: Fiber.Fiber<void> | undefined;
 }
@@ -295,6 +394,19 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
       }),
     );
 
+  const stopFlowResources = (flow: AuthFlow) =>
+    Effect.gen(function* () {
+      flow.aborted = true;
+      const handle = flow.handle;
+      flow.handle = undefined;
+      if (handle !== undefined) {
+        yield* Effect.promise(() => handle.stop().catch(() => undefined));
+      }
+      if (flow.fiber !== undefined) {
+        yield* Fiber.interrupt(flow.fiber);
+      }
+    });
+
   const stopFlow = (flow: AuthFlow, phase: "cancelled" | "failed", message: string) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
@@ -302,6 +414,7 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
           Effect.gen(function* () {
             if (activeFlow !== flow) return false;
             activeFlow = undefined;
+            flow.aborted = true;
             operation = "cancel";
             yield* publishFlow(flow, {
               ...flow.state,
@@ -314,14 +427,7 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
           }),
         );
         if (!detached) return;
-        const handle = flow.handle;
-        flow.handle = undefined;
-        if (handle !== undefined) {
-          yield* Effect.promise(() => handle.stop().catch(() => undefined));
-        }
-        if (flow.fiber !== undefined) {
-          yield* Fiber.interrupt(flow.fiber);
-        }
+        yield* stopFlowResources(flow);
         yield* lock.withPermits(1)(
           Effect.sync(() => {
             if (operation === "cancel") operation = "idle";
@@ -357,21 +463,27 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
       }
       yield* stopSessions;
       const key = newKey();
-      const handle = yield* Effect.tryPromise({
-        try: () => startSession(claudeAuthRunnerInput("login", key)),
-        catch: (error) =>
-          setupError(
-            "start",
-            `Could not start Claude sign-in in the Auth runner: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-      });
-      flow.handle = handle;
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => {
-          if (flow.handle === handle) flow.handle = undefined;
-          return handle.stop().catch(() => undefined);
+      // Start uninterruptibly inside an acquireRelease so a cancel/logout arriving while `startSession` is awaiting
+      // never leaks the Auth runner Container: the handle is stopped immediately on release or abort.
+      const handle = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: () => startSession(claudeAuthRunnerInput("login", key)),
+          catch: (error) =>
+            setupError(
+              "start",
+              `Could not start Claude sign-in in the Auth runner: ${error instanceof Error ? error.message : String(error)}`,
+            ),
         }),
+        (acquired) =>
+          Effect.promise(() => {
+            if (flow.handle === acquired) flow.handle = undefined;
+            return acquired.stop().catch(() => undefined);
+          }),
       );
+      if (flow.aborted || activeFlow !== flow) {
+        return;
+      }
+      flow.handle = handle;
 
       let stdoutText = "";
       let stderrText = "";
@@ -510,6 +622,7 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
               state,
               authorizationUrl: undefined,
               submitted: false,
+              aborted: false,
               handle: undefined,
               fiber: undefined,
             };
@@ -534,18 +647,18 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
                 : "Wait for the Claude sign-in link before sending a code.",
             );
           }
-          const normalized =
+          const parsed =
             input.interactionId === flow.id && input.response.type === "credentials"
-              ? normalizeClaudeLoginCode(input.response.values[CLAUDE_LOGIN_CODE_FIELD] ?? "")
-              : undefined;
-          if (normalized === undefined) {
-            return yield* setupError("respond", "Paste the code from the Claude page (or that page's full URL).");
+              ? parseClaudeLoginCode(input.response.values[CLAUDE_LOGIN_CODE_FIELD] ?? "")
+              : { ok: false as const, detail: "Paste the code from the Claude page (or that page's full URL)." };
+          if (!parsed.ok) {
+            return yield* setupError("respond", parsed.detail);
           }
           flow.submitted = true;
           const handle = flow.handle;
           yield* Effect.tryPromise({
             try: async () => {
-              await handle.write(encoder.encode(`${normalized}\n`));
+              await handle.write(encoder.encode(`${parsed.code}\n`));
               await handle.closeStdin();
             },
             catch: () => setupError("respond", "Could not send the code to Claude sign-in. Start sign-in again."),
@@ -561,43 +674,13 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
       );
     }),
 
-    complete: Effect.fn("ClaudeCliAuth.complete")(function* (ownerSessionId, input) {
-      const pending = yield* lock.withPermits(1)(
-        Effect.gen(function* () {
-          const flow = yield* requireFlow(ownerSessionId, input.flowId, "complete");
-          if (flow.authorizationUrl === undefined || flow.handle === undefined || flow.submitted) {
-            return yield* setupError(
-              "complete",
-              flow.submitted
-                ? "The sign-in response was already sent. Wait for Claude to finish."
-                : "Wait for the Claude sign-in link before sending a redirect URL.",
-            );
-          }
-          const callbackUrl = yield* Effect.try({
-            try: () => normalizeClaudeLoopbackCallback(input.callbackUrl),
-            catch: (error) =>
-              setupError("complete", error instanceof Error ? error.message : "Invalid loopback callback URL."),
-          });
-          flow.submitted = true;
-          yield* publishFlow(flow, {
-            ...flow.state,
-            phase: "verifying",
-            authorizationUrl: null,
-            message: "Waiting for Claude to finish sign-in…",
-          });
-          return { flow, handle: flow.handle, callbackUrl };
-        }),
-      );
-      const forwarded = yield* Effect.tryPromise({
-        try: () => pending.handle.forwardCallback(pending.callbackUrl),
-        catch: () => setupError("complete", "Could not forward the sign-in callback. Start sign-in again."),
-      });
-      if (!forwarded.ok) {
-        yield* stopFlow(pending.flow, "failed", "Could not deliver the sign-in callback. Start sign-in again.");
-        return yield* setupError("complete", "Could not deliver the sign-in callback. Start sign-in again.");
-      }
-      return pending.flow.state;
-    }),
+    complete: () =>
+      Effect.fail(
+        setupError(
+          "complete",
+          "Claude CLI sign-in uses the code paste field in Settings → Providers → Claude instead of a loopback redirect.",
+        ),
+      ),
 
     cancel: Effect.fn("ClaudeCliAuth.cancel")(function* (ownerSessionId, flowId) {
       const flow = yield* lock.withPermits(1)(requireFlow(ownerSessionId, flowId, "cancel"));
@@ -617,6 +700,7 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
               const current = activeFlow;
               activeFlow = undefined;
               if (current !== undefined) {
+                current.aborted = true;
                 yield* publishFlow(current, {
                   ...current.state,
                   phase: "cancelled",
@@ -628,16 +712,7 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
               return current;
             }),
           );
-          const stopActive = Effect.gen(function* () {
-            if (flow?.handle !== undefined) {
-              const handle = flow.handle;
-              flow.handle = undefined;
-              yield* Effect.promise(() => handle.stop().catch(() => undefined));
-            }
-            if (flow?.fiber !== undefined) {
-              yield* Fiber.interrupt(flow.fiber);
-            }
-          });
+          const stopActive = flow === undefined ? Effect.void : stopFlowResources(flow);
           const result = yield* restore(
             Effect.gen(function* () {
               yield* stopSessions.pipe(Effect.ensuring(stopActive));
@@ -738,14 +813,7 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
       const flow = activeFlow;
       activeFlow = undefined;
       if (flow !== undefined) {
-        if (flow.handle !== undefined) {
-          const handle = flow.handle;
-          flow.handle = undefined;
-          yield* Effect.promise(() => handle.stop().catch(() => undefined));
-        }
-        if (flow.fiber !== undefined) {
-          yield* Fiber.interrupt(flow.fiber);
-        }
+        yield* stopFlowResources(flow);
       }
       yield* Deferred.succeed(closed, undefined);
     }),

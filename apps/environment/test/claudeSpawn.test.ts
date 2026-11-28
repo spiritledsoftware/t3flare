@@ -1,16 +1,26 @@
 // SPI-1168: the spawner's Claude Code wiring (`spawnCli` for `claude-agent-acp`). With an Anthropic Messages endpoint
 // that lists a model, the process runs on the model relay (its handle asked for those endpoints); with none, it is
 // refused, saying so (SPI-1176).
+import type { ModelEndpoints } from "@t3flare/models/endpoints";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as ChildProcess from "effect/process/ChildProcess";
-import type { ModelEndpoints } from "@t3flare/models/endpoints";
+import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
 import { spawnCli } from "../src/agents/cliProcess.ts";
 import type { ChannelStart } from "../src/agents/processChannel.ts";
 import type { CliSignInBundle } from "../src/credentials/cliSignIn.ts";
-import { CliSpawn, type CliSession } from "../src/provider/cli/wrapper.ts";
+import { CliSpawn, type CliSession, type CliSessions, wrapCliAdapter } from "../src/provider/cli/wrapper.ts";
 
 const model = (id: string) => ({
   id,
@@ -78,6 +88,7 @@ const bind = (options: { readonly endpoints: ModelEndpoints; readonly claudeSign
           running: true,
           exit: new Promise(() => undefined),
           kill: () => undefined,
+          turn: () => undefined,
           write: async () => undefined,
           closeStdin: async () => undefined,
           stdout: (async function* () {})(),
@@ -159,7 +170,7 @@ describe("spawnCli for Claude Code", () => {
     expect(directSession.directCliSignIn).toBe(true);
     expect(started[0]?.authFiles).toEqual(authFiles);
     expect(started[0]?.modelRelay).toBeUndefined();
-    expect(settingsOf(started[0]!)).not.toHaveProperty("apiKeyHelper");
+    expect(settingsOf(started[0]!)).toMatchObject({ apiKeyHelper: "", allowedProviders: ["anthropic"] });
 
     const relaySession = makeSession("comm/claude-haiku-5-5");
     expect((await spawnClaude(relaySession))._tag).toBe("Success");
@@ -167,5 +178,139 @@ describe("spawnCli for Claude Code", () => {
     expect(started[1]?.authFiles).toBeUndefined();
     expect(started[1]?.modelRelay).toEqual(["comm"]);
     expect(settingsOf(started[1]!).apiKeyHelper).toBe("/opt/t3flare/bin/t3flare-claude-handle");
+  });
+
+  it("provides CliSpawn on ensureThread/startTurn restarts and updates session.model on mid-session switches (SPI-1466)", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const authFiles = {
+      "claude/.credentials.json": Buffer.from('{"claudeAiOauth":{"accessToken":"opaque"}}').toString("base64"),
+    };
+    bind({
+      endpoints: { revision: 1, endpoints: [anthropic("comm", ["claude-haiku-5-5"])] },
+      claudeSignIn: { files: authFiles },
+    });
+
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const providerSessionId = ProviderSessionId.make("ps-1");
+    const providerThreadId = ProviderThreadId.make("pt-1");
+    const threadId = ThreadId.make("thread-1");
+    const seenSessions: Array<{ where: string; model: string | undefined; direct: boolean | undefined }> = [];
+
+    const spawnInside = Effect.fn("spawnInside")(function* (where: string) {
+      yield* spawnCli(
+        ChildProcess.make("claude-agent-acp", [], { cwd: "/w/demo" }) as ChildProcess.StandardCommand,
+      ).pipe(Effect.scoped);
+      const current = yield* CliSpawn;
+      seenSessions.push({ where, model: current?.model, direct: current?.directCliSignIn });
+    });
+
+    const innerAdapter = {
+      instanceId,
+      driver,
+      getCapabilities: () => Effect.succeed({} as never),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: Effect.fn("openSession")(function* () {
+        yield* spawnInside("openSession");
+        return {
+          providerSession: { id: providerSessionId, capabilities: {} } as never,
+          events: Stream.empty,
+          ensureThread: Effect.fn("ensureThread")(function* () {
+            yield* spawnInside("ensureThread");
+            return { id: providerThreadId } as never;
+          }),
+          resumeThread: () => Effect.succeed({ id: providerThreadId } as never),
+          applyModelSelection: () => Effect.void,
+          startTurn: () => spawnInside("startTurn"),
+          steerTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.void,
+          forkThread: () => Effect.succeed({ id: providerThreadId } as never),
+          rollbackThread: () =>
+            Effect.succeed({ providerThread: { id: providerThreadId }, messages: [], runtimeRequests: [] } as never),
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      }),
+    } as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
+
+    const sessions: CliSessions = new Map();
+    const wrapped = wrapCliAdapter(innerAdapter, {
+      sessions,
+      takeEnvironmentSkills: () => Effect.void,
+      turnLimitMs: () => 0,
+    });
+
+    // 1. Relay thread: openSession -> ensureThread restart -> startTurn restart WITHOUT modelSelection keeps relay mode & zero authFiles.
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* wrapped.openSession({
+            providerSessionId,
+            threadId,
+            modelSelection: { provider: driver, model: "comm/claude-haiku-5-5" },
+            runtimePolicy: { cwd: "/w/demo", runtimeMode: "approval-required", interactionMode: "default" },
+          } as never);
+          yield* runtime.ensureThread({ threadId, cwd: "/w/demo" } as never);
+          yield* runtime.startTurn({
+            threadId,
+            runId: RunId.make("run-1"),
+            rootNodeId: "node-1" as never,
+            providerThread: { id: providerThreadId } as never,
+            providerTurnOrdinal: 1,
+            runtimePolicy: { cwd: "/w/demo", runtimeMode: "approval-required", interactionMode: "default" },
+            message: { messageId: "msg-1", text: "hi", attachments: [] },
+          } as never);
+        }),
+      ),
+    );
+    expect(seenSessions).toEqual([
+      { where: "openSession", model: "comm/claude-haiku-5-5", direct: false },
+      { where: "ensureThread", model: "comm/claude-haiku-5-5", direct: false },
+      { where: "startTurn", model: "comm/claude-haiku-5-5", direct: false },
+    ]);
+    expect(started.map((s) => ({ relay: s.modelRelay, auth: s.authFiles !== undefined }))).toEqual([
+      { relay: ["comm"], auth: false },
+      { relay: ["comm"], auth: false },
+      { relay: ["comm"], auth: false },
+    ]);
+
+    // 2. CLI sign-in thread: startTurn restart preserves directCliSignIn=true and updates session.model on mid-session model switch.
+    seenSessions.length = 0;
+    started.length = 0;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* wrapped.openSession({
+            providerSessionId,
+            threadId,
+            modelSelection: { provider: driver, model: "claude-sonnet-5-5" },
+            runtimePolicy: { cwd: "/w/demo", runtimeMode: "approval-required", interactionMode: "default" },
+          } as never);
+          yield* runtime.applyModelSelection!({
+            providerThread: { id: providerThreadId } as never,
+            modelSelection: { instanceId, model: "claude-opus-5-5" },
+          });
+          expect(sessions.get(providerSessionId)?.model).toBe("claude-opus-5-5");
+          yield* runtime.startTurn({
+            threadId,
+            runId: RunId.make("run-2"),
+            rootNodeId: "node-2" as never,
+            providerThread: { id: providerThreadId } as never,
+            providerTurnOrdinal: 2,
+            modelSelection: { provider: driver, model: "claude-haiku-5-5" },
+            runtimePolicy: { cwd: "/w/demo", runtimeMode: "approval-required", interactionMode: "default" },
+            message: { messageId: "msg-2", text: "next", attachments: [] },
+          } as never);
+          expect(sessions.get(providerSessionId)?.model).toBe("claude-haiku-5-5");
+        }),
+      ),
+    );
+    expect(seenSessions).toEqual([
+      { where: "openSession", model: "claude-sonnet-5-5", direct: true },
+      { where: "startTurn", model: "claude-haiku-5-5", direct: true },
+    ]);
+    expect(started.map((s) => ({ relay: s.modelRelay, auth: s.authFiles !== undefined }))).toEqual([
+      { relay: undefined, auth: true },
+      { relay: undefined, auth: true },
+    ]);
   });
 });
