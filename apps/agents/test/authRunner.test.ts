@@ -448,6 +448,38 @@ describe("AuthRunner", () => {
     expect(h.destroys()).toBe(2);
   });
 
+  it("stop(oldKey) does not destroy a live newKey session", async () => {
+    const h = makeHarness();
+    expect(
+      (
+        await h.runner.start({
+          key: "proc-auth-new",
+          environmentEpoch: 1,
+          argv: ["/bin/sleep", "60"],
+          env: {},
+        })
+      ).ok,
+    ).toBe(true);
+    expect(h.running()).toBe(true);
+    expect(h.kv.size).toBe(1);
+    const alarmsBefore = h.alarms.length;
+
+    // A late `finally { stop(oldKey) }` for a different key must not touch the live `newKey` session.
+    await h.runner.stop("proc-auth-old");
+    expect(h.running()).toBe(true);
+    expect(h.destroys()).toBe(0);
+    expect(h.kv.size).toBe(1);
+    expect(h.alarms).toHaveLength(alarmsBefore);
+    expect(h.runner.result("proc-auth-new")).toEqual({ done: false, epoch: 1 });
+
+    // Stopping the actual live key tears down the Container and clears active state.
+    await h.runner.stop("proc-auth-new");
+    expect(h.running()).toBe(false);
+    expect(h.destroys()).toBe(1);
+    expect(h.kv.size).toBe(0);
+    expect(h.alarms.at(-1)).toBeNull();
+  });
+
   it("keeps key known across multi-batch reads when stdout exceeds READ_BYTES before exit", async () => {
     const h = makeHarness();
     await h.runner.start({

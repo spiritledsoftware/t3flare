@@ -233,7 +233,7 @@ const normalizeCapture = (capture: AuthRunnerCaptureSpec | undefined): Normalize
 export class AuthRunner {
   readonly #deps: AuthRunnerDeps;
   #session: AuthSession | undefined;
-  #starting = false;
+  #startingKey: string | undefined;
   /** Captured opaque auth files in memory only (never DO storage), keyed by session key until read once. */
   readonly #results = new Map<string, CapturedOutcome>();
   #pending: Array<ProcessFrame> = [];
@@ -279,7 +279,7 @@ export class AuthRunner {
   async start(input: AuthRunnerStartInput): Promise<AuthRunnerStartAnswer> {
     const refuse = (reason: string): AuthRunnerStartAnswer => ({ ok: false, epoch: this.#deps.epoch, reason });
     if (!isProcessMarker(input.key)) return refuse(`t3flare: bad Auth runner process marker ${input.key}`);
-    if (this.#starting || (this.#session !== undefined && this.#session.phase !== "closed")) {
+    if (this.#startingKey !== undefined || (this.#session !== undefined && this.#session.phase !== "closed")) {
       return refuse("t3flare: another Auth runner operation is already in progress");
     }
     if (input.timeoutMs !== undefined) {
@@ -312,7 +312,7 @@ export class AuthRunner {
 
     const timeoutMs = input.timeoutMs === undefined ? AUTH_TIMEOUT_MS : Math.floor(input.timeoutMs);
 
-    this.#starting = true;
+    this.#startingKey = input.key;
     const startedAt = this.#deps.now();
     const alarmAt = startedAt + AUTH_RUNNER_ALARM_MS;
     const active: ActiveRecord = { key: input.key, startedAt, alarmAt };
@@ -405,10 +405,10 @@ export class AuthRunner {
       this.#log({ event: "started", key: input.key, timeoutMs });
       return { ok: true, epoch: this.#deps.epoch };
     } catch (error) {
-      await this.#destroyAndClear();
+      await this.#destroyAndClear(input.key);
       return refuse(error instanceof Error ? error.message : String(error));
     } finally {
-      this.#starting = false;
+      if (this.#startingKey === input.key) this.#startingKey = undefined;
     }
   }
 
@@ -504,7 +504,7 @@ export class AuthRunner {
       // Destroy the Auth runner Container unconditionally in `finally` unless `stop()`/`alarm()` already aborted this
       // session (in which case it owns destruction and a newer session may already have launched a fresh Container).
       if (!session.aborted && this.#session === session) {
-        await this.#destroyAndClear();
+        await this.#destroyAndClear(session.key);
       }
     }
     // If `stop()` or `alarm()` aborted this session while capture/destroy was in flight, never repopulate `#results`
@@ -527,7 +527,7 @@ export class AuthRunner {
     });
   }
 
-  async #destroyAndClear(): Promise<boolean> {
+  async #destroyAndClear(expectedKey?: string): Promise<boolean> {
     let destroyed = true;
     try {
       if (this.#deps.container.running()) {
@@ -538,9 +538,20 @@ export class AuthRunner {
       this.#log({ event: "destroy-failed", error: String(error) });
     }
     if (destroyed) {
-      this.#deps.storage.delete(ACTIVE_KEY);
-      if (this.#deps.deleteAlarm !== undefined) {
-        await this.#deps.deleteAlarm().catch(() => undefined);
+      const activeKey = this.#deps.storage.get<ActiveRecord>(ACTIVE_KEY)?.key;
+      const stillOwned =
+        expectedKey === undefined
+          ? this.#startingKey === undefined &&
+            (this.#session === undefined || this.#session.phase === "closed") &&
+            activeKey === undefined
+          : (this.#startingKey === undefined || this.#startingKey === expectedKey) &&
+            (this.#session === undefined || this.#session.key === expectedKey) &&
+            (activeKey === undefined || activeKey === expectedKey);
+      if (stillOwned) {
+        this.#deps.storage.delete(ACTIVE_KEY);
+        if (this.#deps.deleteAlarm !== undefined) {
+          await this.#deps.deleteAlarm().catch(() => undefined);
+        }
       }
     }
     return destroyed;
@@ -712,8 +723,38 @@ export class AuthRunner {
   /** Stops any active (or finishing) Auth runner session, destroys its Container in `finally`, and clears memory. */
   async stop(key?: string): Promise<void> {
     const session = this.#session;
+    if (key !== undefined) {
+      const matchesSession = session !== undefined && session.key === key && session.phase !== "closed";
+      const matchesOrphanActive =
+        session === undefined &&
+        this.#startingKey === undefined &&
+        this.#deps.storage.get<ActiveRecord>(ACTIVE_KEY)?.key === key;
+      if (!matchesSession && !matchesOrphanActive) {
+        this.#results.delete(key);
+        return;
+      }
+      try {
+        if (matchesSession) {
+          session.aborted = true;
+          session.phase = "closed";
+          if (session.timeoutTimer !== undefined) {
+            clearTimeout(session.timeoutTimer);
+            session.timeoutTimer = undefined;
+          }
+          this.#session = undefined;
+          for (const resolve of this.#drained.splice(0)) resolve();
+          this.#frame(session, { stream: "exit", code: 129 });
+        }
+        this.#results.delete(key);
+      } finally {
+        await this.#destroyAndClear(key);
+      }
+      return;
+    }
+
+    const expectedKey = session?.key ?? this.#deps.storage.get<ActiveRecord>(ACTIVE_KEY)?.key;
     try {
-      if (session !== undefined && (key === undefined || session.key === key) && session.phase !== "closed") {
+      if (session !== undefined && session.phase !== "closed") {
         session.aborted = true;
         session.phase = "closed";
         if (session.timeoutTimer !== undefined) {
@@ -724,10 +765,9 @@ export class AuthRunner {
         for (const resolve of this.#drained.splice(0)) resolve();
         this.#frame(session, { stream: "exit", code: 129 });
       }
-      if (key === undefined) this.#results.clear();
-      else this.#results.delete(key);
+      this.#results.clear();
     } finally {
-      await this.#destroyAndClear();
+      await this.#destroyAndClear(expectedKey);
     }
   }
 
@@ -740,9 +780,10 @@ export class AuthRunner {
     if (active === undefined && !this.#deps.container.running() && this.#session === undefined) {
       return;
     }
+    const expectedKey = active?.key ?? this.#session?.key;
     this.#log({
       event: "alarm-cleanup",
-      key: active?.key ?? this.#session?.key ?? null,
+      key: expectedKey ?? null,
       running: this.#deps.container.running(),
     });
     if (this.#session !== undefined && this.#session.phase !== "closed") {
@@ -758,8 +799,8 @@ export class AuthRunner {
       this.#frame(session, { stream: "exit", code: 124 });
     }
     this.#results.clear();
-    const destroyed = await this.#destroyAndClear();
-    if (!destroyed) {
+    const destroyed = await this.#destroyAndClear(expectedKey);
+    if (!destroyed && this.#startingKey === undefined && this.#session === undefined) {
       await this.#deps.setAlarm(this.#deps.now() + DESTROY_RETRY_MS);
     }
   }
