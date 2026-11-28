@@ -335,6 +335,8 @@ export interface ChannelStart {
   readonly toolHandle?: string;
   /** The Model endpoints the process reaches through the model relay, by id (SPI-1167): with any, it gets a model handle. */
   readonly modelRelay?: ReadonlyArray<string>;
+  /** Opaque CLI sign-in auth files materialized at 0600 inside the process's ephemeral home (ADR-0051, SPI-1461). */
+  readonly authFiles?: ProcessStartInput["authFiles"];
   /** Made by the caller when it needs the key before the start (the profile's per-process home). */
   readonly key?: string;
   /**
@@ -387,7 +389,7 @@ export class ProcessChannel {
     const place = this.#deps.place(input.cwd);
     if (place === undefined)
       throw new ProcessRefused(
-        `${({ pi: "Pi", codex: "Codex", claude: "Claude Code", opencode: "OpenCode" } as Record<string, string>)[input.cli] ?? input.cli} runs in a Workspace's Container, and ${input.cwd} is in none; start the thread in a project`,
+        `${({ pi: "Pi", codex: "Codex", claude: "Claude Code", opencode: "OpenCode", antigravity: "Antigravity" } as Record<string, string>)[input.cli] ?? input.cli} runs in a Workspace's Container, and ${input.cwd} is in none; start the thread in a project`,
       );
     const key = input.key ?? this.#deps.newKey();
     const process = new ChannelProcess(this, this.#nextPid++, key, place, input.cli);
@@ -414,6 +416,7 @@ export class ProcessChannel {
         ...(input.thread === undefined ? {} : { thread: input.thread }),
         ...(input.toolHandle === undefined ? {} : { toolHandle: input.toolHandle }),
         ...(input.modelRelay === undefined ? {} : { modelRelay: input.modelRelay }),
+        ...(input.authFiles === undefined ? {} : { authFiles: input.authFiles }),
       });
     } catch (error) {
       process.finish(129);

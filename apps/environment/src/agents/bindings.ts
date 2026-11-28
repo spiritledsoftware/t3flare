@@ -26,6 +26,7 @@ import type { BrowserRunBinding, BrowserRunFetcher } from "../preview/browserRun
 import type { PreviewStore } from "../preview/store.ts";
 import type { Updates } from "../updates/records.ts";
 import type { ParkedCards, ParkedChangeAnswer } from "../provider/cli/parked.ts";
+import type { CliSignInStore } from "../credentials/cliSignIn.ts";
 
 export interface EnvironmentServices {
   readonly agents: AgentsBindings;
@@ -127,6 +128,8 @@ export interface EnvironmentServices {
   readonly previewStore: PreviewStore;
   /** In-app Updates (ADR-0037): their records and dispatches. Absent (tests) or unconfigured (every stage but prod): none. */
   readonly updates?: Updates;
+  /** Sealed CLI sign-in opaque auth file store (ADR-0051 §2, SPI-1461). Absent in unit tests that omit it. */
+  readonly cliSignIns?: CliSignInStore;
 }
 
 let current: EnvironmentServices | undefined;

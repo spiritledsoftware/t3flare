@@ -63,6 +63,7 @@ import { harnessSecrets } from "./harness/secrets.ts";
 import { openVariables } from "./harness/variableSeal.ts";
 import { auditWorkspace, harnessStore } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
+import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { claudeSignIn } from "./credentials/claude.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
@@ -256,7 +257,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     }
     bindEnvironmentServices({
       agents: env,
+      // The Model endpoints as stored now (SPI-1162), secret-free: every agent's models (ADR-0034). Absent: none.
       modelEndpoints: () => this.#endpointStore().load(),
+      cliSignIns: this.#cliSignInStore(),
       github: () => this.github,
       workspaces: workspaceRegistry(ctx.storage.sql),
       sql: ctx.storage.sql,
@@ -556,6 +559,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   #broker: CredentialBroker | undefined;
+  #cliSignIns: CliSignInStore | undefined;
+
+  /** Sealed CLI sign-in store (ADR-0051 §2, SPI-1461): opaque vendor auth files sealed under T3FLARE_CREDENTIALS_KEY. */
+  #cliSignInStore(): CliSignInStore {
+    this.#cliSignIns ??= cliSignInStore({
+      kv: this.ctx.storage.kv,
+      sealed: sealedStore(this.ctx.storage.kv, this.env.T3FLARE_CREDENTIALS_KEY),
+    });
+    return this.#cliSignIns;
+  }
 
   /**
    * The Credential broker (SPI-1164; ADR-0018): the sign-ins' tokens, sealed under the stage's credentials key, refreshed

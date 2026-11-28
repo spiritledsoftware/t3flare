@@ -29,7 +29,29 @@ export interface LeakScanInput {
   readonly procs?: boolean;
   /** Path segments never descended into. */
   readonly skip?: ReadonlyArray<string>;
+  /**
+   * Basenames of known CLI auth files blocked from syncing into `/workspace` (ADR-0051, SPI-1461): matched files are
+   * quarantined and reported even when `patterns` is empty.
+   */
+  readonly blockedFilenames?: ReadonlyArray<string>;
 }
+
+/**
+ * Known CLI sign-in auth filenames blocked by the sync guard (ADR-0051, SPI-1461) so accidental copies never sync
+ * into `/workspace` or git checkpoints:
+ * - Claude Code (Linux): `.credentials.json`
+ * - Antigravity / Gemini CLI: `oauth_creds.json`, `google_accounts.json`, `mcp-oauth-tokens.json`,
+ *   `mcp-oauth-tokens-v2.json`, `antigravity_oauth_creds.json`, `agy_oauth_creds.json`
+ */
+export const CLI_AUTH_BLOCKED_FILENAMES: ReadonlyArray<string> = [
+  ".credentials.json",
+  "oauth_creds.json",
+  "google_accounts.json",
+  "mcp-oauth-tokens.json",
+  "mcp-oauth-tokens-v2.json",
+  "antigravity_oauth_creds.json",
+  "agy_oauth_creds.json",
+];
 
 export interface LeakScanAnswer {
   readonly hits: ReadonlyArray<{ readonly name: string; readonly path: string; readonly quarantined?: string }>;
@@ -77,6 +99,7 @@ const scanFile = (file) => {
   return [...found];
 };
 const skip = new Set(input.skip ?? []);
+const blocked = new Set((input.blockedFilenames ?? []).map((n) => String(n)));
 const scanBuffer = (buffer) => {
   const found = [];
   const text = buffer.toString("latin1");
@@ -100,14 +123,22 @@ const visit = (file) => {
     return;
   }
   if (!stat.isFile() || stat.mtimeMs <= input.since) return;
-  let names; try { names = scanFile(file); } catch { return; }
-  files++;
+  const base = path.basename(file);
+  const isBlocked = blocked.has(base);
+  const names = [];
+  if (isBlocked) names.push("cli-auth-file:" + base);
+  if (input.patterns.length > 0) {
+    try { names.push(...scanFile(file)); } catch { if (!isBlocked) return; }
+    files++;
+  } else if (isBlocked) {
+    files++;
+  }
   if (names.length === 0) return;
   let quarantined;
   if (input.quarantine) {
     try {
       fs.mkdirSync(input.quarantine, { recursive: true, mode: 0o700 });
-      quarantined = path.join(input.quarantine, Date.now() + "-" + path.basename(file));
+      quarantined = path.join(input.quarantine, Date.now() + "-" + base);
       fs.copyFileSync(file, quarantined); fs.rmSync(file, { force: true });
     } catch { quarantined = undefined; }
   }

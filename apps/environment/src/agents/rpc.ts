@@ -20,6 +20,11 @@ import type {
   SubmitTurnInput,
 } from "@t3flare/session-protocol";
 import type {
+  AuthRunnerCallbackAnswer,
+  AuthRunnerCallbackInput,
+  AuthRunnerResultAnswer,
+  AuthRunnerStartAnswer,
+  AuthRunnerStartInput,
   CheckpointAnswer,
   CheckpointOp,
   CloneInput,
@@ -159,6 +164,14 @@ export interface WorkspaceRpc {
   builderRebuild(input: { readonly reason: string }): Promise<BaseBuildRecord>;
   /** The test Builder's (SPI-1334): a Test base build of a proposed Image setup. */
   builderTest(input: { readonly imageSetup: string; readonly reason: string }): Promise<BaseBuildRecord>;
+  /** The Auth runner's (ADR-0051 §3, SPI-1461): one-shot interactive CLI sign-in, sign-out, or model refresh. */
+  authRunnerStart(input: AuthRunnerStartInput): Promise<AuthRunnerStartAnswer>;
+  authRunnerInput(key: string, seq: number, data: Uint8Array | null): Promise<ProcessInputAnswer>;
+  authRunnerRead(input: ProcessReadInput): Promise<ProcessReadAnswer>;
+  authRunnerSignal(key: string): Promise<ProcessAnswer>;
+  authRunnerForwardCallback(input: AuthRunnerCallbackInput): Promise<AuthRunnerCallbackAnswer>;
+  authRunnerResult(key: string): Promise<AuthRunnerResultAnswer>;
+  authRunnerStop(key?: string): Promise<void>;
   /** A tombstone: no later start, a start under way waited out, then stopped and released; throws if it still runs. */
   closeContainer(): Promise<{ readonly stopped: true }>;
   /** A tombstone restored: its Container may start again. */

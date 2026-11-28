@@ -543,3 +543,77 @@ describe("model handles (SPI-1167)", () => {
     expect(h.host.modelCaller("f".repeat(64))).toBeNull();
   });
 });
+
+describe("ephemeral CLI sign-in auth files (ADR-0051, SPI-1461)", () => {
+  it("stages opaque authFiles in memory via materializeAuth, keeps them out of argv/markers, and cleans up on exit or crash", async () => {
+    const staged: Array<{ key: string; files: Readonly<Record<string, string>> }> = [];
+    const cleaned: Array<string> = [];
+    let remembered: ReadonlyArray<ProcessMarker> = [];
+    const procs: Array<ReturnType<typeof fakeProcess>> = [];
+    const spawned: Array<{ argv: ReadonlyArray<string>; env: Record<string, string> }> = [];
+
+    const host = new ProcessHost({
+      now: () => 1_000_000,
+      epoch: 1,
+      running: () => true,
+      startContainer: async () => undefined,
+      spawn: async (argv, env) => {
+        const proc = fakeProcess();
+        procs.push(proc);
+        spawned.push({ argv, env });
+        return proc.process;
+      },
+      kill: async () => undefined,
+      baseEnv: { PATH: "/usr/bin" },
+      remember: (markers) => void (remembered = markers),
+      remembered: () => remembered,
+      filesMayHaveChanged: () => undefined,
+      allowProbe: true,
+      materializeAuth: async (key, files) => void staged.push({ key, files }),
+      cleanupHome: async (key) => void cleaned.push(key),
+    });
+
+    // Reject path traversal before even touching materializeAuth or spawn
+    const bad = await host.start(start("proc-bad", { authFiles: { "../escape.json": btoa("secret") } }));
+    expect(bad).toMatchObject({ ok: false, reason: expect.stringMatching(/\.\./) });
+    expect(staged).toHaveLength(0);
+    expect(spawned).toHaveLength(0);
+
+    // Valid opaque auth bundle stages via materializeAuth (never in argv or remembered markers)
+    const secretB64 = btoa('{"access_token":"opaque-secret-token"}');
+    const ok = await host.start(start("proc-auth", { authFiles: { "./.gemini//oauth_creds.json": secretB64 } }));
+    expect(ok).toEqual({ ok: true, epoch: 1 });
+    expect(staged).toEqual([{ key: "proc-auth", files: { ".gemini/oauth_creds.json": secretB64 } }]);
+    expect(spawned[0]!.argv.join(" ")).not.toContain(secretB64);
+    expect(JSON.stringify(remembered)).not.toContain(secretB64);
+
+    // Process exits with non-zero crash code -> cleanupHome runs right after kill
+    procs[0]!.exit(139);
+    await tick();
+    expect(cleaned).toEqual(["proc-auth"]);
+  });
+
+  it("cleans up staged auth files if spawn fails", async () => {
+    const cleaned: Array<string> = [];
+    const host = new ProcessHost({
+      now: () => 1_000_000,
+      epoch: 1,
+      running: () => true,
+      startContainer: async () => undefined,
+      spawn: async () => {
+        throw new Error("exec failed");
+      },
+      kill: async () => undefined,
+      baseEnv: { PATH: "/usr/bin" },
+      remember: () => undefined,
+      remembered: () => [],
+      filesMayHaveChanged: () => undefined,
+      allowProbe: true,
+      materializeAuth: async () => undefined,
+      cleanupHome: async (key) => void cleaned.push(key),
+    });
+    const res = await host.start(start("proc-fail", { authFiles: { ".credentials.json": btoa("x") } }));
+    expect(res).toMatchObject({ ok: false });
+    expect(cleaned).toEqual(["proc-fail"]);
+  });
+});

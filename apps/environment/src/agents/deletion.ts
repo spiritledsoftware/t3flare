@@ -3,7 +3,7 @@
 // tombstone, and the sweep with its cost guard. The registry stays the only index of Workspace DOs (they cannot be
 // listed), so a purge deletes the registry row last; a row left in `deleting` is driven again by the sweep.
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
-import { BUILDERS } from "@t3flare/harness-registry";
+import { AUTH_RUNNER, BUILDERS } from "@t3flare/harness-registry";
 import { toWorkspace } from "@t3flare/workspace-client";
 
 import { checkpointMsNow, environmentServices } from "./bindings.ts";
@@ -682,8 +682,8 @@ export const sweep = async (
 };
 
 /**
- * The lease holders the cost guard leaves alone: every `ready` or `provisioning` Workspace, and the Builders (SPI-1332),
- * which hold a lease while a build runs with `builderInBudget` on and give it back when it ends: the Sweep never stops one.
+ * The lease holders the cost guard leaves alone: every `ready` or `provisioning` Workspace, the Builders (SPI-1332),
+ * and the Auth runner (ADR-0051, SPI-1461), which manage their own Container lifetimes: the Sweep never stops one.
  */
 export const keptHolders = (
   namespace: Namespace<unknown>,
@@ -694,6 +694,7 @@ export const keptHolders = (
       .filter((ws) => ws.state === "ready" || ws.state === "provisioning")
       .map((ws) => String(namespace.idFromName(ws.id))),
     ...Object.values(BUILDERS).map((name) => String(namespace.idFromName(name))),
+    String(namespace.idFromName(AUTH_RUNNER)),
   ]);
 
 /**

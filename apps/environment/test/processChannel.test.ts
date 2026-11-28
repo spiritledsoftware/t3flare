@@ -325,4 +325,12 @@ describe("ProcessChannel", () => {
     await tick();
     expect(ws.signals).toEqual(["proc-1"]);
   });
+
+  it("forwards ephemeral authFiles to WorkspaceDO.processStart", async () => {
+    const ws = fakeWorkspace();
+    const ch = channel(ws);
+    const authFiles = { ".gemini/oauth_creds.json": btoa("opaque") };
+    await ch.start({ ...start, cli: "antigravity", authFiles });
+    expect(ws.starts[0]?.authFiles).toEqual(authFiles);
+  });
 });

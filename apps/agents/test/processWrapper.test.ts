@@ -393,4 +393,65 @@ echo frame-1 | T3FLARE_EXEC=proc-test6 bash /tmp/hangs.sh 2>/tmp/err; echo "hang
       /marker/,
     );
   });
+
+  it("materializes ephemeral authFiles at 0600 (0700 parent dirs) only inside the process home and removes them on exit (SPI-1461)", () => {
+    const launcher = processCommand({
+      marker: "proc-auth1",
+      t3Path: "/w/demo",
+      cwd: "/w/demo",
+      argv: [
+        "/bin/bash",
+        "-c",
+        'echo "home=$(stat -c %a /var/lib/t3flare/cli/proc-auth1) dir=$(stat -c %a /var/lib/t3flare/cli/proc-auth1/.gemini) file=$(stat -c %a /var/lib/t3flare/cli/proc-auth1/.gemini/oauth_creds.json) content=$(cat /var/lib/t3flare/cli/proc-auth1/.gemini/oauth_creds.json)"',
+      ],
+      authFiles: {
+        ".gemini/oauth_creds.json": btoa("secret-opaque-token"),
+      },
+    });
+    const script = `set -u
+mkdir -p /workspace/repo
+cat > /tmp/auth.sh <<'T3FLARE_EOF'
+${launcher}
+T3FLARE_EOF
+T3FLARE_EXEC=proc-auth1 bash /tmp/auth.sh 2>/tmp/err
+echo "exit=$?"
+if [ -e /var/lib/t3flare/cli/proc-auth1 ]; then echo "leftover=yes"; else echo "leftover=no"; fi
+if [ -e /workspace/.gemini ]; then echo "synced=yes"; else echo "synced=no"; fi`;
+    const result = spawnSync("docker", ["run", "--rm", "-i", IMAGE, "bash", "-s"], {
+      input: script,
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    expect(result.stdout.trim().split("\n"), result.stderr).toEqual([
+      "home=700 dir=700 file=600 content=secret-opaque-token",
+      "exit=0",
+      "leftover=no",
+      "synced=no",
+    ]);
+  }, 180_000);
+});
+
+describe("processCommand authFiles validation (pure, no Docker required)", () => {
+  it("refuses traversal, absolute paths, null bytes, backslashes, and invalid base64 in authFiles", () => {
+    for (const bad of ["../escape", "a/../b", "/etc/passwd", "a\\b", "a\0b", "", "dir/"]) {
+      expect(() =>
+        processCommand({
+          marker: "proc-x",
+          t3Path: "/w/d",
+          cwd: "/w/d",
+          argv: ["/bin/true"],
+          authFiles: { [bad]: btoa("x") },
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      processCommand({
+        marker: "proc-x",
+        t3Path: "/w/d",
+        cwd: "/w/d",
+        argv: ["/bin/true"],
+        authFiles: { "oauth_creds.json": "not-base64!" },
+      }),
+    ).toThrow(/base64/);
+  });
 });

@@ -123,6 +123,18 @@ export interface ProcessCommandInput {
    * `cleanupPeriodDays`) can see them.
    */
   readonly keep?: { readonly dirs: ReadonlyArray<string>; readonly sessions: ReadonlyArray<string> };
+  /**
+   * Opaque CLI sign-in auth files (ADR-0051, SPI-1461): relative POSIX paths under the process's ephemeral
+   * Container-local home (`/var/lib/t3flare/cli/<marker>/…`), mapped to base64-encoded bytes. Materialized at mode
+   * `0600` (parent dirs `0700`) and removed when the process exits.
+   */
+  readonly authFiles?: Readonly<Record<string, string>>;
+  /**
+   * When true, opaque auth files were pre-staged via stdin into `/var/lib/t3flare/cli/.auth-<marker>` (avoiding
+   * Linux's 128 KiB `MAX_ARG_STRLEN` and `/proc/cmdline` exposure) and are moved into `${home}` at `0600`/`0700`
+   * before starting the CLI, then cleaned up on exit.
+   */
+  readonly authStaged?: boolean;
 }
 
 /**
@@ -221,6 +233,97 @@ const keepLines = (keep: ProcessCommandInput["keep"]): ReadonlyArray<string> => 
   );
 };
 
+/** Maximum decoded bytes allowed in `authFiles` (1 MiB; matches `MAX_CLI_SIGN_IN_BYTES` in `@t3flare/harness-registry`). */
+const MAX_AUTH_FILE_BYTES = 1024 * 1024;
+// oxlint-disable-next-line no-control-regex -- control characters and NUL bytes are explicitly forbidden in paths
+const AUTH_PATH_CONTROL = /[\x00-\x1f\x7f]/;
+const AUTH_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+const normalizeAuthRelPath = (raw: string): string => {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > 1024 ||
+    AUTH_PATH_CONTROL.test(raw) ||
+    raw.includes("\\") ||
+    raw.startsWith("/") ||
+    raw.endsWith("/")
+  ) {
+    throw new Error(`t3flare: invalid ephemeral auth file path ${JSON.stringify(raw)}`);
+  }
+  const parts: Array<string> = [];
+  for (const part of raw.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") throw new Error(`t3flare: auth file path may not traverse outside home: ${raw}`);
+    parts.push(part);
+  }
+  if (parts.length === 0) throw new Error(`t3flare: invalid ephemeral auth file path ${JSON.stringify(raw)}`);
+  return parts.join("/");
+};
+
+const authFileLines = (home: string, authFiles: Readonly<Record<string, string>>): ReadonlyArray<string> => {
+  const seen = new Set<string>();
+  let totalBytes = 0;
+  const entries: Array<readonly [string, string]> = [];
+  for (const [rawPath, b64] of Object.entries(authFiles)) {
+    const rel = normalizeAuthRelPath(rawPath);
+    if (seen.has(rel)) throw new Error(`t3flare: duplicate auth file path ${rel}`);
+    seen.add(rel);
+    if (typeof b64 !== "string" || (b64.length > 0 && (b64.length % 4 !== 0 || !AUTH_BASE64.test(b64)))) {
+      throw new Error(`t3flare: auth file '${rel}' content is not valid base64`);
+    }
+    const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+    totalBytes += b64.length === 0 ? 0 : (b64.length / 4) * 3 - pad;
+    if (totalBytes > MAX_AUTH_FILE_BYTES) {
+      throw new Error(`t3flare: auth files exceed ${MAX_AUTH_FILE_BYTES} bytes (1 MiB)`);
+    }
+    entries.push([rel, b64]);
+  }
+  if (entries.length === 0) return [];
+  const lines: Array<string> = ["(umask 077"];
+  for (const [rel, b64] of entries) {
+    const parts = rel.split("/");
+    let cur = home;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = `${cur}/${parts[i]}`;
+      lines.push(
+        `  if [ -L ${quote(cur)} ]; then exit ${CHECK_FAILED_EXIT}; fi`,
+        `  /usr/bin/mkdir -p -m 700 -- ${quote(cur)} && /usr/bin/chmod 700 -- ${quote(cur)}`,
+      );
+    }
+    const target = `${home}/${rel}`;
+    lines.push(
+      `  if [ -L ${quote(target)} ] || [ -d ${quote(target)} ]; then exit ${CHECK_FAILED_EXIT}; fi`,
+      `  printf %s ${quote(b64)} | /usr/bin/base64 -d > ${quote(target)}`,
+      `  /usr/bin/chmod 600 -- ${quote(target)}`,
+    );
+  }
+  lines.push(`) || exit ${CHECK_FAILED_EXIT}`);
+  return lines;
+};
+
+const authStagedLines = (home: string, stageDir: string): ReadonlyArray<string> => [
+  `if [ -d ${quote(stageDir)} ] && [ ! -L ${quote(stageDir)} ]; then`,
+  `  (umask 077; cd -- ${quote(stageDir)} && /usr/bin/find . -type f -print0 | while IFS= read -r -d '' f; do`,
+  `    rel="\${f#./}"`,
+  `    cur=${quote(home)}`,
+  `    IFS=/ read -r -a parts <<< "$rel"`,
+  `    last=$(( \${#parts[@]} - 1 ))`,
+  `    i=0`,
+  `    while [ $i -lt $last ]; do`,
+  `      cur="$cur/\${parts[$i]}"`,
+  `      [ ! -L "$cur" ] || exit ${CHECK_FAILED_EXIT}`,
+  `      /usr/bin/mkdir -p -m 700 -- "$cur" && /usr/bin/chmod 700 -- "$cur"`,
+  `      i=$((i + 1))`,
+  `    done`,
+  `    dst=${quote(home)}/"$rel"`,
+  `    [ ! -L "$dst" ] && [ ! -d "$dst" ] || exit ${CHECK_FAILED_EXIT}`,
+  `    /usr/bin/mv -f -- "$f" "$dst" && /usr/bin/chmod 600 -- "$dst"`,
+  `  done) || { /usr/bin/rm -rf -- ${quote(stageDir)}; exit ${CHECK_FAILED_EXIT}; }`,
+  `  /usr/bin/rm -rf -- ${quote(stageDir)}`,
+  "fi",
+];
+
 /** The wrapper `bash -c` runs; it ends by becoming the CLI. */
 export const processCommand = (input: ProcessCommandInput): string => {
   if (!isProcessMarker(input.marker)) throw new Error(`t3flare: bad process marker ${input.marker}`);
@@ -240,6 +343,10 @@ export const processCommand = (input: ProcessCommandInput): string => {
     if (!seedable(input.marker, seed)) throw new Error(`t3flare: a process may not copy ${seed.from} to ${seed.to}`);
   }
   const home = cliHomeOf(input.marker);
+  const stageDir = `${CLI_HOMES}/.auth-${input.marker}`;
+  const inlineAuth = input.authFiles === undefined ? [] : authFileLines(home, input.authFiles);
+  const stagedAuth = input.authStaged === true ? authStagedLines(home, stageDir) : [];
+  const hasAuth = inlineAuth.length > 0 || input.authStaged === true;
   return [
     "set -u",
     "exec 3>&1 1>&2", // the launcher's own output goes to stderr; fd 3 is the CLI's stdout
@@ -249,9 +356,9 @@ export const processCommand = (input: ProcessCommandInput): string => {
     `  /usr/bin/mkdir -p ${quote(input.t3Path)} && /usr/bin/mount --bind /workspace/repo ${quote(input.t3Path)} 2>/dev/null ||`,
     `  { /usr/bin/rmdir ${quote(input.t3Path)} 2>/dev/null; /usr/bin/mkdir -p "$(/usr/bin/dirname ${quote(input.t3Path)})"; /usr/bin/ln -sfn /workspace/repo ${quote(input.t3Path)}; }`,
     "fi",
-    // Homes of processes that no longer run (none carries their marker).
-    `/usr/bin/mkdir -p ${CLI_HOMES} && for d in ${CLI_HOMES}/proc-*; do [ -d "$d" ] || continue; k=$(/usr/bin/basename "$d");`,
-    `  /usr/bin/grep -lqa "T3FLARE_EXEC=$k" /proc/[0-9]*/environ 2>/dev/null || /usr/bin/rm -rf -- "$d"; done`,
+    // Homes (and any abandoned auth staging dirs) of processes that no longer run (none carries their marker).
+    `/usr/bin/mkdir -p ${CLI_HOMES} && for d in ${CLI_HOMES}/proc-* ${CLI_HOMES}/.auth-proc-*; do [ -d "$d" ] || continue; k=$(/usr/bin/basename "$d"); k=\${k#.auth-};`,
+    `  [ "$k" = ${quote(input.marker)} ] && continue; /usr/bin/grep -lqa "T3FLARE_EXEC=$k" /proc/[0-9]*/environ 2>/dev/null || /usr/bin/rm -rf -- "$d"; done`,
     `/usr/bin/rm -rf -- ${quote(home)} && /usr/bin/mkdir -p -m 700 ${quote(home)}`,
     ...(input.seed ?? []).flatMap(seedLines),
     ...(input.files ?? []).flatMap((file) => {
@@ -265,6 +372,9 @@ export const processCommand = (input: ProcessCommandInput): string => {
         : write;
     }),
     ...(input.links ?? []).flatMap((link) => linkLines(home, link)),
+    // Ephemeral opaque CLI sign-in auth files materialized strictly inside `${home}` at 0600 (parent dirs 0700).
+    ...inlineAuth,
+    ...stagedAuth,
     ...(input.check === undefined ? [] : checkLines(input.check)),
     ...keepLines(input.keep),
     ...(input.prune ?? []).map(
@@ -273,6 +383,13 @@ export const processCommand = (input: ProcessCommandInput): string => {
     ),
     `cd -- ${quote(input.cwd)} 2>/dev/null || cd -- ${quote(input.t3Path)}`,
     `exec 1>&3 3>&-`,
-    `exec -a setsid /usr/bin/setsid --wait ${input.argv.map(quote).join(" ")}`,
+    ...(hasAuth
+      ? [
+          `/usr/bin/setsid --wait ${input.argv.map(quote).join(" ")}`,
+          "__t3flare_rc=$?",
+          `/usr/bin/rm -rf -- ${quote(home)} ${quote(stageDir)}`,
+          "exit $__t3flare_rc",
+        ]
+      : [`exec -a setsid /usr/bin/setsid --wait ${input.argv.map(quote).join(" ")}`]),
   ].join("\n");
 };

@@ -65,4 +65,11 @@ describe("sealedStore", () => {
     expect(await sealed.open("a")).toBeUndefined();
     expect(sealed.mark("a").set).toBe(false);
   });
+
+  it("round-trips a 1 MiB payload without blowing the call stack", async () => {
+    const sealed = sealedStore(memory(), KEY, () => 2_000);
+    const large = "x".repeat(1024 * 1024);
+    await sealed.put("cli-sign-in/antigravity/default", large);
+    expect(await sealed.open("cli-sign-in/antigravity/default")).toBe(large);
+  });
 });

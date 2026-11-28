@@ -7,7 +7,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { LEAKSCAN_JS, type LeakScanAnswer, type LeakScanInput, patternOf } from "@t3flare/sandbox-image/leakscan";
+import {
+  CLI_AUTH_BLOCKED_FILENAMES,
+  LEAKSCAN_JS,
+  type LeakScanAnswer,
+  type LeakScanInput,
+  patternOf,
+} from "@t3flare/sandbox-image/leakscan";
 import { describe, expect, it } from "vitest";
 
 const KEY = "cms_live_9f8e7d6c5b4a39281706f5e4d3c2b1a0ZZ";
@@ -77,5 +83,40 @@ describe("the leak scanner", () => {
     expect(answer.hits.map((hit) => hit.name).toSorted()).toEqual(["github-token", "model-key"]);
     expect(answer.bytes).toBe(size);
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("blocks and quarantines known CLI auth filenames even when patterns is empty (ADR-0051, SPI-1461)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "leakscan-auth-"));
+    const synced = path.join(root, "workspace");
+    const quarantine = path.join(root, "quarantine");
+    try {
+      fs.mkdirSync(path.join(synced, ".gemini"), { recursive: true });
+      fs.mkdirSync(path.join(synced, ".claude"), { recursive: true });
+      fs.writeFileSync(path.join(synced, ".gemini", "oauth_creds.json"), '{"access_token":"opaque"}');
+      fs.writeFileSync(path.join(synced, ".gemini", "google_accounts.json"), '{"active":"user@example.com"}');
+      fs.writeFileSync(path.join(synced, ".claude", ".credentials.json"), '{"claudeAiOauth":{}}');
+      fs.writeFileSync(path.join(synced, "README.md"), "# ordinary repo file\n");
+
+      const answer = scan({
+        patterns: [],
+        roots: [synced],
+        since: 0,
+        quarantine,
+        blockedFilenames: CLI_AUTH_BLOCKED_FILENAMES,
+      });
+
+      expect(answer.hits.map((hit) => hit.name).toSorted()).toEqual([
+        "cli-auth-file:.credentials.json",
+        "cli-auth-file:google_accounts.json",
+        "cli-auth-file:oauth_creds.json",
+      ]);
+      expect(fs.existsSync(path.join(synced, ".gemini", "oauth_creds.json"))).toBe(false);
+      expect(fs.existsSync(path.join(synced, ".gemini", "google_accounts.json"))).toBe(false);
+      expect(fs.existsSync(path.join(synced, ".claude", ".credentials.json"))).toBe(false);
+      expect(fs.existsSync(path.join(synced, "README.md"))).toBe(true);
+      expect(fs.readdirSync(quarantine)).toHaveLength(3);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

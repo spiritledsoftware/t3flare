@@ -375,7 +375,7 @@ export interface TerminalPushAnswer {
 // Data is bytes end to end (review F6): JSON lines split across frames are joined by t3's own line decoder.
 
 /** The CLI a process runs; `probe` is M1's test program, refused unless the stage allows faults. */
-export type ProcessCli = "codex" | "pi" | "probe" | "claude" | "opencode";
+export type ProcessCli = "codex" | "pi" | "probe" | "claude" | "opencode" | "antigravity";
 
 export interface ProcessStartInput {
   readonly key: string;
@@ -435,6 +435,12 @@ export interface ProcessStartInput {
    * Workspace DO and the process.
    */
   readonly modelRelay?: ReadonlyArray<string>;
+  /**
+   * Opaque CLI sign-in auth files (ADR-0051, SPI-1461): relative POSIX paths under the process's ephemeral
+   * Container-local home (`/var/lib/t3flare/cli/<key>/…`), each mapped to base64-encoded bytes. Kept in memory only
+   * (never written to `/workspace` or DO storage), materialized at mode `0600` (parent dirs `0700`), and removed on exit.
+   */
+  readonly authFiles?: Readonly<Record<string, string>>;
 }
 
 /** A Tool handle or a model handle: 32 random bytes, hex. */
@@ -498,6 +504,61 @@ export interface ProcessReadAnswer extends ProcessAnswer {
 export type ProcessInputAnswer = ProcessAnswer & {
   readonly accepted: "written" | "duplicate" | "gap" | "failed" | "unknown";
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The Auth runner (ADR-0051 §3, SPI-1461): a short-lived Container on a reserved-name Workspace DO (`AUTH_RUNNER`)
+// booted from the Workspace image with no Workspace files, for interactive CLI sign-in, sign-out, and model refresh.
+
+/** Which opaque auth files under `/var/lib/t3flare/cli/<key>` the Auth runner captures when its process exits. */
+export interface AuthRunnerCaptureSpec {
+  /** Relative directory under `/var/lib/t3flare/cli/<key>` whose regular non-symlink files are captured recursively. */
+  readonly root?: string;
+  /** Specific relative file paths under `/var/lib/t3flare/cli/<key>` to capture (regular non-symlink files only). */
+  readonly files?: ReadonlyArray<string>;
+}
+
+export interface AuthRunnerStartInput {
+  readonly key: string;
+  /** The Environment DO's boot counter (durable). */
+  readonly environmentEpoch: number;
+  /** The binary (absolute, in the Workspace image) and its arguments. */
+  readonly argv: ReadonlyArray<string>;
+  /** Allowlisted environment; the Auth runner sets `T3FLARE_EXEC` and the process's ephemeral home. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Optional opaque auth files (relative path -> base64) to materialize at `0600` before starting (sign-out, refresh). */
+  readonly authFiles?: Readonly<Record<string, string>>;
+  /** Optional opaque auth files or relative root directory to capture on exit (before destroying the Container). */
+  readonly capture?: AuthRunnerCaptureSpec;
+  /** Maximum run duration in ms; defaults to `AUTH_TIMEOUT_MS` (300,000 ms) and never exceeds it. */
+  readonly timeoutMs?: number;
+}
+
+export type AuthRunnerStartAnswer = ProcessStartAnswer;
+
+export interface AuthRunnerCallbackInput {
+  /** The live Auth runner session key this callback belongs to. */
+  readonly key: string;
+  /** Strictly validated loopback URL (`http://127.0.0.1:<port>/…`, `port >= 1024`, no credentials or fragment). */
+  readonly url: string;
+  /** Optional request timeout in ms (defaults to 10,000 ms). */
+  readonly timeoutMs?: number;
+}
+
+export type AuthRunnerCallbackAnswer =
+  | { readonly ok: true; readonly status: number }
+  | { readonly ok: false; readonly status?: number; readonly error: string };
+
+export type AuthRunnerResultAnswer =
+  | { readonly done: false; readonly epoch: number }
+  | {
+      readonly done: true;
+      readonly epoch: number;
+      readonly exitCode: number;
+      /** Captured opaque auth files (normalized relative path -> base64); cleared from Auth runner memory once read. */
+      readonly files: Readonly<Record<string, string>>;
+      readonly captureError?: string;
+    }
+  | { readonly done: true; readonly epoch: number; readonly unknown: true };
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The agent's Terminals and Background jobs (SPI-1057, pi-termctrl): PTYs in the Workspace's Container that a Durable

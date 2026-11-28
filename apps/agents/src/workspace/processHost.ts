@@ -25,6 +25,7 @@ import {
   EMPTY_ENVIRONMENT,
   resolveEnvironment,
   T3_MAX_IDLE_PIN_MS,
+  validateCliSignInBundle,
 } from "@t3flare/harness-registry";
 import { MODEL_HANDLE_ENV } from "@t3flare/models/relay";
 import { PROCESS_SHELL, processCommand, type ProcessFile } from "@t3flare/sandbox-image/process";
@@ -114,6 +115,13 @@ export interface ProcessHostDeps {
   readonly beforeStart?: (
     input: ProcessStartInput,
   ) => Promise<{ readonly env?: Readonly<Record<string, string>>; readonly sandbox?: boolean } | void>;
+  /**
+   * Pre-stages opaque CLI sign-in auth files via stdin into `/var/lib/t3flare/cli/.auth-<key>` (avoiding argv/env
+   * exposure and Linux's 128 KiB `MAX_ARG_STRLEN`). When absent (unit tests), `processCommand` writes them inline.
+   */
+  readonly materializeAuth?: (key: string, files: Readonly<Record<string, string>>) => Promise<void>;
+  /** Removes a process's ephemeral Container-local home (`/var/lib/t3flare/cli/<key>`) and any auth staging dir on exit. */
+  readonly cleanupHome?: (key: string) => Promise<void>;
 }
 
 /**
@@ -299,6 +307,15 @@ export class ProcessHost {
     release: () => void,
   ): Promise<ProcessStartAnswer> {
     const refuse = (reason: string): ProcessStartAnswer => ({ ok: false, epoch: this.#deps.epoch, reason });
+    let validatedAuth: Readonly<Record<string, string>> | undefined;
+    if (input.authFiles !== undefined) {
+      try {
+        const checked = validateCliSignInBundle({ files: input.authFiles });
+        if (checked.fileCount > 0) validatedAuth = checked.files;
+      } catch (error) {
+        return refuse(error instanceof Error ? error.message : String(error));
+      }
+    }
     if (!this.#deps.running()) {
       try {
         await this.#deps.startContainer();
@@ -316,6 +333,18 @@ export class ProcessHost {
     } catch (error) {
       return refuse(String(error instanceof Error ? error.message : error));
     }
+    let authStaged = false;
+    if (validatedAuth !== undefined && this.#deps.materializeAuth !== undefined) {
+      try {
+        await this.#deps.materializeAuth(input.key, validatedAuth);
+        authStaged = true;
+      } catch (error) {
+        await this.#deps.cleanupHome?.(input.key).catch(() => undefined);
+        return refuse(
+          `failed to materialize ephemeral CLI auth files: ${String(error instanceof Error ? error.message : error)}`,
+        );
+      }
+    }
     let command: string;
     try {
       command = processCommand({
@@ -329,8 +358,10 @@ export class ProcessHost {
         ...(input.links === undefined ? {} : { links: input.links }),
         ...(input.prune === undefined ? {} : { prune: input.prune }),
         ...(input.keep === undefined ? {} : { keep: input.keep }),
+        ...(authStaged ? { authStaged: true } : validatedAuth === undefined ? {} : { authFiles: validatedAuth }),
       });
     } catch (error) {
+      if (authStaged) await this.#deps.cleanupHome?.(input.key).catch(() => undefined);
       return refuse(String(error instanceof Error ? error.message : error));
     }
     const now = this.#deps.now();
@@ -387,6 +418,7 @@ export class ProcessHost {
     } catch (error) {
       this.#procs.delete(input.key);
       this.#save();
+      if (authStaged) await this.#deps.cleanupHome?.(input.key).catch(() => undefined);
       return refuse(`the process did not start: ${String(error instanceof Error ? error.message : error)}`);
     }
     if (proc.killing) await this.#deps.kill([proc.key]);
@@ -578,6 +610,9 @@ export class ProcessHost {
     if (orphans.length === 0) return 0;
     console.log(JSON.stringify({ t3flare: "process-orphans-killed", count: orphans.length }));
     await this.#deps.kill(orphans.map((marker) => marker.key));
+    if (this.#deps.cleanupHome !== undefined) {
+      await Promise.allSettled(orphans.map((marker) => this.#deps.cleanupHome!(marker.key)));
+    }
     this.#save();
     return orphans.length;
   }
@@ -618,7 +653,15 @@ export class ProcessHost {
     this.#deps.filesMayHaveChanged("exit");
     console.log(JSON.stringify({ t3flare: "process-exited", key: proc.key, code }));
     // What the CLI left in its session (a background server): part 2's kill script, never `ExecProcess.kill()`.
-    if (proc.process !== undefined && this.#deps.running()) void this.#deps.kill([proc.key]).catch(() => undefined);
+    // Clean up its ephemeral Container-local home right after so opaque 0600 auth files never outlive exit or SIGKILL.
+    if (proc.process !== undefined && this.#deps.running()) {
+      void this.#deps
+        .kill([proc.key])
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.#deps.running()) void this.#deps.cleanupHome?.(proc.key).catch(() => undefined);
+        });
+    }
   }
 }
 

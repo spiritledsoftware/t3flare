@@ -27,6 +27,11 @@ import { DurableObject } from "cloudflare:workers";
 import type {
   AgentTerminalRequest,
   AgentTerminalResult,
+  AuthRunnerCallbackAnswer,
+  AuthRunnerCallbackInput,
+  AuthRunnerResultAnswer,
+  AuthRunnerStartAnswer,
+  AuthRunnerStartInput,
   CheckpointAnswer,
   CheckpointOp,
   CloneInput,
@@ -52,6 +57,7 @@ import { CREDENTIAL_HELPER, CREDENTIAL_PATH } from "./credentialHelper.ts";
 import { BUDGET_NAME, type ContainerBudget, RENEW_EVERY_MS } from "../budget.ts";
 import { type EnvironmentDO, environmentStub } from "../environment.ts";
 import {
+  AUTH_RUNNER,
   BASE_BUILD_TEXT_CHARACTERS,
   type BaseBuildRecord,
   BUILDERS,
@@ -169,13 +175,17 @@ import { authorizeModelRelay, type ModelRelayAsk, type ModelRelayGrant } from ".
 import { RelayFailures } from "./relayFailures.ts";
 import { EndpointKeyPatterns, leakTargets } from "./endpointKeys.ts";
 import {
+  CLI_AUTH_BLOCKED_FILENAMES,
   type CredentialPattern,
   type LeakScanAnswer,
   type LeakScanInput,
   leakScanArgv,
   patternOf,
 } from "@t3flare/sandbox-image/leakscan";
+import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
+import { AuthRunner, isAuthRunnerOf, platformAuthRunnerContainer } from "./authRunner.ts";
+import { cleanupHomeArgv, materializeAuthArgv } from "./authRunnerScripts.ts";
 import { ProcessHost, type ProcessMarker } from "./processHost.ts";
 import { scrollbackStore } from "./agentScrollback.ts";
 import { AgentTerminals, type ForgottenExit } from "./agentTerminals.ts";
@@ -338,6 +348,8 @@ const reasonOf = (input: { readonly reason: unknown }): string =>
   String(input.reason).slice(0, BASE_BUILD_TEXT_CHARACTERS);
 /** Set on a Builder's object (SPI-1332; `builderMark`): its alarm drives the build, never a Workspace's idle stop. */
 const BUILDER_MARK_KEY = "t3flare:builder";
+/** Set on the Auth runner's object (ADR-0051, SPI-1461): its alarm cleans up orphaned Auth runner Containers. */
+const AUTH_RUNNER_MARK_KEY = "t3flare:auth-runner";
 /** Test stages only (SPI-1333): the snapshot id the next start from a Base snapshot, fresh or not, hands the platform (`faultBaseSnapshot`). */
 const BASE_FAULT_KEY = "t3flare:fault:base-snapshot";
 /** A cached token is renewed this long before it expires. */
@@ -828,6 +840,26 @@ export class WorkspaceDO extends ContainerHost {
         await this.#ensureSteps();
         return { sandbox: await this.#sandboxWorks() };
       },
+      materializeAuth: async (key, files) => {
+        const container = this.ctx.container;
+        if (container === undefined || !container.running) throw new Error("the Container is not running");
+        const proc = await container.exec([...materializeAuthArgv()], {
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const writer = proc.stdin?.getWriter();
+        await writer?.write(new TextEncoder().encode(JSON.stringify({ root: `${CLI_HOMES}/.auth-${key}`, files })));
+        await writer?.close();
+        const code = await proc.exitCode;
+        if (code !== 0) throw new Error(`auth file materialization exited ${code}`);
+      },
+      cleanupHome: async (key) => {
+        const container = this.ctx.container;
+        if (container === undefined || !container.running) return;
+        const proc = await container.exec([...cleanupHomeArgv(key)], { stdout: "ignore", stderr: "ignore" });
+        await proc.exitCode.catch(() => undefined);
+      },
     });
   }
 
@@ -852,7 +884,7 @@ export class WorkspaceDO extends ContainerHost {
     const container = this.ctx.container;
     if (container === undefined || !container.running) return undefined;
     const patterns = [...this.#patterns(), ...extra];
-    if (patterns.length === 0) return undefined;
+    if (patterns.length === 0 && (input.blockedFilenames?.length ?? 0) === 0) return undefined;
     const process = await container.exec([...leakScanArgv({ ...input, patterns })], { stdout: "pipe", stderr: "pipe" });
     const output = await process.output();
     const text = new TextDecoder().decode(output.stdout);
@@ -872,9 +904,9 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /**
-   * The sync guard (review F3): while a CLI process lives, the files changed since the last scan are scanned in the
-   * Container before computer pulls them. A file with a credential is moved out of the synced tree, every CLI process is
-   * killed, and the key is flagged for rotation.
+   * The sync guard (review F3; ADR-0051, SPI-1461): while a CLI process lives, the files changed since the last scan
+   * are scanned in the Container before computer pulls them. A file with a credential or a blocked CLI auth filename is
+   * moved out of the synced tree, every CLI process is killed, and the key is flagged for rotation.
    */
   async #scanBeforePull(): Promise<void> {
     // While a CLI process lives, and once more after the last one ended (what it wrote last).
@@ -886,6 +918,7 @@ export class WorkspaceDO extends ContainerHost {
       since: this.#lastScan === 0 ? 0 : this.#lastScan - 2000,
       quarantine: QUARANTINE,
       skip: SCAN_SKIP,
+      blockedFilenames: CLI_AUTH_BLOCKED_FILENAMES,
     }).catch(() => undefined);
     if (answer === undefined) return;
     this.#lastScan = started;
@@ -898,7 +931,7 @@ export class WorkspaceDO extends ContainerHost {
   /** The scanner as a script suffix, its answer left in a file on the Container's disk (`#readScanResult`). */
   async #scanSuffix(): Promise<string | undefined> {
     const patterns = this.#patterns();
-    if (patterns.length === 0) return undefined;
+    if (patterns.length === 0 && CLI_AUTH_BLOCKED_FILENAMES.length === 0) return undefined;
     const started = Date.now();
     const argv = leakScanArgv({
       patterns,
@@ -906,6 +939,7 @@ export class WorkspaceDO extends ContainerHost {
       since: this.#lastScan === 0 ? 0 : this.#lastScan - 2000,
       quarantine: QUARANTINE,
       skip: SCAN_SKIP,
+      blockedFilenames: CLI_AUTH_BLOCKED_FILENAMES,
     });
     this.#lastScan = started;
     const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
@@ -1459,7 +1493,7 @@ export class WorkspaceDO extends ContainerHost {
    * before its start, and a close of the Workspace never waits on this. The gated start then picks again.
    */
   #waitForBase(): Promise<void> {
-    if (this.containerRunning() || this.#isBuilder()) return Promise.resolve();
+    if (this.containerRunning() || this.#isBuilder() || this.#isAuthRunner()) return Promise.resolve();
     this.#baseWait ??= (async () => {
       const { settings, readMs } = await this.#takeSettings();
       const started = Date.now();
@@ -2705,6 +2739,13 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   async processStart(input: ProcessStartInput): Promise<ProcessStartAnswer> {
+    if (this.#isAuthRunner()) {
+      return {
+        ok: false,
+        epoch: this.#boot,
+        reason: "t3flare: the Auth runner runs CLI sign-in operations via authRunnerStart",
+      };
+    }
     this.#alive();
     this.#cliSinceScan = true;
     this.#rememberId(input.t3Path.startsWith("/w/") ? input.t3Path.slice(3) : undefined);
@@ -2767,6 +2808,7 @@ export class WorkspaceDO extends ContainerHost {
   async #notReclaimable(): Promise<string | undefined> {
     // A Builder holding a lease (`builderInBudget`) gives it back when its build ends, never to a reclaim.
     if (this.#isBuilder()) return "the Builder";
+    if (this.#isAuthRunner()) return "the Auth runner";
     if (!this.containerRunning()) return "not running";
     if (reclaimBusy(this.#holdSources(), this.#terminalHold())) return "in use";
     const lastUse = (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? 0;
@@ -3034,6 +3076,7 @@ export class WorkspaceDO extends ContainerHost {
   /** Idle stop and the budget lease's renewal: the object's one alarm. */
   override async alarm(): Promise<void> {
     if (this.#isBuilder()) return this.#baseBuild().alarm();
+    if (this.#isAuthRunner()) return this.#authRunner().alarm();
     if (this.#isDestroyed()) return;
     if (!this.containerRunning()) {
       if ((await this.ctx.storage.get<boolean>(LEASED_KEY)) === true) await this.#release();
@@ -3090,8 +3133,9 @@ export class WorkspaceDO extends ContainerHost {
    * helper's token request (`CREDENTIAL_PATH`) is answered here.
    */
   override async fetch(request: Request): Promise<Response> {
-    // The Builder's Container has no computer.internal routes (SPI-1332): nothing of a Workspace answers here.
+    // The Builder's and Auth runner's Containers have no computer.internal routes: nothing of a Workspace answers here.
     if (this.#isBuilder()) return new Response("t3flare: the Builder serves no requests", { status: 404 });
+    if (this.#isAuthRunner()) return new Response("t3flare: the Auth runner serves no requests", { status: 404 });
     if (this.#isDestroyed()) return new Response("t3flare: this Workspace was deleted", { status: 410 });
     if (new URL(request.url).pathname === CREDENTIAL_PATH) return this.#credential(new URL(request.url));
     return this.#container.handleFetch(request);
@@ -3261,6 +3305,7 @@ export class WorkspaceDO extends ContainerHost {
       );
     if (this.ctx.storage.kv.get<string>(WORKSPACE_ID_KEY) !== undefined)
       throw new Error("t3flare: a Workspace is never the Builder");
+    if (this.#isAuthRunner()) throw new Error("t3flare: the Auth runner is never the Builder");
     const marked = builderKindOf(undefined, this.ctx.storage.kv.get<unknown>(BUILDER_MARK_KEY));
     if (marked !== undefined && marked !== kind) throw new Error("t3flare: this object is the other Builder");
     if (marked === undefined) this.ctx.storage.kv.put(BUILDER_MARK_KEY, builderMark(kind));
@@ -3353,6 +3398,88 @@ export class WorkspaceDO extends ContainerHost {
     return input.kind === "refused"
       ? builder.refused(String(input.id), "a start from the Base snapshot failed")
       : builder.missing("a start found no Base snapshot for its settings");
+  }
+
+  // ── The Auth runner (ADR-0051 §3, SPI-1461) ───────────────────────────────────────────────────────────────────
+
+  #auth: AuthRunner | undefined;
+
+  /** Whether this object is the Auth runner (`AUTH_RUNNER`): a reserved-name instance of this class, never a Workspace. */
+  #isAuthRunner(): boolean {
+    return isAuthRunnerOf(this.ctx.id.name, this.ctx.storage.kv.get<unknown>(AUTH_RUNNER_MARK_KEY));
+  }
+
+  /**
+   * The Auth runner's RPCs belong to `AUTH_RUNNER` alone; a Workspace or Builder refuses them. Marks this object so
+   * its 6-minute cleanup alarm knows it even when `ctx.id.name` is absent after a DO reset.
+   */
+  #becomeAuthRunner(): AuthRunner {
+    const name = this.ctx.id.name;
+    if (name !== undefined && name !== AUTH_RUNNER) {
+      throw new Error("t3flare: only the Auth runner runs CLI sign-in operations");
+    }
+    if (this.ctx.storage.kv.get<string>(WORKSPACE_ID_KEY) !== undefined) {
+      throw new Error("t3flare: a Workspace is never the Auth runner");
+    }
+    if (this.#isBuilder()) {
+      throw new Error("t3flare: a Builder is never the Auth runner");
+    }
+    if (this.ctx.storage.kv.get<unknown>(AUTH_RUNNER_MARK_KEY) !== true) {
+      this.ctx.storage.kv.put(AUTH_RUNNER_MARK_KEY, true);
+    }
+    return this.#authRunner();
+  }
+
+  #authRunner(): AuthRunner {
+    this.#auth ??= new AuthRunner({
+      container: platformAuthRunnerContainer(this.ctx),
+      storage: this.ctx.storage.kv,
+      image: () => workspaceImage(this.ctx.container),
+      setAlarm: async (at) => await this.ctx.storage.setAlarm(Math.max(at, Date.now())),
+      deleteAlarm: async () => await this.ctx.storage.deleteAlarm(),
+      epoch: this.#boot,
+      now: () => Date.now(),
+      log: (event) => console.log(JSON.stringify(event)),
+    });
+    return this.#auth;
+  }
+
+  /** Starts a one-shot interactive CLI auth/sign-out/refresh process in the Auth runner Container. */
+  async authRunnerStart(input: AuthRunnerStartInput): Promise<AuthRunnerStartAnswer> {
+    return this.#becomeAuthRunner().start(input);
+  }
+
+  /** Delivers ordered stdin bytes (or EOF when `data` is null) to the active Auth runner process. */
+  async authRunnerInput(key: string, seq: number, data: Uint8Array | null): Promise<ProcessInputAnswer> {
+    return this.#becomeAuthRunner().input(key, seq, data);
+  }
+
+  /** Long-polls stdout/stderr/exit frames of the active Auth runner process over the Process channel protocol. */
+  async authRunnerRead(input: ProcessReadInput): Promise<ProcessReadAnswer> {
+    return this.#becomeAuthRunner().read(input);
+  }
+
+  /** Signals (TERM then KILL) the active Auth runner process. */
+  async authRunnerSignal(key: string): Promise<ProcessAnswer> {
+    return this.#becomeAuthRunner().signal(key);
+  }
+
+  /**
+   * Authenticated loopback callback-forwarding RPC: validates `http://127.0.0.1:<port>/…` (`port >= 1024`, no
+   * credentials or fragment) and sends a proxy-free local `GET` inside the running Auth runner Container.
+   */
+  async authRunnerForwardCallback(input: AuthRunnerCallbackInput): Promise<AuthRunnerCallbackAnswer> {
+    return this.#becomeAuthRunner().forwardCallback(input);
+  }
+
+  /** Reads captured opaque auth files once the Auth runner process exits, clearing them from memory on delivery. */
+  authRunnerResult(key: string): AuthRunnerResultAnswer {
+    return this.#becomeAuthRunner().result(key);
+  }
+
+  /** Stops the active Auth runner process, destroys its Container in `finally`, and wipes in-memory captured files. */
+  async authRunnerStop(key?: string): Promise<void> {
+    return this.#becomeAuthRunner().stop(key);
   }
 
   /** Points the repo's git credentials at `CREDENTIAL_HELPER` (repos cloned before it existed). */
