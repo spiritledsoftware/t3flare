@@ -467,6 +467,7 @@ export const handleAdmin = async (request: Request, environment: EnvironmentDO):
         const { endpointLeakCredentials } = await import("../endpoints/leak.ts");
         const { credentials, patterns, notScanned } = await endpointLeakCredentials({
           endpoints: () => environment.modelEndpoints(),
+          providerTargets: () => environment.antigravityRelayTargetIds(),
           target: (endpointId) => environment.modelRelayTarget({ endpointId }),
           signIn: (endpointId) => environment.signInLeakPatterns(endpointId),
         });

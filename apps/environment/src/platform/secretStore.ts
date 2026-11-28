@@ -14,7 +14,17 @@ import * as Option from "effect/Option";
 
 import type { WorkspaceRpc } from "../agents/rpc.ts";
 
-const key = (name: string) => `t3flare/secret/${name}`;
+export const secretStorageKey = (name: string): string => `t3flare/secret/${name}`;
+
+/** Reads one UTF-8 secret from DO KV storage without booting t3's Effect runtime (SPI-1462). */
+export const readSecretText = async (
+  storage: Pick<DurableObjectStorage, "get">,
+  name: string,
+): Promise<string | undefined> => {
+  const value = await storage.get<ArrayBuffer | Uint8Array>(secretStorageKey(name));
+  if (value === undefined) return undefined;
+  return new TextDecoder().decode(value instanceof Uint8Array ? value : new Uint8Array(value));
+};
 
 /** The Workspace DO a thread's commands run in, or undefined when it has none that resolves. */
 export type ThreadWorkspace = (threadId: string) => Pick<WorkspaceRpc, "placeSecretFile"> | undefined;
@@ -60,7 +70,7 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
       const random = yield* SecureRandom.SecureRandom;
       const read = (name: string) =>
         Effect.tryPromise({
-          try: () => storage.get<ArrayBuffer | Uint8Array>(key(name)),
+          try: () => storage.get<ArrayBuffer | Uint8Array>(secretStorageKey(name)),
           catch: (cause) => new ServerSecretStore.SecretStoreReadError({ resource: name, cause }),
         }).pipe(
           Effect.map((value) =>
@@ -69,7 +79,7 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
         );
       const write = (name: string, value: Uint8Array) =>
         Effect.tryPromise({
-          try: () => storage.put(key(name), Uint8Array.from(value)),
+          try: () => storage.put(secretStorageKey(name), Uint8Array.from(value)),
           catch: (cause) => new ServerSecretStore.SecretStorePersistError({ resource: name, cause }),
         });
       const create = (name: string, value: Uint8Array) =>
@@ -90,7 +100,7 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
           }),
         remove: (name: string) =>
           Effect.tryPromise({
-            try: () => storage.delete(key(name)),
+            try: () => storage.delete(secretStorageKey(name)),
             catch: (cause) => new ServerSecretStore.SecretStoreRemoveError({ resource: name, cause }),
           }).pipe(Effect.asVoid),
         ...(workspaceOf === undefined ? {} : { placeThreadFile: placeThreadFileOf(workspaceOf) }),

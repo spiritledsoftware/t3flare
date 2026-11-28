@@ -57,7 +57,8 @@ import * as Idle from "./host/idle.ts";
 import * as ModuleState from "./host/moduleState.ts";
 import * as Pairing from "./host/pairing.ts";
 import { isRefusedRelayRoute } from "./host/relayRoutes.ts";
-import { bindStateStorage } from "./platform/stateStore.ts";
+import { bindStateStorage, readFile as readStateFile } from "./platform/stateStore.ts";
+import { readSecretText } from "./platform/secretStore.ts";
 import type { AccessCaller } from "./access.ts";
 import { harnessSecrets } from "./harness/secrets.ts";
 import { openVariables } from "./harness/variableSeal.ts";
@@ -67,11 +68,16 @@ import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { claudeSignIn } from "./credentials/claude.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
 import { sealedStore, type ValueSealer, valueSealer } from "./credentials/sealed.ts";
+import {
+  ANTIGRAVITY_SETTINGS_PATH,
+  antigravityRelayTargetIds,
+  resolveAntigravityRelayTarget,
+} from "./endpoints/antigravityRelay.ts";
 import { expireOnStage } from "./endpoints/expireHook.ts";
 import type { SignInLeakPatterns } from "./endpoints/leak.ts";
 import { endpointStore, type EndpointStore } from "./endpoints/store.ts";
 import type { EndpointCredential, EndpointCredentialRequest, ModelEndpoints } from "@t3flare/models/endpoints";
-import { type ModelRelayTarget, relayTargetOf } from "@t3flare/models/relay";
+import { isAntigravityRelayTargetId, type ModelRelayTarget, relayTargetOf } from "@t3flare/models/relay";
 import type { SkillsApiDeps } from "./skills/api.ts";
 import type { OwnerClients } from "./settings/clients.ts";
 import type { ChangeState } from "./settings/changes.ts";
@@ -635,14 +641,34 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     return this.#endpointStore().credential({ endpointId: String(input.endpointId), target: input.target });
   }
 
+  /** Reads stock t3's persisted `settings.json` from the State directory without booting t3 (undefined when absent). */
+  #readSettingsJson(): string | undefined {
+    try {
+      return new TextDecoder().decode(readStateFile(ANTIGRAVITY_SETTINGS_PATH));
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
-   * The model relay's target for an endpoint (SPI-1167), for a Workspace DO that has checked a CLI process's model handle:
-   * the endpoint's base URL and headers with its credential, as `resolve` gives them (the endpoint returned is the key's
-   * target). Never logs the key. Never boots t3.
+   * The model relay's target for an endpoint (SPI-1167) or Antigravity API-key provider instance (SPI-1462), for a
+   * Workspace DO that has checked a CLI process's model handle: the target's base URL and headers with its credential.
+   * Never logs the key. Never boots t3.
    */
   async modelRelayTarget(input: { readonly endpointId: string }): Promise<ModelRelayTarget> {
     const endpointId = String(input.endpointId);
+    if (isAntigravityRelayTargetId(endpointId)) {
+      return resolveAntigravityRelayTarget(endpointId, {
+        readSettings: () => this.#readSettingsJson(),
+        readSecret: (name) => readSecretText(this.ctx.storage, name),
+      });
+    }
     return relayTargetOf(await this.#endpointStore().resolve(endpointId), endpointId);
+  }
+
+  /** Every configured Antigravity provider instance's `ag-<hash>` relay target id, for the admin leak check (SPI-1462). */
+  async antigravityRelayTargetIds(): Promise<ReadonlyArray<string>> {
+    return antigravityRelayTargetIds(() => this.#readSettingsJson());
   }
 
   /**

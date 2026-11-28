@@ -20,7 +20,7 @@
 // its model as `<endpointId>/<modelId>`, and the relay sends it to that endpoint with the model's own id in its place,
 // the rest of the body byte for byte (`routedBody.ts`). The handle is checked before the body is read, and its scope
 // then judges the endpoint as it judges one in the path.
-import { ENDPOINT_ID, isSignIn } from "@t3flare/models/endpoints";
+import { isSignIn } from "@t3flare/models/endpoints";
 import { describeFailure, type DescribedFailure, failureHeaders, readBody } from "@t3flare/models/failures";
 import { type LimitReading, noteLimitReading } from "@t3flare/models/limits";
 import { redactSecrets } from "@t3flare/models/redact";
@@ -29,6 +29,7 @@ import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 import {
   credentialHeaderFor,
   forwardedHeadersOf,
+  isRelayTargetId,
   KEY_HEADERS,
   MODEL_RELAY_PREFIX,
   MODEL_ROUTED_ID,
@@ -137,14 +138,21 @@ const plain = (status: number, message: string): Response =>
     headers: { "content-type": "text/plain", "cache-control": "no-store" },
   });
 
-const handleOf = (headers: Headers): string | null => {
+const handleOf = (headers: Headers, searchParams: URLSearchParams): string | null => {
   for (const name of KEY_HEADERS) {
     const value = headers.get(name)?.trim();
     if (value === undefined || value === "") continue;
     const word = name === "authorization" ? /^Bearer\s+(\S+)$/i.exec(value)?.[1] : value;
-    return word !== undefined && HANDLE.test(word) ? word : null;
+    if (word !== undefined && HANDLE.test(word)) return word;
   }
-  return null;
+  const queryKey = searchParams.get("key")?.trim();
+  return queryKey !== undefined && HANDLE.test(queryKey) ? queryKey : null;
+};
+
+/** Model id in a Google Generative AI / Vertex AI request path (`/…/models/<model>:<action>`), or null. */
+const googlePathModel = (rest: string): string | null => {
+  const match = /\/models\/([^/:]+)(?::[A-Za-z]+)?$/.exec(rest);
+  return match?.[1] ?? null;
 };
 
 /** How many decodes a segment may take to settle: more layers than that is refused (an upstream may decode them all). */
@@ -219,7 +227,7 @@ export const handleModelRelay = async (request: Request, deps: ModelRelayDeps): 
   const match = PATH.exec(url.pathname);
   const routed = match?.[1] === MODEL_ROUTED_ID;
   // A routed request's endpoint is its body's, known once the body is read.
-  let endpointId = match?.[1] !== undefined && ENDPOINT_ID.test(match[1]) ? match[1] : null;
+  let endpointId = match?.[1] !== undefined && isRelayTargetId(match[1]) ? match[1] : null;
   const rest = match?.[2] ?? "";
   const log = (
     status: number,
@@ -249,7 +257,7 @@ export const handleModelRelay = async (request: Request, deps: ModelRelayDeps): 
       "the path holds a malformed escape, an encoded dot segment, `/`, `\\` or a control character: it could leave the endpoint's base URL",
     );
   }
-  const handle = handleOf(request.headers);
+  const handle = handleOf(request.headers, url.searchParams);
   if (handle === null) {
     log(401, { handleId: null }, { why: "no model handle" });
     return plain(401, "the model relay needs this process's model handle as its key");
@@ -312,6 +320,13 @@ export const handleModelRelay = async (request: Request, deps: ModelRelayDeps): 
   }
   const grant = granted;
   const target = new URL(`${grant.target.baseUrl}${rest}${url.search}`);
+  // Never forward a Container Handle or dummy Google `?key=` query parameter upstream (Google's `?key=` overrides `x-goog-api-key`).
+  if (
+    target.searchParams.has("key") &&
+    (grant.target.api === "google-generative-ai" || target.searchParams.get("key") === handle)
+  ) {
+    target.searchParams.delete("key");
+  }
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
   const { headers, dropped } = upstreamHeaders(request.headers, grant.target);
   // A routed body changed length with its model: its own length goes instead of the Container's.
@@ -404,7 +419,17 @@ export const handleModelRelay = async (request: Request, deps: ModelRelayDeps): 
     await report(undefined);
     const observed = observeUsage(
       upstream,
-      { cli: grant.cli, endpointId, api: grant.target.api, modelId: routedModel, session: grant.handleId, at: started },
+      {
+        cli: grant.cli,
+        endpointId,
+        api: grant.target.api,
+        modelId: routedModel,
+        ...(routedModel === null && grant.target.api === "google-generative-ai"
+          ? { fallbackModelId: googlePathModel(rest) }
+          : {}),
+        session: grant.handleId,
+        at: started,
+      },
       deps.usage,
     );
     const streaming = (upstream.headers.get("content-type") ?? "").includes("text/event-stream");

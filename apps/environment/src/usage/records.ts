@@ -20,6 +20,7 @@ import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 import type { UsageProviderKind } from "@t3tools/contracts";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import type { EndpointModel, EndpointModelCost, ModelEndpoints } from "@t3flare/models/endpoints";
+import { isAntigravityRelayTargetId } from "@t3flare/models/relay";
 import { DEFAULT_USAGE_RETENTION_DAYS } from "@t3flare/harness-registry";
 import { MAX_USAGE_ENTRIES, type UsageAgent, usageEntryOf, type UsageTokens } from "@t3flare/models/usage";
 
@@ -37,6 +38,7 @@ export const PROVIDER_OF: Readonly<Record<UsageAgent, UsageProviderKind>> = {
   codex: "codex",
   claude: "claude",
   opencode: "opencode",
+  antigravity: "antigravity",
 };
 
 /** The agents of one of t3's providers, in the order their sources are listed. */
@@ -206,7 +208,7 @@ export const usageStore = (sql: SqlStorage, options: UsageStoreOptions = {}): Us
 export const usageRecordOfRow = (row: StoredUsage): UsageRecord => ({
   provider: PROVIDER_OF[row.agent],
   timestampMs: row.slot,
-  model: `${row.endpoint}/${row.model}`,
+  model: isAntigravityRelayTargetId(row.endpoint) ? row.model : `${row.endpoint}/${row.model}`,
   rateModel: row.model,
   sessionId: row.session === "" ? "" : `${row.agent}:${row.session}`,
   totals: {

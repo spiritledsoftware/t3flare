@@ -7,6 +7,7 @@
 // CLI takes which sign-in is `RELAYED_SIGN_INS`.
 import {
   ENDPOINT_APIS,
+  ENDPOINT_ID,
   type EndpointApi,
   type EndpointAuth,
   isSignIn,
@@ -36,6 +37,157 @@ export const MODEL_ROUTED_ID = "_";
 
 /** The model-routed base URL: every endpoint the process's handle is for, chosen per request by the body's model slug. */
 export const modelRoutedRelayUrl = modelRelayUrl(MODEL_ROUTED_ID);
+
+/**
+ * Provider-instance relay target id namespace for Antigravity API-key modes (SPI-1462; ADR-0051 §4): `ag-` followed by
+ * 32 lowercase hex digits (the first 128 bits of SHA-256 of the provider `instanceId`). Length 35 is strictly longer
+ * than `ENDPOINT_ID`'s 32-character maximum, so it can never collide with any user-chosen Model endpoint id.
+ */
+export const ANTIGRAVITY_RELAY_PREFIX = "ag-";
+export const ANTIGRAVITY_RELAY_TARGET_ID = /^ag-[0-9a-f]{32}$/;
+
+/** Whether `id` is an Antigravity provider-instance relay target id (`ag-<32 lowercase hex>`). */
+export const isAntigravityRelayTargetId = (id: string): boolean => ANTIGRAVITY_RELAY_TARGET_ID.test(id);
+
+/** Whether `id` is any relay target id accepted in `/t3flare/model/<id>/…`: a Model endpoint id or an Antigravity target id. */
+export const isRelayTargetId = (id: string): boolean => ENDPOINT_ID.test(id) || isAntigravityRelayTargetId(id);
+
+/** Deterministic, non-colliding relay target id (`ag-<32 lowercase hex>`) for an Antigravity provider `instanceId`. */
+export const antigravityRelayTargetId = async (instanceId: string): Promise<string> => {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(instanceId)));
+  let hex = "";
+  for (let index = 0; index < 16; index += 1) hex += digest[index]!.toString(16).padStart(2, "0");
+  return `${ANTIGRAVITY_RELAY_PREFIX}${hex}`;
+};
+
+// Antigravity API-key upstream routing (SPI-1462; ADR-0051 §4). Kept as localized constants so any path nuance revealed
+// by Docker M0 verification is a single-line change.
+
+/** Gemini API base URL for `gemini-api-key` mode: no trailing `/v1beta`, because `agy` sends `/v1beta/models/…`. */
+export const ANTIGRAVITY_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+/** Global Vertex AI host for `agent-platform` when `gcpLocation` is omitted or `global`. */
+export const ANTIGRAVITY_VERTEX_GLOBAL_HOST = "aiplatform.googleapis.com";
+/** Regional Vertex AI host suffix (`https://<gcpLocation>-aiplatform.googleapis.com`). */
+export const ANTIGRAVITY_VERTEX_REGIONAL_SUFFIX = "-aiplatform.googleapis.com";
+/** Optional path prefix appended to the Vertex AI base URL (empty unless M0 finds `GOOGLE_VERTEX_BASE_URL` needs one). */
+export const ANTIGRAVITY_VERTEX_BASE_PATH = "";
+
+/**
+ * Valid Google Cloud locations for Vertex AI: `global`, multi-regions `us` / `eu`, or a GCP region (`us-central1`,
+ * `europe-west4`, `northamerica-northeast1`, …). Rejects dots, slashes, ports, credentials, fragments, and control chars
+ * so `gcpLocation` can never inject a host or cause SSRF.
+ */
+export const VERTEX_GCP_LOCATION = /^(?:global|us|eu|[a-z]{2,16}-[a-z]{2,16}[0-9]{1,2})$/;
+
+/** Clear ADR-0024 refusal when `agent-platform` is configured without an API key (expecting host `gcloud` ADC). */
+export const ANTIGRAVITY_ADC_REFUSED_MESSAGE =
+  "Antigravity Agent Platform without an API key is refused: host Application Default Credentials (gcloud) are not available in the Cloud Environment (ADR-0024); enter a Vertex AI express API key in Settings → Providers → Antigravity";
+
+/** Resolves `gcpLocation` into a Vertex AI base URL, or refuses an invalid / host-injecting location. */
+export const vertexBaseUrlFor = (
+  gcpLocation: string | undefined,
+): { readonly ok: true; readonly baseUrl: string } | { readonly ok: false; readonly message: string } => {
+  const raw = (gcpLocation ?? "").trim().toLowerCase();
+  if (raw === "" || raw === "global") {
+    return { ok: true, baseUrl: `https://${ANTIGRAVITY_VERTEX_GLOBAL_HOST}${ANTIGRAVITY_VERTEX_BASE_PATH}` };
+  }
+  if (!VERTEX_GCP_LOCATION.test(raw)) {
+    return {
+      ok: false,
+      message: `Antigravity Agent Platform GCP location ${JSON.stringify(gcpLocation)} is not a valid Google Cloud region (for example, global or us-central1)`,
+    };
+  }
+  return {
+    ok: true,
+    baseUrl: `https://${raw}${ANTIGRAVITY_VERTEX_REGIONAL_SUFFIX}${ANTIGRAVITY_VERTEX_BASE_PATH}`,
+  };
+};
+
+export type AntigravityRelayAuthMethod = "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
+
+/** What the Environment resolves of one Antigravity provider instance before building its relay target. */
+export interface AntigravityRelayResolved {
+  readonly instanceId: string;
+  readonly enabled: boolean;
+  readonly authMethod: AntigravityRelayAuthMethod;
+  readonly apiKey: string | undefined;
+  readonly gcpProject: string;
+  readonly gcpLocation: string;
+  /** True when settings indicate a stored secret that is missing or unreadable in the secret store. */
+  readonly unreadable?: boolean;
+  /** True when `apiKey` holds a host-bound secret-provider reference (unsupported in the Cloud Environment). */
+  readonly secretReference?: boolean;
+}
+
+/** The Model relay target for a resolved Antigravity provider instance (pure). */
+export const antigravityRelayTargetOf = (
+  resolved: AntigravityRelayResolved | undefined,
+  targetId: string,
+): ModelRelayTarget => {
+  if (resolved === undefined) {
+    return {
+      ok: false,
+      status: 404,
+      message: `no Antigravity provider instance matches relay target ${targetId}: it was removed, or never saved`,
+    };
+  }
+  if (!resolved.enabled) {
+    return { ok: false, status: 403, message: `Antigravity provider instance ${resolved.instanceId} is disabled` };
+  }
+  // Google ToS (ADR-0051): OAuth / Gemini Enterprise sign-ins run directly from unmodified `agy` to Google and are never relayed.
+  if (resolved.authMethod === "oauth-personal" || resolved.authMethod === "oauth-business") {
+    return {
+      ok: false,
+      status: 403,
+      message: `Antigravity ${resolved.authMethod} sign-in runs directly to Google and is never routed through the Model relay (ADR-0051)`,
+    };
+  }
+  if (resolved.secretReference === true) {
+    return {
+      ok: false,
+      status: 403,
+      message: `Antigravity provider instance ${resolved.instanceId} uses a host secret-provider reference, which is not available in the Cloud Environment (ADR-0024); enter the API key directly in Settings → Providers → Antigravity`,
+    };
+  }
+  const apiKey = resolved.apiKey;
+  if (apiKey === undefined || apiKey === "") {
+    if (resolved.unreadable === true) {
+      return {
+        ok: false,
+        status: 503,
+        message: `Antigravity provider instance ${resolved.instanceId}'s API key can no longer be read: enter it again in Settings → Providers → Antigravity`,
+      };
+    }
+    if (resolved.authMethod === "agent-platform") {
+      return { ok: false, status: 403, message: ANTIGRAVITY_ADC_REFUSED_MESSAGE };
+    }
+    return {
+      ok: false,
+      status: 503,
+      message: `Antigravity provider instance ${resolved.instanceId} has no Gemini API key: enter one in Settings → Providers → Antigravity`,
+    };
+  }
+  if (/\s/.test(apiKey)) {
+    return { ok: false, status: 400, message: "Antigravity API key must be a single word without whitespace" };
+  }
+  let baseUrl: string;
+  if (resolved.authMethod === "gemini-api-key") {
+    baseUrl = ANTIGRAVITY_GEMINI_BASE_URL;
+  } else {
+    const vertex = vertexBaseUrlFor(resolved.gcpLocation);
+    if (!vertex.ok) return { ok: false, status: 400, message: vertex.message };
+    baseUrl = vertex.baseUrl;
+  }
+  const credential = credentialHeaderOf("google-generative-ai", apiKey);
+  return {
+    ok: true,
+    api: "google-generative-ai",
+    auth: "api-key",
+    baseUrl,
+    headers: { [credential.name]: credential.value },
+    key: apiKey,
+  };
+};
 
 /**
  * A CLI's provider id for a Model endpoint (Codex's, SPI-1167; OpenCode's, SPI-1169): derived from the endpoint's id,

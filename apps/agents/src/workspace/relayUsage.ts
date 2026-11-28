@@ -38,6 +38,8 @@ export interface RelayCall {
   readonly api: EndpointApi;
   /** The model's own id, when the request named it to the relay (a model-routed request); else the answer's. */
   readonly modelId: string | null;
+  /** Fallback model id extracted from the request path (e.g. Google `/models/<model>:…`) if the answer omits `modelVersion`. */
+  readonly fallbackModelId?: string | null;
   /** The process's key: one CLI session. */
   readonly session: string;
   readonly at: number;
@@ -286,8 +288,8 @@ export const observeUsage = (
       if (whole) reader.end();
       else if (!stream) return;
       const { model: named, ...tokens } = reader.counts;
-      // The id the request named wins over the answer's (which may be a dated version of it).
-      const model = call.modelId ?? named;
+      // The id the request named wins over the answer's (which may be a dated version of it); fallback path model is last.
+      const model = call.modelId ?? named ?? call.fallbackModelId ?? null;
       if (model === null) return;
       const entry = usageEntryOf({
         agent,

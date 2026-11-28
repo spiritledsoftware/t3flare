@@ -74,14 +74,14 @@ const entry = (over: Partial<UsageEntry> = {}): UsageEntry => ({
 });
 
 /** t3's reader for `provider`, as the Shadow builds it, on `store`. */
-const readerOn = (store: UsageStore, provider: "pi" | "codex" | "claude" | "opencode") => {
+const readerOn = (store: UsageStore, provider: "pi" | "codex" | "claude" | "opencode" | "antigravity") => {
   bindEnvironmentServices({ usage: store } as unknown as EnvironmentServices);
   return usageReader(provider);
 };
 
 const scanOf = (
   store: ReturnType<typeof usageStore>,
-  provider: "pi" | "codex" | "claude" | "opencode",
+  provider: "pi" | "codex" | "claude" | "opencode" | "antigravity",
   sinceMs = NOW - DAY,
 ) =>
   Effect.runPromise(
@@ -302,6 +302,50 @@ describe("the Environment's usage records", () => {
   it("keeps a model id of any length an endpoint may list (SPI-1365: no 200-character cut)", () => {
     const store = usageStore(nodeSqlStorage());
     expect(store.record([entry({ modelId: `vendor/${"m".repeat(500)}` })], endpoints, NOW)).toBe(1);
+  });
+
+  it("records Antigravity API-key relay usage under antigravity with ag-<hash> target ids (SPI-1462)", async () => {
+    const store = usageStore(nodeSqlStorage());
+    const targetId = `ag-${"a".repeat(32)}`;
+    expect(
+      store.record(
+        [
+          entry({
+            agent: "antigravity",
+            endpointId: targetId,
+            modelId: "gemini-2.5-pro",
+            costUsd: null,
+            input: 1000,
+            cacheRead: 200,
+            output: 60,
+            reasoning: 15,
+          }),
+        ],
+        endpoints,
+        NOW,
+      ),
+    ).toBe(1);
+    const scans = await scanOf(store, "antigravity");
+    expect(scans.map((scan) => scan.dir)).toEqual(["t3flare://usage/antigravity"]);
+    expect(scans[0]!.files![0]!.records).toEqual([
+      {
+        provider: "antigravity",
+        timestampMs: Math.floor((NOW - 60_000) / USAGE_SLOT_MS) * USAGE_SLOT_MS,
+        model: "gemini-2.5-pro",
+        rateModel: "gemini-2.5-pro",
+        sessionId: "antigravity:s1",
+        totals: {
+          uncachedInputTokens: 1000,
+          cachedInputTokens: 200,
+          cacheCreationTokens: 0,
+          outputTokens: 60,
+          reasoningTokens: 15,
+        },
+        reportedCostUsd: null,
+        speed: "standard",
+        dedupeKey: null,
+      },
+    ]);
   });
 });
 

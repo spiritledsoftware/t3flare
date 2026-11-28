@@ -8,13 +8,13 @@
 //   streams past.
 //
 // A record holds counts, names and a time: never a key, a handle, a prompt or any of the answer's text. Pure.
-import { ENDPOINT_ID } from "./endpoints.ts";
+import { isRelayTargetId } from "./relay.ts";
 
 /**
  * Who spent the tokens: the Durable agent, text generation, or a CLI agent by t3's driver name for it. The Environment
  * counts each under one of t3's usage providers (`durable`, `text-generation` and `pi` under t3's Pi).
  */
-export const USAGE_AGENTS = ["durable", "text-generation", "codex", "claude", "opencode", "pi"] as const;
+export const USAGE_AGENTS = ["durable", "text-generation", "codex", "claude", "opencode", "pi", "antigravity"] as const;
 export type UsageAgent = (typeof USAGE_AGENTS)[number];
 
 export const isUsageAgent = (value: unknown): value is UsageAgent =>
@@ -88,7 +88,7 @@ export const usageEntryOf = (value: unknown): UsageEntry | undefined => {
   if (typeof value !== "object" || value === null) return undefined;
   const entry = value as Record<string, unknown>;
   const { agent, endpointId, modelId, at, session, costUsd } = entry;
-  if (!isUsageAgent(agent) || typeof endpointId !== "string" || !ENDPOINT_ID.test(endpointId)) return undefined;
+  if (!isUsageAgent(agent) || typeof endpointId !== "string" || !isRelayTargetId(endpointId)) return undefined;
   // oxlint-disable-next-line no-control-regex -- control characters are what this refuses
   const control = /[\u0000-\u001f\u007f]/;
   const name = (text: unknown): text is string => typeof text === "string" && !control.test(text);
