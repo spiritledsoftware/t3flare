@@ -36,12 +36,12 @@ import {
 import { knownModel } from "@t3flare/models/known";
 import { NO_CREDENTIAL_BROKER } from "@t3flare/models/relay";
 
-/** Prefix of a Claude subscription OAuth access token: refused as a Model endpoint API key (ADR-0051, SPI-1467). */
-const CLAUDE_OAUTH_TOKEN_MARK = "sk-ant-oat";
-
 import type { BrokerAccess, CredentialBroker } from "../credentials/broker.ts";
 import { CredentialsKeyMissing, type SealedMark, type SealedStore } from "../credentials/sealed.ts";
 import type { KvStorage } from "../harness/keys.ts";
+
+/** Substring marker of a Claude subscription OAuth access token (checked via `.includes`): refused as an API key (ADR-0051, SPI-1467). */
+const CLAUDE_OAUTH_TOKEN_MARK = "sk-ant-oat";
 
 export const ENDPOINTS_KEY = "t3flare:endpoints:settings";
 

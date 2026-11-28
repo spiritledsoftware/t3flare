@@ -2,7 +2,7 @@
 // the owner's paste, refresh, revoke. ChatGPT plan usage is the first (chatgpt.ts `chatgptSignIn`), and a GitHub
 // Copilot plan the second (copilot.ts `copilotSignIn`, SPI-1166: a device sign-in, whose `complete` polls the vendor
 // once and may leave the attempt waiting, and whose requests go where its token says, `use`), one entry each in the
-// broker's `vendors`, keyed as `SIGN_IN_KINDS`. Claude Pro/Max moved to Claude Code's direct CLI sign-in (ADR-0051,
+// broker's `vendors`, keyed as `SIGN_IN_KINDS`. Claude Pro/Max moved to Claude Code's CLI sign-in (ADR-0051,
 // SPI-1466, SPI-1467).
 
 /**

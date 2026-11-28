@@ -12,7 +12,7 @@
 //                                  { op: "complete", id, label, pasted } finishes it with the address the browser
 //                                  landed on and saves the sign-in's endpoint with the models its token lists;
 //                                  { op: "sign-out", id } revokes and stops the endpoint's Sessions; where the
-//                                  vendor offers no revocation (Claude, SPI-1165), the answer's `revocation` says
+//                                  vendor offers no revocation (GitHub Copilot, SPI-1166), the answer's `revocation` says
 //                                  where the owner removes the grant. A device sign-in (Copilot, SPI-1166):
 //                                  `start` also gives `device` (the code the owner enters at the vendor's page),
 //                                  and `complete` takes no paste: it asks the vendor once whether it was approved,

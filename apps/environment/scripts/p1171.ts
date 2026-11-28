@@ -1,9 +1,9 @@
 // @effect-diagnostics globalDate:off globalConsole:off nodeBuiltinImport:off
-// SPI-1171's evidence on its stage: the subscription sign-ins (ChatGPT, Claude) through the model relay, for every CLI
-// agent whose API they speak.
+// SPI-1171's evidence on its stage: the ChatGPT subscription sign-in through the model relay, for every CLI
+// agent whose API it speaks (Claude subscription moved to CLI sign-in in ADR-0051 / SPI-1466 / SPI-1467).
 //
 //   node scripts/stage.ts deploy p1171
-//   node scripts/stage.ts run p1171 p1171 start <kind> <file>     starts a ChatGPT or Claude sign-in through the panel's
+//   node scripts/stage.ts run p1171 p1171 start <kind> <file>     starts a ChatGPT sign-in through the panel's
 //                                                                 route; prints the authorize URL to relay (stderr), and
 //                                                                 records its parameters by length only
 //   node scripts/stage.ts run p1171 p1171 complete <kind> <file>  completes it with what the owner pasted, from <file>
@@ -11,18 +11,19 @@
 //   node scripts/stage.ts run p1171 p1171 status                  the sign-ins and their endpoints, as the panel lists them
 //   node scripts/stage.ts run p1171 p1171 run [--out ../../.evidence/spi-1171/p1171.json]
 //
-// `run`, with the sign-ins the stage has (one not signed in is recorded as unverified):
+// `run`, with the sign-in the stage has (if not signed in, recorded as unverified):
 // 1. The stage's own API-key endpoint is removed, so every CLI's list is the sign-ins' (and the relay's log names them).
-// 2. A turn with tools (approval-required, every request accepted: an edit and a test run) per CLI on each subscription
-//    it speaks: Codex on ChatGPT; Claude Code on Claude (model-routed); OpenCode and pi on ChatGPT and Claude.
-// 3. Mid-thread refresh: in pi's Claude thread, its process still running, the stage's hook marks the Claude token
-//    expired; the thread's next turn completes, the broker renewed once (the Environment's log), and the relay's log has
-//    the same process's requests with another token's short id after the renewal than before. No CLI restarted.
-// 4. The leak scan in each CLI's Container, with its processes alive: no endpoint key, and none of the sign-ins'
+// 2. A turn with tools (approval-required, every request accepted: an edit and a test run) per CLI on ChatGPT:
+//    Codex, OpenCode, and pi on ChatGPT (Claude Code has no relayed subscription sign-in).
+// 3. Mid-thread refresh: in pi's ChatGPT thread (else OpenCode's, else Codex's), its process still running, the stage's
+//    hook marks the token expired; the thread's next turn completes, the broker renewed once (the Environment's log), and
+//    the relay's log has the same process's requests with another token's short id after the renewal than before. No CLI
+//    restarted.
+// 4. The leak scan in each CLI's Container, with its processes alive: no endpoint key, and none of the sign-in's
 //    access or refresh tokens (looked for by value in the DO's files and by hash in the Container), nothing unscanned;
 //    a planted canary key is found (the positive control).
 // 5. Usage: the relayed sign-in turns are on t3's Usage page from our own records (SPI-1173).
-// 6. Sign-out: the Claude sign-in is signed out through the panel; pi's thread's next turn fails with t3's failure
+// 6. Sign-out: the ChatGPT sign-in is signed out through the panel; the thread's next turn fails with t3's failure
 //    naming the sign-in; so does a request at the relay with that process's handle (the CLI's own answer).
 // 7. The logs: both Workers' (wrangler tail) and every answer kept hold no token form (`sk-ant-oat`, `sk-ant-ort`,
 //    `Bearer `, a JWT's `eyJ`, `gho_`/`ghu_`, `tid=`), and no handle.
@@ -51,10 +52,10 @@ const [step, ...args] = process.argv
   .filter((arg, index, all) => !arg.startsWith("--") && all[index - 1] !== "--out");
 /** A subscription's token forms (Claude's access and refresh, a bearer, a JWT, GitHub's and Copilot's tokens). */
 const TOKEN_FORMS = /sk-ant-o[ar]t|Bearer [A-Za-z0-9]|eyJ[A-Za-z0-9_-]{10}|gh[ou]_[A-Za-z0-9]{8}|tid=[0-9a-f]/;
-const KINDS = ["chatgpt", "claude"] as const;
+const KINDS = ["chatgpt"] as const;
 type Kind = (typeof KINDS)[number];
 const kindOf = (value: string | undefined): Kind => {
-  if (value !== "chatgpt" && value !== "claude") throw new Error("the kind is chatgpt or claude");
+  if (value !== "chatgpt") throw new Error("the kind is chatgpt");
   return value;
 };
 
@@ -90,7 +91,7 @@ if (step === "start") {
     op: "start",
     id: kind,
     signIn: kind,
-    label: kind === "chatgpt" ? "ChatGPT" : "Claude",
+    label: "ChatGPT",
     acknowledgedTerms: true,
   });
   const url = typeof answer.json?.authorizeUrl === "string" ? answer.json.authorizeUrl : undefined;
@@ -112,7 +113,7 @@ if (step === "start") {
   const answer = await api("POST", "endpoints/sign-in", {
     op: "complete",
     id: kind,
-    label: kind === "chatgpt" ? "ChatGPT" : "Claude",
+    label: "ChatGPT",
     pasted,
   });
   // The paste's own parts (a code, a state) must be in no answer.
@@ -159,11 +160,11 @@ if (step === "start") {
 
 /**
  * `control`: what the stage shows with no subscription signed in (owner decision, 2026-11-16).
- * 1. Every CLI lists exactly the sign-ins the ticket's matrix gives it: two sign-in endpoints saved with no credential
- *    (`sub-chatgpt`, `sub-claude`) beside the stage's API-key endpoints (`commissary`, Anthropic Messages; `resp`, OpenAI
+ * 1. Every CLI lists exactly the sign-ins the matrix gives it: the ChatGPT sign-in endpoint saved with no credential
+ *    (`sub-chatgpt`) beside the stage's API-key endpoints (`commissary`, Anthropic Messages; `resp`, OpenAI
  *    Responses, both Commissary's with the proxy key).
  * 2. A regression control: a turn with tools per CLI through the relay on an API-key endpoint.
- * 3. A sign-in that gives no token: each CLI's turn on its sign-in fails with t3's failure naming the sign-in, and a
+ * 3. A sign-in that gives no token: each CLI's turn on ChatGPT fails with t3's failure naming the sign-in, and a
  *    request at the relay with the process's handle gets 401 in its API's shape, naming it.
  * 4. The Container leak scan in each CLI's Workspace, its processes alive; a planted canary key is found.
  * 5. Both Workers' logs hold no key, token form or handle.
@@ -211,28 +212,15 @@ async function control(): Promise<void> {
           models: ["gpt-6.1-sol"],
         },
       }),
-      "sub-claude": await api("POST", "endpoints", {
-        op: "save",
-        endpoint: {
-          id: "sub-claude",
-          label: "Claude",
-          api: "anthropic-messages",
-          baseUrl: "https://api.anthropic.com",
-          auth: "claude",
-          headers: {},
-          models: [MODEL],
-        },
-      }),
     };
     report.saves = clean({
       resp: saves.resp,
       "sub-chatgpt": saves["sub-chatgpt"].status,
-      "sub-claude": saves["sub-claude"].status,
     });
     check(
-      "the API-key Responses endpoint and two sign-in endpoints with no credential saved",
-      saves.resp === 200 && saves["sub-chatgpt"].status === 200 && saves["sub-claude"].status === 200,
-      { ...(report.saves as object), errors: [saves["sub-chatgpt"].json, saves["sub-claude"].json] },
+      "the API-key Responses endpoint and ChatGPT sign-in endpoint with no credential saved",
+      saves.resp === 200 && saves["sub-chatgpt"].status === 200,
+      { ...(report.saves as object), errors: [saves["sub-chatgpt"].json] },
     );
     const endpoints = (await listed()).endpoints ?? [];
     report.endpoints = endpoints.map((endpoint) => ({
@@ -241,9 +229,9 @@ async function control(): Promise<void> {
       api: endpoint.api,
       signedIn: endpoint.signIn?.signedIn ?? null,
     }));
-    const SIGN_IN_MODEL = { chatgpt: "sub-chatgpt/gpt-6.1-sol", claude: `sub-claude/${MODEL}` } as const;
+    const SIGN_IN_MODEL = { chatgpt: "sub-chatgpt/gpt-6.1-sol" } as const;
 
-    // The lists: the ticket's matrix.
+    // The lists: the matrix (Codex, OpenCode, and pi list ChatGPT; Claude Code does not).
     await enable(cookie, "codex", "codex");
     await enable(cookie, "pi", "pi");
     await enableAcp(cookie, "claude");
@@ -262,22 +250,10 @@ async function control(): Promise<void> {
       Object.entries(lists).map(([driver, slugs]) => [driver, slugs.filter((slug) => !slug.startsWith("commissary/"))]),
     );
     const has = (driver: string, slug: string) => lists[driver]!.includes(slug);
-    check(
-      "Codex lists the ChatGPT sign-in, not the Claude one",
-      has("codex", SIGN_IN_MODEL.chatgpt) && !has("codex", SIGN_IN_MODEL.claude),
-      report.lists,
-    );
-    check(
-      "Claude Code lists the Claude sign-in, not the ChatGPT one",
-      has("claudeAgent", SIGN_IN_MODEL.claude) && !has("claudeAgent", SIGN_IN_MODEL.chatgpt),
-      report.lists,
-    );
-    check(
-      "OpenCode lists both sign-ins",
-      has("opencode", SIGN_IN_MODEL.claude) && has("opencode", SIGN_IN_MODEL.chatgpt),
-      report.lists,
-    );
-    check("pi lists both sign-ins", has("pi", SIGN_IN_MODEL.claude) && has("pi", SIGN_IN_MODEL.chatgpt), report.lists);
+    check("Codex lists the ChatGPT sign-in", has("codex", SIGN_IN_MODEL.chatgpt), report.lists);
+    check("Claude Code does not list the ChatGPT sign-in", !has("claudeAgent", SIGN_IN_MODEL.chatgpt), report.lists);
+    check("OpenCode lists the ChatGPT sign-in", has("opencode", SIGN_IN_MODEL.chatgpt), report.lists);
+    check("pi lists the ChatGPT sign-in", has("pi", SIGN_IN_MODEL.chatgpt), report.lists);
 
     // 2 and 3: per CLI, a tool turn on an API-key endpoint, then a new thread on its sign-in.
     const run = Date.now().toString(36);
@@ -285,12 +261,16 @@ async function control(): Promise<void> {
       turn.runs.at(-1)?.status === "completed" &&
       turn.items.some((item: any) => item.type === "file_change") &&
       turn.items.some((item: any) => item.type === "command_execution");
-    const CLIS = [
+    const CLIS: ReadonlyArray<{
+      readonly cli: "codex" | "claude" | "opencode" | "pi";
+      readonly control: string;
+      readonly signIn: Kind | undefined;
+    }> = [
       { cli: "codex", control: `resp/${MODEL}`, signIn: "chatgpt" },
-      { cli: "claude", control: `commissary/${MODEL}`, signIn: "claude" },
-      { cli: "opencode", control: `commissary/${MODEL}`, signIn: "claude" },
-      { cli: "pi", control: `commissary/${MODEL}`, signIn: "claude" },
-    ] as const;
+      { cli: "claude", control: `commissary/${MODEL}`, signIn: undefined },
+      { cli: "opencode", control: `commissary/${MODEL}`, signIn: "chatgpt" },
+      { cli: "pi", control: `commissary/${MODEL}`, signIn: "chatgpt" },
+    ];
     const turns: Record<string, unknown> = {};
     const scans: Record<string, unknown> = {};
     const workspaces: Record<string, string> = {};
@@ -335,37 +315,33 @@ async function control(): Promise<void> {
             /passed/i.test(turn.text)),
         turns[`${cli} control`],
       );
-      const title = signIn === "chatgpt" ? "ChatGPT" : "Claude";
-      const refused = await turnOf(cli, {
-        workspace,
-        model: SIGN_IN_MODEL[signIn],
-        mode: "approval-required",
-        plan: false,
-        prompt: "Reply with the word ok.",
-      });
-      // t3's failure as its error item carries it (the turn's own failure item).
-      const failures = itemsOf(projectionOf(await threadWindow(cookie, refused.threadId)))
-        .filter((item: any) => item.type === "error")
-        .map((item: any) => ({
-          class: item.failure?.class ?? null,
-          code: item.failure?.code ?? null,
-          message: String(item.failure?.message ?? ""),
-        }));
-      turns[`${cli} ${signIn} sign-in`] = clean({
-        model: SIGN_IN_MODEL[signIn],
-        runs: refused.runs.slice(-1).map((entry) => ({ status: entry.status })),
-        failures,
-      });
-      const named =
-        refused.runs.at(-1)?.status === "failed" &&
-        failures.some(
-          (entry) => entry.code === "sign_in_refused" && entry.message.includes(`not signed in to ${title}`),
-        );
-      if (cli === "claude") {
-        // SPI-1172's E1: Claude Code fails before any turn when its session cannot open, with t3's own failure, which the
-        // CLI wrapper has no failed turn to map. Recorded, not checked.
-        report.claudeCodeOnSignIn = { failedBeforeTurn: refused.runs.at(-1)?.status === "failed", named };
-      } else {
+      if (signIn !== undefined) {
+        const title = "ChatGPT";
+        const refused = await turnOf(cli, {
+          workspace,
+          model: SIGN_IN_MODEL[signIn],
+          mode: "approval-required",
+          plan: false,
+          prompt: "Reply with the word ok.",
+        });
+        // t3's failure as its error item carries it (the turn's own failure item).
+        const failures = itemsOf(projectionOf(await threadWindow(cookie, refused.threadId)))
+          .filter((item: any) => item.type === "error")
+          .map((item: any) => ({
+            class: item.failure?.class ?? null,
+            code: item.failure?.code ?? null,
+            message: String(item.failure?.message ?? ""),
+          }));
+        turns[`${cli} ${signIn} sign-in`] = clean({
+          model: SIGN_IN_MODEL[signIn],
+          runs: refused.runs.slice(-1).map((entry) => ({ status: entry.status })),
+          failures,
+        });
+        const named =
+          refused.runs.at(-1)?.status === "failed" &&
+          failures.some(
+            (entry) => entry.code === "sign_in_refused" && entry.message.includes(`not signed in to ${title}`),
+          );
         check(
           `a ${cli} turn on the ${title} sign-in with no credential fails with t3's failure naming the sign-in`,
           named,
@@ -394,30 +370,22 @@ async function control(): Promise<void> {
     }
     report.turns = turns;
 
-    // A request at the relay with pi's handle, on each sign-in, as a CLI makes it.
+    // A request at the relay with pi's handle, on the ChatGPT sign-in, as a CLI makes it.
     const HANDLE_OF = `grep -ahz '^T3FLARE_MODEL_HANDLE=' /proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n' | head -1 | cut -d= -f2`;
     const relay = await exec(
       workspaces.pi!,
       [
         `H=$(${HANDLE_OF})`,
         `echo "handle=$H"`,
-        `code=$(curl -s -o /tmp/p1171-a.json -w '%{http_code}' -X POST -H "x-api-key: $H" -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' --data '{"model":"${MODEL}","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}' http://computer.internal/t3flare/model/sub-claude/v1/messages); echo "claude=$code"`,
-        `echo "claudeType=$(grep -o '"type":"authentication_error"' /tmp/p1171-a.json | head -1)"`,
-        `echo "claudeNames=$(grep -c 'not signed in to Claude' /tmp/p1171-a.json)"`,
         `code=$(curl -s -o /tmp/p1171-b.json -w '%{http_code}' -X POST -H "authorization: Bearer $H" -H 'content-type: application/json' --data '{"model":"gpt-6.1-sol","input":"hi"}' http://computer.internal/t3flare/model/sub-chatgpt/responses); echo "chatgpt=$code"`,
         `echo "chatgptNames=$(grep -c 'not signed in to ChatGPT' /tmp/p1171-b.json)"`,
-        "rm -f /tmp/p1171-a.json /tmp/p1171-b.json",
+        "rm -f /tmp/p1171-b.json",
       ].join("\n"),
     );
     const lines = linesOf(relay.stdout);
     if (/^[0-9a-f]{64}$/.test(lines.handle ?? "")) handles.push(lines.handle!);
     delete lines.handle;
     report.relayRefusal = clean(lines);
-    check(
-      "a request at the relay on the Claude sign-in gets 401, Anthropic's authentication_error naming the sign-in",
-      lines.claude === "401" && lines.claudeType !== "" && lines.claudeNames === "1",
-      lines,
-    );
     check(
       "a request at the relay on the ChatGPT sign-in gets 401 naming the sign-in",
       lines.chatgpt === "401" && lines.chatgptNames === "1",
@@ -449,8 +417,7 @@ async function control(): Promise<void> {
       hits.some((hit) => hit.name === "endpoint:canary" && hit.path === "/tmp/p1171-canary.txt"),
       report.leakControl,
     );
-    for (const id of ["canary", "sub-chatgpt", "sub-claude", "resp"])
-      await api("POST", "endpoints", { op: "remove", id });
+    for (const id of ["canary", "sub-chatgpt", "resp"]) await api("POST", "endpoints", { op: "remove", id });
   });
 
   // 5. The logs.
@@ -550,16 +517,16 @@ async function run(): Promise<void> {
         Object.fromEntries(KINDS.map((kind) => [kind, slugs.filter((slug) => slug.startsWith(`${kind}/`)).length])),
       ]),
     );
-    // The ticket's matrix: Codex ← ChatGPT; Claude Code ← Claude; OpenCode and pi ← both.
+    // The matrix: Codex, OpenCode, and pi ← ChatGPT; Claude Code ← none (its Claude plan uses CLI sign-in).
     const MATRIX: ReadonlyArray<{
       readonly cli: "codex" | "claude" | "opencode" | "pi";
       readonly driver: string;
       readonly kinds: ReadonlyArray<Kind>;
     }> = [
       { cli: "codex", driver: "codex", kinds: ["chatgpt"] },
-      { cli: "claude", driver: "claudeAgent", kinds: ["claude"] },
-      { cli: "opencode", driver: "opencode", kinds: ["chatgpt", "claude"] },
-      { cli: "pi", driver: "pi", kinds: ["chatgpt", "claude"] },
+      { cli: "claude", driver: "claudeAgent", kinds: [] },
+      { cli: "opencode", driver: "opencode", kinds: ["chatgpt"] },
+      { cli: "pi", driver: "pi", kinds: ["chatgpt"] },
     ];
     for (const { driver, kinds } of MATRIX) {
       for (const kind of KINDS) {
@@ -617,15 +584,8 @@ async function run(): Promise<void> {
     }
     report.turns = turns;
 
-    // 3. Mid-thread refresh, in pi's Claude thread (else OpenCode's, else Claude Code's), its process still running.
-    const refreshOn = [
-      "pi/claude",
-      "opencode/claude",
-      "claude/claude",
-      "pi/chatgpt",
-      "opencode/chatgpt",
-      "codex/chatgpt",
-    ].find((name) => threads[name] !== undefined);
+    // 3. Mid-thread refresh, in pi's ChatGPT thread (else OpenCode's, else Codex's), its process still running.
+    const refreshOn = ["pi/chatgpt", "opencode/chatgpt", "codex/chatgpt"].find((name) => threads[name] !== undefined);
     if (refreshOn !== undefined) {
       const [cli, kind] = refreshOn.split("/") as ["codex" | "claude" | "opencode" | "pi", Kind];
       const { threadId, workspace } = threads[refreshOn]!;
@@ -755,14 +715,7 @@ async function run(): Promise<void> {
     }
 
     // 6. Sign-out: the next relayed request fails naming the sign-in.
-    const signOutOn = [
-      "pi/claude",
-      "opencode/claude",
-      "claude/claude",
-      "pi/chatgpt",
-      "opencode/chatgpt",
-      "codex/chatgpt",
-    ].find((name) => threads[name] !== undefined);
+    const signOutOn = ["pi/chatgpt", "opencode/chatgpt", "codex/chatgpt"].find((name) => threads[name] !== undefined);
     if (signOutOn !== undefined) {
       const [cli, kind] = signOutOn.split("/") as ["codex" | "claude" | "opencode" | "pi", Kind];
       const { threadId, workspace } = threads[signOutOn]!;
@@ -781,7 +734,7 @@ async function run(): Promise<void> {
         cli === "codex" || cli === "pi"
           ? await cliTurn(cookie, { cli, ...options })
           : await acpTurn(cookie, { cli, ...options });
-      const title = kind === "chatgpt" ? "ChatGPT" : "Claude";
+      const title = "ChatGPT";
       const failure = failed.runs.at(-1)?.failure as { message?: string; code?: string; class?: string } | null;
       report.signOut = clean({
         on: signOutOn,
@@ -799,9 +752,8 @@ async function run(): Promise<void> {
         failed.runs.at(-1)?.status === "failed" && String(failure?.message ?? "").includes(`not signed in to ${title}`),
         report.signOut,
       );
-      const path = kind === "claude" ? `${kind}/v1/messages` : `${kind}/responses`;
-      const header =
-        kind === "claude" ? `-H "x-api-key: $H" -H 'anthropic-version: 2023-06-01'` : `-H "authorization: Bearer $H"`;
+      const path = `${kind}/responses`;
+      const header = `-H "authorization: Bearer $H"`;
       const direct = await exec(
         workspace,
         `H=$(${HANDLE_OF}); [ -n "$H" ] || { echo "status=nohandle"; exit 0; }; code=$(curl -s -o /tmp/p1171-answer.json -w '%{http_code}' -X POST ${header} -H 'content-type: application/json' --data '{"model":"x","max_tokens":5,"input":"hi","messages":[{"role":"user","content":"hi"}]}' http://computer.internal/t3flare/model/${path}); echo "status=$code"; echo "names=$(grep -c 'not signed in to ${title}' /tmp/p1171-answer.json)"; rm -f /tmp/p1171-answer.json`,

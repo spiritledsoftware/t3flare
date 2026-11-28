@@ -221,7 +221,7 @@ export type RelayCli = "codex" | "claude" | "opencode" | "pi";
 /**
  * The sign-ins each CLI takes through the relay (SPI-1171; updated ADR-0051 / SPI-1467): Codex the ChatGPT sign-in
  * (a Responses provider), OpenCode and pi every active sign-in (ChatGPT, GitHub Copilot). Claude Code's Claude plan
- * runs via direct CLI sign-in (never through the Model relay). An endpoint with a key or none is every CLI's whose API
+ * runs via CLI sign-in (never through the Model relay). An endpoint with a key or none is every CLI's whose API
  * it speaks.
  */
 export const RELAYED_SIGN_INS: Readonly<Record<RelayCli, ReadonlyArray<SignIn>>> = {

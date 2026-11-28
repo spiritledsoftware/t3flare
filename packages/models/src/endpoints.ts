@@ -35,7 +35,7 @@ export const perImageBase64Of = (api: EndpointApi | undefined): number | undefin
  * - `chatgpt`: ChatGPT plan usage through "Sign in with ChatGPT", on OpenAI's public Responses API.
  * - `copilot`: a GitHub Copilot plan through GitHub's device flow with the Copilot editor client, on Copilot's Responses
  *   API at the base URL its token names (SPI-1166).
- * Claude Pro/Max subscriptions moved to Claude Code's direct CLI sign-in under Settings → Providers → Claude (ADR-0051,
+ * Claude Pro/Max subscriptions moved to Claude Code's CLI sign-in under Settings → Providers → Claude (ADR-0051,
  * SPI-1466, SPI-1467).
  */
 export const SIGN_INS = ["chatgpt", "copilot"] as const;
@@ -277,7 +277,7 @@ export const ENDPOINT_ID = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 /**
  * Ids an endpoint may not take: `anthropic` begins old model selections (`anthropic/<id>`), which still sit in old threads
  * and settings and fall back to the default model (SPI-1176, `isRetiredSlug`), so no endpoint may answer
- * for them; `default` is t3's word for the default model; `cli-sign-in` is reserved for direct CLI sign-in usage rows
+ * for them; `default` is t3's word for the default model; `cli-sign-in` is reserved for CLI sign-in usage rows
  * (ADR-0051, SPI-1466).
  */
 export const RESERVED_ENDPOINT_IDS: ReadonlyArray<string> = ["anthropic", "default", "cli-sign-in"];
