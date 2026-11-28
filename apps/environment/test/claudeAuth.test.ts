@@ -419,4 +419,64 @@ describe("makeClaudeCliAuth", () => {
       await Effect.runPromise(Scope.close(scope, Effect.runSyncExit(Effect.void)));
     }
   });
+
+  it("stops the Auth runner if logout times out mid-startSession and names AUTH_TIMEOUT_MS on sign-in expiration", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const kv = memoryKv();
+    const store = cliSignInStore({ kv, sealed: sealedStore(kv, KEY) });
+    await store.save(CLAUDE_SIGN_IN_DRIVER, INSTANCE_ID, {
+      files: { "claude/.credentials.json": Buffer.from("{}").toString("base64") },
+    });
+
+    let resolveLogoutStart: ((handle: AuthRunnerHandle) => void) | undefined;
+    const delayedLogoutRunner = makeFakeRunner("proc-logout-timeout");
+    const loginRunner = makeFakeRunner("proc-login-timeout");
+
+    const scope = Scope.makeUnsafe();
+    try {
+      const controller = await Effect.runPromise(
+        makeClaudeCliAuth({
+          instanceId: INSTANCE_ID,
+          onChanged: Effect.void,
+          cliSignIns: () => store,
+          timeoutMs: 40,
+          logoutTimeoutMs: 30,
+          newKey: () => "proc-timeout",
+          startSession: (input) =>
+            input.argv.includes("logout")
+              ? new Promise<AuthRunnerHandle>((resolve) => {
+                  resolveLogoutStart = resolve;
+                })
+              : Promise.resolve(loginRunner.handle),
+        }).pipe(Effect.provide(SecureRandom.layerWebCrypto), Scope.provide(scope)),
+      );
+
+      // Logout times out while startSession is still pending; once startSession resolves, acquireRelease stops it.
+      const logoutDone = Effect.runPromise(controller.logout(Effect.void));
+      await waitUntil(() => resolveLogoutStart !== undefined);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      resolveLogoutStart!(delayedLogoutRunner.handle);
+      await logoutDone;
+      await waitUntil(() => delayedLogoutRunner.stopped.count >= 1);
+      expect(delayedLogoutRunner.stopped.count).toBeGreaterThanOrEqual(1);
+      expect(store.has(CLAUDE_SIGN_IN_DRIVER, INSTANCE_ID)).toBe(false);
+
+      // Sign-in expiration names AUTH_TIMEOUT_MS and its duration.
+      const states: Array<{ phase: string; message: string | null }> = [];
+      const subFiber = Effect.runFork(
+        Stream.runForEach(controller.subscribe("client-1"), (state) =>
+          Effect.sync(() => {
+            states.push({ phase: state.phase, message: state.message });
+          }),
+        ),
+      );
+      await Effect.runPromise(controller.start("client-1", Effect.void));
+      await waitUntil(() => states.some((s) => s.phase === "failed"));
+      expect(states.at(-1)?.message).toContain("AUTH_TIMEOUT_MS");
+      expect(states.at(-1)?.message).toContain("40 ms");
+      await Effect.runPromise(Fiber.interrupt(subFiber));
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.runSyncExit(Effect.void)));
+    }
+  });
 });

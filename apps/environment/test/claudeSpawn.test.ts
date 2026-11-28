@@ -222,10 +222,15 @@ describe("spawnCli for Claude Code", () => {
           resumeThread: () => Effect.succeed({ id: providerThreadId } as never),
           applyModelSelection: () => Effect.void,
           startTurn: () => spawnInside("startTurn"),
-          steerTurn: () => Effect.void,
+          steerTurn: () => spawnInside("steerTurn"),
+          compactThread: () => spawnInside("compactThread"),
+          resumeTurn: () => spawnInside("resumeTurn"),
           interruptTurn: () => Effect.void,
           respondToRuntimeRequest: () => Effect.void,
-          forkThread: () => Effect.succeed({ id: providerThreadId } as never),
+          forkThread: Effect.fn("forkThread")(function* () {
+            yield* spawnInside("forkThread");
+            return { id: providerThreadId } as never;
+          }),
           rollbackThread: () =>
             Effect.succeed({ providerThread: { id: providerThreadId }, messages: [], runtimeRequests: [] } as never),
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
@@ -301,16 +306,50 @@ describe("spawnCli for Claude Code", () => {
             message: { messageId: "msg-2", text: "next", attachments: [] },
           } as never);
           expect(sessions.get(providerSessionId)?.model).toBe("claude-haiku-5-5");
+          yield* runtime.steerTurn({
+            threadId,
+            runId: RunId.make("run-2"),
+            providerThread: { id: providerThreadId } as never,
+            providerTurnId: "pturn-1" as never,
+            modelSelection: { instanceId, model: "claude-sonnet-5-5" },
+            message: { messageId: "msg-3", text: "steer", attachments: [] },
+          } as never);
+          expect(sessions.get(providerSessionId)?.model).toBe("claude-sonnet-5-5");
+          yield* runtime.forkThread({
+            sourceProviderThread: { id: providerThreadId } as never,
+            targetThreadId: ThreadId.make("thread-2"),
+            modelSelection: { instanceId, model: "claude-opus-5-5" },
+          });
+          expect(sessions.get(providerSessionId)?.model).toBe("claude-opus-5-5");
+          yield* runtime.compactThread!({
+            threadId,
+            runId: RunId.make("run-3"),
+            rootNodeId: "node-3" as never,
+            providerThread: { id: providerThreadId } as never,
+            providerTurnOrdinal: 3,
+            runtimePolicy: { cwd: "/w/demo", runtimeMode: "approval-required", interactionMode: "default" },
+            message: { messageId: "msg-4", text: "", attachments: [] },
+          } as never);
+          yield* runtime.resumeTurn!({
+            threadId,
+            runId: RunId.make("run-4"),
+            rootNodeId: "node-4" as never,
+            providerThread: { id: providerThreadId } as never,
+            providerTurnOrdinal: 4,
+            runtimePolicy: { cwd: "/w/demo", runtimeMode: "approval-required", interactionMode: "default" },
+            messageId: "msg-5" as never,
+          } as never);
         }),
       ),
     );
     expect(seenSessions).toEqual([
       { where: "openSession", model: "claude-sonnet-5-5", direct: true },
       { where: "startTurn", model: "claude-haiku-5-5", direct: true },
+      { where: "steerTurn", model: "claude-sonnet-5-5", direct: true },
+      { where: "forkThread", model: "claude-opus-5-5", direct: true },
+      { where: "compactThread", model: "claude-opus-5-5", direct: true },
+      { where: "resumeTurn", model: "claude-opus-5-5", direct: true },
     ]);
-    expect(started.map((s) => ({ relay: s.modelRelay, auth: s.authFiles !== undefined }))).toEqual([
-      { relay: undefined, auth: true },
-      { relay: undefined, auth: true },
-    ]);
+    expect(started.every((s) => s.modelRelay === undefined && s.authFiles !== undefined)).toBe(true);
   });
 });

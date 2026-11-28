@@ -559,6 +559,26 @@ export const wrapCliAdapter = (
                 readThreadSnapshot: (snapshotInput: Parameters<NonNullable<typeof runtime.readThreadSnapshot>>[0]) =>
                   runtime.readThreadSnapshot!(snapshotInput).pipe(Effect.provideService(CliSpawn, session)),
               }),
+          ...(runtime.compactThread === undefined
+            ? {}
+            : {
+                compactThread: (compactInput: Parameters<NonNullable<typeof runtime.compactThread>>[0]) => {
+                  if (compactInput.modelSelection?.model !== undefined) {
+                    session.model = compactInput.modelSelection.model;
+                  }
+                  return runtime.compactThread!(compactInput).pipe(Effect.provideService(CliSpawn, session));
+                },
+              }),
+          ...(runtime.resumeTurn === undefined
+            ? {}
+            : {
+                resumeTurn: (resumeTurnIn: Parameters<NonNullable<typeof runtime.resumeTurn>>[0]) => {
+                  if (resumeTurnIn.modelSelection?.model !== undefined) {
+                    session.model = resumeTurnIn.modelSelection.model;
+                  }
+                  return runtime.resumeTurn!(resumeTurnIn).pipe(Effect.provideService(CliSpawn, session));
+                },
+              }),
           startTurn: (turn) =>
             Effect.gen(function* () {
               const cwd = turn.runtimePolicy.cwd ?? null;
@@ -620,6 +640,9 @@ export const wrapCliAdapter = (
           // SPI-1389: a parked card's answer steered into a running turn tells the agent the same.
           steerTurn: (steer) =>
             Effect.gen(function* () {
+              if (steer.modelSelection?.model !== undefined) {
+                session.model = steer.modelSelection.model;
+              }
               const text = yield* park.answerText(steer.message, true);
               yield* runtime
                 .steerTurn(text === steer.message.text ? steer : { ...steer, message: { ...steer.message, text } })
@@ -655,6 +678,9 @@ export const wrapCliAdapter = (
                   cause: `t3flare: a ${adapter.driver} thread forks only within its own Workspace (${session.workspace}), not into ${target}: each Workspace's CLI runs in its own Container`,
                 }),
               );
+            }
+            if (fork.modelSelection?.model !== undefined) {
+              session.model = fork.modelSelection.model;
             }
             return runtime.forkThread(fork).pipe(Effect.provideService(CliSpawn, session));
           },

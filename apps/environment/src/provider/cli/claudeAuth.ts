@@ -297,6 +297,8 @@ export interface ClaudeCliAuthOptions {
   readonly newKey?: () => string;
   /** Override for tests; defaults to `AUTH_TIMEOUT_MS`. */
   readonly timeoutMs?: number;
+  /** Override for tests; defaults to `CLAUDE_LOGOUT_TIMEOUT_MS`. */
+  readonly logoutTimeoutMs?: number;
 }
 
 const visibleSnapshot = (snapshot: AuthSnapshot, ownerSessionId: string): ProviderAuthState => {
@@ -447,7 +449,10 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
     }
     const now = yield* Clock.currentTimeMillis;
     if (now >= flow.expiresAtMillis) {
-      return yield* setupError(name, "Claude sign-in expired. Start sign-in again.");
+      return yield* setupError(
+        name,
+        `Claude sign-in expired after AUTH_TIMEOUT_MS (${timeoutMs} ms / ${Math.round(timeoutMs / 60_000)} min). Start sign-in again.`,
+      );
     }
     return flow;
   });
@@ -579,7 +584,13 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
         Effect.scoped,
         Effect.timeoutOrElse({
           duration: timeoutMs,
-          orElse: () => Effect.fail(setupError("start", "Claude sign-in expired. Start sign-in again.")),
+          orElse: () =>
+            Effect.fail(
+              setupError(
+                "start",
+                `Claude sign-in expired after AUTH_TIMEOUT_MS (${timeoutMs} ms / ${Math.round(timeoutMs / 60_000)} min). Start sign-in again.`,
+              ),
+            ),
         }),
         Effect.exit,
         Effect.flatMap((result) => finishFlow(flow, result)),
@@ -729,16 +740,18 @@ export const makeClaudeCliAuth = Effect.fn("makeClaudeCliAuth")(function* (
                     // bundle is always deleted in `ensuring` so a transient Container failure never traps the Owner).
                     Effect.scoped(
                       Effect.gen(function* () {
-                        const handle = yield* Effect.tryPromise({
-                          try: () => startSession(claudeAuthRunnerInput("logout", newKey(), existing.files)),
-                          catch: () => undefined,
-                        });
-                        yield* Effect.addFinalizer(() => Effect.promise(() => handle.stop().catch(() => undefined)));
+                        const handle = yield* Effect.acquireRelease(
+                          Effect.tryPromise({
+                            try: () => startSession(claudeAuthRunnerInput("logout", newKey(), existing.files)),
+                            catch: () => undefined,
+                          }),
+                          (acquired) => Effect.promise(() => acquired.stop().catch(() => undefined)),
+                        );
                         yield* Effect.promise(() => handle.complete().catch(() => undefined));
                       }),
                     ).pipe(
                       Effect.timeoutOrElse({
-                        duration: CLAUDE_LOGOUT_TIMEOUT_MS,
+                        duration: options.logoutTimeoutMs ?? CLAUDE_LOGOUT_TIMEOUT_MS,
                         orElse: () => Effect.void,
                       }),
                       Effect.ignore,

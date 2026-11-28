@@ -513,17 +513,28 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
     steerRestartsTurn: true,
     ...(spec.cli === "claude" ? { rewriteTurnText: claudeMentionRewrite(skillsAccess) } : {}),
   });
-  // ADR-0051, SPI-1466: switching a Claude thread between a direct CLI sign-in model and a Model endpoint relay model
-  // must restart the session so the replacement process launches in the matching profile mode.
+  // ADR-0051, SPI-1466: switching a Claude thread between a CLI sign-in model and a Model endpoint relay model
+  // must restart the session so the replacement process launches in the matching profile mode. Also restart when
+  // leaving `"default"` (which could have opened on relay before CLI sign-in existed) or when a live session's actual
+  // `directCliSignIn` mode differs from the target model's mode.
   const orchestrationAdapter =
     spec.cli === "claude"
       ? {
           ...wrappedAdapter,
           planSelectionTransition: (transition: Parameters<typeof wrappedAdapter.planSelectionTransition>[0]) => {
             const endpoints = environmentServices().modelEndpoints?.();
+            const currentIsRelay = isClaudeRelayModel(transition.current.model, endpoints);
+            const targetIsRelay = isClaudeRelayModel(transition.target.model, endpoints);
+            const liveModeMismatch = [...sessions.values()].some(
+              (liveSession) =>
+                liveSession.model === transition.current.model &&
+                liveSession.directCliSignIn !== undefined &&
+                liveSession.directCliSignIn === targetIsRelay,
+            );
             if (
-              isClaudeRelayModel(transition.current.model, endpoints) !==
-              isClaudeRelayModel(transition.target.model, endpoints)
+              currentIsRelay !== targetIsRelay ||
+              (transition.current.model === "default" && transition.target.model !== "default") ||
+              liveModeMismatch
             ) {
               return Effect.succeed({ type: "restart_session" as const });
             }
