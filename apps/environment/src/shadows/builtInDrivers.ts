@@ -12,28 +12,36 @@ import { PiCliDriver, type PiCliDriverEnv } from "../provider/cli/piDriver.ts";
 import type { AcpCliDriverEnv } from "../provider/cli/acpDriver.ts";
 import { ClaudeCliDriver } from "../provider/cli/claudeDriver.ts";
 import { OpenCodeCliDriver } from "../provider/cli/opencodeDriver.ts";
+import { AntigravityCliDriver, type AntigravityCliDriverEnv } from "../provider/cli/antigravityDriver.ts";
 import { usageReader } from "../usage/readers.ts";
 
-export type BuiltInDriversEnv = PiDurableDriverEnv | CodexCliDriverEnv | PiCliDriverEnv | AcpCliDriverEnv;
+export type BuiltInDriversEnv =
+  | PiDurableDriverEnv
+  | CodexCliDriverEnv
+  | PiCliDriverEnv
+  | AcpCliDriverEnv
+  | AntigravityCliDriverEnv;
 
-/** Step 4b adds Claude Code and OpenCode, t3's own kinds over t3's ACP adapter (`provider/cli/acpDriver.ts`). */
+/** Step 4b adds Claude Code and OpenCode; SPI-1463 adds Antigravity over t3's Antigravity ACP stack. */
 export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv>> = [
   PiDurableDriver,
   CodexCliDriver,
   PiCliDriver,
   ClaudeCliDriver,
   OpenCodeCliDriver,
+  AntigravityCliDriver,
 ];
 
 export type BuiltInUsageReadersEnv = ProviderUsageReaderEnv<typeof PiDurableDriver>;
 
 /**
  * t3's Usage page, one reader per t3 usage provider (`usage/readers.ts`): Pi (the Durable agent, text generation, the pi
- * CLI), Codex, Claude Code and OpenCode. Each reads t3flare's own usage records (SPI-1173).
+ * CLI), Codex, Claude Code, OpenCode, and Antigravity. Each reads t3flare's own usage records (SPI-1173, SPI-1462).
  */
 export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv, BuiltInUsageReadersEnv>> = [
   { ...PiDurableDriver, usage: usageReader("pi") },
   { ...CodexCliDriver, usage: usageReader("codex") },
   { ...ClaudeCliDriver, usage: usageReader("claude") },
   { ...OpenCodeCliDriver, usage: usageReader("opencode") },
+  { ...AntigravityCliDriver, usage: usageReader("antigravity") },
 ];

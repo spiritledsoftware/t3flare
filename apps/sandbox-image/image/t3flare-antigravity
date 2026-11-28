@@ -1,12 +1,124 @@
 #!/bin/sh
-# Antigravity over ACP (SPI-1460, ADR-0051): Google's pinned `antigravity` binary, run unmodified. Every program is
-# named by its absolute path (SPI-1209): the image puts mise's shims first on PATH and trusts /workspace's mise
-# configuration, so a project could shadow `env`. Nothing goes to stdout: it is the ACP stream.
+# Antigravity over ACP (SPI-1460, SPI-1463, ADR-0051): Google's pinned `antigravity` binary, run unmodified. Every
+# program is named by its absolute path (SPI-1209): the image puts mise's shims first on PATH and trusts /workspace's
+# mise configuration, so a project could shadow `env`. Nothing goes to stdout: it is the ACP stream.
 #
-# The relay's host (`computer.internal`) is never proxied: Go's net/http honours HTTP_PROXY, which an Owner's Variable
-# may set for the agent's commands, and would send API-key Model relay or MCP relay requests (with their Handles)
-# through it. Auto-update is disabled unconditionally: CLI pins move only through commits and CLI bumps (ADR-0024).
+# - Session persistence (SPI-1463): inside a Workspace Container (`T3FLARE_EXEC` + `/workspace/repo` + `acp`), restores
+#   `conversations/*.db`, `brain/`, and `annotations/` from `/workspace/.t3flare/antigravity` into ephemeral
+#   `$GEMINI_HOME/antigravity-acp`, and snapshots them back periodically (SQLite `VACUUM INTO`, never raw WAL symlinks
+#   on FUSE, and never auth files like `antigravity-oauth-token` or `plugin-secrets.json`).
+# - API-key Handle handoff (ADR-0016): when `T3FLARE_MODEL_HANDLE` is present, passes it as `GEMINI_API_KEY` and unsets
+#   `T3FLARE_MODEL_HANDLE` before execing `antigravity`; the snapshot worker runs with neither variable.
+# - The relay's host (`computer.internal`) is never proxied: Go's net/http honours HTTP_PROXY, which an Owner's Variable
+#   may set for the agent's commands, and would send API-key Model relay or MCP relay requests (with their Handles)
+#   through it. Auto-update is disabled unconditionally: CLI pins move only through commits and CLI bumps (ADR-0024).
 set -eu
+
+sync_tree() {
+  src=$1
+  dst=$2
+  stage_root=$3
+  if [ ! -d "$src" ]; then
+    return 0
+  fi
+  if [ -x /usr/bin/rsync ]; then
+    /usr/bin/mkdir -p "$dst"
+    /usr/bin/rsync -a --delete \
+      --exclude='antigravity-oauth-token' \
+      --exclude='acp_token.json' \
+      --exclude='plugin-secrets.json' \
+      --exclude='*.db-wal' \
+      --exclude='*.db-shm' \
+      --exclude='*.db-journal' \
+      "$src/" "$dst/" 2>/dev/null || true
+    return 0
+  fi
+  stage="$stage_root/.t3flare-stage.$$"
+  /usr/bin/rm -rf "$stage"
+  /usr/bin/mkdir -p "$stage"
+  /usr/bin/cp -a "$src/." "$stage/" 2>/dev/null || true
+  /usr/bin/find "$stage" \( \
+    -name 'antigravity-oauth-token' \
+    -o -name 'acp_token.json' \
+    -o -name 'plugin-secrets.json' \
+    -o -name '*.db-wal' \
+    -o -name '*.db-shm' \
+    -o -name '*.db-journal' \
+  \) -delete 2>/dev/null || true
+  /usr/bin/rm -rf "$dst"
+  /usr/bin/mkdir -p "$dst"
+  /usr/bin/cp -a "$stage/." "$dst/" 2>/dev/null || true
+  /usr/bin/rm -rf "$stage"
+}
+
+sync_antigravity() {
+  snap_dir=$1
+  local_acp=$2
+  if [ -d "$local_acp/conversations" ]; then
+    for db in "$local_acp/conversations"/*.db; do
+      [ -f "$db" ] || continue
+      name=$(/usr/bin/basename "$db")
+      case "$name" in
+        .*) continue ;;
+        *[!A-Za-z0-9._-]*) continue ;;
+      esac
+      stamp_file="$local_acp/.t3flare-snap-$name"
+      cur_stamp=$(/usr/bin/stat -c '%Y:%s' "$db" "$db-wal" 2>/dev/null | /usr/bin/tr '\n' ',')
+      prev_stamp=$(/usr/bin/cat "$stamp_file" 2>/dev/null || true)
+      if [ "$cur_stamp" = "$prev_stamp" ] && [ -f "$snap_dir/conversations/$name" ]; then
+        continue
+      fi
+      /usr/bin/mkdir -p "$snap_dir/conversations"
+      tmp="$snap_dir/conversations/.$name.$$.tmp"
+      /usr/bin/rm -f "$tmp"
+      if /usr/bin/sqlite3 "$db" "VACUUM INTO '$tmp'" 2>/dev/null; then
+        /usr/bin/mv -f "$tmp" "$snap_dir/conversations/$name"
+        printf '%s' "$cur_stamp" > "$stamp_file"
+      else
+        /usr/bin/rm -f "$tmp"
+      fi
+    done
+  fi
+  sync_tree "$local_acp/brain" "$snap_dir/brain" "$local_acp"
+  sync_tree "$local_acp/annotations" "$snap_dir/annotations" "$local_acp"
+}
+
+if [ "${1:-}" = --t3flare-snapshot ]; then
+  self=${2:?}
+  snapshot_dir=${3:?}
+  acp_dir=${4:?}
+  while kill -0 "$self" 2>/dev/null; do
+    /usr/bin/sleep 5
+    sync_antigravity "$snapshot_dir" "$acp_dir"
+  done
+  sync_antigravity "$snapshot_dir" "$acp_dir"
+  exit 0
+fi
+
+if [ -n "${T3FLARE_EXEC:-}" ] && [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ] && [ -d /workspace/repo ]; then
+  snapshot_dir=/workspace/.t3flare/antigravity
+  acp_dir="$GEMINI_HOME/antigravity-acp"
+  /usr/bin/mkdir -p "$acp_dir"
+  if [ -d "$snapshot_dir/conversations" ]; then
+    /usr/bin/mkdir -p "$acp_dir/conversations"
+    for db in "$snapshot_dir/conversations"/*.db; do
+      [ -f "$db" ] || continue
+      name=$(/usr/bin/basename "$db")
+      case "$name" in
+        .*) continue ;;
+        *[!A-Za-z0-9._-]*) continue ;;
+      esac
+      if /usr/bin/cp -- "$db" "$acp_dir/conversations/$name" 2>/dev/null; then
+        /usr/bin/stat -c '%Y:%s' "$acp_dir/conversations/$name" 2>/dev/null | /usr/bin/tr '\n' ',' > "$acp_dir/.t3flare-snap-$name"
+      fi
+    done
+  fi
+  sync_tree "$snapshot_dir/brain" "$acp_dir/brain" "$acp_dir"
+  sync_tree "$snapshot_dir/annotations" "$acp_dir/annotations" "$acp_dir"
+  /usr/bin/env -u T3FLARE_MODEL_HANDLE -u GEMINI_API_KEY \
+    "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$acp_dir" </dev/null >/dev/null 2>&1 &
+fi
+
 relay_host=computer.internal
 with_relay() {
   case "$1" in
@@ -17,6 +129,16 @@ with_relay() {
 }
 lower=$(with_relay "${no_proxy-${NO_PROXY-}}")
 upper=$(with_relay "${NO_PROXY-${no_proxy-}}")
+if [ -n "${T3FLARE_MODEL_HANDLE:-}" ]; then
+  handle=$T3FLARE_MODEL_HANDLE
+  exec /usr/bin/env \
+    -u T3FLARE_MODEL_HANDLE \
+    GEMINI_API_KEY="$handle" \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true \
+    no_proxy="$lower" \
+    NO_PROXY="$upper" \
+    /opt/t3flare/antigravity/antigravity "$@"
+fi
 exec /usr/bin/env \
   AGY_CLI_DISABLE_AUTO_UPDATE=true \
   no_proxy="$lower" \

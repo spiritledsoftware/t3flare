@@ -21,6 +21,7 @@ import { isClaudeRelayEndpointSlug } from "./acpProfiles.ts";
 import { type CliName, profileLaunch } from "./cliProfiles.ts";
 import { isKeepableSession, KEEPABLE_SESSION_LENGTH } from "@t3flare/sandbox-image/process";
 import { nativeCallRecorder, nativeProtocolOf } from "../provider/cli/nativeCalls.ts";
+import { AntigravitySpawn } from "../provider/cli/antigravityDriver.ts";
 import { CliSpawn } from "../provider/cli/wrapper.ts";
 import { takeEnvironmentSkillsAt } from "../provider/cli/environmentSkillsTake.ts";
 import { claudeRelayOf } from "../provider/cli/claudeEndpoints.ts";
@@ -34,7 +35,14 @@ import * as StateStore from "../platform/stateStore.ts";
 import { workersLog } from "../platform/workersLog.ts";
 
 /** The CLI binaries this route answers, by the name t3 spawns. */
-export const CLI_NAMES: ReadonlySet<string> = new Set(["codex", "pi", "t3flare-probe", "claude-agent-acp", "opencode"]);
+export const CLI_NAMES: ReadonlySet<string> = new Set([
+  "codex",
+  "pi",
+  "t3flare-probe",
+  "claude-agent-acp",
+  "opencode",
+  "antigravity",
+]);
 
 const refused = (name: string, description: string) =>
   PlatformError.systemError({
@@ -62,6 +70,7 @@ const DISPLAY: Readonly<Record<string, string>> = {
   codex: "Codex",
   "claude-agent-acp": "Claude Code",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
 };
 
 /**
@@ -187,6 +196,8 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
       name === "opencode" ? opencodeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel()) : undefined;
     // SPI-1170: pi on every endpoint that lists a model.
     const piRelay = name === "pi" ? piRelayOf(services.modelEndpoints?.()) : undefined;
+    // SPI-1463: Antigravity provider-instance launch configuration from `AntigravityCliDriver`.
+    const antigravity = name === "antigravity" ? yield* AntigravitySpawn : undefined;
     // SPI-1176: a CLI with no endpoint for its API is refused by its profile, saying so.
     // ADR-0028: the process's tool handle for the relay's third-party servers (the session's; pi spawns outside the
     // session's fiber and gets one of its own).
@@ -222,6 +233,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
         ...(claudeDirect === undefined ? {} : { claudeDirect }),
         ...(opencodeRelay === undefined ? {} : { opencodeRelay }),
         ...(piRelay === undefined ? {} : { piRelay }),
+        ...(antigravity === undefined ? {} : { antigravity }),
         // SPI-1331 (ADR-0047 §9): the Owner's own config for the CLI first, as the Environment says now.
         dotfiles: services.agentsReadDotfiles?.() ?? true,
         // SPI-1323: how long pi's and Claude Code's sessions are kept, as the Environment says now.
@@ -309,7 +321,9 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
           }
         : undefined;
     // SPI-1389: the CLI's own approval requests, read off its stdout for a parked request's allowance.
-    const nativeCalls = nativeCallRecorder(nativeProtocolOf(name));
+    const nativeCalls = nativeCallRecorder(nativeProtocolOf(name), {
+      stripAntigravityToolSummary: name === "antigravity",
+    });
     process.nativeCalls = nativeCalls;
     const lineMaps: LineMaps | undefined =
       nativeProtocolOf(name) === "none"

@@ -127,6 +127,8 @@ export const withheldFromCommands = (name: string): boolean =>
  */
 export const SET_BY_T3FLARE: ReadonlyArray<string> = [
   "ACCESSIBILITY_ENABLED",
+  "AGY_CLI_DISABLE_AUTO_UPDATE",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "ALL_PROXY",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -172,7 +174,9 @@ export const SET_BY_T3FLARE: ReadonlyArray<string> = [
   "DISABLE_TELEMETRY",
   "DISABLE_UPDATES",
   "DISPLAY",
+  "GEMINI_HOME",
   "GIT_TERMINAL_PROMPT",
+  "GOOGLE_GEMINI_BASE_URL",
   "HISTFILE",
   "HISTFILESIZE",
   "HISTSIZE",

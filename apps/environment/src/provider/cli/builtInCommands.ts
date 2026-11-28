@@ -21,4 +21,5 @@ export const CLI_BUILT_IN_COMMANDS: Readonly<Record<CliAgent, ReadonlyArray<Serv
   pi: withPiBuiltinSlashCommands([]),
   claude: [],
   opencode: [],
+  antigravity: [],
 };

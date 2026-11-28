@@ -21,7 +21,7 @@ const files: SkillFiles = memoryFiles(
 );
 
 describe("the CLI agents' roots table", () => {
-  for (const cli of CLI_AGENTS) {
+  for (const cli of Object.keys(PROBED) as ReadonlyArray<keyof typeof PROBED>) {
     it(`finds what ${cli} loaded`, async () => {
       const loaded = repoView(recorded.loaded[PROBED[cli].skills]!, recorded.loaded[PROBED[cli].commands]!);
       const found = await discoverSkills(files, { cwd: ROOT, root: ROOT, roots: CLI_ROOTS[cli].skills });
@@ -31,6 +31,20 @@ describe("the CLI agents' roots table", () => {
       expect(commands.map((command) => command.name).sort()).toEqual(loaded.commands);
     });
   }
+
+  it("discovers Antigravity's repo skill roots (.gemini/skills, .agents/skills, .agent/skills) with Environment precedence", async () => {
+    const agFiles = memoryFiles({
+      [`${ROOT}/.gemini/skills/gem-skill/SKILL.md`]: "---\nname: gem-skill\ndescription: Gemini root\n---\n",
+      [`${ROOT}/.agents/skills/agents-skill/SKILL.md`]: "---\nname: agents-skill\ndescription: Agents root\n---\n",
+      [`${ROOT}/.agent/skills/agent-skill/SKILL.md`]: "---\nname: agent-skill\ndescription: Agent root\n---\n",
+      [`${ROOT}/.gemini/skills/dup/SKILL.md`]: "---\nname: dup\ndescription: dup from .gemini\n---\n",
+      [`${ROOT}/.agents/skills/dup/SKILL.md`]: "---\nname: dup\ndescription: dup from .agents\n---\n",
+    });
+    const found = await discoverSkills(agFiles, { cwd: ROOT, root: ROOT, roots: CLI_ROOTS.antigravity.skills });
+    expect(found.skills.map((skill) => skill.name).sort()).toEqual(["agent-skill", "agents-skill", "dup", "gem-skill"]);
+    expect(found.skills.find((skill) => skill.name === "dup")?.description).toBe("dup from .gemini");
+    expect(CLI_ROOTS.antigravity.commands).toEqual([]);
+  });
 });
 
 describe("the CLI agents' built-in commands (SPI-1151 §2)", () => {
@@ -42,6 +56,7 @@ describe("the CLI agents' built-in commands (SPI-1151 §2)", () => {
       pi: ["compact"],
       claude: [],
       opencode: [],
+      antigravity: [],
     });
   });
 

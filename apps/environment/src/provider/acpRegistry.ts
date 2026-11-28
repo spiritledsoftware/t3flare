@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 
 /** Registry agents that are a built-in provider here: the provider to add instead. */
 export const BUILT_IN_EQUIVALENT: Readonly<Record<string, string>> = {
+  "antigravity-acp": "Antigravity",
   "claude-acp": "Claude",
   "codex-acp": "Codex",
   opencode: "OpenCode",
@@ -31,7 +32,6 @@ export const BUILT_IN_EQUIVALENT: Readonly<Record<string, string>> = {
  */
 export const VENDOR_SIGN_IN: ReadonlySet<string> = new Set([
   "cursor",
-  "antigravity-acp",
   "kiro",
   "grok-build",
   "amp-acp",
@@ -92,7 +92,7 @@ const refusal = (agentId: string | undefined) =>
     reason: "runner_unavailable",
     detail:
       agentId === undefined
-        ? "t3flare runs ACP agents only as its built-in providers (Claude, Codex, OpenCode, Pi): a custom ACP command would run on the Environment's host, which has none."
+        ? "t3flare runs ACP agents only as its built-in providers (Antigravity, Claude, Codex, OpenCode, Pi): a custom ACP command would run on the Environment's host, which has none."
         : standingText(standingOf(agentId)),
   });
 

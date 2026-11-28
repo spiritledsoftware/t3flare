@@ -14,12 +14,13 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { CLI_AGENTS, CLI_ROOTS, type CliAgent, SKILLS_MOUNT } from "@t3flare/skills";
+import { CLI_ROOTS, type CliAgent, SKILLS_MOUNT } from "@t3flare/skills";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import { expect, it } from "vitest";
 
 import { CODEX_ENVIRONMENT_SKILLS, type Launch } from "../../src/agents/cliProfiles.ts";
 import {
+  type Cli,
   drive,
   IMAGE,
   launchOf,
@@ -31,6 +32,8 @@ import {
   T3_PATH,
 } from "./cliHarness.ts";
 import { type Loaded, skillMd } from "./skillsProbe.ts";
+
+const PROBED_CLIS: ReadonlyArray<Cli> = ["codex", "pi", "claude", "opencode"];
 
 const here = import.meta.dirname;
 const out = process.env.T3FLARE_ENV_SKILLS_PROBE_OUT;
@@ -49,6 +52,7 @@ const READ_AT: Readonly<Record<CliAgent, string>> = {
   pi: SKILLS_MOUNT,
   claude: "<home>/claude/skills",
   opencode: "<home>/config/opencode/skills",
+  antigravity: "<home>/gemini/config/skills",
 };
 
 /** Who won `dup` in what a CLI listed: the Environment's, a Repo one, or both listed. */
@@ -114,7 +118,7 @@ it(
 
     /** What `cli` loaded over `workspace`, launched with `adjust` applied to its launch. */
     const loadedBy = (
-      cli: CliAgent,
+      cli: Cli,
       workspace: string,
       adjust: (launch: Launch, key: string) => Launch = (launch) => launch,
     ): { loaded: Loaded; raw: unknown; launch: Launch; key: string } => {
@@ -235,7 +239,7 @@ it(
     const writes: Partial<Record<CliAgent, string>> = {};
     const launches: Partial<Record<CliAgent, { argv: ReadonlyArray<string>; links: Launch["links"] }>> = {};
     try {
-      for (const cli of CLI_AGENTS) {
+      for (const cli of PROBED_CLIS) {
         byRoot[cli] = {};
         for (const root of CLI_ROOTS[cli].skills) {
           const workspace = workspaceWith(root.directory);
@@ -291,7 +295,7 @@ it(
       fs.rmSync(environmentSet, { recursive: true, force: true });
     }
     const winners = Object.fromEntries(
-      CLI_AGENTS.map((cli) => [
+      PROBED_CLIS.map((cli) => [
         cli,
         Object.fromEntries(Object.entries(byRoot[cli] ?? {}).map(([root, found]) => [root, found.winner])),
       ]),
@@ -299,7 +303,7 @@ it(
     const full = { ...report, launches, winners, writes, byRoot };
     if (out !== undefined) fs.writeFileSync(out, `${JSON.stringify(full, null, 1)}\n`);
     console.log(JSON.stringify({ winners, writes }, null, 1));
-    for (const cli of CLI_AGENTS) {
+    for (const cli of PROBED_CLIS) {
       for (const root of CLI_ROOTS[cli].skills) {
         const found = byRoot[cli]![root.directory]!;
         expect(

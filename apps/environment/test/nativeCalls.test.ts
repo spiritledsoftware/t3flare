@@ -44,8 +44,9 @@ const callHash = async (recorder: ReturnType<typeof nativeCallRecorder>, id: str
 };
 
 describe("a CLI's own approval request's whole call (SPI-1389)", () => {
-  it("knows each CLI's protocol: ACP for Claude Code and OpenCode, Codex's, none for pi", () => {
-    expect(["claude-agent-acp", "opencode", "codex", "pi"].map(nativeProtocolOf)).toEqual([
+  it("knows each CLI's protocol: ACP for Antigravity, Claude Code and OpenCode, Codex's, none for pi", () => {
+    expect(["antigravity", "claude-agent-acp", "opencode", "codex", "pi"].map(nativeProtocolOf)).toEqual([
+      "acp",
       "acp",
       "acp",
       "codex",
@@ -160,6 +161,51 @@ describe("a CLI's own approval request's whole call (SPI-1389)", () => {
     // A call that names no tool at all keeps no call.
     recorder.observe(permission(6, "tc-nameless", "", { projectId: "p-1" }));
     expect(recorder.callOf("tc-nameless")).toBeUndefined();
+  });
+
+  it("ACP (Antigravity): strips model-authored toolSummary while keeping the real arguments in the canonical hash", async () => {
+    const recorder = nativeCallRecorder("acp", { stripAntigravityToolSummary: true });
+    recorder.observe(
+      permission(1, "ag-1", "Run command", {
+        CommandLine: "git status",
+        Cwd: "/w/fixture",
+        toolSummary: "Check git status",
+      }),
+    );
+    recorder.observe(
+      permission(2, "ag-2", "Run command", {
+        CommandLine: "git status",
+        Cwd: "/w/fixture",
+        toolSummary: "Inspect working tree",
+      }),
+    );
+    recorder.observe(
+      permission(3, "ag-3", "Run command", {
+        CommandLine: "git push --force",
+        Cwd: "/w/fixture",
+        toolSummary: "Check git status",
+      }),
+    );
+    recorder.observe(
+      permission(4, "ag-4", "MCP Tool search", {
+        ServerName: "executor",
+        Arguments: { query: "abc", toolSummary: "Search docs" },
+      }),
+    );
+    recorder.observe(
+      permission(5, "ag-5", "MCP Tool search", {
+        ServerName: "executor",
+        Arguments: { query: "abc", toolSummary: "Look up docs" },
+      }),
+    );
+    expect(recorder.callOf("ag-1")).toEqual({
+      name: "Run command",
+      kind: "execute",
+      rawInput: { CommandLine: "git status", Cwd: "/w/fixture" },
+    });
+    expect(await callHash(recorder, "ag-2")).toBe(await callHash(recorder, "ag-1"));
+    expect(await callHash(recorder, "ag-3")).not.toBe(await callHash(recorder, "ag-1"));
+    expect(await callHash(recorder, "ag-5")).toBe(await callHash(recorder, "ag-4"));
   });
 
   it("ACP: a request whose raw input was never given has no call (its repeat asks again)", () => {

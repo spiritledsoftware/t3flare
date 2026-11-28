@@ -11,6 +11,7 @@ import {
 import { ENDPOINT_ID, type ModelEndpoints, validateEndpoint } from "@t3flare/models/endpoints";
 import {
   ANTIGRAVITY_ADC_REFUSED_MESSAGE,
+  ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
   ANTIGRAVITY_GEMINI_BASE_URL,
   ANTIGRAVITY_RELAY_TARGET_ID,
   antigravityRelayTargetId,
@@ -147,67 +148,35 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
     expect(target.ok && target.baseUrl.endsWith("/v1beta")).toBe(false);
   });
 
-  it("routes agent-platform to global or regional Vertex AI and injects x-goog-api-key", () => {
-    expect(
-      antigravityRelayTargetOf(
+  it("refuses agent-platform (with or without an API key) because agy 1.5.19 requires host ADC and ignores GOOGLE_VERTEX_BASE_URL (SPI-1460 M0, ADR-0051 §4, ADR-0024)", () => {
+    for (const variant of [
+      { apiKey: VERTEX_KEY, gcpLocation: "" },
+      { apiKey: VERTEX_KEY, gcpLocation: "us-central1" },
+      { apiKey: undefined, gcpLocation: "us-central1" },
+    ]) {
+      const refused = antigravityRelayTargetOf(
         {
           instanceId: "antigravity",
           enabled: true,
           authMethod: "agent-platform",
-          apiKey: VERTEX_KEY,
-          gcpLocation: "",
+          ...variant,
         },
         id,
-      ),
-    ).toEqual({
-      ok: true,
-      api: "google-generative-ai",
-      auth: "api-key",
-      baseUrl: "https://aiplatform.googleapis.com",
-      headers: { "x-goog-api-key": VERTEX_KEY },
-      key: VERTEX_KEY,
-    });
-    expect(
-      antigravityRelayTargetOf(
-        {
-          instanceId: "antigravity",
-          enabled: true,
-          authMethod: "agent-platform",
-          apiKey: VERTEX_KEY,
-          gcpLocation: "us-central1",
-        },
-        id,
-      ),
-    ).toEqual({
-      ok: true,
-      api: "google-generative-ai",
-      auth: "api-key",
-      baseUrl: "https://us-central1-aiplatform.googleapis.com",
-      headers: { "x-goog-api-key": VERTEX_KEY },
-      key: VERTEX_KEY,
-    });
-  });
-
-  it("refuses agent-platform without an API key (GCP project/location only) with a clear ADR-0024 message", () => {
-    const refused = antigravityRelayTargetOf(
-      {
-        instanceId: "antigravity",
-        enabled: true,
-        authMethod: "agent-platform",
-        apiKey: undefined,
-        gcpLocation: "us-central1",
-      },
-      id,
-    );
-    expect(refused).toEqual({
-      ok: false,
-      status: 403,
-      message: ANTIGRAVITY_ADC_REFUSED_MESSAGE,
-    });
-    expect(refused.ok === false && refused.message).toMatch(/Application Default Credentials/i);
-    expect(refused.ok === false && refused.message).toMatch(/gcloud/i);
-    expect(refused.ok === false && refused.message).toMatch(/API key/i);
-    expect(refused.ok === false && refused.message).toMatch(/ADR-0024/);
+      );
+      expect(refused).toEqual({
+        ok: false,
+        status: 403,
+        message: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
+      });
+      expect(ANTIGRAVITY_ADC_REFUSED_MESSAGE).toBe(ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE);
+      expect(refused.ok === false && refused.message).toMatch(/Application Default Credentials/i);
+      expect(refused.ok === false && refused.message).toMatch(/GOOGLE_VERTEX_BASE_URL/);
+      expect(refused.ok === false && refused.message).toMatch(/gemini-api-key/);
+      expect(refused.ok === false && refused.message).toMatch(/oauth-business/);
+      expect(refused.ok === false && refused.message).toMatch(/ADR-0024/);
+      expect(refused.ok === false && refused.message).toMatch(/ADR-0016/);
+      expect(JSON.stringify(refused)).not.toContain(VERTEX_KEY);
+    }
   });
 
   it("refuses oauth-personal and oauth-business (Google ToS / ADR-0051)", () => {
@@ -228,7 +197,7 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
     }
   });
 
-  it("refuses missing, disabled, unreadable, secret-reference, whitespace-key, and invalid-location configs", () => {
+  it("refuses missing, disabled, unreadable, secret-reference, and whitespace-key configs", () => {
     expect(antigravityRelayTargetOf(undefined, id)).toMatchObject({ ok: false, status: 404 });
     expect(
       antigravityRelayTargetOf(
@@ -260,7 +229,7 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
         {
           instanceId: "antigravity",
           enabled: true,
-          authMethod: "agent-platform",
+          authMethod: "gemini-api-key",
           apiKey: undefined,
           secretReference: true,
           gcpLocation: "",
@@ -276,18 +245,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           authMethod: "gemini-api-key",
           apiKey: "key with spaces",
           gcpLocation: "",
-        },
-        id,
-      ),
-    ).toMatchObject({ ok: false, status: 400 });
-    expect(
-      antigravityRelayTargetOf(
-        {
-          instanceId: "antigravity",
-          enabled: true,
-          authMethod: "agent-platform",
-          apiKey: VERTEX_KEY,
-          gcpLocation: "evil.example#",
         },
         id,
       ),
@@ -375,22 +332,19 @@ describe("Environment Antigravity provider secret resolution (SPI-1462)", () => 
       key: GEMINI_KEY,
     });
     expect(await resolveAntigravityRelayTarget(vertexId, deps)).toEqual({
-      ok: true,
-      api: "google-generative-ai",
-      auth: "api-key",
-      baseUrl: "https://europe-west4-aiplatform.googleapis.com",
-      headers: { "x-goog-api-key": VERTEX_KEY },
-      key: VERTEX_KEY,
+      ok: false,
+      status: 403,
+      message: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
     });
     expect(await resolveAntigravityRelayTarget(adcId, deps)).toEqual({
       ok: false,
       status: 403,
-      message: ANTIGRAVITY_ADC_REFUSED_MESSAGE,
+      message: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
     });
     expect(await resolveAntigravityRelayTarget(oauthId, deps)).toMatchObject({ ok: false, status: 403 });
     expect(await resolveAntigravityRelayTarget(unknownId, deps)).toMatchObject({ ok: false, status: 404 });
 
-    // Leak check includes every Antigravity API-key instance's key.
+    // Leak check includes every live Antigravity API-key relay target's key.
     const ids = await antigravityRelayTargetIds(() => settingsJson);
     expect(ids).toEqual([geminiId, vertexId, adcId, oauthId]);
     const empty: ModelEndpoints = { revision: 0, endpoints: [] };
@@ -400,10 +354,7 @@ describe("Environment Antigravity provider secret resolution (SPI-1462)", () => 
       target: (targetId) => resolveAntigravityRelayTarget(targetId, deps),
       signIn: async () => signInLeakPatterns([]),
     });
-    expect(leak.credentials).toEqual([
-      { name: `endpoint:${geminiId}`, value: GEMINI_KEY },
-      { name: `endpoint:${vertexId}`, value: VERTEX_KEY },
-    ]);
+    expect(leak.credentials).toEqual([{ name: `endpoint:${geminiId}`, value: GEMINI_KEY }]);
   });
 
   it("refuses a redacted apiKey whose secret-store entry is missing as 503 unreadable", async () => {

@@ -23,7 +23,14 @@
 //
 // SPI-1176: without such an endpoint, either is refused, saying so.
 import { type EndpointApi, type ModelEndpoint, parseEndpointSlug } from "@t3flare/models/endpoints";
-import { endpointProviderId, modelRelayUrl, modelRoutedRelayUrl } from "@t3flare/models/relay";
+import {
+  ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
+  type AntigravityRelayAuthMethod,
+  endpointProviderId,
+  isAntigravityRelayTargetId,
+  modelRelayUrl,
+  modelRoutedRelayUrl,
+} from "@t3flare/models/relay";
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import { SKILLS_MOUNT } from "@t3flare/skills";
@@ -63,6 +70,21 @@ export const environmentSkillsLink = (path: string, merge = false) => ({
 export const CLAUDE_PROJECTS = `${HARNESS_ROOT}/claude/projects`;
 /** Where OpenCode's database snapshot lives, synced (plan §7, M4). */
 export const OPENCODE_SNAPSHOT_DIR = `${HARNESS_ROOT}/opencode`;
+/** Where Antigravity's clean SQLite conversation snapshots, brain, and annotations live, synced (SPI-1463). */
+export const ANTIGRAVITY_SNAPSHOT_DIR = `${HARNESS_ROOT}/antigravity`;
+/** Message when Antigravity OAuth / Gemini Enterprise CLI sign-in is selected before SPI-1464 wires the Auth runner. */
+export const ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE =
+  "Antigravity Google account and Gemini Enterprise sign-in (CLI sign-in) are not yet enabled in this Cloud Environment; use Gemini API key (gemini-api-key) in Settings → Providers → Antigravity";
+
+/** What the Antigravity driver gives `profileLaunch` for one spawned `agy acp` process (SPI-1463; SPI-1464 extends for OAuth). */
+export interface AntigravityLaunchConfig {
+  readonly authMethod: AntigravityRelayAuthMethod;
+  /** Required for `gemini-api-key`: the `ag-<32hex>` provider-instance Model relay target id. */
+  readonly relayTargetId?: string;
+  /** Optional GCP project and location (used by `oauth-business` in SPI-1464). */
+  readonly gcpProject?: string;
+  readonly gcpLocation?: string;
+}
 /**
  * The image's OpenCode key plugin (apps/sandbox-image/image/opencode-key-plugin): the process's model handle on each
  * endpoint's provider (SPI-1169).
@@ -515,9 +537,84 @@ const opencodeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnsw
   } satisfies Launch;
 };
 
+/** Antigravity's ephemeral `settings.json` (`$GEMINI_HOME/antigravity-acp/settings.json`): never holds a credential. */
+export const antigravityProfileSettings = (
+  config: Pick<AntigravityLaunchConfig, "authMethod" | "gcpProject" | "gcpLocation">,
+): string => {
+  const gcp: Record<string, string> = {};
+  if (config.gcpProject !== undefined && config.gcpProject.trim() !== "") gcp.project = config.gcpProject.trim();
+  if (config.gcpLocation !== undefined && config.gcpLocation.trim() !== "") gcp.location = config.gcpLocation.trim();
+  return `${JSON.stringify({ auth: { type: config.authMethod }, ...(Object.keys(gcp).length > 0 ? { gcp } : {}) }, null, 1)}\n`;
+};
+
+const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => {
+  if (input.args.length !== 1 || input.args[0] !== "acp")
+    return {
+      refused: `Antigravity runs here only as \`antigravity acp\` (not \`antigravity ${input.args.join(" ")}\`)`,
+    };
+  const config = context.antigravity;
+  if (config === undefined)
+    return { refused: "Antigravity requires a configured provider instance in Settings → Providers → Antigravity" };
+  if (config.authMethod === "agent-platform") return { refused: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE };
+  if (config.authMethod === "oauth-personal" || config.authMethod === "oauth-business")
+    return { refused: ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE };
+  const targetId = config.relayTargetId;
+  if (targetId === undefined || !isAntigravityRelayTargetId(targetId))
+    return { refused: "Antigravity Gemini API key mode requires a valid provider-instance relay target id" };
+  const home = homeOf(input.key);
+  const geminiHome = `${home}/gemini`;
+  const thread = input.env.T3CODE_THREAD_ID;
+  // M0 §4.1: isolate BOTH HOME ($HOME/.config/antigravity/plugin-secrets.json) and GEMINI_HOME ($GEMINI_HOME/antigravity-acp/).
+  // M0 §4.3: `--process-per-session` is NOT required for single-session HTTP MCP servers.
+  // ADR-0016: the real API key never enters the Container; `modelRelay: [targetId]` mints a per-process Handle in
+  // `T3FLARE_MODEL_HANDLE`, which `t3flare-antigravity` hands to `agy` as `GEMINI_API_KEY`.
+  return {
+    argv: [
+      `${CLI_BIN}/antigravity`,
+      "acp",
+      "--gemini-dir",
+      geminiHome,
+      "--app-data-dir",
+      "antigravity-acp",
+      "--disable-telemetry",
+    ],
+    env: {
+      HOME: `${home}/home`,
+      GEMINI_HOME: geminiHome,
+      LANG: "C.UTF-8",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      GOOGLE_GEMINI_BASE_URL: modelRelayUrl(targetId),
+    },
+    // ADR-0047 §9: Owner's ~/.gemini/config/skills, AGENTS.md, GEMINI.md first; Environment skills merge on top.
+    ...dotfilesLaunch("antigravity", home, context.dotfiles),
+    files: [
+      {
+        path: `${geminiHome}/antigravity-acp/settings.json`,
+        text: antigravityProfileSettings({ authMethod: "gemini-api-key" }),
+        mode: 0o600,
+      },
+    ],
+    // SPI-1463: Environment skills in Antigravity's highest-precedence user Skill root (`$GEMINI_HOME/config/skills`).
+    links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
+    ...(thread === undefined ? {} : { thread }),
+    modelRelay: [targetId],
+    droppedEnv: dropped(input.env),
+  } satisfies Launch;
+};
+
 /** The launch of an ACP agent t3 asked for, or why it is refused. */
 export const acpProfileLaunch = (
-  cli: "claude" | "opencode",
+  cli: "claude" | "opencode" | "antigravity",
   input: LaunchInput,
   context: ProfileContext,
-): LaunchAnswer => (cli === "claude" ? claudeLaunch(input, context) : opencodeLaunch(input, context));
+): LaunchAnswer => {
+  switch (cli) {
+    case "claude":
+      return claudeLaunch(input, context);
+    case "opencode":
+      return opencodeLaunch(input, context);
+    case "antigravity":
+      return antigravityLaunch(input, context);
+  }
+};

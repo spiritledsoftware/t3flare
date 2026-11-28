@@ -4,9 +4,9 @@
 // Repo-level only: a CLI's own home is built fresh per process and holds none of the repository's.
 
 /** The CLI agents, by t3's driver kind's short name. */
-export type CliAgent = "codex" | "pi" | "claude" | "opencode";
+export type CliAgent = "codex" | "pi" | "claude" | "opencode" | "antigravity";
 
-export const CLI_AGENTS: ReadonlyArray<CliAgent> = ["codex", "pi", "claude", "opencode"];
+export const CLI_AGENTS: ReadonlyArray<CliAgent> = ["codex", "pi", "claude", "opencode", "antigravity"];
 
 /** A directory of commands: Markdown files named for their Slash command. */
 export interface CommandSource {
@@ -73,6 +73,17 @@ export const CLI_ROOTS: Readonly<Record<CliAgent, CliRoots>> = {
       { directory: ".opencode/command", nested: false },
       { directory: ".opencode/commands", nested: false },
     ],
+  },
+  // SPI-1463: Antigravity (`agy` 1.5.19) reads user-level `$GEMINI_HOME/config/skills` first (where Environment skills
+  // are linked), then project-level `.gemini/skills`, `.agents/skills`, and `.agent/skills` at the cwd
+  // (`t3code/apps/server/src/provider/Drivers/AntigravitySkills.ts`).
+  antigravity: {
+    skills: [
+      { directory: ".gemini/skills", cwdOnly: true, environment: "environment" },
+      { directory: ".agents/skills", cwdOnly: true, environment: "environment" },
+      { directory: ".agent/skills", cwdOnly: true, environment: "environment" },
+    ],
+    commands: [],
   },
 };
 

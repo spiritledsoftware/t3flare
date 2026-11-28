@@ -33,12 +33,14 @@ const context: ProfileContext = {
   piRelay: { endpoints: [ENDPOINT], model: "e/m" },
   claudeRelay: { endpoints: ["e"], models: ["e/m"], backgroundModel: "e/m", opusModel: "e/m", sonnetModel: "e/m" },
   opencodeRelay: { endpoints: [ENDPOINT], model: "e/m", smallModel: "e/m" },
+  antigravity: { authMethod: "gemini-api-key", relayTargetId: `ag-${"a".repeat(32)}` },
 };
 const ARGS: Record<CliName, ReadonlyArray<string>> = {
   codex: ["app-server"],
   pi: ["--mode", "rpc", "--no-extensions"],
   claude: [],
   opencode: ["acp"],
+  antigravity: ["acp"],
   probe: [],
 };
 

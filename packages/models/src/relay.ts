@@ -79,9 +79,16 @@ export const ANTIGRAVITY_VERTEX_BASE_PATH = "";
  */
 export const VERTEX_GCP_LOCATION = /^(?:global|us|eu|[a-z]{2,16}-[a-z]{2,16}[0-9]{1,2})$/;
 
-/** Clear ADR-0024 refusal when `agent-platform` is configured without an API key (expecting host `gcloud` ADC). */
-export const ANTIGRAVITY_ADC_REFUSED_MESSAGE =
-  "Antigravity Agent Platform without an API key is refused: host Application Default Credentials (gcloud) are not available in the Cloud Environment (ADR-0024); enter a Vertex AI express API key in Settings → Providers → Antigravity";
+/**
+ * Clear ADR-0024 / ADR-0016 refusal for `agent-platform` (ADR-0051 §4): M0 Docker verification proved `agy` 1.5.19
+ * rejects `GOOGLE_API_KEY` Express Mode, demands host Application Default Credentials (gcloud) even with `gcp.project`/
+ * `gcp.location` + `GOOGLE_API_KEY`, and ignores `GOOGLE_VERTEX_BASE_URL`.
+ */
+export const ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE =
+  "Antigravity Agent Platform (agent-platform) is not supported in the Cloud Environment: agy 1.5.19 requires host Application Default Credentials (gcloud) and ignores GOOGLE_VERTEX_BASE_URL (ADR-0024, ADR-0016); switch to Gemini API key (gemini-api-key) or Gemini Enterprise (oauth-business) in Settings → Providers → Antigravity";
+
+/** Alias for `ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE` (kept for existing callers). */
+export const ANTIGRAVITY_ADC_REFUSED_MESSAGE = ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE;
 
 /** Resolves `gcpLocation` into a Vertex AI base URL, or refuses an invalid / host-injecting location. */
 export const vertexBaseUrlFor = (
@@ -141,6 +148,10 @@ export const antigravityRelayTargetOf = (
       message: `Antigravity ${resolved.authMethod} sign-in runs directly to Google and is never routed through the Model relay (ADR-0051)`,
     };
   }
+  // M0 Docker verification (SPI-1460; ADR-0051 §4): `agy` 1.5.19 rejects Express API keys and ignores GOOGLE_VERTEX_BASE_URL.
+  if (resolved.authMethod === "agent-platform") {
+    return { ok: false, status: 403, message: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE };
+  }
   if (resolved.secretReference === true) {
     return {
       ok: false,
@@ -157,9 +168,6 @@ export const antigravityRelayTargetOf = (
         message: `Antigravity provider instance ${resolved.instanceId}'s API key can no longer be read: enter it again in Settings → Providers → Antigravity`,
       };
     }
-    if (resolved.authMethod === "agent-platform") {
-      return { ok: false, status: 403, message: ANTIGRAVITY_ADC_REFUSED_MESSAGE };
-    }
     return {
       ok: false,
       status: 503,
@@ -169,20 +177,12 @@ export const antigravityRelayTargetOf = (
   if (/\s/.test(apiKey)) {
     return { ok: false, status: 400, message: "Antigravity API key must be a single word without whitespace" };
   }
-  let baseUrl: string;
-  if (resolved.authMethod === "gemini-api-key") {
-    baseUrl = ANTIGRAVITY_GEMINI_BASE_URL;
-  } else {
-    const vertex = vertexBaseUrlFor(resolved.gcpLocation);
-    if (!vertex.ok) return { ok: false, status: 400, message: vertex.message };
-    baseUrl = vertex.baseUrl;
-  }
   const credential = credentialHeaderOf("google-generative-ai", apiKey);
   return {
     ok: true,
     api: "google-generative-ai",
     auth: "api-key",
-    baseUrl,
+    baseUrl: ANTIGRAVITY_GEMINI_BASE_URL,
     headers: { [credential.name]: credential.value },
     key: apiKey,
   };

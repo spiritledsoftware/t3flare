@@ -30,6 +30,7 @@ const stock = {
 
 describe("the ACP registry here", () => {
   it("names each agent's standing: built in, vendor sign-in (D3), or key from its environment (ADR-0016)", () => {
+    expect(standingOf("antigravity-acp")).toEqual({ kind: "built-in", provider: "Antigravity" });
     expect(standingOf("claude-acp")).toEqual({ kind: "built-in", provider: "Claude" });
     expect(standingOf("codex-acp")).toEqual({ kind: "built-in", provider: "Codex" });
     expect(standingOf("opencode-v2")).toEqual({ kind: "built-in", provider: "OpenCode" });

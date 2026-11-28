@@ -30,7 +30,11 @@ export interface NativeCallRecorder {
 export type NativeProtocol = "acp" | "codex" | "none";
 
 export const nativeProtocolOf = (cli: string): NativeProtocol =>
-  cli === "codex" ? "codex" : cli === "claude-agent-acp" || cli === "opencode" || cli === "claude" ? "acp" : "none";
+  cli === "codex"
+    ? "codex"
+    : cli === "claude-agent-acp" || cli === "opencode" || cli === "claude" || cli === "antigravity"
+      ? "acp"
+      : "none";
 
 /** A bounded map: setting a key past `NATIVE_CALLS_KEPT` drops the oldest. */
 const bounded = <V>() => {
@@ -75,7 +79,33 @@ const CODEX_REQUEST_ONLY = new Set([
 ]);
 const codexTimeParam = /At(Ms)?$/;
 
-export const nativeCallRecorder = (protocol: NativeProtocol): NativeCallRecorder => {
+/** Options for `nativeCallRecorder`: Antigravity injects model-written `toolSummary` into MCP call arguments. */
+export interface NativeCallRecorderOptions {
+  readonly stripAntigravityToolSummary?: boolean;
+}
+
+const withoutToolSummary = (value: unknown): unknown => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  let next: Record<string, unknown> = record;
+  if ("toolSummary" in next) {
+    const { toolSummary: _toolSummary, ...rest } = next;
+    next = rest;
+  }
+  if (typeof next.Arguments === "object" && next.Arguments !== null && !Array.isArray(next.Arguments)) {
+    const args = next.Arguments as Record<string, unknown>;
+    if ("toolSummary" in args) {
+      const { toolSummary: _toolSummary, ...restArgs } = args;
+      next = { ...next, Arguments: restArgs };
+    }
+  }
+  return next;
+};
+
+export const nativeCallRecorder = (
+  protocol: NativeProtocol,
+  options: NativeCallRecorderOptions = {},
+): NativeCallRecorder => {
   const calls = bounded<unknown>();
   // ACP: each tool call's name, kind and raw input as its updates gave them. Codex: each file-change item's changes.
   const tools = bounded<{
@@ -112,11 +142,12 @@ export const nativeCallRecorder = (protocol: NativeProtocol): NativeCallRecorder
     const known = tools.get(toolCall.toolCallId) ?? {};
     const rawInput = toolCall.rawInput ?? known.rawInput;
     if (rawInput === undefined || rawInput === null) return;
+    const normalizedInput = options.stripAntigravityToolSummary === true ? withoutToolSummary(rawInput) : rawInput;
     // The tool's own name, then the one an update gave; the title only last (it can be another tool's, or a command's).
     const name = toolNameOf(toolCall) ?? known.toolName ?? toolCall.title ?? known.title;
     // A call that names no tool cannot be told from another tool's with the same input: none is kept.
     if (typeof name !== "string" || name === "") return;
-    calls.set(toolCall.toolCallId, { name, kind: toolCall.kind ?? known.kind ?? null, rawInput });
+    calls.set(toolCall.toolCallId, { name, kind: toolCall.kind ?? known.kind ?? null, rawInput: normalizedInput });
   };
   const observeCodex = (message: Message) => {
     const params = message.params ?? {};

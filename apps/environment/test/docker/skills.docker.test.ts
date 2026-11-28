@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { CLI_AGENTS, CLI_ROOTS, discoverPrompts, discoverSkills } from "@t3flare/skills";
+import { CLI_ROOTS, discoverPrompts, discoverSkills } from "@t3flare/skills";
 import { memoryFiles } from "@t3flare/skills/testing";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 
@@ -265,7 +265,7 @@ it(
     const files = memoryFiles(
       Object.fromEntries(Object.entries(repoFixture()).map(([file, text]) => [`/workspace/repo/${file}`, text])),
     );
-    for (const cli of CLI_AGENTS) {
+    for (const cli of Object.keys(PROBED) as ReadonlyArray<keyof typeof PROBED>) {
       const live = repoView(loaded[PROBED[cli].skills]!, loaded[PROBED[cli].commands]!);
       const found = await discoverSkills(files, {
         cwd: "/workspace/repo",

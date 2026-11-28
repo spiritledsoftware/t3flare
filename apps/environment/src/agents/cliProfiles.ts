@@ -18,14 +18,21 @@ import { codexModelRoute, type CodexRouteEndpoint } from "../provider/cli/codexG
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import type { ProcessCheck, ProcessFile, ProcessLink, ProcessSeed } from "@t3flare/sandbox-image/process";
 
-import { acpProfileLaunch, type ClaudeRelay, environmentSkillsLink, type OpenCodeRelay } from "./acpProfiles.ts";
+import {
+  acpProfileLaunch,
+  type AntigravityLaunchConfig,
+  type ClaudeRelay,
+  environmentSkillsLink,
+  type OpenCodeRelay,
+} from "./acpProfiles.ts";
 import { dotfilesLaunch, dotfilesOn } from "./dotfiles.ts";
 
 /**
- * The CLIs the channel runs; `probe` is M1's test program (stages only). Step 4b: Claude Code and OpenCode over ACP. A
- * list as well as a type, so a test can derive every profile's names (SPI-1152, ADR-0032's Variables refinement).
+ * The CLIs the channel runs; `probe` is M1's test program (stages only). Step 4b: Claude Code and OpenCode over ACP.
+ * SPI-1463: Antigravity over ACP. A list as well as a type, so a test can derive every profile's names (SPI-1152,
+ * ADR-0032's Variables refinement).
  */
-export const CLI_PROFILE_NAMES = ["codex", "pi", "probe", "claude", "opencode"] as const;
+export const CLI_PROFILE_NAMES = ["codex", "pi", "probe", "claude", "opencode", "antigravity"] as const;
 export type CliName = (typeof CLI_PROFILE_NAMES)[number];
 
 export const CLI_BIN = "/opt/t3flare/bin";
@@ -87,6 +94,8 @@ export interface ProfileContext {
   readonly opencodeRelay?: OpenCodeRelay;
   /** SPI-1170: pi on the endpoints through the model relay (`piRelayOf`). Absent: refused. */
   readonly piRelay?: PiRelay;
+  /** SPI-1463: Antigravity provider-instance launch configuration (`AntigravitySpawn`). Absent: refused. */
+  readonly antigravity?: AntigravityLaunchConfig;
   /**
    * SPI-1331 (ADR-0047 §9): the Environment's `agentsReadDotfiles` at the spawn: the CLI's home is first filled from the
    * Owner's own config for it in their home (`dotfiles.ts`). Absent: on, the setting's default.
@@ -690,6 +699,7 @@ export const profileLaunch = (input: LaunchInput, context: ProfileContext): Laun
       return probeLaunch(input);
     case "claude":
     case "opencode":
+    case "antigravity":
       return acpProfileLaunch(input.cli, input, context);
   }
 };

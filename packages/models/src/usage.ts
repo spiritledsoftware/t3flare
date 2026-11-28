@@ -4,8 +4,8 @@
 // - a Session, for each assistant message a Durable agent's model call answers on an endpoint (turns, compaction, the
 //   extensions' own calls): pi-ai's usage and cost;
 // - text generation (titles, commit and PR text) on an endpoint's model: pi-ai's usage and cost;
-// - the model relay, for each CLI request (Codex, Claude Code, OpenCode, pi): the usage its answer reports, read as it
-//   streams past.
+// - the model relay, for each CLI request (Codex, Claude Code, OpenCode, pi, Antigravity): the usage its answer
+//   reports, read as it streams past.
 //
 // A record holds counts, names and a time: never a key, a handle, a prompt or any of the answer's text. Pure.
 import { isRelayTargetId } from "./relay.ts";

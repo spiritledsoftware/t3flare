@@ -48,6 +48,7 @@ const context: ProfileContext = {
   piRelay: { endpoints: [ENDPOINT], model: "e/m" },
   claudeRelay: CLAUDE_RELAY,
   opencodeRelay: { endpoints: [ENDPOINT], model: "e/m", smallModel: "e/m" },
+  antigravity: { authMethod: "gemini-api-key", relayTargetId: `ag-${"a".repeat(32)}` },
   readStateFile: (path) => (path === PI_EXTENSION ? "// t3's extension" : path === SCHEMA ? "{}" : undefined),
   piExtensionSource: "// t3's extension",
   relay: { handle: "handle", servers: ["executor"], toolTimeoutSec: 1500, startTimeoutSec: 20 },
@@ -68,6 +69,7 @@ const LAUNCHES = {
   ],
   claude: [{ args: [] }],
   opencode: [{ args: ["acp"] }],
+  antigravity: [{ args: ["acp"] }],
   probe: [{ args: [] }],
 } satisfies Record<
   CliName,

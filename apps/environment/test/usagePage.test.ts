@@ -164,6 +164,7 @@ describe("t3's Usage page, through the Shadow's readers", () => {
       "t3flare://usage/codex",
       "t3flare://usage/claude",
       "t3flare://usage/opencode",
+      "t3flare://usage/antigravity",
     ]);
   });
 

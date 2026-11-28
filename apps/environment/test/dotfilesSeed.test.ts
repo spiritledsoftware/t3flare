@@ -45,6 +45,7 @@ const context = (dotfiles: boolean | undefined): ProfileContext => ({
     model: "comm/claude-haiku-5-5",
     smallModel: undefined,
   },
+  antigravity: { authMethod: "gemini-api-key", relayTargetId: `ag-${"a".repeat(32)}` },
   ...(dotfiles === undefined ? {} : { dotfiles }),
 });
 
@@ -66,6 +67,7 @@ const ARGS = {
   pi: ["--mode", "rpc", "--extension", STATE_EXTENSION],
   claude: [],
   opencode: ["acp"],
+  antigravity: ["acp"],
 } as const;
 
 const launched = (answer: LaunchAnswer): Launch => {
@@ -180,6 +182,20 @@ describe("the CLI agents' dotfiles", () => {
     ).toEqual([
       [`${HOME}/agent/models.json`, undefined],
       [`${HOME}/agent/settings.json`, undefined],
+    ]);
+  });
+
+  it("give Antigravity only ~/.gemini/config/skills, AGENTS.md and GEMINI.md (never antigravity-acp/ or auth files), with Environment skills merged over the Owner's", () => {
+    const answer = launch("antigravity", true);
+    expect(answer.env.HOME).toBe(`${HOME}/home`);
+    expect(answer.env.GEMINI_HOME).toBe(`${HOME}/gemini`);
+    expect(answer.seed).toEqual([
+      { from: "/root/.gemini/config/skills", to: `${HOME}/gemini/config/skills` },
+      { from: "/root/.gemini/AGENTS.md", to: `${HOME}/gemini/AGENTS.md` },
+      { from: "/root/.gemini/GEMINI.md", to: `${HOME}/gemini/GEMINI.md` },
+    ]);
+    expect(answer.links).toEqual([
+      { path: `${HOME}/gemini/config/skills`, target: "/workspace/.agents/skills", merge: true },
     ]);
   });
 });

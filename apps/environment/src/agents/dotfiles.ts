@@ -5,7 +5,7 @@ import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import type { ProcessCheck, ProcessSeed } from "@t3flare/sandbox-image/process";
 import { SKILLS_MOUNT } from "@t3flare/skills";
 
-export type DotfilesCli = "claude" | "codex" | "opencode" | "pi";
+export type DotfilesCli = "claude" | "codex" | "opencode" | "pi" | "antigravity";
 
 /** The setting's title, as the page shows it: a check's note names it. */
 const SETTING = `the Environment setting "CLI agents read your dotfiles"`;
@@ -38,6 +38,14 @@ export const dotfilesSeed = (cli: DotfilesCli, home: string): ReadonlyArray<Proc
           skip: ["sessions", "auth.json"],
           shadow: { dir: "skills", by: SKILLS_MOUNT },
         },
+      ];
+    case "antigravity":
+      // SPI-1463 (ADR-0051): copy only user skills and instruction files from ~/.gemini into the ephemeral GEMINI_HOME;
+      // never copy antigravity-acp/, auth tokens, or plugin secrets. Environment skills merge over config/skills.
+      return [
+        { from: `${OWNER_HOME}/.gemini/config/skills`, to: `${home}/gemini/config/skills` },
+        { from: `${OWNER_HOME}/.gemini/AGENTS.md`, to: `${home}/gemini/AGENTS.md` },
+        { from: `${OWNER_HOME}/.gemini/GEMINI.md`, to: `${home}/gemini/GEMINI.md` },
       ];
   }
 };
