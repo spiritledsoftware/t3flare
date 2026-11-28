@@ -193,3 +193,10 @@ and argument hash: each parks a held relay call, is killed, and its answer turn'
 Claude Code's, OpenCode's and Codex's own approval requests, cancelled by a park, come back the same in the answer turn's
 process, and their calls, read as the wrapper reads them, take the allowance once. An MCP server's question and an Open
 change are tested with the Environment's code (`cliCard.test.ts`, `settingsCard.test.ts`).
+
+## Refinement (SPI-1459, 2026-11-28): Antigravity added as a pinned unmodified CLI agent
+
+[ADR-0051](0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md) adds Google's pinned
+unmodified `antigravity` (`agy`) CLI to its own layer of the **Workspace image**, superseding the `SPI-1004` refusal of
+Antigravity. Antigravity runs over ACP through t3's own Antigravity modules, with `gemini-api-key` routed through the
+**Model relay** and `oauth-personal`/`oauth-business` running as a direct **CLI sign-in**.

@@ -94,7 +94,7 @@ const runInContainer = <T>(
 describe("Antigravity M0 Container verification (SPI-1460)", () => {
   beforeAll(() => {
     buildTestImage();
-  });
+  }, 600_000);
 
   it("installs the pinned binary, launcher wrapper, and off-PATH xdg-open browser helper", () => {
     const res = runInContainer<{

@@ -381,3 +381,13 @@ Report: [`docs-archive-1:docs/steps/spi-1176.md`](https://github.com/spiritledso
 4. **The ACP registry's rule** (the G13 refinement) now reads: an agent is admitted when it takes the relay's base URL
    through its own setting and t3flare has a profile that keeps its Handle out of its commands. The four built-in CLIs
    do; the rest stay refused, as before.
+
+## Refinement (SPI-1459, 2026-11-28): narrow vendor-ToS exception for direct CLI sign-ins
+
+[ADR-0051](0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md) carves out a narrow
+vendor-ToS exception for direct **CLI sign-in**s — Antigravity `oauth-personal`/`oauth-business` and, in a follow-up,
+Claude Code Pro/Max — whose unmodified CLI binaries prohibit third-party OAuth intermediation. Their opaque auth files
+stay sealed in the **Environment DO** and are materialized ephemerally at mode `0600` only inside that CLI process's
+Container-local home (never synced to `/workspace`, removed on exit), talking directly to the vendor. API keys (including
+Antigravity's `gemini-api-key`) and ChatGPT **Subscription**s stay strictly on the **Model relay** under this ADR's
+Handle isolation.
