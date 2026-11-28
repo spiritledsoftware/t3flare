@@ -3,9 +3,12 @@
 // verifies exact argv, dual HOME + GEMINI_HOME isolation, ephemeral settings.json, Model relay routing via `ag-<hash>`
 // for `gemini-api-key`, direct-to-Google `authFiles` materialization (zero relay/Handle) for `oauth-personal` and
 // `oauth-business`, zero secret leakage, Environment skills linking, and clean refusal of `agent-platform` (per M0).
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
+import { RELAY_SERVERS_ENV, TOOL_HANDLE_ENV } from "@t3flare/harness-registry";
 import {
   ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
   antigravityRelayTargetId,
@@ -232,6 +235,118 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
         }),
       );
       expect(answer, String(bad)).toHaveProperty("refused");
+    }
+  });
+
+  it("passes t3-code and Direct MCP relay env vars to t3flare-antigravity for lazy mcp_config.json without writing tokens into launch.files", () => {
+    const relay = {
+      handle: "a".repeat(64),
+      servers: ["settings", "executor", "t3-code"],
+      toolTimeoutSec: 300,
+      startTimeoutSec: 30,
+    };
+    const apiAnswer = launch(
+      ["acp"],
+      {
+        T3CODE_THREAD_ID: "thread-mcp-1",
+        T3_MCP_URL: "https://t3.example/mcp",
+        T3_MCP_BEARER_TOKEN: "t3-secret-token",
+      },
+      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }, { relay }),
+    );
+    if ("refused" in apiAnswer) throw new Error(apiAnswer.refused);
+    expect(apiAnswer.env[TOOL_HANDLE_ENV]).toBe("a".repeat(64));
+    expect(apiAnswer.env[RELAY_SERVERS_ENV]).toBe("settings,executor");
+    expect(apiAnswer.env.T3_MCP_URL).toBe("https://t3.example/mcp");
+    expect(apiAnswer.env.T3_MCP_BEARER_TOKEN).toBe("t3-secret-token");
+    expect(apiAnswer.droppedEnv).toEqual([]);
+    // Tokens stay out of `launch.files` (and thus out of `processCommand` argv).
+    expect(JSON.stringify(apiAnswer.files)).not.toContain("a".repeat(64));
+    expect(JSON.stringify(apiAnswer.files)).not.toContain("t3-secret-token");
+
+    // OAuth/Enterprise launches receive the same MCP env vars for lazy loading.
+    const tokenB64 = btoa('{"token":{"access_token":"opaque"}}');
+    const oauthAnswer = launch(
+      ["acp"],
+      {
+        T3_MCP_URL: "https://t3.example/mcp",
+        T3_MCP_BEARER_TOKEN: "t3-oauth-token",
+      },
+      context({ authMethod: "oauth-personal", authFiles: { [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 } }, { relay }),
+    );
+    if ("refused" in oauthAnswer) throw new Error(oauthAnswer.refused);
+    expect(oauthAnswer.env[TOOL_HANDLE_ENV]).toBe("a".repeat(64));
+    expect(oauthAnswer.env[RELAY_SERVERS_ENV]).toBe("settings,executor");
+    expect(oauthAnswer.env.T3_MCP_URL).toBe("https://t3.example/mcp");
+    expect(oauthAnswer.env.T3_MCP_BEARER_TOKEN).toBe("t3-oauth-token");
+
+    // Disposable model refreshes set `mcpRelay: false` and receive no Direct relay env vars.
+    const disposable = launch(
+      ["acp"],
+      {},
+      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID, mcpRelay: false }, { relay }),
+    );
+    if ("refused" in disposable) throw new Error(disposable.refused);
+    expect(disposable.env[TOOL_HANDLE_ENV]).toBeUndefined();
+    expect(disposable.env[RELAY_SERVERS_ENV]).toBeUndefined();
+    expect(disposable.env.T3_MCP_URL).toBeUndefined();
+    expect(disposable.env.T3_MCP_BEARER_TOKEN).toBeUndefined();
+  });
+
+  it("writes $GEMINI_HOME/config/mcp_config.json at mode 0600 in t3flare-antigravity and unsets MCP env vars before exec", () => {
+    const wrapperPath = path.resolve(import.meta.dirname, "../../sandbox-image/image/t3flare-antigravity");
+    const wrapperSource = fs.readFileSync(wrapperPath, "utf8");
+
+    // Defense-in-depth: never sync mcp_config.json, and unset all 4 MCP env vars in snapshot worker and both exec paths.
+    expect(wrapperSource).toContain("--exclude='mcp_config.json'");
+    expect(wrapperSource).toContain("-o -name 'mcp_config.json'");
+    for (const envName of ["T3FLARE_TOOL_HANDLE", "T3FLARE_RELAY_SERVERS", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN"]) {
+      const occurrences = wrapperSource.split(`-u ${envName}`).length - 1;
+      expect(occurrences, `-u ${envName} in snapshot worker + both exec branches`).toBeGreaterThanOrEqual(3);
+    }
+
+    // Execute the exact embedded Node writer against a temp GEMINI_HOME to verify output JSON, permissions, and stdout.
+    const match = /\/node -e '\n([\s\S]+?)\n'/.exec(wrapperSource);
+    expect(match?.[1]).toBeTruthy();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-ag-mcp-cfg-"));
+    try {
+      const run = spawnSync(process.execPath, ["-e", match![1]!], {
+        encoding: "utf8",
+        env: {
+          GEMINI_HOME: tmpDir,
+          T3_MCP_URL: "https://t3.example/mcp",
+          T3_MCP_BEARER_TOKEN: "raw-t3-token",
+          T3FLARE_RELAY_SERVERS: "settings, executor, t3-code, ../bad, my.srv-1",
+          T3FLARE_TOOL_HANDLE: "b".repeat(64),
+        },
+      });
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toBe("");
+      const configPath = path.join(tmpDir, "config", "mcp_config.json");
+      expect((fs.statSync(configPath).mode & 0o777).toString(8)).toBe("600");
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual({
+        mcpServers: {
+          "t3-code": {
+            url: "https://t3.example/mcp",
+            headers: { Authorization: "Bearer raw-t3-token" },
+          },
+          settings: {
+            url: "http://computer.internal/t3flare/mcp/settings",
+            headers: { Authorization: `Bearer ${"b".repeat(64)}` },
+          },
+          executor: {
+            url: "http://computer.internal/t3flare/mcp/executor",
+            headers: { Authorization: `Bearer ${"b".repeat(64)}` },
+          },
+          "my.srv-1": {
+            url: "http://computer.internal/t3flare/mcp/my.srv-1",
+            headers: { Authorization: `Bearer ${"b".repeat(64)}` },
+          },
+        },
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

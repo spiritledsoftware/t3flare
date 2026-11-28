@@ -55,6 +55,7 @@ import {
   isAntigravityRelayedMcpRequest,
   mergeAntigravityMcpActivation,
   MODEL_REFRESH_TIMEOUT_MS,
+  resolveAntigravityT3Mcp,
   type AntigravityCliInstanceOverrides,
 } from "../src/provider/cli/antigravityDriver.ts";
 import { CliSpawn } from "../src/provider/cli/wrapper.ts";
@@ -1068,6 +1069,7 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
             authMethod: "gemini-api-key",
             instanceId: INSTANCE_ID,
             relayTargetId: expectedTargetId,
+            mcpRelay: false,
           });
           expect(seenSetModels.length).toBeGreaterThan(0);
 
@@ -1106,20 +1108,13 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
             authMethod: "gemini-api-key",
             instanceId: INSTANCE_ID,
             relayTargetId: expectedTargetId,
+            mcpRelay: true,
           });
-          // Direct relay server ("executor") travels over HTTP MCP with Bearer <toolHandle>.
-          const httpServers = (adapterInput.httpMcpServers ?? []) as ReadonlyArray<{
-            readonly type: string;
-            readonly name: string;
-            readonly url: string;
-            readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
-          }>;
-          const executor = httpServers.find((s) => s.name === "executor");
-          expect(executor).toBeDefined();
-          expect(executor?.type).toBe("http");
-          expect(executor?.url).toBe("http://computer.internal/t3flare/mcp/executor");
-          expect(executor?.headers?.[0]?.name).toBe("Authorization");
-          expect(executor?.headers?.[0]?.value).toMatch(/^Bearer [0-9a-f]{64}$/);
+          // `t3-code` and Direct relay servers are written into `$GEMINI_HOME/config/mcp_config.json` (lazy loading),
+          // so ACP session/new carries empty MCP arrays (no 48 KB eager-loading drop cutoff).
+          expect(adapterInput.httpMcpServers).toEqual([]);
+          expect(adapterInput.mcpServers).toEqual([]);
+          expect(adapterInput.acpMcpServers).toEqual([]);
           expect(seenModes).toContain("auto");
           expect(seenConfigOptions).toContainEqual(["thought_level", "high"]);
 
@@ -1165,15 +1160,15 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
     expect(error.detail).toContain("Create a Project first");
   });
 
-  it("preserves forkSession's target-thread t3-code token alongside directRelayServers and drops stdio entries", async () => {
+  it("omits mcp_config.json servers from normal ACP activations and forwards only changed forkSession overrides while dropping stdio entries", async () => {
     bindMinimalServices(["executor"]);
-    const initialT3: EffectAcpSchema.McpServer = {
+    const initialT3: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> = {
       type: "http",
       name: "t3-code",
       url: "http://computer.internal/t3flare/t3-mcp",
       headers: [{ name: "Authorization", value: "Bearer source-thread-token" }],
     };
-    const targetT3: EffectAcpSchema.McpServer = {
+    const targetT3: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> = {
       type: "http",
       name: "t3-code",
       url: "http://computer.internal/t3flare/t3-mcp",
@@ -1182,26 +1177,66 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
         { name: "Mcp-Tool-Exposure", value: "deferred" },
       ],
     };
-    const directExecutor: EffectAcpSchema.McpServer = {
+    const directExecutor: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> = {
       type: "http",
       name: "executor",
       url: "http://computer.internal/t3flare/mcp/executor",
       headers: [{ name: "Authorization", value: "Bearer proc-tool-handle" }],
     };
+
+    // Unchanged spawn-time `t3-code` and Direct relay servers stay in `mcp_config.json` (empty ACP arrays for lazy loading).
+    const sameActivation = mergeAntigravityMcpActivation(
+      {
+        mcpServers: [{ name: "t3-code", command: "t3flare-no-self-invocation", args: ["acp-mcp-bridge"], env: [] }],
+        acpMcpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" } as never],
+        httpMcpServers: [initialT3, directExecutor],
+      },
+      initialT3,
+      ["executor"],
+    );
+    expect(sameActivation.acpMcpServers).toEqual([]);
+    expect(sameActivation.httpMcpServers).toEqual([]);
+    expect(sameActivation.mcpServers).toEqual([]);
+
+    // Changed target-thread `t3-code` token on forkSession is forwarded without re-injecting Direct relay servers or stdio.
     const merged = mergeAntigravityMcpActivation(
       {
         mcpServers: [{ name: "t3-code", command: "t3flare-no-self-invocation", args: ["acp-mcp-bridge"], env: [] }],
         acpMcpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" } as never],
-        httpMcpServers: [targetT3],
+        httpMcpServers: [targetT3, directExecutor],
       },
-      [initialT3],
-      [directExecutor],
+      initialT3,
+      ["executor"],
     );
     expect(merged.acpMcpServers).toEqual([]);
-    expect(merged.httpMcpServers).toEqual([targetT3, directExecutor]);
-    expect(merged.mcpServers).toEqual([targetT3, directExecutor]);
+    expect(merged.httpMcpServers).toEqual([targetT3]);
+    expect(merged.mcpServers).toEqual([targetT3]);
 
-    // End-to-end through runtime.forkThread: target thread's t3-code bearer is preserved alongside Direct relay servers.
+    // `resolveAntigravityT3Mcp` prefers inputHttpMcpServers and strips the Bearer prefix for T3_MCP_BEARER_TOKEN.
+    expect(resolveAntigravityT3Mcp([initialT3], undefined)).toEqual({
+      server: initialT3,
+      url: "http://computer.internal/t3flare/t3-mcp",
+      bearerToken: "source-thread-token",
+    });
+    expect(
+      resolveAntigravityT3Mcp(undefined, {
+        T3_ACP_MCP_ENDPOINT: "https://t3.example/mcp",
+        T3_ACP_MCP_AUTHORIZATION: "Bearer env-token",
+      }),
+    ).toEqual({
+      server: {
+        type: "http",
+        name: "t3-code",
+        url: "https://t3.example/mcp",
+        headers: [{ name: "Authorization", value: "Bearer env-token" }],
+      },
+      url: "https://t3.example/mcp",
+      bearerToken: "env-token",
+    });
+
+    // End-to-end through runtime.forkThread: initial spawn has empty ACP MCP arrays (mcp_config.json owns them) and
+    // forkSession forwards only the changed target-thread t3-code token (never Direct relay servers).
+    const seenStartActivations: Array<ReadonlyArray<EffectAcpSchema.McpServer>> = [];
     const seenForkActivations: Array<AcpSessionRuntime.AcpSessionActivationOptions | undefined> = [];
     const base = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
     const mcpTokens = new Map<string, string>([
@@ -1237,8 +1272,9 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
       ),
     );
 
-    const makeMockRuntime: NonNullable<AntigravityCliInstanceOverrides["makeRuntime"]> = () =>
+    const makeMockRuntime: NonNullable<AntigravityCliInstanceOverrides["makeRuntime"]> = (input) =>
       Effect.gen(function* () {
+        seenStartActivations.push(input.httpMcpServers ?? []);
         const events = yield* Queue.unbounded<AcpSessionRuntime.AcpSessionRuntimeEvent>();
         const modeState: EffectAcpSchema.SessionModeState = {
           currentModeId: "default",
@@ -1358,6 +1394,7 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
       ),
     );
 
+    expect(seenStartActivations).toEqual([[]]);
     expect(seenForkActivations).toHaveLength(1);
     const httpServers = (seenForkActivations[0]?.httpMcpServers ?? []) as ReadonlyArray<{
       readonly name: string;
@@ -1365,17 +1402,16 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
       readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
     }>;
     const t3 = httpServers.find((server) => server.name === "t3-code");
-    const exec = httpServers.find((server) => server.name === "executor");
+    expect(httpServers).toHaveLength(1);
     expect(t3?.url).toBe("http://computer.internal/t3flare/t3-mcp");
     expect(t3?.headers?.find((h) => h.name === "Authorization")?.value).toBe("Bearer target-token");
-    expect(exec?.url).toBe("http://computer.internal/t3flare/mcp/executor");
-    expect(exec?.headers?.[0]?.value).toMatch(/^Bearer [0-9a-f]{64}$/);
   });
 
-  it("preserves CliSpawn and directRelayServers across ACP respawns during ensureThread / startTurn / resumeThread", async () => {
+  it("preserves CliSpawn and mcpRelay config across ACP respawns during ensureThread / startTurn / resumeThread", async () => {
     bindMinimalServices(["executor"]);
     const spawnHandles: Array<string | undefined> = [];
-    const seenServerAuths: Array<string | undefined> = [];
+    const seenMcpRelays: Array<boolean | undefined> = [];
+    const seenHttpServerCounts: Array<number> = [];
     let spawnCount = 0;
 
     const makeRespawningRuntime: NonNullable<AntigravityCliInstanceOverrides["makeRuntime"]> = (input) =>
@@ -1384,10 +1420,8 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
         const currentSpawn = spawnCount;
         const session = yield* CliSpawn;
         spawnHandles.push(session?.toolHandle);
-        const execServer = (input.httpMcpServers ?? []).find((server) => server.name === "executor") as
-          | { readonly headers?: ReadonlyArray<{ readonly value: string }> }
-          | undefined;
-        seenServerAuths.push(execServer?.headers?.[0]?.value);
+        seenMcpRelays.push(input.spawnConfig.mcpRelay);
+        seenHttpServerCounts.push((input.httpMcpServers ?? []).length);
 
         const events = yield* Queue.unbounded<AcpSessionRuntime.AcpSessionRuntimeEvent>();
         const modeState: EffectAcpSchema.SessionModeState = {
@@ -1539,8 +1573,10 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
     expect(spawnCount).toBeGreaterThanOrEqual(2);
     expect(spawnHandles[0]).toMatch(/^[0-9a-f]{64}$/);
     expect(spawnHandles[1]).toBe(spawnHandles[0]);
-    expect(seenServerAuths[0]).toBe(`Bearer ${spawnHandles[0]}`);
-    expect(seenServerAuths[1]).toBe(`Bearer ${spawnHandles[0]}`);
+    expect(seenMcpRelays[0]).toBe(true);
+    expect(seenMcpRelays[1]).toBe(true);
+    expect(seenHttpServerCounts[0]).toBe(0);
+    expect(seenHttpServerCounts[1]).toBe(0);
   });
 });
 

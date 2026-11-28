@@ -91,7 +91,6 @@ import {
 import type { AntigravityLaunchConfig } from "../../agents/acpProfiles.ts";
 import { type AuthRunnerHandle, type AuthRunnerRunInput, startAuthRunnerSession } from "../../agents/authRunner.ts";
 import { environmentServices } from "../../agents/bindings.ts";
-import { relayUrl } from "../../agents/cliProfiles.ts";
 import type { CliSignInStore } from "../../credentials/cliSignIn.ts";
 import type { KvStorage } from "../../harness/keys.ts";
 import { workersLog } from "../../platform/workersLog.ts";
@@ -200,30 +199,89 @@ const NON_MCP_TOOL_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move
 // Shell command fields from `t3code`'s `AntigravityProtocol.ts` (`COMMAND_LINE_FIELDS`): presence rejects MCP auto-allow.
 const NATIVE_COMMAND_FIELDS = ["CommandLine", "command_line", "commandLine", "command"] as const;
 
-const isHttpMcpServer = (server: EffectAcpSchema.McpServer): boolean => "type" in server && server.type === "http";
+const isHttpMcpServer = (
+  server: EffectAcpSchema.McpServer,
+): server is Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> =>
+  "type" in server && server.type === "http";
+
+const normalizeHeaders = (
+  headers: ReadonlyArray<{ readonly name: string; readonly value: string }> | undefined,
+): string =>
+  JSON.stringify(
+    [...(headers ?? [])]
+      .map((header) => [header.name.toLowerCase(), header.value] as const)
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+
+const sameHttpMcpServer = (
+  a: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
+  b: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
+): boolean => a.name === b.name && a.url === b.url && normalizeHeaders(a.headers) === normalizeHeaders(b.headers);
+
+/** Extracts the spawn-time `t3-code` HTTP MCP server (and its raw bearer token for `T3_MCP_BEARER_TOKEN`). */
+export const resolveAntigravityT3Mcp = (
+  inputHttpMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
+  processEnvironment: NodeJS.ProcessEnv | undefined,
+): {
+  readonly server: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>;
+  readonly url: string;
+  readonly bearerToken: string;
+} | null => {
+  const fromInput = inputHttpMcpServers?.find((server) => isHttpMcpServer(server) && server.name === "t3-code");
+  if (fromInput !== undefined && isHttpMcpServer(fromInput)) {
+    const auth = fromInput.headers?.find((header) => header.name.toLowerCase() === "authorization")?.value;
+    if (typeof auth === "string" && auth !== "") {
+      return {
+        server: fromInput,
+        url: fromInput.url,
+        bearerToken: auth.replace(/^Bearer\s+/i, ""),
+      };
+    }
+  }
+  const endpoint = processEnvironment?.T3_ACP_MCP_ENDPOINT;
+  const authorization = processEnvironment?.T3_ACP_MCP_AUTHORIZATION;
+  if (typeof endpoint === "string" && endpoint !== "" && typeof authorization === "string" && authorization !== "") {
+    return {
+      server: {
+        type: "http",
+        name: "t3-code",
+        url: endpoint,
+        headers: [{ name: "Authorization", value: authorization }],
+      } as Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
+      url: endpoint,
+      bearerToken: authorization.replace(/^Bearer\s+/i, ""),
+    };
+  }
+  return null;
+};
 
 /**
- * Merges a caller-supplied ACP activation's HTTP MCP servers (such as `forkSession`'s target-thread `t3-code` token)
- * with t3flare's Direct MCP relay servers, dropping any stdio bridge entries so `t3flare-no-self-invocation` never
- * reaches `agy`.
+ * Filters a caller-supplied ACP activation's MCP servers for Antigravity:
+ * - In `agy` 1.5.19, ACP `session/new` `mcpServers` are eager-loaded into a ~48 KB budget and overflow tools are
+ *   silently dropped, whereas `${GEMINI_HOME}/config/mcp_config.json` enables lazy loading (`call_mcp_tool`) with zero
+ *   drops. `t3flare-antigravity` writes both `t3-code` and all Direct MCP relay servers into `mcp_config.json` at spawn
+ *   time, so normal `start()`/`loadSession()`/`resumeSession()` activations pass empty ACP MCP arrays.
+ * - Drops stdio/ACP bridge entries so `t3flare-no-self-invocation` never reaches `agy`.
+ * - Only forwards an HTTP server when an activation overrides the spawn-time `t3-code` entry (e.g. a future
+ *   `forkSession` supplying a different target-thread bearer token) or adds a distinct non-relay HTTP server.
  */
 export const mergeAntigravityMcpActivation = (
   activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined,
-  fallbackT3Own: ReadonlyArray<EffectAcpSchema.McpServer>,
-  directRelayServers: ReadonlyArray<EffectAcpSchema.McpServer>,
+  spawnT3Own: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> | null,
+  directRelayServerNames: ReadonlyArray<string> = [],
 ): AcpSessionRuntime.AcpSessionActivationOptions => {
-  const baseHttp =
-    activation?.httpMcpServers !== undefined ? activation.httpMcpServers.filter(isHttpMcpServer) : fallbackT3Own;
-  const seenNames = new Set(baseHttp.map((server) => server.name));
-  const merged: ReadonlyArray<EffectAcpSchema.McpServer> = [
-    ...baseHttp,
-    ...directRelayServers.filter((server) => server.name !== "t3-code" && !seenNames.has(server.name)),
-  ];
+  const relaySet = new Set(directRelayServerNames);
+  const overrides = (activation?.httpMcpServers ?? []).filter((server) => {
+    if (!isHttpMcpServer(server)) return false;
+    if (server.name !== "t3-code" && relaySet.has(server.name)) return false;
+    if (server.name === "t3-code" && spawnT3Own !== null && sameHttpMcpServer(server, spawnT3Own)) return false;
+    return true;
+  });
   return {
     ...activation,
-    mcpServers: merged,
+    mcpServers: overrides,
     acpMcpServers: [],
-    httpMcpServers: merged,
+    httpMcpServers: overrides,
   };
 };
 
@@ -862,42 +920,30 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       ...options
     } = runtimeInput;
     const threadId = processEnvironment?.T3CODE_THREAD_ID;
-    const t3Endpoint = processEnvironment?.T3_ACP_MCP_ENDPOINT;
-    const t3Authorization = processEnvironment?.T3_ACP_MCP_AUTHORIZATION;
-    const t3Own: ReadonlyArray<EffectAcpSchema.McpServer> =
-      typeof t3Endpoint === "string" && typeof t3Authorization === "string"
-        ? [
-            {
-              type: "http",
-              name: "t3-code",
-              url: t3Endpoint,
-              headers: [{ name: "Authorization", value: t3Authorization }],
-            } as EffectAcpSchema.McpServer,
-          ]
-        : [];
+    const spawnT3Mcp = resolveAntigravityT3Mcp(inputHttpMcpServers, processEnvironment);
     const fromContext = yield* CliSpawn;
     const session =
       fromContext ??
       (typeof threadId === "string"
         ? [...sessions.values()].reverse().find((candidate) => candidate.thread === threadId)
         : undefined);
-    const directRelayServers: ReadonlyArray<EffectAcpSchema.McpServer> =
-      session === undefined
-        ? []
-        : relayServers().map(
-            (name) =>
-              ({
-                type: "http" as const,
-                name,
-                url: relayUrl(name),
-                headers: [{ name: "Authorization", value: `Bearer ${session.toolHandle}` }],
-              }) as EffectAcpSchema.McpServer,
-          );
+    const directRelayServerNames = session === undefined ? [] : relayServers();
+    const runtimeSpawnConfig: AntigravityLaunchConfig = {
+      ...spawnConfig,
+      mcpRelay: session !== undefined,
+    };
+    // Both `t3-code` and Direct MCP relay servers are written into `${GEMINI_HOME}/config/mcp_config.json` by
+    // `t3flare-antigravity` so `agy` 1.5.19 lazy-loads all tools via `call_mcp_tool` instead of silently dropping
+    // tools past its 48 KB ACP eager-loading cutoff. Pass only non-config overrides (empty on normal session start).
     const relayActivation = mergeAntigravityMcpActivation(
       inputHttpMcpServers === undefined ? undefined : { httpMcpServers: inputHttpMcpServers },
-      t3Own,
-      directRelayServers,
+      spawnT3Mcp?.server ?? null,
+      directRelayServerNames,
     );
+    const spawnEnv: Record<string, string> = {
+      ...(typeof threadId === "string" ? { T3CODE_THREAD_ID: threadId } : {}),
+      ...(spawnT3Mcp === null ? {} : { T3_MCP_URL: spawnT3Mcp.url, T3_MCP_BEARER_TOKEN: spawnT3Mcp.bearerToken }),
+    };
 
     const rawRuntime =
       overrides.makeRuntime !== undefined
@@ -906,11 +952,11 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             ...relayActivation,
             clientFileReads: false,
             ...(processEnvironment === undefined ? {} : { processEnvironment }),
-            spawnConfig,
+            spawnConfig: runtimeSpawnConfig,
           })
         : yield* Effect.gen(function* () {
             const scopedSpawner = ChildProcessSpawner.make((command) => {
-              const spawned = spawner.spawn(command).pipe(Effect.provideService(AntigravitySpawn, spawnConfig));
+              const spawned = spawner.spawn(command).pipe(Effect.provideService(AntigravitySpawn, runtimeSpawnConfig));
               return session === undefined ? spawned : spawned.pipe(Effect.provideService(CliSpawn, session));
             });
             return yield* makeAntigravityAcpRuntime({
@@ -938,7 +984,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
                 command: "antigravity",
                 args: ["acp"],
                 cwd: options.cwd,
-                env: typeof threadId === "string" ? { T3CODE_THREAD_ID: threadId } : {},
+                env: spawnEnv,
                 extendEnv: false,
                 shell: false,
               },
@@ -966,11 +1012,21 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             ),
           ),
       loadSession: (sessionId, activation) =>
-        rawRuntime.loadSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers)),
+        rawRuntime.loadSession(
+          sessionId,
+          mergeAntigravityMcpActivation(activation, spawnT3Mcp?.server ?? null, directRelayServerNames),
+        ),
       resumeSession: (sessionId, activation) =>
-        rawRuntime.resumeSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers)),
+        rawRuntime.resumeSession(
+          sessionId,
+          mergeAntigravityMcpActivation(activation, spawnT3Mcp?.server ?? null, directRelayServerNames),
+        ),
       forkSession: (sessionId, activation, meta) =>
-        rawRuntime.forkSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers), meta),
+        rawRuntime.forkSession(
+          sessionId,
+          mergeAntigravityMcpActivation(activation, spawnT3Mcp?.server ?? null, directRelayServerNames),
+          meta,
+        ),
     } satisfies typeof rawRuntime;
 
     // ADR-0051 §5, SPI-1464: record ACP usage ONLY for direct OAuth/Enterprise turns; `gemini-api-key` turns are

@@ -39,7 +39,8 @@ describe("the CLI manifest", () => {
     expect(testImage).toContain(`NODE_VERSION_DIR=/usr/local/share/mise/installs/node/${node}`);
     // Step 4b: Claude Code's launcher runs claude-agent-acp on the same Node.
     expect(fs.readFileSync(path.join(image, "t3flare-claude-agent-acp"), "utf8")).toContain(`${bin}/node `);
-    // SPI-1460: Antigravity's browser helper runs on the same Node to JSON-encode the URL to stderr.
+    // SPI-1460: Antigravity's launcher (mcp_config.json writer) and browser helper run on the same Node.
+    expect(fs.readFileSync(path.join(image, "t3flare-antigravity"), "utf8")).toContain(`${bin}/node `);
     expect(fs.readFileSync(path.join(image, "t3flare-antigravity-browser"), "utf8")).toContain(`${bin}/node `);
   });
 
