@@ -37,9 +37,13 @@ import { describe, expect, it } from "vitest";
 
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
 import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import { ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE } from "../src/agents/acpProfiles.ts";
+import type { UsageEntry } from "@t3flare/models/usage";
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
+import { cliSignInStore } from "../src/credentials/cliSignIn.ts";
+import { sealedStore } from "../src/credentials/sealed.ts";
+import { ANTIGRAVITY_AUTH_TOKEN_FILE, ANTIGRAVITY_SIGN_IN_DRIVER } from "../src/provider/cli/antigravityAuth.ts";
 import {
+  ANTIGRAVITY_CATALOG_CACHE_PREFIX,
   ANTIGRAVITY_CLI_DRIVER,
   AntigravityCliDriver,
   antigravityCloudAuthIssue,
@@ -145,12 +149,15 @@ describe("AntigravityCliDriver metadata and auth validation (SPI-1463)", () => {
         decodeSettings({ authMethod: "agent-platform", apiKey: "AQ.Ab8Key", gcpLocation: "us-central1" }),
       ),
     ).toBe(ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE);
-    expect(antigravityCloudAuthIssue(decodeSettings({ authMethod: "oauth-personal" }))).toBe(
-      ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE,
+    expect(antigravityCloudAuthIssue(decodeSettings({ authMethod: "oauth-personal" }))).toBeNull();
+    expect(antigravityCloudAuthIssue(decodeSettings({ authMethod: "oauth-business" }))).toMatch(
+      /GCP project and location/,
     );
-    expect(antigravityCloudAuthIssue(decodeSettings({ authMethod: "oauth-business" }))).toBe(
-      ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE,
-    );
+    expect(
+      antigravityCloudAuthIssue(
+        decodeSettings({ authMethod: "oauth-business", gcpProject: "ent-proj", gcpLocation: "us-central1" }),
+      ),
+    ).toBeNull();
   });
 
   it("reports installed pinned image version without spawning a Container", async () => {
@@ -187,25 +194,535 @@ describe("AntigravityCliDriver metadata and auth validation (SPI-1463)", () => {
     expect(snap.message).toMatch(/Connect with Gemini API key/i);
   });
 
-  it("refuses `agent-platform` and gracefully stubs `oauth-*` without crashing boot", async () => {
+  it("refuses `agent-platform` cleanly without crashing boot", async () => {
     bindMinimalServices();
-    for (const [authMethod, expected] of [
-      ["agent-platform", ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE],
-      ["oauth-personal", ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE],
-      ["oauth-business", ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE],
-    ] as const) {
-      const snap = await Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const instance = yield* makeInstance({ authMethod, apiKey: "AIzaSyUnused" });
-            return yield* instance.snapshot.getSnapshot;
-          }),
-        ),
-      );
-      expect(snap.status, authMethod).not.toBe("ready");
-      expect(snap.message, authMethod).toBe(expected);
-      expect(snap.setup, authMethod).toEqual({ canAuthenticate: false, canInstall: false });
-    }
+    const { snap, hasAuthController } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* makeInstance({ authMethod: "agent-platform", apiKey: "AIzaSyUnused" });
+          const providerInstance: ProviderInstance = instance;
+          return {
+            snap: yield* instance.snapshot.getSnapshot,
+            hasAuthController: providerInstance.auth !== undefined,
+          };
+        }),
+      ),
+    );
+    expect(snap.status).not.toBe("ready");
+    expect(snap.message).toBe(ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE);
+    expect(snap.setup).toEqual({ canAuthenticate: false, canInstall: false });
+    expect(snap.auth.canLogout).toBe(false);
+    expect(hasAuthController).toBe(false);
+  });
+
+  it("wires auth controller, setup.canAuthenticate, auth.status, warm DO KV cache, and OAuth usage (SPI-1464)", async () => {
+    bindMinimalServices();
+    const map = new Map<string, unknown>();
+    const kv = {
+      get: <T>(key: string) => map.get(key) as T | undefined,
+      put: (key: string, value: unknown) => {
+        map.set(key, value);
+      },
+      delete: (key: string) => map.delete(key),
+    };
+    const signInStore = cliSignInStore({ kv, sealed: sealedStore(kv, "c".repeat(64)) });
+
+    // 1. Unsigned-in oauth-personal instance exposes auth controller & canAuthenticate: true, auth.status: unauthenticated.
+    const unsigned = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* makeInstance({ authMethod: "oauth-personal" }, { cliSignIns: () => signInStore, kv });
+          const providerInstance: ProviderInstance = instance;
+          return {
+            snap: yield* instance.snapshot.getSnapshot,
+            hasAuthController: providerInstance.auth !== undefined,
+            refreshErr: yield* Effect.flip(instance.refreshModels!()),
+          };
+        }),
+      ),
+    );
+    expect(unsigned.hasAuthController).toBe(true);
+    expect(unsigned.snap.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(unsigned.snap.auth.status).toBe("unauthenticated");
+    expect(unsigned.snap.auth.canLogout).toBe(false);
+    expect(unsigned.refreshErr.detail).toContain("Sign in to Antigravity");
+
+    // 2. Seal token -> refreshModels discovers models + thought_level + Auto mode -> caches in DO KV.
+    await signInStore.save(
+      ANTIGRAVITY_SIGN_IN_DRIVER,
+      INSTANCE_ID,
+      { files: { [ANTIGRAVITY_AUTH_TOKEN_FILE]: btoa('{"token":{"access_token":"opaque"}}') } },
+      { mode: "oauth-personal" },
+    );
+    const recordedOAuthUsage: Array<ReadonlyArray<UsageEntry>> = [];
+    const configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-3-pro",
+        options: [
+          { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+          { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+        ],
+      },
+      {
+        id: "thought_level",
+        name: "Thinking Level",
+        category: "thought_level",
+        type: "select",
+        currentValue: "medium",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    const makeOAuthMockRuntime: NonNullable<AntigravityCliInstanceOverrides["makeRuntime"]> = () =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<AcpSessionRuntime.AcpSessionRuntimeEvent>();
+        const modeState: EffectAcpSchema.SessionModeState = {
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", name: "Default" },
+            { id: "auto", name: "Auto" },
+          ],
+        };
+        const started: AcpSessionRuntime.AcpSessionRuntimeStartResult = {
+          initializeResult: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true },
+            agentInfo: { name: "antigravity-acp", version: CLIS.antigravity.version },
+          },
+          sessionSetupResult: { sessionId: "ag-oauth-1", modes: modeState, configOptions: [...configOptions] },
+          sessionId: "ag-oauth-1",
+          modelConfigId: "model",
+        };
+        const noop = () => Effect.void;
+        return {
+          handleRequestPermission: noop,
+          handleElicitation: noop,
+          handleMcpConnect: noop,
+          handleMcpMessage: noop,
+          handleMcpDisconnect: noop,
+          handleMcpNotification: noop,
+          handleReadTextFile: noop,
+          handleWriteTextFile: noop,
+          handleCreateTerminal: noop,
+          handleTerminalOutput: noop,
+          handleTerminalWaitForExit: noop,
+          handleTerminalKill: noop,
+          handleTerminalRelease: noop,
+          handleSessionUpdate: noop,
+          handleElicitationComplete: noop,
+          handleUnknownExtRequest: noop,
+          handleUnknownExtNotification: noop,
+          handleExtRequest: noop,
+          handleExtNotification: noop,
+          initialize: () => Effect.succeed(started.initializeResult),
+          authenticate: () => Effect.void,
+          start: () => Effect.succeed(started),
+          prompt: (_payload: unknown, options?: { readonly dispatched?: Deferred.Deferred<void> }) =>
+            Effect.gen(function* () {
+              if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+              return {
+                stopReason: "end_turn" as const,
+                usage: {
+                  inputTokens: 250,
+                  cachedReadTokens: 100,
+                  outputTokens: 75,
+                  thoughtTokens: 10,
+                  totalTokens: 425,
+                },
+              };
+            }),
+          cancel: Effect.void,
+          closeSession: () => Effect.succeed({}),
+          deleteSession: () => Effect.succeed({}),
+          listProviders: Effect.succeed({ providers: [] }),
+          setProvider: () => Effect.succeed({}),
+          disableProvider: () => Effect.succeed({}),
+          logout: Effect.succeed({}),
+          getEvents: () => Stream.fromQueue(events),
+          drainEvents: Effect.void,
+          getSessionId: Effect.succeed("ag-oauth-1"),
+          getModeState: Effect.succeed(modeState),
+          getConfigOptions: Effect.succeed([...configOptions]),
+          configOptionChanges: Stream.make([...configOptions]),
+          setMode: () => Effect.succeed({}),
+          setModel: () => Effect.succeed({}),
+          setSessionModel: () => Effect.succeed({}),
+          setConfigOption: () => Effect.succeed({ configOptions: [...configOptions] }),
+          loadSession: () => Effect.succeed(started),
+          resumeSession: () => Effect.succeed(started),
+          forkSession: () => Effect.succeed(started),
+          listSessions: () => Effect.succeed({ sessions: [] }),
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+      });
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* makeInstance(
+            { authMethod: "oauth-personal" },
+            {
+              cliSignIns: () => signInStore,
+              kv,
+              makeRuntime: makeOAuthMockRuntime,
+              recordDirectUsage: (entries) => recordedOAuthUsage.push(entries),
+              now: () => 1_700_000_000_000,
+            },
+          );
+          yield* instance.refreshModels!();
+
+          // Run one OAuth turn -> verifies ACP usage is recorded for OAuth turns.
+          const threadId = ThreadId.make("th-ag-oauth");
+          const modelSelection = { instanceId: INSTANCE_ID, model: "gemini-3-pro" } as const;
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: "/w/proj",
+          });
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("ps-ag-oauth"),
+            threadId,
+            runtimePolicy,
+            modelSelection,
+          });
+          const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          yield* runtime.events.pipe(
+            Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+            Effect.forkScoped,
+          );
+          const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId: INSTANCE_ID,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              modelSelection,
+            }),
+          );
+          while (true) {
+            const event = yield* Queue.take(eventQueue);
+            if (event.type === "turn.terminal") break;
+          }
+        }),
+      ),
+    );
+
+    expect(recordedOAuthUsage).toHaveLength(1);
+    expect(recordedOAuthUsage[0]?.[0]).toMatchObject({
+      agent: "antigravity",
+      endpointId: "cli-sign-in",
+      modelId: "gemini-3-pro",
+      input: 250,
+      cacheRead: 100,
+      output: 75,
+      reasoning: 10,
+      costUsd: null,
+    });
+
+    // Verify DO KV cache entry exists and holds secret-free catalog.
+    const expectedTargetId = await antigravityRelayTargetId(INSTANCE_ID);
+    const cachedKey = `${ANTIGRAVITY_CATALOG_CACHE_PREFIX}${expectedTargetId}`;
+    expect(map.has(cachedKey)).toBe(true);
+    expect(JSON.stringify(map.get(cachedKey))).not.toContain("opaque");
+
+    // 3. Simulated Environment DO restart: fresh instance with same KV & zero spawns hydrates models, thought_level & Auto!
+    let restartSpawns = 0;
+    const warm = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const restarted = yield* makeInstance(
+            { authMethod: "oauth-personal" },
+            { cliSignIns: () => signInStore, kv },
+            () => {
+              restartSpawns++;
+            },
+          );
+          return yield* restarted.snapshot.getSnapshot;
+        }),
+      ),
+    );
+    expect(restartSpawns).toBe(0);
+    expect(warm.status).toBe("ready");
+    expect(warm.auth.status).toBe("authenticated");
+    expect(warm.auth.canLogout).toBe(true);
+    expect(warm.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(warm.supportedRuntimeModes).toContain("auto");
+    expect(warm.models.map((m) => m.slug)).toEqual(["gemini-3-pro", "gemini-3-flash"]);
+    const proModel = warm.models.find((m) => m.slug === "gemini-3-pro");
+    expect(proModel?.capabilities?.optionDescriptors?.some((d) => d.id === "thought_level")).toBe(true);
+  });
+
+  it("runs OAuth refreshModels through Auth runner with zero Projects and never double-counts gemini-api-key usage", async () => {
+    bindMinimalServices();
+    const map = new Map<string, unknown>();
+    const kv = {
+      get: <T>(key: string) => map.get(key) as T | undefined,
+      put: (key: string, value: unknown) => {
+        map.set(key, value);
+      },
+      delete: (key: string) => map.delete(key),
+    };
+    const signInStore = cliSignInStore({ kv, sealed: sealedStore(kv, "d".repeat(64)) });
+    const tokenB64 = btoa('{"token":{"access_token":"opaque-biz"}}');
+    await signInStore.save(
+      ANTIGRAVITY_SIGN_IN_DRIVER,
+      INSTANCE_ID,
+      { files: { [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 } },
+      { mode: "oauth-business" },
+    );
+
+    const authInputs: Array<{ argv: ReadonlyArray<string>; authFiles?: Readonly<Record<string, string>> }> = [];
+    let stoppedCount = 0;
+
+    const { ByteQueue } = await import("../src/agents/processChannel.ts");
+    const enc = new TextEncoder();
+
+    const snap = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* makeInstance(
+            { authMethod: "oauth-business", gcpProject: "ent-proj", gcpLocation: "us-central1" },
+            {
+              cliSignIns: () => signInStore,
+              kv,
+              newAuthKey: () => "proc-refresh-1",
+              startAuthSession: async (input) => {
+                authInputs.push({
+                  argv: input.argv,
+                  ...(input.authFiles === undefined ? {} : { authFiles: input.authFiles }),
+                });
+                const stdout = new ByteQueue(1024 * 1024, "wait");
+                const stderr = new ByteQueue(1024 * 1024, "drop-oldest");
+                let resolveExit!: (code: number) => void;
+                const exit = new Promise<number>((r) => {
+                  resolveExit = r;
+                });
+                let buf = "";
+                const emit = (obj: unknown) => stdout.offer(enc.encode(`${JSON.stringify(obj)}\n`));
+                return {
+                  key: input.key ?? "proc-refresh-1",
+                  stdout,
+                  stderr,
+                  exit,
+                  async write(chunk) {
+                    buf += new TextDecoder().decode(chunk);
+                    let nl: number;
+                    while ((nl = buf.indexOf("\n")) !== -1) {
+                      const line = buf.slice(0, nl);
+                      buf = buf.slice(nl + 1);
+                      if (!line.trim()) continue;
+                      const msg = JSON.parse(line) as { id?: number; method?: string };
+                      if (msg.method === "initialize") {
+                        await emit({
+                          jsonrpc: "2.0",
+                          id: msg.id,
+                          result: {
+                            protocolVersion: 1,
+                            agentCapabilities: { loadSession: true },
+                            agentInfo: { name: "antigravity-acp", version: CLIS.antigravity.version },
+                          },
+                        });
+                      } else if (msg.method === "authenticate") {
+                        await emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+                      } else if (msg.method === "session/new") {
+                        await emit({
+                          jsonrpc: "2.0",
+                          id: msg.id,
+                          result: {
+                            sessionId: "ag-refresh-s1",
+                            modes: {
+                              currentModeId: "default",
+                              availableModes: [
+                                { id: "default", name: "Default" },
+                                { id: "auto", name: "Auto" },
+                              ],
+                            },
+                            configOptions: [
+                              {
+                                id: "model",
+                                name: "Model",
+                                category: "model",
+                                type: "select",
+                                currentValue: "gemini-3-pro",
+                                options: [{ value: "gemini-3-pro", name: "Gemini 3 Pro" }],
+                              },
+                            ],
+                          },
+                        });
+                      } else if (msg.id !== undefined) {
+                        await emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+                      }
+                    }
+                  },
+                  async closeStdin() {},
+                  async forwardCallback() {
+                    return { ok: true, status: 200 };
+                  },
+                  async signal() {},
+                  async complete() {
+                    return { exitCode: 0, files: {} };
+                  },
+                  async stop() {
+                    stoppedCount++;
+                    stdout.end();
+                    stderr.end();
+                    resolveExit(0);
+                  },
+                };
+              },
+            },
+          );
+          yield* instance.refreshModels!();
+          return yield* instance.snapshot.getSnapshot;
+        }),
+      ),
+    );
+
+    expect(authInputs).toHaveLength(1);
+    expect(authInputs[0]?.authFiles?.[ANTIGRAVITY_AUTH_TOKEN_FILE]).toBe(tokenB64);
+    expect(stoppedCount).toBeGreaterThanOrEqual(1);
+    expect(snap.status).toBe("ready");
+    expect(snap.models.map((m) => m.slug)).toEqual(["gemini-3-pro"]);
+    expect(snap.supportedRuntimeModes).toContain("auto");
+
+    // Verify gemini-api-key turn NEVER calls recordDirectUsage (zero double-counting with Model relay).
+    const recordedApiKeyUsage: Array<ReadonlyArray<UsageEntry>> = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const apiInstance = yield* makeInstance(
+            { authMethod: "gemini-api-key", apiKey: "AIzaSyValidKey123" },
+            {
+              recordDirectUsage: (entries) => recordedApiKeyUsage.push(entries),
+              makeRuntime: () =>
+                Effect.gen(function* () {
+                  const events = yield* Queue.unbounded<AcpSessionRuntime.AcpSessionRuntimeEvent>();
+                  const modeState: EffectAcpSchema.SessionModeState = {
+                    currentModeId: "default",
+                    availableModes: [{ id: "default", name: "Default" }],
+                  };
+                  const modelOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-3-pro",
+                      options: [{ value: "gemini-3-pro", name: "Gemini 3 Pro" }],
+                    },
+                  ];
+                  const started: AcpSessionRuntime.AcpSessionRuntimeStartResult = {
+                    initializeResult: {
+                      protocolVersion: 1,
+                      agentCapabilities: { loadSession: true },
+                      agentInfo: { name: "antigravity-acp", version: CLIS.antigravity.version },
+                    },
+                    sessionSetupResult: { sessionId: "ag-api-1", modes: modeState, configOptions: [...modelOptions] },
+                    sessionId: "ag-api-1",
+                    modelConfigId: "model",
+                  };
+                  const noop = () => Effect.void;
+                  return {
+                    handleRequestPermission: noop,
+                    handleElicitation: noop,
+                    handleMcpConnect: noop,
+                    handleMcpMessage: noop,
+                    handleMcpDisconnect: noop,
+                    handleMcpNotification: noop,
+                    handleReadTextFile: noop,
+                    handleWriteTextFile: noop,
+                    handleCreateTerminal: noop,
+                    handleTerminalOutput: noop,
+                    handleTerminalWaitForExit: noop,
+                    handleTerminalKill: noop,
+                    handleTerminalRelease: noop,
+                    handleSessionUpdate: noop,
+                    handleElicitationComplete: noop,
+                    handleUnknownExtRequest: noop,
+                    handleUnknownExtNotification: noop,
+                    handleExtRequest: noop,
+                    handleExtNotification: noop,
+                    initialize: () => Effect.succeed(started.initializeResult),
+                    authenticate: () => Effect.void,
+                    start: () => Effect.succeed(started),
+                    prompt: (_payload: unknown, options?: { readonly dispatched?: Deferred.Deferred<void> }) =>
+                      Effect.gen(function* () {
+                        if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+                        return {
+                          stopReason: "end_turn" as const,
+                          usage: { inputTokens: 500, outputTokens: 100, totalTokens: 600 },
+                        };
+                      }),
+                    cancel: Effect.void,
+                    closeSession: () => Effect.succeed({}),
+                    deleteSession: () => Effect.succeed({}),
+                    listProviders: Effect.succeed({ providers: [] }),
+                    setProvider: () => Effect.succeed({}),
+                    disableProvider: () => Effect.succeed({}),
+                    logout: Effect.succeed({}),
+                    getEvents: () => Stream.fromQueue(events),
+                    drainEvents: Effect.void,
+                    getSessionId: Effect.succeed("ag-api-1"),
+                    getModeState: Effect.succeed(modeState),
+                    getConfigOptions: Effect.succeed([...modelOptions]),
+                    configOptionChanges: Stream.make([...modelOptions]),
+                    setMode: () => Effect.succeed({}),
+                    setModel: () => Effect.succeed({}),
+                    setSessionModel: () => Effect.succeed({}),
+                    setConfigOption: () => Effect.succeed({ configOptions: [...modelOptions] }),
+                    loadSession: () => Effect.succeed(started),
+                    resumeSession: () => Effect.succeed(started),
+                    forkSession: () => Effect.succeed(started),
+                    listSessions: () => Effect.succeed({ sessions: [] }),
+                  } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+                }),
+            },
+          );
+          const threadId = ThreadId.make("th-ag-api");
+          const modelSelection = { instanceId: INSTANCE_ID, model: "gemini-3-pro" } as const;
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: "/w/proj",
+          });
+          const runtime = yield* apiInstance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("ps-ag-api"),
+            threadId,
+            runtimePolicy,
+            modelSelection,
+          });
+          const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          yield* runtime.events.pipe(
+            Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+            Effect.forkScoped,
+          );
+          const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId: INSTANCE_ID,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              modelSelection,
+            }),
+          );
+          while (true) {
+            const event = yield* Queue.take(eventQueue);
+            if (event.type === "turn.terminal") break;
+          }
+        }),
+      ),
+    );
+    expect(recordedApiKeyUsage).toEqual([]);
   });
 });
 
@@ -545,6 +1062,7 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
           expect(seenInputs[0]?.clientFileReads).toBe(false);
           expect(seenInputs[0]?.spawnConfig).toEqual({
             authMethod: "gemini-api-key",
+            instanceId: INSTANCE_ID,
             relayTargetId: expectedTargetId,
           });
           expect(seenSetModels.length).toBeGreaterThan(0);
@@ -582,6 +1100,7 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
           expect(adapterInput.clientFileReads).toBe(false);
           expect(adapterInput.spawnConfig).toEqual({
             authMethod: "gemini-api-key",
+            instanceId: INSTANCE_ID,
             relayTargetId: expectedTargetId,
           });
           // Direct relay server ("executor") travels over HTTP MCP with Bearer <toolHandle>.

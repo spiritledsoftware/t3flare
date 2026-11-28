@@ -267,6 +267,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // The Model endpoints as stored now (SPI-1162), secret-free: every agent's models (ADR-0034). Absent: none.
       modelEndpoints: () => this.#endpointStore().load(),
       cliSignIns: this.#cliSignInStore(),
+      kv: ctx.storage.kv,
       ...(env.WORKSPACES === undefined
         ? {}
         : { authRunner: { remote: authRunnerRemoteOf(env.WORKSPACES), environmentEpoch: boot } }),

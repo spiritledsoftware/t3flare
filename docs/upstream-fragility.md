@@ -2172,20 +2172,29 @@ Moved from U58 when its Commissary readers went (SPI-1176).
 - **Fix**: review the changed `ClaudeModelCatalog.ts` / `ProviderSettingsPanel.tsx` / `claude-agent-acp` code, update
   the matching file above, re-run `claudeDirectM0.docker.test.ts`, and refresh `upstream-fingerprint.json`.
 
-### U117. Antigravity CLI driver and profile over t3's Antigravity ACP stack (SPI-1463)
+### U117. Antigravity CLI driver, direct CLI sign-in, usage, and profile over t3's Antigravity ACP stack (SPI-1463, SPI-1464)
 
-- **Where**: `apps/environment/src/provider/cli/antigravityDriver.ts`, `apps/environment/src/agents/acpProfiles.ts`
-  (`antigravityLaunch`, `antigravityProfileSettings`), `apps/environment/src/provider/cli/nativeCalls.ts`
-  (`stripAntigravityToolSummary`), `apps/environment/src/agents/dotfiles.ts`, and
-  `apps/sandbox-image/image/t3flare-antigravity`. The driver layers over stock t3's `makeAntigravityProvider`,
-  `makeAntigravityAcpAdapterFlavor`, `makeAntigravityAcpRuntime`, `makeAntigravityAuth`, and `makeAcpAdapterV2`
-  (ADR-0001, ADR-0051):
+- **Where**: `apps/environment/src/provider/cli/antigravityDriver.ts`,
+  `apps/environment/src/provider/cli/antigravityAuth.ts`, `apps/environment/src/provider/cli/antigravityUsage.ts`,
+  `apps/environment/src/agents/acpProfiles.ts` (`antigravityLaunch`, `antigravityProfileSettings`),
+  `apps/environment/src/provider/cli/nativeCalls.ts` (`stripAntigravityToolSummary`),
+  `apps/environment/src/agents/dotfiles.ts`, and `apps/sandbox-image/image/t3flare-antigravity`. The driver layers
+  over stock t3's `makeAntigravityProvider`, `makeAntigravityAcpAdapterFlavor`, `makeAntigravityAcpRuntime`, and
+  `makeAcpAdapterV2` (ADR-0001, ADR-0051):
   - **No host `node:sqlite` or host file reads**: `makeAntigravityAcpAdapterFlavor` is called without `profileDirectory`
     so `AntigravityAdapterV2` skips host `node:sqlite` (`watchAntigravityPromptOutcome` / `AntigravityChildWork`), and
     `makeAntigravityAcpRuntime` receives `clientFileReads: false`.
-  - **Container-free readiness**: `probe` returns the pinned image version (`CLIS.antigravity.version`) and validates
-    Cloud Environment auth (`gemini-api-key` only in SPI-1463; `agent-platform` refused per M0 / ADR-0024 / ADR-0016;
-    `oauth-*` stubbed cleanly until SPI-1464) without spawning a Container, and `setup.canInstall` is pinned `false`.
+  - **Container-free readiness & warm DO KV catalog**: `probe` returns the pinned image version
+    (`CLIS.antigravity.version`) and validates Cloud Environment auth (`oauth-personal`, `oauth-business`,
+    `gemini-api-key`; `agent-platform` refused per M0 / ADR-0024 / ADR-0016) without spawning a Container, and
+    `setup.canInstall` is pinned `false`. Discovered models, `thought_level` options, and `supportedRuntimeModes` are
+    persisted secret-free in DO KV so snapshots stay warm across Environment DO restarts.
+  - **Direct CLI sign-in & ACP usage (SPI-1464)**: `oauth-personal` (`agy acp --login`) and `oauth-business`
+    (`agy acp` + `/opt/t3flare/antigravity/browser/xdg-open` shim + `AuthRunner.forwardCallback` rewriting
+    `localhost` -> `127.0.0.1`) run in the Auth runner Container, seal `gemini/antigravity-acp/antigravity-oauth-token`
+    in `cliSignInStore`, wire `ProviderInstance.auth` (`setup.canAuthenticate: true`), run `refreshModels` in the Auth
+    runner (zero Projects required), and record per-turn ACP usage (`usage_update` / `PromptResponse.usage` under
+    `geminiPromptUsage: true`) in `t3flare_usage` without double-counting Model-relayed `gemini-api-key` turns.
   - **HTTP MCP relay & Direct permission auto-allow**: `makeRuntime` supplies HTTP MCP servers (`t3-code` rewritten via
     `t3McpForCli`, plus Direct relay servers with `Bearer <toolHandle>`) on `start`, `loadSession`, `resumeSession`, and
     `forkSession`. `isAntigravityRelayedMcpRequest` matches `agy` 1.5.19's `Run mcp_<server>_<tool>` and

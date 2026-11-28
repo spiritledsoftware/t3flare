@@ -21,6 +21,7 @@ import { isClaudeRelayEndpointSlug } from "./acpProfiles.ts";
 import { type CliName, profileLaunch } from "./cliProfiles.ts";
 import { isKeepableSession, KEEPABLE_SESSION_LENGTH } from "@t3flare/sandbox-image/process";
 import { nativeCallRecorder, nativeProtocolOf } from "../provider/cli/nativeCalls.ts";
+import { ANTIGRAVITY_SIGN_IN_DRIVER } from "../provider/cli/antigravityAuth.ts";
 import { AntigravitySpawn } from "../provider/cli/antigravityDriver.ts";
 import { CliSpawn } from "../provider/cli/wrapper.ts";
 import { takeEnvironmentSkillsAt } from "../provider/cli/environmentSkillsTake.ts";
@@ -196,8 +197,26 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
       name === "opencode" ? opencodeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel()) : undefined;
     // SPI-1170: pi on every endpoint that lists a model.
     const piRelay = name === "pi" ? piRelayOf(services.modelEndpoints?.()) : undefined;
-    // SPI-1463: Antigravity provider-instance launch configuration from `AntigravityCliDriver`.
-    const antigravity = name === "antigravity" ? yield* AntigravitySpawn : undefined;
+    // SPI-1463, SPI-1464: Antigravity provider-instance launch configuration from `AntigravityCliDriver`.
+    // For `oauth-personal` / `oauth-business`, load the sealed opaque auth bundle under `cli-sign-in/antigravity/<instanceId>`.
+    const antigravityBase = name === "antigravity" ? yield* AntigravitySpawn : undefined;
+    const antigravityNeedsSignIn =
+      antigravityBase !== undefined &&
+      (antigravityBase.authMethod === "oauth-personal" || antigravityBase.authMethod === "oauth-business") &&
+      antigravityBase.authFiles === undefined &&
+      antigravityBase.instanceId !== undefined &&
+      services.cliSignIns?.has(ANTIGRAVITY_SIGN_IN_DRIVER, antigravityBase.instanceId) === true;
+    const antigravityBundle = antigravityNeedsSignIn
+      ? yield* Effect.promise(() =>
+          services.cliSignIns!.load(ANTIGRAVITY_SIGN_IN_DRIVER, antigravityBase!.instanceId!).catch(() => undefined),
+        )
+      : undefined;
+    const antigravity =
+      antigravityBase === undefined
+        ? undefined
+        : antigravityBundle === undefined
+          ? antigravityBase
+          : { ...antigravityBase, authFiles: antigravityBundle.files };
     // SPI-1176: a CLI with no endpoint for its API is refused by its profile, saying so.
     // ADR-0028: the process's tool handle for the relay's third-party servers (the session's; pi spawns outside the
     // session's fiber and gets one of its own).

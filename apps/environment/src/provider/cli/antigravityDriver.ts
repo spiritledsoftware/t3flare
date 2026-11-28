@@ -1,14 +1,22 @@
-// @effect-diagnostics effectFnOpportunity:off
-// Google Antigravity CLI (`agy`) in the Cloud Environment (SPI-1463; ADR-0051, ADR-0001): layers over stock t3code's
-// Antigravity ACP stack (`AntigravityAdapterV2`, `AntigravityProtocol`, `AntigravityAcpSupport`, `AntigravityProvider`,
-// `AntigravityAuth`) while keeping host-bound pieces off workerd (`clientFileReads: false`, no host `node:sqlite`,
+// @effect-diagnostics effectFnOpportunity:off globalDate:off cryptoRandomUUID:off
+// Google Antigravity CLI (`agy`) in the Cloud Environment (SPI-1463, SPI-1464; ADR-0051, ADR-0001): layers over stock
+// t3code's Antigravity ACP stack (`AntigravityAdapterV2`, `AntigravityProtocol`, `AntigravityAcpSupport`,
+// `AntigravityProvider`) while keeping host-bound pieces off workerd (`clientFileReads: false`, no host `node:sqlite`,
 // pinned Workspace image version without spawning a Container, `makePiDurableTextGeneration()`, and `wrapCliAdapter`
 // for Container holds, Turn limit, Park after, and HTTP MCP relay for `t3-code` and Direct servers).
 //
-// Supported in SPI-1463: `gemini-api-key` routed through the Model relay (`ag-<hash>` target + per-process Handle;
-// ADR-0016). `agent-platform` is refused per M0 verification (ADR-0051 §4, ADR-0024). `oauth-personal` and
-// `oauth-business` direct CLI sign-in belong to SPI-1464 (after SPI-1461 Auth runner) and fail gracefully here without
-// affecting boot.
+// Supported auth modes:
+// - `oauth-personal` & `oauth-business`: direct CLI sign-in via the Auth runner Container (`antigravityAuth.ts`),
+//   opaque token sealed in `cliSignInStore` (`cli-sign-in/antigravity/<instanceId>`), materialized at mode 0600 inside
+//   each `agy` process's ephemeral Container-local home (direct to Google, zero Model relay), with ACP usage recorded
+//   in `t3flare_usage` (`antigravityUsage.ts`) and model refresh running in the Auth runner Container (zero Projects
+//   required).
+// - `gemini-api-key`: routed through the Model relay (`ag-<hash>` target + per-process Handle; ADR-0016), with usage
+//   counted solely by the Model relay (zero ACP double-counting) and `auth: undefined`.
+// - `agent-platform`: refused per M0 verification (ADR-0051 §4, ADR-0024, ADR-0016).
+//
+// Secret-free discovered models, `thought_level` capabilities, and `rememberedRuntimeModes` are cached in DO KV so
+// provider snapshots stay warm across Environment DO restarts without spawning a Container.
 import {
   AntigravitySettings,
   isSecretReference,
@@ -17,10 +25,14 @@ import {
   ProviderSetupError,
   RuntimeMode,
   type ServerProvider,
+  ServerProviderModel,
   settingsSecretLiteral,
 } from "@t3tools/contracts";
+import { EMPTY_ENDPOINTS } from "@t3flare/models/endpoints";
 import { ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE, antigravityRelayTargetId } from "@t3flare/models/relay";
+import type { UsageEntry } from "@t3flare/models/usage";
 import { CLIS } from "@t3flare/sandbox-image/clis";
+import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import { fromWorkspace, REPO_ROOT } from "@t3flare/workspace-client";
 import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -45,6 +57,7 @@ import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshot
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -52,9 +65,11 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
@@ -62,7 +77,7 @@ import {
   makeAntigravityAcpAdapterFlavor,
   type AntigravityAdapterV2RuntimeInput,
 } from "t3/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts";
-import { makeAntigravityAuth, type AntigravityAuth } from "t3/src/provider/AntigravityAuth.ts";
+import type { AntigravityAuth } from "t3/src/provider/AntigravityAuth.ts";
 import { makeAntigravityProvider } from "t3/src/provider/AntigravityProvider.ts";
 import { antigravityAuthLabel, isAntigravitySignInRequiredError } from "t3/src/provider/antigravityAuthSupport.ts";
 import {
@@ -73,16 +88,34 @@ import {
   makeAntigravityAcpRuntime,
 } from "t3/src/provider/acp/AntigravityAcpSupport.ts";
 
-import { ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE, type AntigravityLaunchConfig } from "../../agents/acpProfiles.ts";
+import type { AntigravityLaunchConfig } from "../../agents/acpProfiles.ts";
+import { type AuthRunnerHandle, type AuthRunnerRunInput, startAuthRunnerSession } from "../../agents/authRunner.ts";
 import { environmentServices } from "../../agents/bindings.ts";
 import { relayUrl } from "../../agents/cliProfiles.ts";
+import type { CliSignInStore } from "../../credentials/cliSignIn.ts";
+import type { KvStorage } from "../../harness/keys.ts";
 import { workersLog } from "../../platform/workersLog.ts";
 import { cliSnapshotForCwd, environmentSkillsAccess, type SkillsAccess } from "../skills.ts";
 import { makePiDurableTextGeneration } from "../textGeneration.ts";
+import {
+  ANTIGRAVITY_AUTH_TOKEN_FILE,
+  ANTIGRAVITY_SIGN_IN_DRIVER,
+  antigravityAuthRunnerInput,
+  makeAntigravityCliAuth,
+  type AntigravityOAuthMethod,
+} from "./antigravityAuth.ts";
+import {
+  extractAntigravityPromptResponseUsage,
+  extractAntigravityUsageUpdateNotification,
+  normalizeAntigravityUsageModel,
+} from "./antigravityUsage.ts";
 import { t3McpForCli } from "./relayedMcp.ts";
 import { CliSpawn, type CliSessions, wrapCliAdapter } from "./wrapper.ts";
 
 export const ANTIGRAVITY_CLI_DRIVER = ProviderDriverKind.make("antigravity");
+
+/** DO KV key prefix for secret-free cached Antigravity model catalogs and runtime modes (`…:<relayTargetId>`). */
+export const ANTIGRAVITY_CATALOG_CACHE_PREFIX = "t3flare:antigravity:catalog:";
 
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
@@ -93,6 +126,16 @@ const RememberedRuntimeModes = Schema.fromJsonString(
 );
 const decodeRememberedRuntimeModes = Schema.decodeUnknownOption(RememberedRuntimeModes);
 const encodeRememberedRuntimeModes = Schema.encodeSync(RememberedRuntimeModes);
+
+const CachedAntigravityCatalog = Schema.Struct({
+  v: Schema.Literal(1),
+  authMethod: Schema.String,
+  models: Schema.Array(ServerProviderModel),
+  supportedRuntimeModes: Schema.Array(RuntimeMode),
+  updatedAt: Schema.Number,
+});
+type CachedAntigravityCatalog = Schema.Schema.Type<typeof CachedAntigravityCatalog>;
+const decodeCachedCatalog = Schema.decodeUnknownOption(CachedAntigravityCatalog);
 
 const SELF_INVOCATION = { command: "t3flare-no-self-invocation", entrypoint: undefined } as const;
 const REFRESH_FAILED = "Could not refresh Antigravity models. The previous model list is unchanged.";
@@ -118,7 +161,10 @@ export const AntigravitySpawn = Context.Reference<AntigravityLaunchConfig | unde
   defaultValue: () => undefined,
 });
 
-/** Validates `AntigravitySettings` for the Cloud Environment; returns null when runnable in SPI-1463, else the reason. */
+const isOAuthAuthMethod = (method: AntigravitySettings["authMethod"]): method is AntigravityOAuthMethod =>
+  method === "oauth-personal" || method === "oauth-business";
+
+/** Validates `AntigravitySettings` for the Cloud Environment; returns null when runnable, else the reason. */
 export const antigravityCloudAuthIssue = (
   settings: Pick<AntigravitySettings, "authMethod" | "apiKey" | "gcpProject" | "gcpLocation">,
 ): string | null => {
@@ -126,8 +172,11 @@ export const antigravityCloudAuthIssue = (
     case "agent-platform":
       return ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE;
     case "oauth-personal":
+      return null;
     case "oauth-business":
-      return ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE;
+      return settings.gcpProject.trim() !== "" && settings.gcpLocation.trim() !== ""
+        ? null
+        : "Gemini Enterprise needs a GCP project and location in the Antigravity provider settings.";
     case "gemini-api-key": {
       if (isSecretReference(settings.apiKey)) {
         return "Antigravity host secret-provider references are not available in the Cloud Environment (ADR-0024); enter the Gemini API key directly in Settings → Providers → Antigravity.";
@@ -294,7 +343,7 @@ const refreshFailureDetail = (cause: unknown): string =>
     ? `${REFRESH_FAILED} Antigravity reported: ${PYTHON_SOCKS_REQUIRED}`
     : REFRESH_FAILED;
 
-/** Picks a ready Project Workspace path for disposable connect/refresh sessions until SPI-1461 Auth runner lands. */
+/** Picks a ready Project Workspace path for `gemini-api-key` disposable refresh sessions (needs Model relay Handle). */
 const defaultDisposableCwd = (): string | undefined => {
   try {
     const project = environmentServices()
@@ -304,6 +353,208 @@ const defaultDisposableCwd = (): string | undefined => {
   } catch {
     return undefined;
   }
+};
+
+const defaultStartAuthSession = (input: AuthRunnerRunInput): Promise<AuthRunnerHandle> => {
+  const runner = environmentServices().authRunner;
+  if (runner === undefined) {
+    return Promise.reject(new Error("the Auth runner is not available in this Environment"));
+  }
+  return startAuthRunnerSession({ remote: runner.remote, environmentEpoch: runner.environmentEpoch }, input);
+};
+
+const readModelFromConfigOptions = (
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
+): string | undefined => {
+  const option = configOptions?.find((entry) => entry.id === "model" || entry.category === "model");
+  return option?.type === "select" ? normalizeAntigravityUsageModel(option.currentValue) : undefined;
+};
+
+const readModelFromStartResult = (started: AcpSessionRuntime.AcpSessionRuntimeStartResult): string | undefined =>
+  readModelFromConfigOptions(started.sessionSetupResult.configOptions) ??
+  normalizeAntigravityUsageModel(started.sessionSetupResult.models?.currentModelId);
+
+/**
+ * Adapts an Auth runner one-shot process (`startAuthRunnerSession`) into an Effect `ChildProcessSpawner`, so
+ * `makeAntigravityAcpRuntime` can run model refresh directly inside the short-lived Auth runner Container with zero
+ * Projects or Workspaces and guaranteed `handle.stop()` Container cleanup on scope release.
+ */
+export const makeAuthRunnerChildProcessSpawner = (
+  runnerInput: AuthRunnerRunInput,
+  startSession: (input: AuthRunnerRunInput) => Promise<AuthRunnerHandle> = defaultStartAuthSession,
+): ChildProcessSpawner.ChildProcessSpawner["Service"] =>
+  ChildProcessSpawner.make(() =>
+    Effect.gen(function* () {
+      const handle = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: () => startSession(runnerInput),
+          catch: (cause) =>
+            PlatformError.systemError({
+              _tag: "Unknown",
+              module: "ChildProcess",
+              method: "spawn",
+              description: `t3flare: Auth runner start failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+              pathOrDescriptor: "antigravity",
+            }),
+        }),
+        (acquired) => Effect.promise(() => acquired.stop().catch(() => undefined)),
+      );
+      let running = true;
+      const exitPromise = handle.exit.then((code) => {
+        running = false;
+        return code;
+      });
+      const streamOf = (queue: AuthRunnerHandle["stdout"]) =>
+        Stream.fromAsyncIterable(queue, (cause) =>
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "spawn",
+            description: `t3flare: reading Auth runner stream: ${String(cause)}`,
+            pathOrDescriptor: "antigravity",
+          }),
+        );
+      const stdout = streamOf(handle.stdout);
+      const stderr = streamOf(handle.stderr);
+      return ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.map(
+          Effect.promise(() => exitPromise),
+          (code) => ChildProcessSpawner.ExitCode(code),
+        ),
+        isRunning: Effect.sync(() => running),
+        kill: () => Effect.promise(() => handle.stop().catch(() => undefined)),
+        stdin: Sink.forEach((chunk: Uint8Array) => Effect.promise(() => handle.write(chunk))).pipe(
+          Sink.ensuring(Effect.promise(() => handle.closeStdin().catch(() => undefined))),
+        ),
+        stdout,
+        stderr,
+        all: Stream.merge(stdout, stderr),
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
+    }),
+  );
+
+/** Direct CLI sign-in usage recording hook for Antigravity OAuth/Enterprise runtimes (ADR-0051 §5, SPI-1464). */
+export interface AntigravityDirectUsageRecorder {
+  /** True ONLY for direct OAuth/Enterprise turns (never for Model-relayed `gemini-api-key` turns). */
+  readonly active: () => boolean;
+  readonly sessionId: () => string;
+  readonly fallbackModel: () => string | undefined;
+  readonly record: (entries: ReadonlyArray<UsageEntry>) => void;
+  readonly now?: () => number;
+}
+
+/**
+ * Wraps an Antigravity ACP runtime to record per-turn ACP usage (`usage_update` token payloads or `PromptResponse.usage`)
+ * into `t3flare_usage` ONLY when `recorder.active()` is true (`oauth-personal` / `oauth-business`), deduping per turn
+ * and tracking the resolved model id across `start`, `setModel`, `setConfigOption`, and `config_option_update`.
+ */
+export const wrapAntigravityDirectUsageRuntime = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  recorder: AntigravityDirectUsageRecorder,
+): AcpSessionRuntime.AcpSessionRuntime["Service"] => {
+  let activeModel: string | undefined;
+  let turnUsageRecorded = false;
+
+  const modelNow = (): string | undefined => activeModel ?? normalizeAntigravityUsageModel(recorder.fallbackModel());
+
+  const recordEntries = (entries: ReadonlyArray<UsageEntry>): void => {
+    if (entries.length === 0) return;
+    turnUsageRecorded = true;
+    try {
+      recorder.record(entries);
+    } catch {
+      // Usage recording must never break or fail an active agent turn.
+    }
+  };
+
+  const noteStart = (started: AcpSessionRuntime.AcpSessionRuntimeStartResult) => {
+    const model = readModelFromStartResult(started);
+    if (model !== undefined) activeModel = model;
+  };
+
+  return {
+    ...runtime,
+    start: () => runtime.start().pipe(Effect.tap((started) => Effect.sync(() => noteStart(started)))),
+    loadSession: (sessionId, activation) =>
+      runtime.loadSession(sessionId, activation).pipe(Effect.tap((started) => Effect.sync(() => noteStart(started)))),
+    resumeSession: (sessionId, activation) =>
+      runtime.resumeSession(sessionId, activation).pipe(Effect.tap((started) => Effect.sync(() => noteStart(started)))),
+    forkSession: (sessionId, activation, meta) =>
+      runtime
+        .forkSession(sessionId, activation, meta)
+        .pipe(Effect.tap((started) => Effect.sync(() => noteStart(started)))),
+    setModel: (modelId) =>
+      runtime.setModel(modelId).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            const normalized = normalizeAntigravityUsageModel(modelId);
+            if (normalized !== undefined) activeModel = normalized;
+          }),
+        ),
+      ),
+    setSessionModel: (modelId) =>
+      runtime.setSessionModel(modelId).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            const normalized = normalizeAntigravityUsageModel(modelId);
+            if (normalized !== undefined) activeModel = normalized;
+          }),
+        ),
+      ),
+    setConfigOption: (optionId, value, optionConfig) =>
+      runtime.setConfigOption(optionId, value, optionConfig).pipe(
+        Effect.tap((result) =>
+          Effect.sync(() => {
+            const fromResult = readModelFromConfigOptions(result.configOptions);
+            if (fromResult !== undefined) {
+              activeModel = fromResult;
+            } else if (optionId === "model" && typeof value === "string") {
+              const normalized = normalizeAntigravityUsageModel(value);
+              if (normalized !== undefined) activeModel = normalized;
+            }
+          }),
+        ),
+      ),
+    handleSessionUpdate: (handler) =>
+      runtime.handleSessionUpdate((notification) => {
+        const update = notification.update as unknown as Record<string, unknown>;
+        if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+          const updatedModel = readModelFromConfigOptions(
+            update.configOptions as ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+          );
+          if (updatedModel !== undefined) activeModel = updatedModel;
+        }
+        if (recorder.active()) {
+          recordEntries(
+            extractAntigravityUsageUpdateNotification(notification, {
+              session: recorder.sessionId(),
+              fallbackModel: modelNow(),
+              now: (recorder.now ?? Date.now)(),
+            }),
+          );
+        }
+        return handler(notification);
+      }),
+    prompt: (payload, promptOptions) =>
+      Effect.gen(function* () {
+        turnUsageRecorded = false;
+        const result = yield* runtime.prompt(payload, promptOptions);
+        if (!turnUsageRecorded && recorder.active()) {
+          recordEntries(
+            extractAntigravityPromptResponseUsage(result, {
+              session: recorder.sessionId(),
+              fallbackModel: modelNow(),
+              now: (recorder.now ?? Date.now)(),
+            }),
+          );
+        }
+        return result;
+      }),
+  };
 };
 
 export type AntigravityCliDriverEnv =
@@ -319,7 +570,7 @@ export type AntigravityCliDriverEnv =
   | SecureRandom.SecureRandom;
 
 export interface AntigravityCliInstanceOverrides {
-  /** Override for tests or SPI-1464 Auth runner: supplies a disposable runtime cwd (e.g. an Auth runner Container). */
+  /** Override for tests: supplies a disposable runtime cwd (for `gemini-api-key` or mock OAuth runtimes). */
   readonly disposableCwd?: () => string | undefined;
   /** Override for tests: supplies the unguarded runtime instead of spawning `antigravity acp`. */
   readonly makeRuntime?: (
@@ -333,7 +584,27 @@ export interface AntigravityCliInstanceOverrides {
   readonly relayServers?: () => ReadonlyArray<string>;
   /** Override for tests: Skills access for `snapshotForCwd`. */
   readonly skillsAccess?: SkillsAccess;
+  /** Override for tests: CLI sign-in store (`cli-sign-in/antigravity/<instanceId>`). */
+  readonly cliSignIns?: () => CliSignInStore | undefined;
+  /** Override for tests: Auth runner session starter (for sign-in, logout, and OAuth `refreshModels`). */
+  readonly startAuthSession?: (input: AuthRunnerRunInput) => Promise<AuthRunnerHandle>;
+  /** Override for tests: deterministic key generator for Auth runner processes. */
+  readonly newAuthKey?: () => string;
+  /** Override for tests: DO KV storage for warm secret-free catalog caching. */
+  readonly kv?: KvStorage & { delete(key: string): unknown };
+  /** Override for tests: direct CLI sign-in usage recorder (defaults to `environmentServices().usage.record`). */
+  readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
+  /** Override for tests: clock for direct usage timestamps. */
+  readonly now?: () => number;
 }
+
+const safeServices = () => {
+  try {
+    return environmentServices();
+  } catch {
+    return undefined;
+  }
+};
 
 /** One instance of `AntigravityCliDriver` (`ProviderDriver.create`'s body), testable with optional overrides. */
 export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.create")(function* (
@@ -360,19 +631,68 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
   const realMcpSessions = yield* McpProviderSessions.McpProviderSessions;
 
   const settings = { ...config, enabled } satisfies AntigravitySettings;
+  const isOAuth = isOAuthAuthMethod(settings.authMethod);
   const authConfigIssue = antigravityCloudAuthIssue(settings);
   const relayTargetId = yield* Effect.promise(() => antigravityRelayTargetId(instanceId));
   const relayServers = overrides.relayServers ?? (() => environmentServices().relayServers());
   const skillsAccess = overrides.skillsAccess ?? environmentSkillsAccess();
+  const getCliSignIns = overrides.cliSignIns ?? (() => safeServices()?.cliSignIns);
+  const getKv = () => overrides.kv ?? safeServices()?.kv;
+  const catalogKvKey = `${ANTIGRAVITY_CATALOG_CACHE_PREFIX}${relayTargetId}`;
 
   const spawnConfig: AntigravityLaunchConfig = {
     authMethod: settings.authMethod,
+    instanceId,
     ...(settings.authMethod === "gemini-api-key" ? { relayTargetId } : {}),
     ...(settings.gcpProject ? { gcpProject: settings.gcpProject } : {}),
     ...(settings.gcpLocation ? { gcpLocation: settings.gcpLocation } : {}),
   };
 
-  // Persist last advertised runtime modes (whether `agy` offers Auto) in the State directory across DO evictions.
+  // Load secret-free cached models, thought_level options, and runtime modes from DO KV (zero Container spawn).
+  const loadCachedCatalog = (): CachedAntigravityCatalog | undefined => {
+    try {
+      const raw = getKv()?.get<unknown>(catalogKvKey);
+      return decodeCachedCatalog(raw).pipe(
+        Option.filter((saved) => saved.authMethod === settings.authMethod),
+        Option.getOrUndefined,
+      );
+    } catch {
+      return undefined;
+    }
+  };
+  let cachedCatalog: CachedAntigravityCatalog | undefined = loadCachedCatalog();
+  let authExpired = false;
+
+  const persistCachedCatalog = (
+    models: ReadonlyArray<ServerProviderModel>,
+    supportedRuntimeModes: ReadonlyArray<RuntimeMode>,
+  ): void => {
+    if (models.length === 0) return;
+    const record: CachedAntigravityCatalog = {
+      v: 1,
+      authMethod: settings.authMethod,
+      models: [...models],
+      supportedRuntimeModes: [...supportedRuntimeModes],
+      updatedAt: (overrides.now ?? Date.now)(),
+    };
+    cachedCatalog = record;
+    try {
+      getKv()?.put(catalogKvKey, record);
+    } catch {
+      // Cache persistence is best-effort and must never fail a session or refresh.
+    }
+  };
+
+  const clearCachedCatalog = (): void => {
+    cachedCatalog = undefined;
+    try {
+      getKv()?.delete(catalogKvKey);
+    } catch {
+      // Best-effort cleanup.
+    }
+  };
+
+  // Persist last advertised runtime modes in State directory as secondary fallback beside DO KV.
   const runtimeModesPath = path.join(
     host.paths.stateDir,
     "providers",
@@ -380,7 +700,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     relayTargetId,
     "t3-runtime-modes.json",
   );
-  const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
+  const fileRememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
     Effect.map((contents) =>
       decodeRememberedRuntimeModes(contents).pipe(
         Option.filter((saved) => saved.authMethod === settings.authMethod),
@@ -390,6 +710,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     ),
     Effect.orElseSucceed(() => undefined),
   );
+  const rememberedRuntimeModes = cachedCatalog?.supportedRuntimeModes ?? fileRememberedRuntimeModes;
 
   const continuationIdentity = defaultProviderContinuationIdentity({
     driverKind: ANTIGRAVITY_CLI_DRIVER,
@@ -403,16 +724,100 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     continuationGroupKey: continuationIdentity.continuationKey,
   });
   const sessions: CliSessions = new Map();
+
   const classifyModels = (draft: ServerProviderDraft): Effect.Effect<ServerProvider> =>
     currentCatalog.pipe(
       Effect.map((catalog) => {
-        const stamped = stampIdentity(ModelCatalog.applyModelCatalog(draft, catalog));
-        // Binary is baked into the Workspace image (never host-installed, ADR-0024).
-        // For API-key modes, keys are configured in Settings (no OAuth sign-in / Sign out button);
-        // OAuth `canAuthenticate` / `canLogout` come online in SPI-1464.
+        if (isOAuth) {
+          const store = getCliSignIns();
+          const signIn = store?.status(ANTIGRAVITY_SIGN_IN_DRIVER, instanceId);
+          const signedIn = signIn?.signedIn === true;
+          const effectiveSignedIn = signedIn && !authExpired;
+          const canAuthenticate = authConfigIssue === null && store?.available === true;
+          const hydratedDraft: ServerProviderDraft =
+            effectiveSignedIn && authConfigIssue === null && draft.models.length === 0 && cachedCatalog !== undefined
+              ? {
+                  ...draft,
+                  models: cachedCatalog.models,
+                  supportedRuntimeModes: cachedCatalog.supportedRuntimeModes,
+                }
+              : !effectiveSignedIn
+                ? { ...draft, models: [] }
+                : draft;
+          const stamped = stampIdentity(ModelCatalog.applyModelCatalog(hydratedDraft, catalog));
+          if (authConfigIssue !== null) {
+            return {
+              ...stamped,
+              auth: {
+                ...stamped.auth,
+                status: effectiveSignedIn ? ("authenticated" as const) : ("unauthenticated" as const),
+                type: settings.authMethod,
+                label: antigravityAuthLabel(settings.authMethod),
+                canLogout: signedIn,
+              },
+              setup: { canAuthenticate: false, canInstall: false },
+            };
+          }
+          if (effectiveSignedIn) {
+            const { message: _uncheckedMessage, ...withoutMessage } = stamped;
+            return {
+              ...(stamped.status === "error" ? stamped : withoutMessage),
+              status: stamped.status === "error" ? ("error" as const) : ("ready" as const),
+              auth: {
+                status: "authenticated" as const,
+                type: settings.authMethod,
+                label: antigravityAuthLabel(settings.authMethod),
+                canLogout: true,
+                ...(signIn?.accountHint ? { email: signIn.accountHint } : {}),
+              },
+              setup: { canAuthenticate, canInstall: false },
+            };
+          }
+          const signInPrompt =
+            settings.authMethod === "oauth-business"
+              ? "Sign in with Gemini Enterprise to use Antigravity."
+              : "Sign in with Google to use Antigravity.";
+          return {
+            ...stamped,
+            status: stamped.status === "error" ? ("error" as const) : ("warning" as const),
+            message: stamped.status === "error" ? stamped.message : signInPrompt,
+            auth: {
+              status: "unauthenticated" as const,
+              type: settings.authMethod,
+              label: antigravityAuthLabel(settings.authMethod),
+              canLogout: signedIn,
+            },
+            setup: { canAuthenticate, canInstall: false },
+          };
+        }
+
+        // `gemini-api-key` and refused `agent-platform`: never expose OAuth sign-in / Sign out button.
+        const hydratedApiDraft: ServerProviderDraft =
+          settings.authMethod === "gemini-api-key" &&
+          authConfigIssue === null &&
+          draft.status !== "error" &&
+          draft.models.length === 0 &&
+          cachedCatalog !== undefined
+            ? {
+                ...draft,
+                status: "ready",
+                models: cachedCatalog.models,
+                supportedRuntimeModes: cachedCatalog.supportedRuntimeModes,
+              }
+            : draft;
+        const stamped = stampIdentity(ModelCatalog.applyModelCatalog(hydratedApiDraft, catalog));
+        const { message: _msg, ...withoutMsg } = stamped;
+        const base =
+          settings.authMethod === "gemini-api-key" &&
+          authConfigIssue === null &&
+          hydratedApiDraft.status === "ready" &&
+          draft.models.length === 0 &&
+          cachedCatalog !== undefined
+            ? withoutMsg
+            : stamped;
         return {
-          ...stamped,
-          auth: { ...stamped.auth, canLogout: false },
+          ...base,
+          auth: { ...base.auth, canLogout: false },
           setup: {
             canAuthenticate: false,
             canInstall: false,
@@ -420,6 +825,17 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
         };
       }),
     );
+
+  const recordDirectUsage =
+    overrides.recordDirectUsage ??
+    ((entries: ReadonlyArray<UsageEntry>) => {
+      const services = environmentServices();
+      services.usage.record(
+        entries,
+        services.modelEndpoints?.() ?? EMPTY_ENDPOINTS,
+        DateTime.toEpochMillis(DateTime.nowUnsafe()),
+      );
+    });
 
   const makeRuntime = Effect.fn("AntigravityCliDriver.makeRuntime")(function* (
     runtimeInput: AntigravityAdapterV2RuntimeInput,
@@ -530,7 +946,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
           });
 
-    return {
+    const baseRuntime = {
       ...rawRuntime,
       setMode: (modeId: string) =>
         rawRuntime.getModeState.pipe(
@@ -542,7 +958,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
           .pipe(
             Effect.tapError((cause): Effect.Effect<void> =>
               options.onAuthorizationUrl === undefined && isAntigravitySignInRequiredError(cause)
-                ? provider.onAuthRequired
+                ? onAuthRequired
                 : Effect.void,
             ),
           ),
@@ -553,11 +969,94 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       forkSession: (sessionId, activation, meta) =>
         rawRuntime.forkSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers), meta),
     } satisfies typeof rawRuntime;
+
+    // ADR-0051 §5, SPI-1464: record ACP usage ONLY for direct OAuth/Enterprise turns; `gemini-api-key` turns are
+    // counted solely by the Model relay so there is zero double-counting.
+    return isOAuth
+      ? wrapAntigravityDirectUsageRuntime(baseRuntime, {
+          active: () => session?.directCliSignIn !== false,
+          sessionId: () => session?.process?.key ?? session?.thread ?? "",
+          fallbackModel: () => session?.model,
+          record: recordDirectUsage,
+          ...(overrides.now === undefined ? {} : { now: overrides.now }),
+        })
+      : baseRuntime;
   });
 
   const makeDisposableRuntime = Effect.fn("AntigravityCliDriver.makeDisposableRuntime")(function* (input: {
     readonly onAuthorizationUrl?: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
   }) {
+    if (isOAuth) {
+      if (authConfigIssue !== null) {
+        return yield* new ProviderSetupError({
+          instanceId,
+          operation: "configure",
+          detail: authConfigIssue,
+        });
+      }
+      if (overrides.makeRuntime !== undefined) {
+        return yield* makeRuntime({
+          cwd: overrides.disposableCwd?.() ?? `${CLI_HOMES}/auth-refresh`,
+          mcpServers: [],
+          ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
+        });
+      }
+      const store = getCliSignIns();
+      const bundle =
+        store === undefined
+          ? undefined
+          : yield* Effect.promise(() => store.load(ANTIGRAVITY_SIGN_IN_DRIVER, instanceId).catch(() => undefined));
+      const tokenFile = bundle?.files[ANTIGRAVITY_AUTH_TOKEN_FILE];
+      if (bundle === undefined || typeof tokenFile !== "string" || tokenFile.length === 0) {
+        return yield* new ProviderSetupError({
+          instanceId,
+          operation: "start",
+          detail: "Sign in to Antigravity in provider settings before refreshing models.",
+        });
+      }
+      const key = (overrides.newAuthKey ?? (() => `proc-${crypto.randomUUID()}`))();
+      const runnerInput = antigravityAuthRunnerInput({
+        action: "refresh",
+        key,
+        authMethod: settings.authMethod as AntigravityOAuthMethod,
+        ...(settings.gcpProject ? { gcpProject: settings.gcpProject } : {}),
+        ...(settings.gcpLocation ? { gcpLocation: settings.gcpLocation } : {}),
+        authFiles: bundle.files,
+        timeoutMs: MODEL_REFRESH_TIMEOUT_MS,
+      });
+      const authSpawner = makeAuthRunnerChildProcessSpawner(
+        runnerInput,
+        overrides.startAuthSession ?? defaultStartAuthSession,
+      );
+      const rawRuntime = yield* makeAntigravityAcpRuntime({
+        cwd: `${CLI_HOMES}/${key}`,
+        mcpServers: [],
+        authMethod: settings.authMethod,
+        clientFileReads: false,
+        ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
+        childProcessSpawner: authSpawner,
+        spawn: {
+          command: "antigravity",
+          args: ["acp"],
+          cwd: `${CLI_HOMES}/${key}`,
+          env: {},
+          extendEnv: false,
+          shell: false,
+        },
+        ownDetachedProcessGroup: true,
+        ownDescendantProcessGroups: false,
+        linuxCgroupController: null,
+        processGroupPlatform: "linux",
+      }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+      return {
+        ...rawRuntime,
+        setMode: (modeId: string) =>
+          rawRuntime.getModeState.pipe(
+            Effect.flatMap((modeState) => rawRuntime.setMode(antigravitySessionMode(modeId, modeState))),
+          ),
+      } satisfies typeof rawRuntime;
+    }
+
     const cwd = (overrides.disposableCwd ?? defaultDisposableCwd)();
     if (cwd === undefined) {
       return yield* new ProviderSetupError({
@@ -573,10 +1072,18 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     });
   });
 
+  const saveCurrentCatalog = Effect.fn("AntigravityCliDriver.saveCurrentCatalog")(function* () {
+    const snap = yield* provider.snapshot.getSnapshot;
+    if (snap.models.length > 0) {
+      persistCachedCatalog(snap.models, snap.supportedRuntimeModes ?? []);
+    }
+  });
+
   const publishCatalog = Effect.fn("AntigravityCliDriver.publishCatalog")(function* (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     runtime: Pick<AcpSessionRuntime.AcpSessionRuntime["Service"], "getEvents" | "drainEvents" | "setModel">,
-  ) {
+  ): Effect.fn.Return<void, never, Scope.Scope> {
+    authExpired = false;
     yield* provider.onSessionStarted(started);
     yield* authFlow.onSignedInElsewhere;
     yield* Stream.runForEach(runtime.getEvents(), (event) => {
@@ -598,17 +1105,66 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       }
     }
     yield* runtime.drainEvents;
+    yield* saveCurrentCatalog();
   }, Effect.scoped);
 
-  const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
-    instanceId,
-    makeRuntime: makeDisposableRuntime,
-    onAuthenticated: publishCatalog,
-    onSignedOut: Effect.suspend(() => provider.onSignedOut),
-    usesBrowser: false,
+  const probeModelsOnce = Effect.fn("AntigravityCliDriver.probeModelsOnce")(function* (): Effect.fn.Return<
+    void,
+    AcpErrors.AcpError | ProviderSetupError,
+    Scope.Scope
+  > {
+    const runtime = yield* makeDisposableRuntime({});
+    const started = yield* runtime.start();
+    yield* publishCatalog(started, runtime);
+  }, Effect.scoped);
+
+  const onAuthRequired: Effect.Effect<void> = Effect.suspend(() => {
+    authExpired = true;
+    clearCachedCatalog();
+    return provider.onAuthRequired;
   });
 
-  // Never spawns a Container: readiness comes from the pinned Workspace image version and config validation.
+  const noopAuthFlow: Pick<AntigravityAuth, "withProcess" | "onSignedInElsewhere"> = {
+    withProcess: (_stop, task) => task,
+    onSignedInElsewhere: Effect.void,
+  };
+
+  const cliAuthFlow: AntigravityAuth | undefined = isOAuth
+    ? yield* makeAntigravityCliAuth({
+        instanceId,
+        authMethod: settings.authMethod as AntigravityOAuthMethod,
+        gcpProject: settings.gcpProject,
+        gcpLocation: settings.gcpLocation,
+        onSignedIn: Effect.suspend(() => {
+          authExpired = false;
+          return provider.snapshot.refresh.pipe(
+            Effect.asVoid,
+            Effect.andThen(
+              probeModelsOnce().pipe(
+                Effect.timeoutOrElse({
+                  duration: Duration.millis(MODEL_REFRESH_TIMEOUT_MS),
+                  orElse: () => Effect.void,
+                }),
+                Effect.ignore,
+              ),
+            ),
+          );
+        }),
+        onSignedOut: Effect.suspend(() => {
+          authExpired = false;
+          clearCachedCatalog();
+          return provider.onSignedOut;
+        }),
+        ...(overrides.cliSignIns === undefined ? {} : { cliSignIns: overrides.cliSignIns }),
+        ...(overrides.startAuthSession === undefined ? {} : { startSession: overrides.startAuthSession }),
+        ...(overrides.newAuthKey === undefined ? {} : { newKey: overrides.newAuthKey }),
+      })
+    : undefined;
+
+  const authFlow: Pick<AntigravityAuth, "withProcess" | "onSignedInElsewhere"> = cliAuthFlow ?? noopAuthFlow;
+
+  // Never spawns a Container: readiness comes from the pinned Workspace image version, config validation,
+  // `cliSignInStore` status, and warm DO KV catalog cache.
   const probe = Effect.gen(function* () {
     yield* modelCatalog.refreshInBackground;
     if (authConfigIssue !== null) {
@@ -644,13 +1200,21 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     }),
     ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
     rememberRuntimeModes: (modes) =>
-      writeFileStringAtomically({
-        filePath: runtimeModesPath,
-        contents: encodeRememberedRuntimeModes({ authMethod: settings.authMethod, modes }),
+      Effect.sync(() => {
+        if (cachedCatalog !== undefined) {
+          persistCachedCatalog(cachedCatalog.models, modes);
+        }
       }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
+        Effect.andThen(
+          writeFileStringAtomically({
+            filePath: runtimeModesPath,
+            contents: encodeRememberedRuntimeModes({ authMethod: settings.authMethod, modes }),
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
+          ),
+        ),
       ),
     supportsTextGeneration: Effect.succeed(false),
   }).pipe(
@@ -680,10 +1244,15 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       Effect.map((snapshot) => snapshot.slashCommands?.some((command) => command.name === "goal") === true),
     ),
     onSessionStarted: (started, cwd, session) =>
-      provider.onSessionStarted(started, cwd, session).pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
+      Effect.suspend(() => {
+        authExpired = false;
+        return provider
+          .onSessionStarted(started, cwd, session)
+          .pipe(Effect.andThen(saveCurrentCatalog()), Effect.andThen(authFlow.onSignedInElsewhere));
+      }),
     onSessionEvent: (event, cwd) => {
       if (event._tag === "ConfigOptionsUpdated") {
-        return provider.onConfigOptionsUpdated(event.configOptions);
+        return provider.onConfigOptionsUpdated(event.configOptions).pipe(Effect.andThen(saveCurrentCatalog()));
       }
       return event._tag === "AvailableCommandsUpdated"
         ? provider.onAvailableCommands(event.availableCommands, cwd)
@@ -723,14 +1292,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       const processScope = yield* Scope.make();
       yield* Effect.addFinalizer((exit) => Scope.close(processScope, exit));
       yield* authFlow
-        .withProcess(
-          Scope.close(processScope, Exit.void),
-          Effect.gen(function* () {
-            const runtime = yield* makeDisposableRuntime({});
-            const started = yield* runtime.start();
-            yield* publishCatalog(started, runtime);
-          }),
-        )
+        .withProcess(Scope.close(processScope, Exit.void), probeModelsOnce())
         .pipe(Effect.provideService(Scope.Scope, processScope));
     },
     Effect.scoped,
@@ -745,7 +1307,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
           }),
         ),
     }),
-    Effect.tapError((cause) => (isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void)),
+    Effect.tapError((cause) => (isAntigravitySignInRequiredError(cause) ? onAuthRequired : Effect.void)),
     Effect.mapError((cause) =>
       cause._tag === "ProviderDriverError"
         ? cause
@@ -753,7 +1315,9 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             driver: ANTIGRAVITY_CLI_DRIVER,
             instanceId,
             detail: isAntigravitySignInRequiredError(cause)
-              ? "Connect Antigravity in provider settings before refreshing models."
+              ? isOAuth
+                ? "Sign in to Antigravity in provider settings before refreshing models."
+                : "Connect Antigravity in provider settings before refreshing models."
               : cause._tag === "ProviderSetupError" &&
                   (cause.operation === "configure" || cause.operation === "resolve" || cause.operation === "start")
                 ? cause.detail
@@ -796,7 +1360,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       steerRestartsTurn: false,
     }),
     textGeneration: makePiDurableTextGeneration(),
-    // API-key instances have no OAuth sign-in or `/logout` prompt interception; SPI-1464 wires `authFlow.controller` for OAuth modes.
+    ...(cliAuthFlow === undefined ? {} : { auth: cliAuthFlow.controller }),
     refreshModels,
   } satisfies ProviderInstance;
 });

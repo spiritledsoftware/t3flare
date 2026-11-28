@@ -27,6 +27,7 @@ import type { PreviewStore } from "../preview/store.ts";
 import type { Updates } from "../updates/records.ts";
 import type { ParkedCards, ParkedChangeAnswer } from "../provider/cli/parked.ts";
 import type { CliSignInStore } from "../credentials/cliSignIn.ts";
+import type { KvStorage } from "../harness/keys.ts";
 import type { AuthRunnerRemote } from "./authRunner.ts";
 
 export interface EnvironmentServices {
@@ -131,6 +132,8 @@ export interface EnvironmentServices {
   readonly updates?: Updates;
   /** Sealed CLI sign-in opaque auth file store (ADR-0051 §2, SPI-1461). Absent in unit tests that omit it. */
   readonly cliSignIns?: CliSignInStore;
+  /** Environment DO KV storage for secret-free caches (e.g. warm Antigravity model catalog; SPI-1464). */
+  readonly kv?: KvStorage & { delete(key: string): unknown };
   /** Auth runner Container RPC target and boot epoch for CLI sign-in/sign-out (ADR-0051 §3, SPI-1466). */
   readonly authRunner?: {
     readonly remote: () => AuthRunnerRemote;

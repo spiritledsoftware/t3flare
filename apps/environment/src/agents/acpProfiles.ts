@@ -72,18 +72,27 @@ export const CLAUDE_PROJECTS = `${HARNESS_ROOT}/claude/projects`;
 export const OPENCODE_SNAPSHOT_DIR = `${HARNESS_ROOT}/opencode`;
 /** Where Antigravity's clean SQLite conversation snapshots, brain, and annotations live, synced (SPI-1463). */
 export const ANTIGRAVITY_SNAPSHOT_DIR = `${HARNESS_ROOT}/antigravity`;
-/** Message when Antigravity OAuth / Gemini Enterprise CLI sign-in is selected before SPI-1464 wires the Auth runner. */
-export const ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE =
-  "Antigravity Google account and Gemini Enterprise sign-in (CLI sign-in) are not yet enabled in this Cloud Environment; use Gemini API key (gemini-api-key) in Settings → Providers → Antigravity";
+/** The Antigravity wrapper binary in the Workspace image (SPI-1460, SPI-1463). */
+export const ANTIGRAVITY_EXECUTABLE = `${CLI_BIN}/antigravity`;
+/** Relative path under the ephemeral process home where `agy` 1.5.19 reads its opaque OAuth token (M0 §4.1). */
+const ANTIGRAVITY_TOKEN_REL_PATH = "gemini/antigravity-acp/antigravity-oauth-token";
 
-/** What the Antigravity driver gives `profileLaunch` for one spawned `agy acp` process (SPI-1463; SPI-1464 extends for OAuth). */
+/** What the Antigravity driver gives `profileLaunch` for one spawned `agy acp` process (SPI-1463, SPI-1464). */
 export interface AntigravityLaunchConfig {
   readonly authMethod: AntigravityRelayAuthMethod;
+  /** Provider instance id (used by `cliProcess.ts` to load `cli-sign-in/antigravity/<instanceId>`). */
+  readonly instanceId?: string;
   /** Required for `gemini-api-key`: the `ag-<32hex>` provider-instance Model relay target id. */
   readonly relayTargetId?: string;
-  /** Optional GCP project and location (used by `oauth-business` in SPI-1464). */
+  /** Optional GCP project and location (required by `oauth-business`, SPI-1464). */
   readonly gcpProject?: string;
   readonly gcpLocation?: string;
+  /**
+   * ADR-0051, SPI-1464: sealed opaque CLI sign-in auth files (`gemini/antigravity-acp/antigravity-oauth-token` ->
+   * base64) for `oauth-personal` and `oauth-business`. Materialized at mode 0600 inside `${home}` only, never synced,
+   * with zero Model relay Handle or base URL override.
+   */
+  readonly authFiles?: Readonly<Record<string, string>>;
 }
 /**
  * The image's OpenCode key plugin (apps/sandbox-image/image/opencode-key-plugin): the process's model handle on each
@@ -556,28 +565,66 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
   if (config === undefined)
     return { refused: "Antigravity requires a configured provider instance in Settings → Providers → Antigravity" };
   if (config.authMethod === "agent-platform") return { refused: ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE };
-  if (config.authMethod === "oauth-personal" || config.authMethod === "oauth-business")
-    return { refused: ANTIGRAVITY_OAUTH_UNAVAILABLE_MESSAGE };
-  const targetId = config.relayTargetId;
-  if (targetId === undefined || !isAntigravityRelayTargetId(targetId))
-    return { refused: "Antigravity Gemini API key mode requires a valid provider-instance relay target id" };
   const home = homeOf(input.key);
   const geminiHome = `${home}/gemini`;
   const thread = input.env.T3CODE_THREAD_ID;
+  const argv = [
+    ANTIGRAVITY_EXECUTABLE,
+    "acp",
+    "--gemini-dir",
+    geminiHome,
+    "--app-data-dir",
+    "antigravity-acp",
+    "--disable-telemetry",
+  ];
+
+  // ADR-0051 §2, SPI-1464: direct CLI sign-in (`oauth-personal` / `oauth-business`) talks straight to Google with
+  // sealed opaque auth files materialized at mode 0600 inside `${home}` only — zero Model relay, Handle, or base URL.
+  if (config.authMethod === "oauth-personal" || config.authMethod === "oauth-business") {
+    if (config.authMethod === "oauth-business" && (!config.gcpProject?.trim() || !config.gcpLocation?.trim())) {
+      return {
+        refused: "Gemini Enterprise needs a GCP project and location in Settings → Providers → Antigravity",
+      };
+    }
+    const token = config.authFiles?.[ANTIGRAVITY_TOKEN_REL_PATH];
+    if (typeof token !== "string" || token.length === 0) {
+      return {
+        refused: "Sign in to Antigravity in Settings → Providers → Antigravity before starting a session",
+      };
+    }
+    return {
+      argv,
+      env: {
+        HOME: `${home}/home`,
+        GEMINI_HOME: geminiHome,
+        LANG: "C.UTF-8",
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      },
+      ...dotfilesLaunch("antigravity", home, context.dotfiles),
+      files: [
+        {
+          path: `${geminiHome}/antigravity-acp/settings.json`,
+          text: antigravityProfileSettings(config),
+          mode: 0o600,
+        },
+      ],
+      links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
+      ...(thread === undefined ? {} : { thread }),
+      authFiles: config.authFiles!,
+      droppedEnv: dropped(input.env),
+    } satisfies Launch;
+  }
+
+  const targetId = config.relayTargetId;
+  if (targetId === undefined || !isAntigravityRelayTargetId(targetId))
+    return { refused: "Antigravity Gemini API key mode requires a valid provider-instance relay target id" };
   // M0 §4.1: isolate BOTH HOME ($HOME/.config/antigravity/plugin-secrets.json) and GEMINI_HOME ($GEMINI_HOME/antigravity-acp/).
   // M0 §4.3: `--process-per-session` is NOT required for single-session HTTP MCP servers.
   // ADR-0016: the real API key never enters the Container; `modelRelay: [targetId]` mints a per-process Handle in
   // `T3FLARE_MODEL_HANDLE`, which `t3flare-antigravity` hands to `agy` as `GEMINI_API_KEY`.
   return {
-    argv: [
-      `${CLI_BIN}/antigravity`,
-      "acp",
-      "--gemini-dir",
-      geminiHome,
-      "--app-data-dir",
-      "antigravity-acp",
-      "--disable-telemetry",
-    ],
+    argv,
     env: {
       HOME: `${home}/home`,
       GEMINI_HOME: geminiHome,
