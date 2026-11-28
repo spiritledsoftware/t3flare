@@ -3,7 +3,12 @@
 // process on the reserved `AUTH_RUNNER` `WorkspaceDO` instance (works with zero Projects/Workspaces), streams
 // stdin/stdout/stderr via the Process channel framing protocol, forwards validated loopback OAuth callbacks, captures
 // opaque auth files on exit, and guarantees Container cleanup via `stop()`.
-import { AUTH_RUNNER } from "@t3flare/harness-registry";
+import {
+  AUTH_RUNNER,
+  AUTH_RUNNER_READ_MAX_FAILURES,
+  AUTH_RUNNER_READ_RETRY_BASE_MS,
+  AUTH_RUNNER_READ_RETRY_MAX_MS,
+} from "@t3flare/harness-registry";
 import type {
   AuthRunnerCallbackAnswer,
   AuthRunnerCaptureSpec,
@@ -149,11 +154,16 @@ export const startAuthRunnerSession = async (
         consecutiveFailures = 0;
       } catch {
         consecutiveFailures++;
-        if (consecutiveFailures >= 5) {
+        if (consecutiveFailures >= AUTH_RUNNER_READ_MAX_FAILURES) {
           finish(129);
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, 200 * consecutiveFailures)));
+        await new Promise((resolve) =>
+          setTimeout(
+            resolve,
+            Math.min(AUTH_RUNNER_READ_RETRY_MAX_MS, AUTH_RUNNER_READ_RETRY_BASE_MS * consecutiveFailures),
+          ),
+        );
         continue;
       }
       if (readAnswer.batch !== 0) ack = readAnswer.batch;

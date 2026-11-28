@@ -5,22 +5,36 @@
 // t3flare never parses, refreshes, logs, or shares vendor tokens across drivers or instances: bundles are opaque
 // `{ files: Record<relPath, base64> }` maps validated strictly for relative paths and bounded by
 // `MAX_CLI_SIGN_IN_BYTES` (1 MiB).
-import { type CliSignInBundle, MAX_CLI_SIGN_IN_BYTES, validateCliSignInBundle } from "@t3flare/harness-registry";
+import {
+  type CliSignInBundle,
+  MAX_CLI_SIGN_IN_BYTES,
+  MAX_CLI_SIGN_IN_HINT_LENGTH,
+  MAX_CLI_SIGN_IN_KEY_LENGTH,
+  validateCliSignInBundle,
+} from "@t3flare/harness-registry";
 
 import type { KvStorage } from "../harness/keys.ts";
 import type { SealedStore } from "./sealed.ts";
 
-export { MAX_CLI_SIGN_IN_BYTES, type CliSignInBundle };
+export { MAX_CLI_SIGN_IN_BYTES, MAX_CLI_SIGN_IN_HINT_LENGTH, MAX_CLI_SIGN_IN_KEY_LENGTH, type CliSignInBundle };
 
 /** Safe identifier segment for a CLI sign-in driver or provider instance id (no `/`, `:`, whitespace, or traversal). */
-const KEY_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
+const KEY_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 const META_PREFIX = "t3flare:cli-sign-in:meta:";
 const INDEX_KEY = "t3flare:cli-sign-in:index";
 
 const assertSegment = (value: string, label: "driver" | "instanceId"): string => {
-  if (typeof value !== "string" || !KEY_SEGMENT.test(value) || value === "." || value === "..") {
-    throw new Error(`t3flare: invalid CLI sign-in ${label}`);
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`t3flare: invalid CLI sign-in ${label}: must be a non-empty string`);
+  }
+  if (value.length > MAX_CLI_SIGN_IN_KEY_LENGTH) {
+    throw new Error(
+      `t3flare: CLI sign-in ${label} exceeds MAX_CLI_SIGN_IN_KEY_LENGTH (${MAX_CLI_SIGN_IN_KEY_LENGTH} characters, got ${value.length})`,
+    );
+  }
+  if (!KEY_SEGMENT.test(value) || value === "." || value === "..") {
+    throw new Error(`t3flare: invalid CLI sign-in ${label} (allowed: letters, digits, '.', '_', '-')`);
   }
   return value;
 };
@@ -40,8 +54,17 @@ const parseIndexEntry = (entry: string): { readonly driver: string; readonly ins
   if (sep <= 0 || sep === entry.length - 1 || entry.indexOf(":", sep + 1) !== -1) return undefined;
   const driver = entry.slice(0, sep);
   const instanceId = entry.slice(sep + 1);
-  if (!KEY_SEGMENT.test(driver) || driver === "." || driver === "..") return undefined;
-  if (!KEY_SEGMENT.test(instanceId) || instanceId === "." || instanceId === "..") return undefined;
+  if (driver.length > MAX_CLI_SIGN_IN_KEY_LENGTH || !KEY_SEGMENT.test(driver) || driver === "." || driver === "..") {
+    return undefined;
+  }
+  if (
+    instanceId.length > MAX_CLI_SIGN_IN_KEY_LENGTH ||
+    !KEY_SEGMENT.test(instanceId) ||
+    instanceId === "." ||
+    instanceId === ".."
+  ) {
+    return undefined;
+  }
   return { driver, instanceId };
 };
 
@@ -113,10 +136,19 @@ export interface CliSignInStoreDeps {
   readonly now?: () => number;
 }
 
-const sanitizeHint = (value: string | null | undefined): string | null => {
-  if (typeof value !== "string") return null;
+const validateHint = (value: string | null | undefined, field: "accountHint" | "mode"): string | null => {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new Error(`t3flare: CLI sign-in ${field} must be a string or null`);
+  }
   const trimmed = value.trim();
-  return trimmed.length === 0 ? null : trimmed.slice(0, 256);
+  if (trimmed.length === 0) return null;
+  if (trimmed.length > MAX_CLI_SIGN_IN_HINT_LENGTH) {
+    throw new Error(
+      `t3flare: CLI sign-in ${field} exceeds MAX_CLI_SIGN_IN_HINT_LENGTH (${MAX_CLI_SIGN_IN_HINT_LENGTH} characters, got ${trimmed.length})`,
+    );
+  }
+  return trimmed;
 };
 
 const notSignedIn = (driver: string, instanceId: string): CliSignInStatus => ({
@@ -166,6 +198,8 @@ export const cliSignInStore = (deps: CliSignInStoreDeps): CliSignInStore => {
     async save(driver, instanceId, bundle, meta) {
       const validDriver = assertSegment(driver, "driver");
       const validInstance = assertSegment(instanceId, "instanceId");
+      const accountHint = meta?.accountHint !== undefined ? validateHint(meta.accountHint, "accountHint") : undefined;
+      const mode = meta?.mode !== undefined ? validateHint(meta.mode, "mode") : undefined;
       const validated = validateCliSignInBundle(bundle);
       const recordName = cliSignInRecordName(validDriver, validInstance);
       const payload: SealedCliSignInPayload = { v: 1, files: validated.files };
@@ -180,8 +214,8 @@ export const cliSignInStore = (deps: CliSignInStoreDeps): CliSignInStore => {
         updatedAt: ts,
         fileCount: validated.fileCount,
         totalBytes: validated.totalBytes,
-        accountHint: meta?.accountHint !== undefined ? sanitizeHint(meta.accountHint) : (existing?.accountHint ?? null),
-        mode: meta?.mode !== undefined ? sanitizeHint(meta.mode) : (existing?.mode ?? null),
+        accountHint: accountHint !== undefined ? accountHint : (existing?.accountHint ?? null),
+        mode: mode !== undefined ? mode : (existing?.mode ?? null),
       };
       kv.put(metaKeyOf(validDriver, validInstance), storedMeta);
       const entry = indexEntryOf(validDriver, validInstance);

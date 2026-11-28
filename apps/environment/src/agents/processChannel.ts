@@ -389,7 +389,7 @@ export class ProcessChannel {
     const place = this.#deps.place(input.cwd);
     if (place === undefined)
       throw new ProcessRefused(
-        `${({ pi: "Pi", codex: "Codex", claude: "Claude Code", opencode: "OpenCode", antigravity: "Antigravity" } as Record<string, string>)[input.cli] ?? input.cli} runs in a Workspace's Container, and ${input.cwd} is in none; start the thread in a project`,
+        `${({ pi: "Pi", codex: "Codex", claude: "Claude Code", opencode: "OpenCode" } as Record<string, string>)[input.cli] ?? input.cli} runs in a Workspace's Container, and ${input.cwd} is in none; start the thread in a project`,
       );
     const key = input.key ?? this.#deps.newKey();
     const process = new ChannelProcess(this, this.#nextPid++, key, place, input.cli);

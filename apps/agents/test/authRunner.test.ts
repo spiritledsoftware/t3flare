@@ -2,12 +2,19 @@
 // Process channel stdio streaming, validated loopback callback forwarding without query leaks, opaque file capture
 // on exit, unconditional Container destruction in `finally`, and 6-minute DO alarm cleanup after DO reset.
 // @effect-diagnostics globalTimers:off
-import { AUTH_RUNNER, AUTH_RUNNER_ALARM_MS, AUTH_TIMEOUT_MS } from "@t3flare/harness-registry";
+import {
+  AUTH_RUNNER,
+  AUTH_RUNNER_ALARM_MS,
+  AUTH_TIMEOUT_MS,
+  MAX_CALLBACK_TIMEOUT_MS,
+  MIN_AUTH_TIMEOUT_MS,
+  MIN_CALLBACK_TIMEOUT_MS,
+} from "@t3flare/harness-registry";
 import type { ProcessFrame } from "@t3flare/workspace-client";
 import { describe, expect, it } from "vitest";
 
 import { AuthRunner, type AuthRunnerContainer, isAuthRunnerOf } from "../src/workspace/authRunner.ts";
-import { bytes, type CliProcess, textOf } from "../src/workspace/processHost.ts";
+import { bytes, type CliProcess, READ_BYTES, textOf } from "../src/workspace/processHost.ts";
 
 const decoder = new TextDecoder();
 const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -45,6 +52,8 @@ const makeHarness = (
   options: {
     image?: string | undefined;
     captureResponse?: string;
+    captureGate?: Promise<void>;
+    destroyGate?: Promise<void>;
     callbackResponse?: string;
     failDestroyOnce?: boolean;
     failStart?: boolean;
@@ -76,6 +85,7 @@ const makeHarness = (
       if (argv[0] === "/usr/bin/true") return { exitCode: 0, stdout: "", stderr: "" };
       const script = argv[2] ?? "";
       if (script.includes("captureRoot")) {
+        if (options.captureGate !== undefined) await options.captureGate;
         return {
           exitCode: 0,
           stdout:
@@ -100,6 +110,7 @@ const makeHarness = (
       return p.process;
     },
     destroy: async () => {
+      if (options.destroyGate !== undefined) await options.destroyGate;
       destroys++;
       if (failDestroyLeft > 0) {
         failDestroyLeft--;
@@ -297,5 +308,174 @@ describe("AuthRunner", () => {
     expect(started).toMatchObject({ ok: false, reason: expect.stringMatching(/refused/) });
     expect(h.running()).toBe(false);
     expect(h.kv.size).toBe(0);
+  });
+
+  it("keeps key known during slow capture/destroy, refuses concurrent start, and returns captured files once finished", async () => {
+    let releaseCapture!: () => void;
+    const captureGate = new Promise<void>((resolve) => (releaseCapture = resolve));
+    const h = makeHarness({ captureGate });
+    const started = await h.runner.start({
+      key: "proc-auth-slow",
+      environmentEpoch: 1,
+      argv: ["/bin/true"],
+      env: {},
+      capture: { root: ".gemini" },
+    });
+    expect(started.ok).toBe(true);
+
+    // Process exits -> #finishSession enters `finishing` and blocks inside #captureAuthFiles
+    h.procs[0]!.exit(0);
+    await tick();
+
+    // (a) A read arriving during slow capture must NOT report key as unknown
+    const midRead = await h.runner.read({ keys: ["proc-auth-slow"], ack: 0, waitMs: 0 });
+    expect(midRead.unknown).toEqual([]);
+    expect(midRead.frames).toEqual([]);
+    expect(h.runner.result("proc-auth-slow")).toEqual({ done: false, epoch: 1 });
+
+    // (c) A concurrent start while finishing is refused cleanly
+    const racingStart = await h.runner.start({
+      key: "proc-auth-next",
+      environmentEpoch: 1,
+      argv: ["/bin/true"],
+      env: {},
+    });
+    expect(racingStart).toMatchObject({ ok: false, reason: expect.stringMatching(/already in progress/) });
+
+    // Release capture -> destroy runs -> result stored -> exit frame delivered
+    releaseCapture();
+    await tick();
+
+    const finalRead = await h.runner.read({ keys: ["proc-auth-slow"], ack: 0, waitMs: 0 });
+    expect(finalRead.unknown).toEqual([]);
+    expect(finalRead.frames.at(-1)).toMatchObject({ key: "proc-auth-slow", stream: "exit", code: 0 });
+    expect(h.runner.result("proc-auth-slow")).toEqual({
+      done: true,
+      epoch: 1,
+      exitCode: 0,
+      files: { ".gemini/oauth_creds.json": btoa('{"token":"opaque"}') },
+    });
+  });
+
+  it("prevents #finishSession from repopulating results or double-emitting exit when stop() races with capture", async () => {
+    let releaseCapture!: () => void;
+    const captureGate = new Promise<void>((resolve) => (releaseCapture = resolve));
+    const h = makeHarness({ captureGate });
+    await h.runner.start({
+      key: "proc-auth-stop-race",
+      environmentEpoch: 1,
+      argv: ["/bin/true"],
+      env: {},
+      capture: { root: ".gemini" },
+    });
+
+    h.procs[0]!.exit(0);
+    await tick();
+
+    // stop() arrives mid-capture
+    await h.runner.stop("proc-auth-stop-race");
+    expect(h.running()).toBe(false);
+    expect(h.runner.result("proc-auth-stop-race")).toEqual({ done: true, epoch: 1, unknown: true });
+
+    // Capture resolves afterwards: must NOT repopulate results or emit a second exit frame
+    releaseCapture();
+    await tick();
+
+    expect(h.runner.result("proc-auth-stop-race")).toEqual({ done: true, epoch: 1, unknown: true });
+    const drained: Array<ProcessFrame> = [];
+    let ack = 0;
+    for (let i = 0; i < 5; i++) {
+      const r = await h.runner.read({ keys: ["proc-auth-stop-race"], ack, waitMs: 0 });
+      if (r.batch === 0) break;
+      ack = r.batch;
+      drained.push(...r.frames);
+    }
+    const exits = drained.filter((f) => f.stream === "exit");
+    expect(exits).toHaveLength(1);
+    expect(exits[0]!.code).toBe(129);
+  });
+
+  it("keeps key known across multi-batch reads when stdout exceeds READ_BYTES before exit", async () => {
+    const h = makeHarness();
+    await h.runner.start({
+      key: "proc-auth-big",
+      environmentEpoch: 1,
+      argv: ["/bin/true"],
+      env: {},
+      capture: { root: ".gemini" },
+    });
+
+    const proc = h.procs[0]!;
+    // Emit > READ_BYTES (1 MiB) across chunks while draining concurrently with exit
+    const halfMib = "A".repeat(600 * 1024);
+    proc.out(halfMib);
+    await tick(5);
+    const batch1 = await h.runner.read({ keys: ["proc-auth-big"], ack: 0, waitMs: 0 });
+    expect(batch1.unknown).toEqual([]);
+    expect(batch1.frames.length).toBeGreaterThan(0);
+
+    // Enqueue two 600 KiB chunks (> READ_BYTES total) and exit immediately so batch 2 splits before exit
+    proc.out(halfMib);
+    proc.out(halfMib);
+    proc.exit(0);
+    await tick();
+
+    const batch2 = await h.runner.read({ keys: ["proc-auth-big"], ack: batch1.batch, waitMs: 0 });
+    expect(batch2.unknown).toEqual([]);
+    expect(batch2.frames.some((f) => f.stream === "exit")).toBe(false);
+    expect(batch2.frames.reduce((sum, f) => sum + (f.data?.byteLength ?? 0), 0)).toBeGreaterThanOrEqual(READ_BYTES);
+
+    const batch3 = await h.runner.read({ keys: ["proc-auth-big"], ack: batch2.batch, waitMs: 0 });
+    expect(batch3.unknown).toEqual([]);
+    expect(batch3.frames.at(-1)).toMatchObject({ key: "proc-auth-big", stream: "exit", code: 0 });
+  });
+
+  it("rejects out-of-range timeoutMs on start and forwardCallback with named bounds instead of silently clamping", async () => {
+    const h = makeHarness();
+    expect(
+      await h.runner.start({
+        key: "proc-auth-t1",
+        environmentEpoch: 1,
+        argv: ["/bin/true"],
+        env: {},
+        timeoutMs: MIN_AUTH_TIMEOUT_MS - 1,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringMatching(/MIN_AUTH_TIMEOUT_MS/) });
+    expect(
+      await h.runner.start({
+        key: "proc-auth-t2",
+        environmentEpoch: 1,
+        argv: ["/bin/true"],
+        env: {},
+        timeoutMs: AUTH_TIMEOUT_MS + 1,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringMatching(/AUTH_TIMEOUT_MS/) });
+
+    expect(
+      (
+        await h.runner.start({
+          key: "proc-auth-t3",
+          environmentEpoch: 1,
+          argv: ["/bin/true"],
+          env: {},
+        })
+      ).ok,
+    ).toBe(true);
+
+    expect(
+      await h.runner.forwardCallback({
+        key: "proc-auth-t3",
+        url: "http://127.0.0.1:45678/cb",
+        timeoutMs: MIN_CALLBACK_TIMEOUT_MS - 1,
+      }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/MIN_CALLBACK_TIMEOUT_MS/) });
+    expect(
+      await h.runner.forwardCallback({
+        key: "proc-auth-t3",
+        url: "http://127.0.0.1:45678/cb",
+        timeoutMs: MAX_CALLBACK_TIMEOUT_MS + 1,
+      }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/MAX_CALLBACK_TIMEOUT_MS/) });
+    await h.runner.stop("proc-auth-t3");
   });
 });

@@ -23,6 +23,12 @@ export const MAX_CLI_SIGN_IN_BYTES = 1024 * 1024;
 export const MAX_CLI_SIGN_IN_PATH_LENGTH = 1024;
 
 /**
+ * Minimum allowed time for a one-shot Auth runner interactive CLI operation, in ms (1 second; SPI-1461). Guards
+ * against nonsensical zero or negative deadlines.
+ */
+export const MIN_AUTH_TIMEOUT_MS = 1_000;
+
+/**
  * Maximum time a one-shot Auth runner interactive CLI operation (sign-in, sign-out, model refresh) may run, in ms
  * (5 minutes; SPI-1461). Matches stock t3's interactive sign-in timeout and bounds Auth runner Container lifetime.
  */
@@ -36,10 +42,51 @@ export const AUTH_TIMEOUT_MS = 300_000;
 export const AUTH_RUNNER_ALARM_MS = AUTH_TIMEOUT_MS + 60_000;
 
 /**
+ * Minimum allowed timeout for a loopback OAuth callback GET inside the Auth runner Container, in ms (1 second).
+ */
+export const MIN_CALLBACK_TIMEOUT_MS = 1_000;
+
+/**
+ * Default timeout for a loopback OAuth callback GET inside the Auth runner Container, in ms (10 seconds; matches
+ * stock t3code's `forwardAntigravityCallback`).
+ */
+export const DEFAULT_CALLBACK_TIMEOUT_MS = 10_000;
+
+/**
+ * Maximum allowed timeout for a loopback OAuth callback GET inside the Auth runner Container, in ms (30 seconds).
+ * Guards against hanging the Auth runner exec past its RPC deadline.
+ */
+export const MAX_CALLBACK_TIMEOUT_MS = 30_000;
+
+/**
  * Maximum length of a loopback OAuth callback URL forwarded into the Auth runner Container (16 KiB; matches stock
  * t3code's `validateAntigravityCallbackUrl`). Guards against oversized RPC payloads and memory spikes.
  */
 export const MAX_CALLBACK_URL_LENGTH = 16_384;
+
+/**
+ * Maximum character length of a CLI sign-in `driver` or `instanceId` key segment (128 characters). Guards DO KV and
+ * SealedStore record key size.
+ */
+export const MAX_CLI_SIGN_IN_KEY_LENGTH = 128;
+
+/**
+ * Maximum character length of non-secret CLI sign-in metadata fields (`accountHint`, `mode`; 256 characters). Guards
+ * DO KV metadata record size.
+ */
+export const MAX_CLI_SIGN_IN_HINT_LENGTH = 256;
+
+/**
+ * Maximum consecutive RPC read-loop failures before the Environment-side Auth runner client abandons the stream (5).
+ * Guards against infinite error-retry spinning if the Auth runner DO is unreachable.
+ */
+export const AUTH_RUNNER_READ_MAX_FAILURES = 5;
+
+/** Base retry backoff in ms between consecutive failed Auth runner read polls (200 ms). */
+export const AUTH_RUNNER_READ_RETRY_BASE_MS = 200;
+
+/** Maximum retry backoff in ms between consecutive failed Auth runner read polls (2,000 ms). */
+export const AUTH_RUNNER_READ_RETRY_MAX_MS = 2_000;
 
 /** An opaque bundle of CLI auth files: normalized relative POSIX path -> base64-encoded file bytes. */
 export interface CliSignInBundle {
@@ -97,6 +144,9 @@ export const normalizeCliSignInPath = (raw: string): string => {
     if (segment === "" || segment === ".") continue;
     if (segment === "..") {
       throw new Error("t3flare: CLI sign-in file path must not contain '..' traversal segments");
+    }
+    if (segment === "__proto__") {
+      throw new Error("t3flare: CLI sign-in file path must not contain '__proto__' segment");
     }
     normalized.push(segment);
   }
@@ -172,7 +222,12 @@ export const validateCliSignInBundle = (bundle: CliSignInBundle): ValidatedCliSi
         `t3flare: CLI sign-in bundle exceeds MAX_CLI_SIGN_IN_BYTES (${MAX_CLI_SIGN_IN_BYTES} bytes / 1 MiB)`,
       );
     }
-    files[relPath] = encoded;
+    Object.defineProperty(files, relPath, {
+      value: encoded,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
     fileCount++;
   }
   return { files, fileCount, totalBytes };

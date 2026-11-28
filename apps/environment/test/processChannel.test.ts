@@ -329,8 +329,8 @@ describe("ProcessChannel", () => {
   it("forwards ephemeral authFiles to WorkspaceDO.processStart", async () => {
     const ws = fakeWorkspace();
     const ch = channel(ws);
-    const authFiles = { ".gemini/oauth_creds.json": btoa("opaque") };
-    await ch.start({ ...start, cli: "antigravity", authFiles });
+    const authFiles = { ".claude/.credentials.json": btoa("opaque") };
+    await ch.start({ ...start, cli: "claude", authFiles });
     expect(ws.starts[0]?.authFiles).toEqual(authFiles);
   });
 });

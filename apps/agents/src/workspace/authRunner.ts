@@ -9,8 +9,12 @@ import {
   AUTH_RUNNER_ALARM_MS,
   AUTH_TIMEOUT_MS,
   type ContainerInstance,
+  DEFAULT_CALLBACK_TIMEOUT_MS,
   EMPTY_ENVIRONMENT,
+  MAX_CALLBACK_TIMEOUT_MS,
   MAX_CLI_SIGN_IN_BYTES,
+  MIN_AUTH_TIMEOUT_MS,
+  MIN_CALLBACK_TIMEOUT_MS,
   normalizeCliSignInPath,
   normalizeCliSignInRoot,
   resolveEnvironment,
@@ -63,10 +67,10 @@ const START_READY_TIMEOUT_MS = 60_000;
 const START_READY_POLL_MS = 250;
 /** How long `materialize` or `capture` execs may take inside the Container (ms). */
 const FILE_OP_TIMEOUT_MS = 30_000;
-/** Default loopback callback request timeout inside the Container (ms; matches stock t3code). */
-const DEFAULT_CALLBACK_TIMEOUT_MS = 10_000;
 /** Retry delay when an alarm's Container destroy fails (ms). */
 const DESTROY_RETRY_MS = 30_000;
+/** Extra margin over callback HTTP timeout for the Node process exec wrapper inside the Container (ms). */
+const CALLBACK_EXEC_MARGIN_MS = 5_000;
 
 interface ActiveRecord {
   readonly key: string;
@@ -168,16 +172,24 @@ export interface AuthRunnerDeps {
   readonly log?: (event: Readonly<Record<string, unknown>>) => void;
 }
 
+type SessionPhase = "running" | "finishing" | "closed";
+
 interface AuthSession {
   readonly key: string;
-  readonly environmentEpoch: number;
   readonly capture: NormalizedCapture | undefined;
   process: CliProcess | undefined;
   writer: WritableStreamDefaultWriter<Uint8Array> | undefined;
   outSeq: number;
   nextInSeq: number;
-  exited: boolean;
-  killing: boolean;
+  /**
+   * Lifecycle phase:
+   * - `running`: CLI process is live in the Container;
+   * - `finishing`: process exited, awaiting capture + Container destroy before recording result and emitting `exit`;
+   * - `closed`: teardown complete (or aborted by `stop`/`alarm`), result recorded (unless aborted) and `exit` enqueued.
+   */
+  phase: SessionPhase;
+  /** Set by `stop()` or `alarm()` so an in-flight `#finishSession` never repopulates `#results` or double-emits `exit`. */
+  aborted: boolean;
   timedOut: boolean;
   timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 }
@@ -233,18 +245,43 @@ export class AuthRunner {
     this.#deps.log?.({ t3flare: "auth-runner", ...event });
   }
 
+  #hasBufferedFrames(key: string): boolean {
+    return (
+      this.#pending.some((frame) => frame.key === key) || this.#sent?.frames.some((frame) => frame.key === key) === true
+    );
+  }
+
+  #isKnownKey(key: string): boolean {
+    return (
+      (this.#session !== undefined && this.#session.key === key && this.#session.phase !== "closed") ||
+      this.#hasBufferedFrames(key)
+    );
+  }
+
   #answer(keys: ReadonlyArray<string>): ProcessAnswer {
     return {
       epoch: this.#deps.epoch,
-      unknown: keys.filter((key) => this.#session === undefined || this.#session.key !== key || this.#session.exited),
+      unknown: keys.filter((key) => !this.#isKnownKey(key)),
     };
   }
 
   async start(input: AuthRunnerStartInput): Promise<AuthRunnerStartAnswer> {
     const refuse = (reason: string): AuthRunnerStartAnswer => ({ ok: false, epoch: this.#deps.epoch, reason });
     if (!isProcessMarker(input.key)) return refuse(`t3flare: bad Auth runner process marker ${input.key}`);
-    if (this.#starting || (this.#session !== undefined && !this.#session.exited)) {
+    if (this.#starting || (this.#session !== undefined && this.#session.phase !== "closed")) {
       return refuse("t3flare: another Auth runner operation is already in progress");
+    }
+    if (input.timeoutMs !== undefined) {
+      if (
+        typeof input.timeoutMs !== "number" ||
+        !Number.isFinite(input.timeoutMs) ||
+        input.timeoutMs < MIN_AUTH_TIMEOUT_MS ||
+        input.timeoutMs > AUTH_TIMEOUT_MS
+      ) {
+        return refuse(
+          `t3flare: Auth runner timeoutMs must be between MIN_AUTH_TIMEOUT_MS (${MIN_AUTH_TIMEOUT_MS} ms) and AUTH_TIMEOUT_MS (${AUTH_TIMEOUT_MS} ms), got ${String(input.timeoutMs)}`,
+        );
+      }
     }
     const image = this.#deps.image();
     if (image === undefined) return refuse("t3flare: no Workspace image is available for the Auth runner");
@@ -262,10 +299,7 @@ export class AuthRunner {
       return refuse(error instanceof Error ? error.message : String(error));
     }
 
-    const timeoutMs =
-      input.timeoutMs === undefined
-        ? AUTH_TIMEOUT_MS
-        : Math.max(1_000, Math.min(AUTH_TIMEOUT_MS, Math.floor(input.timeoutMs)));
+    const timeoutMs = input.timeoutMs === undefined ? AUTH_TIMEOUT_MS : Math.floor(input.timeoutMs);
 
     this.#starting = true;
     const startedAt = this.#deps.now();
@@ -316,21 +350,20 @@ export class AuthRunner {
       const proc = await this.#deps.container.spawn([PROCESS_SHELL, "-c", command], env);
       const session: AuthSession = {
         key: input.key,
-        environmentEpoch: input.environmentEpoch,
         capture,
         process: proc,
         writer: proc.stdin?.getWriter() as WritableStreamDefaultWriter<Uint8Array> | undefined,
         outSeq: 0,
         nextInSeq: 0,
-        exited: false,
-        killing: false,
+        phase: "running",
+        aborted: false,
         timedOut: false,
         timeoutTimer: undefined,
       };
       this.#session = session;
 
       session.timeoutTimer = setTimeout(() => {
-        if (session.exited) return;
+        if (session.phase !== "running") return;
         session.timedOut = true;
         this.#frame(session, {
           stream: "stderr",
@@ -391,11 +424,12 @@ export class AuthRunner {
     const reader = stream.getReader();
     try {
       for (;;) {
-        while (this.#pendingBytes >= BACKPRESSURE_BYTES) {
+        while (this.#pendingBytes >= BACKPRESSURE_BYTES && !session.aborted) {
           await new Promise<void>((resolve) => this.#drained.push(resolve));
         }
+        if (session.aborted) break;
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || session.aborted) break;
         const bytes = value as Uint8Array;
         if (bytes.byteLength === 0) continue;
         this.#frame(session, { stream: name, data: bytes });
@@ -444,8 +478,8 @@ export class AuthRunner {
   }
 
   async #finishSession(session: AuthSession, exitCode: number): Promise<void> {
-    if (session.exited) return;
-    session.exited = true;
+    if (session.phase !== "running") return;
+    session.phase = "finishing";
     if (session.timeoutTimer !== undefined) {
       clearTimeout(session.timeoutTimer);
       session.timeoutTimer = undefined;
@@ -457,11 +491,15 @@ export class AuthRunner {
       // Destroy the Auth runner Container unconditionally in `finally`.
       await this.#destroyAndClear();
     }
+    // If `stop()` or `alarm()` aborted this session while capture/destroy was in flight, never repopulate `#results`
+    // or emit a duplicate `exit` frame.
+    if (session.aborted) return;
     this.#results.set(session.key, {
       exitCode,
       files: captured.files,
       ...(captured.captureError === undefined ? {} : { captureError: captured.captureError }),
     });
+    session.phase = "closed";
     if (this.#session === session) this.#session = undefined;
     this.#frame(session, { stream: "exit", code: exitCode });
     this.#log({
@@ -494,7 +532,7 @@ export class AuthRunner {
 
   async input(key: string, seq: number, data: Uint8Array | null): Promise<ProcessInputAnswer> {
     const session = this.#session;
-    if (session === undefined || session.key !== key || session.exited) {
+    if (session === undefined || session.key !== key || session.phase !== "running") {
       return { ...this.#answer([key]), accepted: "unknown" };
     }
     if (seq < session.nextInSeq) return { ...this.#answer([]), accepted: "duplicate" };
@@ -515,9 +553,8 @@ export class AuthRunner {
   }
 
   async read(input: ProcessReadInput): Promise<ProcessReadAnswer> {
-    const answer = this.#answer(input.keys);
     if (this.#sent !== undefined && input.ack !== this.#sent.batch) {
-      return { ...answer, batch: this.#sent.batch, frames: this.#sent.frames };
+      return { ...this.#answer(input.keys), batch: this.#sent.batch, frames: this.#sent.frames };
     }
     this.#sent = undefined;
     if (this.#pending.length === 0 && input.waitMs > 0) {
@@ -541,15 +578,16 @@ export class AuthRunner {
     }
     this.#pendingBytes -= bytes;
     for (const resolve of this.#drained.splice(0)) resolve();
-    if (frames.length === 0) return { ...answer, batch: 0, frames };
+    if (frames.length === 0) return { ...this.#answer(input.keys), batch: 0, frames };
     this.#sent = { batch: ++this.#batch, frames };
-    return { ...answer, batch: this.#batch, frames };
+    // Compute `unknown` AFTER building `#sent` so multi-batch drains (stdout > READ_BYTES) never mark `key` unknown
+    // before the caller receives and acknowledges the final `exit` batch.
+    return { ...this.#answer(input.keys), batch: this.#batch, frames };
   }
 
   async signal(key: string): Promise<ProcessAnswer> {
     const session = this.#session;
-    if (session === undefined || session.key !== key || session.exited) return this.#answer([key]);
-    session.killing = true;
+    if (session === undefined || session.key !== key || session.phase !== "running") return this.#answer([key]);
     if (!this.#deps.container.running()) {
       await this.#finishSession(session, 129);
       return this.#answer([]);
@@ -568,8 +606,26 @@ export class AuthRunner {
    */
   async forwardCallback(input: AuthRunnerCallbackInput): Promise<AuthRunnerCallbackAnswer> {
     const session = this.#session;
-    if (session === undefined || session.exited || session.key !== input.key || !this.#deps.container.running()) {
+    if (
+      session === undefined ||
+      session.phase !== "running" ||
+      session.key !== input.key ||
+      !this.#deps.container.running()
+    ) {
       return { ok: false, error: "t3flare: no active Auth runner session for this key" };
+    }
+    if (input.timeoutMs !== undefined) {
+      if (
+        typeof input.timeoutMs !== "number" ||
+        !Number.isFinite(input.timeoutMs) ||
+        input.timeoutMs < MIN_CALLBACK_TIMEOUT_MS ||
+        input.timeoutMs > MAX_CALLBACK_TIMEOUT_MS
+      ) {
+        return {
+          ok: false,
+          error: `t3flare: loopback callback timeoutMs must be between MIN_CALLBACK_TIMEOUT_MS (${MIN_CALLBACK_TIMEOUT_MS} ms) and MAX_CALLBACK_TIMEOUT_MS (${MAX_CALLBACK_TIMEOUT_MS} ms), got ${String(input.timeoutMs)}`,
+        };
+      }
     }
     let validated: ReturnType<typeof validateLoopbackCallbackUrl>;
     try {
@@ -578,10 +634,7 @@ export class AuthRunner {
       this.#log({ event: "callback-rejected", key: input.key });
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-    const timeoutMs =
-      input.timeoutMs === undefined
-        ? DEFAULT_CALLBACK_TIMEOUT_MS
-        : Math.max(1_000, Math.min(30_000, Math.floor(input.timeoutMs)));
+    const timeoutMs = input.timeoutMs === undefined ? DEFAULT_CALLBACK_TIMEOUT_MS : Math.floor(input.timeoutMs);
     try {
       const res = await this.#deps.container.exec(callbackForwardArgv(), {
         stdin: JSON.stringify({ url: validated.url.href, timeoutMs }),
@@ -595,7 +648,7 @@ export class AuthRunner {
           all_proxy: "",
           NO_PROXY: "127.0.0.1",
         },
-        timeoutMs: timeoutMs + 5_000,
+        timeoutMs: timeoutMs + CALLBACK_EXEC_MARGIN_MS,
       });
       const lastLine = res.stdout.trim().split("\n").at(-1) ?? "";
       const parsed = JSON.parse(lastLine) as AuthRunnerCallbackAnswer;
@@ -621,11 +674,11 @@ export class AuthRunner {
   }
 
   /**
-   * Reads the captured result for `key` once the process has exited, clearing opaque captured bytes from memory on
-   * delivery.
+   * Reads the captured result for `key` once the process has finished capturing and destroying its Container,
+   * clearing opaque captured bytes from memory on delivery.
    */
   result(key: string): AuthRunnerResultAnswer {
-    if (this.#session !== undefined && this.#session.key === key && !this.#session.exited) {
+    if (this.#session !== undefined && this.#session.key === key && this.#session.phase !== "closed") {
       return { done: false, epoch: this.#deps.epoch };
     }
     const outcome = this.#results.get(key);
@@ -640,17 +693,19 @@ export class AuthRunner {
     };
   }
 
-  /** Stops any active Auth runner process, destroys its Container in `finally`, and clears in-memory auth bytes. */
+  /** Stops any active (or finishing) Auth runner session, destroys its Container in `finally`, and clears memory. */
   async stop(key?: string): Promise<void> {
     const session = this.#session;
     try {
-      if (session !== undefined && (key === undefined || session.key === key) && !session.exited) {
+      if (session !== undefined && (key === undefined || session.key === key) && session.phase !== "closed") {
+        session.aborted = true;
+        session.phase = "closed";
         if (session.timeoutTimer !== undefined) {
           clearTimeout(session.timeoutTimer);
           session.timeoutTimer = undefined;
         }
-        session.exited = true;
         this.#session = undefined;
+        for (const resolve of this.#drained.splice(0)) resolve();
         this.#frame(session, { stream: "exit", code: 129 });
       }
       if (key === undefined) this.#results.clear();
@@ -674,14 +729,16 @@ export class AuthRunner {
       key: active?.key ?? this.#session?.key ?? null,
       running: this.#deps.container.running(),
     });
-    if (this.#session !== undefined && !this.#session.exited) {
+    if (this.#session !== undefined && this.#session.phase !== "closed") {
       const session = this.#session;
+      session.aborted = true;
+      session.phase = "closed";
       if (session.timeoutTimer !== undefined) {
         clearTimeout(session.timeoutTimer);
         session.timeoutTimer = undefined;
       }
-      session.exited = true;
       this.#session = undefined;
+      for (const resolve of this.#drained.splice(0)) resolve();
       this.#frame(session, { stream: "exit", code: 124 });
     }
     this.#results.clear();

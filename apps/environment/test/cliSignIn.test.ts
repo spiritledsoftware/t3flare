@@ -1,7 +1,13 @@
 // Unit tests for the sealed CLI sign-in store (ADR-0051 §2, SPI-1461).
 import { describe, expect, it } from "vitest";
 
-import { cliSignInRecordName, cliSignInStore, MAX_CLI_SIGN_IN_BYTES } from "../src/credentials/cliSignIn.ts";
+import {
+  cliSignInRecordName,
+  cliSignInStore,
+  MAX_CLI_SIGN_IN_BYTES,
+  MAX_CLI_SIGN_IN_HINT_LENGTH,
+  MAX_CLI_SIGN_IN_KEY_LENGTH,
+} from "../src/credentials/cliSignIn.ts";
 import { CredentialsKeyMissing, sealedStore } from "../src/credentials/sealed.ts";
 
 const KEY = "a".repeat(64);
@@ -150,6 +156,23 @@ describe("cliSignInStore", () => {
     await expect(store.save("antigravity", "default", { files: { "a\\b": btoa("x") } })).rejects.toThrow(/forward/);
     await expect(store.save("../bad", "default", { files: { "a.json": btoa("x") } })).rejects.toThrow(/driver/);
     await expect(store.save("antigravity", "a/b", { files: { "a.json": btoa("x") } })).rejects.toThrow(/instanceId/);
+    await expect(
+      store.save("antigravity", "default", { files: JSON.parse('{"__proto__":"eA=="}') as Record<string, string> }),
+    ).rejects.toThrow(/__proto__/);
+    await expect(store.save("antigravity", "default", { files: { ["sub/__proto__"]: btoa("x") } })).rejects.toThrow(
+      /__proto__/,
+    );
+    await expect(
+      store.save("a".repeat(MAX_CLI_SIGN_IN_KEY_LENGTH + 1), "default", { files: { "a.json": btoa("x") } }),
+    ).rejects.toThrow(/MAX_CLI_SIGN_IN_KEY_LENGTH/);
+    await expect(
+      store.save(
+        "antigravity",
+        "default",
+        { files: { "a.json": btoa("x") } },
+        { accountHint: "h".repeat(MAX_CLI_SIGN_IN_HINT_LENGTH + 1) },
+      ),
+    ).rejects.toThrow(/MAX_CLI_SIGN_IN_HINT_LENGTH/);
 
     // Exactly 1 MiB succeeds and round-trips cleanly
     const exactOneMib = toBase64(new Uint8Array(MAX_CLI_SIGN_IN_BYTES).fill(0x41));

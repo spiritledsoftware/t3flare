@@ -255,6 +255,7 @@ const normalizeAuthRelPath = (raw: string): string => {
   for (const part of raw.split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") throw new Error(`t3flare: auth file path may not traverse outside home: ${raw}`);
+    if (part === "__proto__") throw new Error(`t3flare: auth file path may not contain '__proto__' segment: ${raw}`);
     parts.push(part);
   }
   if (parts.length === 0) throw new Error(`t3flare: invalid ephemeral auth file path ${JSON.stringify(raw)}`);
@@ -307,14 +308,18 @@ const authStagedLines = (home: string, stageDir: string): ReadonlyArray<string> 
   `  (umask 077; cd -- ${quote(stageDir)} && /usr/bin/find . -type f -print0 | while IFS= read -r -d '' f; do`,
   `    rel="\${f#./}"`,
   `    cur=${quote(home)}`,
-  `    IFS=/ read -r -a parts <<< "$rel"`,
-  `    last=$(( \${#parts[@]} - 1 ))`,
-  `    i=0`,
-  `    while [ $i -lt $last ]; do`,
-  `      cur="$cur/\${parts[$i]}"`,
-  `      [ ! -L "$cur" ] || exit ${CHECK_FAILED_EXIT}`,
-  `      /usr/bin/mkdir -p -m 700 -- "$cur" && /usr/bin/chmod 700 -- "$cur"`,
-  `      i=$((i + 1))`,
+  `    rem="$rel"`,
+  `    while :; do`,
+  `      case "$rem" in`,
+  `        */*)`,
+  `          seg="\${rem%%/*}"`,
+  `          rem="\${rem#*/}"`,
+  `          cur="$cur/$seg"`,
+  `          [ ! -L "$cur" ] || exit ${CHECK_FAILED_EXIT}`,
+  `          /usr/bin/mkdir -p -m 700 -- "$cur" && /usr/bin/chmod 700 -- "$cur"`,
+  `          ;;`,
+  `        *) break ;;`,
+  `      esac`,
   `    done`,
   `    dst=${quote(home)}/"$rel"`,
   `    [ ! -L "$dst" ] && [ ! -d "$dst" ] || exit ${CHECK_FAILED_EXIT}`,
@@ -385,7 +390,7 @@ export const processCommand = (input: ProcessCommandInput): string => {
     `exec 1>&3 3>&-`,
     ...(hasAuth
       ? [
-          `/usr/bin/setsid --wait ${input.argv.map(quote).join(" ")}`,
+          `(exec -a setsid /usr/bin/setsid --wait ${input.argv.map(quote).join(" ")})`,
           "__t3flare_rc=$?",
           `/usr/bin/rm -rf -- ${quote(home)} ${quote(stageDir)}`,
           "exit $__t3flare_rc",

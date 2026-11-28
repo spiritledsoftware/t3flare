@@ -58,6 +58,9 @@ describe("normalizeCliSignInPath", () => {
       "a\0b.json",
       "a\nb.json",
       "dir/",
+      "__proto__",
+      "sub/__proto__",
+      "__proto__/oauth_creds.json",
     ]) {
       expect(() => normalizeCliSignInPath(bad), `expected ${JSON.stringify(bad)} to throw`).toThrow();
     }

@@ -2,6 +2,11 @@
 // No Node imports: the agents Worker imports these and runs them inside the Container with `IMAGE_NODE`, passing all
 // sensitive payloads (opaque auth file bytes, OAuth callback URLs) over stdin so nothing appears in `/proc/*/cmdline`
 // or `/proc/*/environ`.
+import {
+  DEFAULT_CALLBACK_TIMEOUT_MS,
+  MAX_CALLBACK_TIMEOUT_MS,
+  MIN_CALLBACK_TIMEOUT_MS,
+} from "@t3flare/harness-registry";
 import { IMAGE_NODE } from "@t3flare/sandbox-image/leakscan";
 import { CLI_HOMES, cliHomeOf, isProcessMarker } from "@t3flare/sandbox-image/process";
 
@@ -50,8 +55,8 @@ for (const [relPath, b64] of Object.entries(files)) {
     throw new Error("invalid relative auth file path");
   }
   const parts = relPath.split("/").filter((s) => s !== "" && s !== ".");
-  if (parts.length === 0 || parts.some((s) => s === "..")) {
-    throw new Error("path traversal in auth file path");
+  if (parts.length === 0 || parts.some((s) => s === ".." || s === "__proto__")) {
+    throw new Error("path traversal or reserved segment in auth file path");
   }
   let dir = root;
   for (let i = 0; i < parts.length - 1; i++) {
@@ -120,8 +125,8 @@ const readSafeFile = (relPath) => {
     throw new Error("invalid capture path");
   }
   const parts = relPath.split("/").filter((s) => s !== "" && s !== ".");
-  if (parts.length === 0 || parts.some((s) => s === "..")) {
-    throw new Error("path traversal in capture path");
+  if (parts.length === 0 || parts.some((s) => s === ".." || s === "__proto__")) {
+    throw new Error("path traversal or reserved segment in capture path");
   }
   const normalized = parts.join("/");
   if (Object.prototype.hasOwnProperty.call(files, normalized)) return;
@@ -149,7 +154,12 @@ const readSafeFile = (relPath) => {
   if (maxBytes > 0 && totalBytes > maxBytes) {
     throw new Error("captured CLI sign-in files exceed MAX_CLI_SIGN_IN_BYTES (" + maxBytes + " bytes / 1 MiB)");
   }
-  files[normalized] = buf.toString("base64");
+  Object.defineProperty(files, normalized, {
+    value: buf.toString("base64"),
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 };
 
 const walkDir = (relDir) => {
@@ -201,17 +211,21 @@ try {
  * proxy-free local `GET` (`agent: false`, no redirect following, no query logging). Reads JSON `{ url, timeoutMs }`
  * from stdin.
  */
-export const CALLBACK_FORWARD_SCRIPT = String.raw`
+export const CALLBACK_FORWARD_SCRIPT = `
 const fs = require("node:fs"), http = require("node:http");
 const raw = fs.readFileSync(0, "utf8");
 const input = JSON.parse(raw);
 const rawUrl = String(input.url || "");
-const timeoutMs = Math.max(1000, Math.min(30000, Number(input.timeoutMs || 10000)));
+const rawTimeout = input.timeoutMs === undefined ? ${DEFAULT_CALLBACK_TIMEOUT_MS} : Number(input.timeoutMs);
 const finish = (obj) => {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+  process.stdout.write(JSON.stringify(obj) + "\\n");
   process.exit(0);
 };
-if (rawUrl.includes("#") || !/^http:\/\/127\.0\.0\.1:(\d+)(\/|$|\?)/i.test(rawUrl)) {
+if (!Number.isFinite(rawTimeout) || rawTimeout < ${MIN_CALLBACK_TIMEOUT_MS} || rawTimeout > ${MAX_CALLBACK_TIMEOUT_MS}) {
+  finish({ ok: false, error: "loopback callback timeoutMs must be between ${MIN_CALLBACK_TIMEOUT_MS} and ${MAX_CALLBACK_TIMEOUT_MS} ms" });
+}
+const timeoutMs = Math.floor(rawTimeout);
+if (rawUrl.includes("#") || !/^http:\\/\\/127\\.0\\.0\\.1:(\\d+)(\\/|$|\\?)/i.test(rawUrl)) {
   finish({ ok: false, error: "invalid loopback callback URL" });
 }
 let parsed;

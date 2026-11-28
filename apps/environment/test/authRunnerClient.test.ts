@@ -92,4 +92,65 @@ describe("startAuthRunnerSession", () => {
     });
     expect(stops).toBe(1);
   });
+
+  it("waits cleanly across empty polls during slow capture and multi-batch stdout drains", async () => {
+    let polls = 0;
+    const remote: AuthRunnerRemote = {
+      authRunnerStart: async () => ({ ok: true, epoch: 7 }),
+      authRunnerInput: async () => ({ epoch: 7, unknown: [], accepted: "written" }),
+      authRunnerRead: async () => {
+        polls++;
+        if (polls === 1) {
+          return {
+            epoch: 7,
+            unknown: [],
+            batch: 1,
+            frames: [{ key: "proc-auth-multi", seq: 0, stream: "stdout", data: encoder.encode("chunk-1\n") }],
+          };
+        }
+        if (polls === 2) {
+          // Simulates capture/destroy in flight: no frames yet, key remains known (`unknown: []`)
+          return { epoch: 7, unknown: [], batch: 0, frames: [] };
+        }
+        if (polls === 3) {
+          return {
+            epoch: 7,
+            unknown: [],
+            batch: 2,
+            frames: [{ key: "proc-auth-multi", seq: 1, stream: "stdout", data: encoder.encode("chunk-2\n") }],
+          };
+        }
+        return {
+          epoch: 7,
+          unknown: [],
+          batch: 3,
+          frames: [{ key: "proc-auth-multi", seq: 2, stream: "exit", code: 0 }],
+        };
+      },
+      authRunnerSignal: async () => ({ epoch: 7, unknown: [] }),
+      authRunnerForwardCallback: async () => ({ ok: true, status: 200 }),
+      authRunnerResult: async () => ({
+        done: true,
+        epoch: 7,
+        exitCode: 0,
+        files: { ".claude/.credentials.json": btoa('{"tok":"ok"}') },
+      }),
+      authRunnerStop: async () => undefined,
+    };
+
+    const run = await startAuthRunnerSession(
+      { remote: () => remote, environmentEpoch: 1, newKey: () => "proc-auth-multi", readWaitMs: 0 },
+      { argv: ["/bin/true"], env: {}, capture: { root: ".claude" } },
+    );
+
+    let stdout = "";
+    for await (const chunk of run.stdout) stdout += decoder.decode(chunk, { stream: true });
+    const outcome = await run.complete();
+
+    expect(stdout).toBe("chunk-1\nchunk-2\n");
+    expect(outcome).toEqual({
+      exitCode: 0,
+      files: { ".claude/.credentials.json": btoa('{"tok":"ok"}') },
+    });
+  });
 });

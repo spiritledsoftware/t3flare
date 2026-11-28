@@ -573,6 +573,14 @@ describe("ephemeral CLI sign-in auth files (ADR-0051, SPI-1461)", () => {
       cleanupHome: async (key) => void cleaned.push(key),
     });
 
+    // Reject malformed marker key BEFORE materializeAuth or startContainer runs
+    const badKey = await host.start(
+      start("proc-../evil", { authFiles: { ".gemini/oauth_creds.json": btoa("secret") } }),
+    );
+    expect(badKey).toMatchObject({ ok: false, reason: expect.stringMatching(/marker/) });
+    expect(staged).toHaveLength(0);
+    expect(spawned).toHaveLength(0);
+
     // Reject path traversal before even touching materializeAuth or spawn
     const bad = await host.start(start("proc-bad", { authFiles: { "../escape.json": btoa("secret") } }));
     expect(bad).toMatchObject({ ok: false, reason: expect.stringMatching(/\.\./) });
@@ -615,5 +623,31 @@ describe("ephemeral CLI sign-in auth files (ADR-0051, SPI-1461)", () => {
     const res = await host.start(start("proc-fail", { authFiles: { ".credentials.json": btoa("x") } }));
     expect(res).toMatchObject({ ok: false });
     expect(cleaned).toEqual(["proc-fail"]);
+  });
+
+  it("cleans up ephemeral homes for stale markers killed in #killOthers even if the new start fails", async () => {
+    const cleaned: Array<string> = [];
+    const killed: Array<ReadonlyArray<string>> = [];
+    let remembered: ReadonlyArray<ProcessMarker> = [{ key: "proc-stale", environmentEpoch: 1 }];
+    const host = new ProcessHost({
+      now: () => 1_000_000,
+      epoch: 1,
+      running: () => true,
+      startContainer: async () => undefined,
+      spawn: async () => {
+        throw new Error("spawn failed");
+      },
+      kill: async (markers) => void killed.push(markers),
+      baseEnv: { PATH: "/usr/bin" },
+      remember: (markers) => void (remembered = markers),
+      remembered: () => remembered,
+      filesMayHaveChanged: () => undefined,
+      allowProbe: true,
+      cleanupHome: async (key) => void cleaned.push(key),
+    });
+    const res = await host.start(start("proc-new", { environmentEpoch: 2 }));
+    expect(res).toMatchObject({ ok: false });
+    expect(killed).toEqual([["proc-stale"]]);
+    expect(cleaned).toEqual(["proc-stale"]);
   });
 });

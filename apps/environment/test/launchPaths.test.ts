@@ -120,6 +120,28 @@ describe("the CLI launch path", () => {
     expect(wrapper).toContain("exec -a setsid /usr/bin/setsid --wait '/opt/t3flare/bin/pi' '--mode' 'rpc'");
   });
 
+  it("keeps every program absolute and preserves `exec -a setsid` with ephemeral authFiles and authStaged (SPI-1461)", () => {
+    const inline = processCommand({
+      marker: "proc-auth-inline",
+      t3Path: "/w/demo",
+      cwd: "/w/demo",
+      argv: ["/opt/t3flare/bin/claude", "--acp"],
+      authFiles: { ".claude/.credentials.json": btoa('{"tok":"x"}') },
+    });
+    expect(bareCommands(inline)).toEqual([]);
+    expect(inline).toContain("exec -a setsid /usr/bin/setsid --wait '/opt/t3flare/bin/claude' '--acp'");
+
+    const staged = processCommand({
+      marker: "proc-auth-staged",
+      t3Path: "/w/demo",
+      cwd: "/w/demo",
+      argv: ["/opt/t3flare/bin/claude", "--acp"],
+      authStaged: true,
+    });
+    expect(bareCommands(staged)).toEqual([]);
+    expect(staged).toContain("exec -a setsid /usr/bin/setsid --wait '/opt/t3flare/bin/claude' '--acp'");
+  });
+
   it.each(SCRIPTS)("%s names every program by its absolute path", (name) => {
     expect(bareCommands(read(name))).toEqual([]);
   });

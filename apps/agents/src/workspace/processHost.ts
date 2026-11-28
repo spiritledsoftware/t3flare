@@ -28,7 +28,7 @@ import {
   validateCliSignInBundle,
 } from "@t3flare/harness-registry";
 import { MODEL_HANDLE_ENV } from "@t3flare/models/relay";
-import { PROCESS_SHELL, processCommand, type ProcessFile } from "@t3flare/sandbox-image/process";
+import { isProcessMarker, PROCESS_SHELL, processCommand, type ProcessFile } from "@t3flare/sandbox-image/process";
 import type {
   ProcessAnswer,
   ProcessFrame,
@@ -307,6 +307,7 @@ export class ProcessHost {
     release: () => void,
   ): Promise<ProcessStartAnswer> {
     const refuse = (reason: string): ProcessStartAnswer => ({ ok: false, epoch: this.#deps.epoch, reason });
+    if (!isProcessMarker(input.key)) return refuse(`t3flare: bad process marker ${input.key}`);
     let validatedAuth: Readonly<Record<string, string>> | undefined;
     if (input.authFiles !== undefined) {
       try {
@@ -443,6 +444,9 @@ export class ProcessHost {
     if (stale.length === 0) return;
     console.log(JSON.stringify({ t3flare: "process-stale-killed", count: stale.length, environmentEpoch }));
     await this.#deps.kill(stale.map((marker) => marker.key));
+    if (this.#deps.cleanupHome !== undefined) {
+      await Promise.allSettled(stale.map((marker) => this.#deps.cleanupHome!(marker.key)));
+    }
     for (const marker of stale) {
       const proc = this.#procs.get(marker.key);
       if (proc !== undefined) this.#exited(proc, 129);
