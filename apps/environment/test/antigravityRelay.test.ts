@@ -33,7 +33,7 @@ const GEMINI_KEY = "AIzaSyTestGeminiKey0123456789abcdefXYZ";
 const VERTEX_KEY = "AQ.Ab8RN6TestVertexExpressKey0123456789";
 
 describe("Antigravity provider-instance relay target ids (SPI-1462)", () => {
-  it("derives deterministic ag-<32hex> ids that can never collide with user-chosen Model endpoint ids", async () => {
+  it("derives deterministic ag-<32hex> ids that can never collide with Owner-chosen Model endpoint ids", async () => {
     const a1 = await antigravityRelayTargetId("antigravity");
     const a2 = await antigravityRelayTargetId("antigravity");
     const b = await antigravityRelayTargetId("antigravity-work");
@@ -132,7 +132,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
         enabled: true,
         authMethod: "gemini-api-key",
         apiKey: GEMINI_KEY,
-        gcpProject: "",
         gcpLocation: "",
       },
       id,
@@ -156,7 +155,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           enabled: true,
           authMethod: "agent-platform",
           apiKey: VERTEX_KEY,
-          gcpProject: "",
           gcpLocation: "",
         },
         id,
@@ -176,7 +174,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           enabled: true,
           authMethod: "agent-platform",
           apiKey: VERTEX_KEY,
-          gcpProject: "my-proj",
           gcpLocation: "us-central1",
         },
         id,
@@ -198,7 +195,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
         enabled: true,
         authMethod: "agent-platform",
         apiKey: undefined,
-        gcpProject: "my-gcp-project",
         gcpLocation: "us-central1",
       },
       id,
@@ -222,7 +218,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           enabled: true,
           authMethod,
           apiKey: GEMINI_KEY,
-          gcpProject: "p",
           gcpLocation: "us-central1",
         },
         id,
@@ -242,7 +237,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           enabled: false,
           authMethod: "gemini-api-key",
           apiKey: GEMINI_KEY,
-          gcpProject: "",
           gcpLocation: "",
         },
         id,
@@ -256,7 +250,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           authMethod: "gemini-api-key",
           apiKey: undefined,
           unreadable: true,
-          gcpProject: "",
           gcpLocation: "",
         },
         id,
@@ -270,7 +263,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           authMethod: "agent-platform",
           apiKey: undefined,
           secretReference: true,
-          gcpProject: "",
           gcpLocation: "",
         },
         id,
@@ -283,7 +275,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           enabled: true,
           authMethod: "gemini-api-key",
           apiKey: "key with spaces",
-          gcpProject: "",
           gcpLocation: "",
         },
         id,
@@ -296,7 +287,6 @@ describe("antigravityRelayTargetOf (SPI-1462)", () => {
           enabled: true,
           authMethod: "agent-platform",
           apiKey: VERTEX_KEY,
-          gcpProject: "",
           gcpLocation: "evil.example#",
         },
         id,

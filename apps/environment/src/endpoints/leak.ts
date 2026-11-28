@@ -53,6 +53,10 @@ export const endpointLeakCredentials = async (source: LeakKeySource): Promise<Le
   const credentials: Array<NamedSecret> = [];
   const patterns: Array<CredentialPattern> = [];
   const notScanned: Array<{ readonly name: string; readonly where: "everywhere" }> = [];
+  const addTarget = async (id: string) => {
+    const target = await source.target(id);
+    if (target.ok && target.key !== null) credentials.push({ name: `endpoint:${id}`, value: target.key });
+  };
   for (const endpoint of (await source.endpoints()).endpoints) {
     if (isSignIn(endpoint.auth)) {
       const hashed = await source.signIn(endpoint.id);
@@ -60,12 +64,8 @@ export const endpointLeakCredentials = async (source: LeakKeySource): Promise<Le
       notScanned.push(...hashed.tooShort.map((name) => ({ name, where: "everywhere" as const })));
       continue;
     }
-    const target = await source.target(endpoint.id);
-    if (target.ok && target.key !== null) credentials.push({ name: `endpoint:${endpoint.id}`, value: target.key });
+    await addTarget(endpoint.id);
   }
-  for (const targetId of (await source.providerTargets?.()) ?? []) {
-    const target = await source.target(targetId);
-    if (target.ok && target.key !== null) credentials.push({ name: `endpoint:${targetId}`, value: target.key });
-  }
+  for (const targetId of (await source.providerTargets?.()) ?? []) await addTarget(targetId);
   return { credentials, patterns, notScanned };
 };

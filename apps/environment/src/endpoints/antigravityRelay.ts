@@ -1,9 +1,16 @@
-// Antigravity provider-instance API-key Model relay resolution (SPI-1462; ADR-0051 §4).
+// Antigravity provider-instance API-key Model relay resolution (SPI-1462; ADR-0051 §4; fragility U115).
 //
 // Stock t3 stores Antigravity provider instances in `/t3/userdata/settings.json` (`providerInstances`) and persists the
 // `apiKey` field in `ServerSecretStore` (`t3flare/secret/provider-config-<b64url(instanceId)>-<b64url("antigravity")>-<b64url("apiKey")>`),
 // leaving `SECRET_REDACTED` in `settings.json`. Reading both directly from the Environment DO's storage lets
 // `EnvironmentDO.modelRelayTarget` resolve `ag-<hash>` targets without booting t3 or letting real API keys enter a Container.
+import {
+  AntigravitySettings,
+  isSecretReference,
+  ProviderDriverKind,
+  resolveProviderInstanceEnabled,
+} from "@t3tools/contracts";
+import { isRecord } from "@t3flare/models/endpoints";
 import {
   type AntigravityRelayAuthMethod,
   antigravityRelayTargetId,
@@ -11,12 +18,16 @@ import {
   isAntigravityRelayTargetId,
   type ModelRelayTarget,
 } from "@t3flare/models/relay";
+import * as Schema from "effect/Schema";
 
-/** Stock t3's persisted server settings path under `BASE_DIR` (`/t3`, `ServerConfig.deriveServerPaths`). */
+/** Stock t3's persisted server settings path under `BASE_DIR` (`/t3`, `ServerConfig.deriveServerPaths`, U115). */
 export const ANTIGRAVITY_SETTINGS_PATH = "/t3/userdata/settings.json";
 
-/** Stock t3's redaction marker for fields moved into `ServerSecretStore` (`t3/src/settingsSecrets.ts`). */
+/** Stock t3's redaction marker for fields moved into `ServerSecretStore` (`t3/src/settingsSecrets.ts`, U115). */
 const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
+
+const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
+const DEFAULT_AUTH_METHOD: AntigravityRelayAuthMethod = Schema.decodeSync(AntigravitySettings)({}).authMethod;
 
 const VALID_AUTH_METHODS = new Set<AntigravityRelayAuthMethod>([
   "oauth-personal",
@@ -25,12 +36,6 @@ const VALID_AUTH_METHODS = new Set<AntigravityRelayAuthMethod>([
   "agent-platform",
 ]);
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isSecretReferenceValue = (value: unknown): boolean =>
-  isRecord(value) && typeof value.provider === "string" && typeof value.reference === "string";
-
 const base64UrlUtf8 = (value: string): string => {
   const bytes = new TextEncoder().encode(value);
   let binary = "";
@@ -38,7 +43,7 @@ const base64UrlUtf8 = (value: string): string => {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 };
 
-/** The `ServerSecretStore` secret name stock t3 uses for an Antigravity provider instance's `apiKey` field. */
+/** The `ServerSecretStore` secret name stock t3 uses for an Antigravity provider instance's `apiKey` field (U115). */
 export const antigravityApiKeySecretName = (instanceId: string): string =>
   `provider-config-${base64UrlUtf8(instanceId)}-${base64UrlUtf8("antigravity")}-${base64UrlUtf8("apiKey")}`;
 
@@ -48,7 +53,6 @@ export interface ParsedAntigravityInstance {
   readonly authMethod: AntigravityRelayAuthMethod | null;
   readonly rawAuthMethod: unknown;
   readonly rawApiKey: unknown;
-  readonly gcpProject: string;
   readonly gcpLocation: string;
 }
 
@@ -68,12 +72,12 @@ export const readAntigravityInstances = (
   for (const [instanceId, entry] of Object.entries(parsed.providerInstances)) {
     if (!isRecord(entry) || entry.driver !== "antigravity") continue;
     const config = isRecord(entry.config) ? entry.config : {};
-    // Match t3's `resolveProviderInstanceEnabled`: `antigravity` defaults to disabled unless enabled.
-    const configEnabled = typeof config.enabled === "boolean" ? config.enabled : undefined;
-    const entryEnabled = typeof entry.enabled === "boolean" ? entry.enabled : undefined;
-    const enabled =
-      entryEnabled === false || configEnabled === false ? false : (entryEnabled ?? configEnabled ?? false);
-    const rawAuth = config.authMethod === undefined ? "oauth-personal" : config.authMethod;
+    const enabled = resolveProviderInstanceEnabled({
+      driver: ANTIGRAVITY_DRIVER,
+      ...(typeof entry.enabled === "boolean" ? { enabled: entry.enabled } : {}),
+      config,
+    });
+    const rawAuth = config.authMethod === undefined ? DEFAULT_AUTH_METHOD : config.authMethod;
     const authMethod =
       typeof rawAuth === "string" && VALID_AUTH_METHODS.has(rawAuth as AntigravityRelayAuthMethod)
         ? (rawAuth as AntigravityRelayAuthMethod)
@@ -84,7 +88,6 @@ export const readAntigravityInstances = (
       authMethod,
       rawAuthMethod: rawAuth,
       rawApiKey: config.apiKey,
-      gcpProject: typeof config.gcpProject === "string" ? config.gcpProject.trim() : "",
       gcpLocation: typeof config.gcpLocation === "string" ? config.gcpLocation.trim() : "",
     });
   }
@@ -123,7 +126,7 @@ export const resolveAntigravityRelayTarget = async (
   let apiKey: string | undefined;
   let unreadable = false;
   let secretReference = false;
-  if (isSecretReferenceValue(match.rawApiKey)) {
+  if (isSecretReference(match.rawApiKey)) {
     secretReference = true;
   } else if (match.rawApiKey === SECRET_REDACTED) {
     const stored = await deps.readSecret(antigravityApiKeySecretName(match.instanceId));
@@ -139,7 +142,6 @@ export const resolveAntigravityRelayTarget = async (
       enabled: match.enabled,
       authMethod: match.authMethod,
       apiKey,
-      gcpProject: match.gcpProject,
       gcpLocation: match.gcpLocation,
       unreadable,
       secretReference,

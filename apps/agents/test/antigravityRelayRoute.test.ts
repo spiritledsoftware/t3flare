@@ -339,9 +339,86 @@ describe("Antigravity API-key Model relay pipeline (SPI-1462)", () => {
         endpointId: targetId,
         class: "permission_error",
         code: "key_refused",
+        message: "Antigravity refused its API key (HTTP 403): check it in Settings → Providers → Antigravity.",
         retryable: false,
         stop: true,
       }),
     ]);
+  });
+
+  it("extracts Google path model when the colon is percent-encoded (%3A) and strips padded ?key= Handles on non-Google endpoints", async () => {
+    const targetId = await antigravityRelayTargetId("antigravity-encoded");
+    const handle = "c".repeat(64);
+    const recorded: Array<UsageEntry> = [];
+    const agGrant: ModelRelayGrant = {
+      kind: "granted",
+      handleId: "proc-enc-1",
+      cli: "antigravity",
+      workspace: "ws-1",
+      target: {
+        api: "google-generative-ai",
+        auth: "api-key",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        headers: { "x-goog-api-key": GEMINI_KEY },
+      },
+    };
+    const encodedRes = await handleModelRelay(
+      new Request(`${modelRelayUrl(targetId)}/v1beta/models/gemini-2.5-flash%3AstreamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": handle },
+        body: "{}",
+      }),
+      {
+        authorize: async () => agGrant,
+        fetch: async () =>
+          new Response(sse([{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } }]), {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        log: () => undefined,
+        now: () => 3_000,
+        usage: (entry) => void recorded.push(entry),
+        limits: () => undefined,
+      },
+    );
+    expect(encodedRes.status).toBe(200);
+    await encodedRes.text();
+    expect(recorded).toMatchObject([{ agent: "antigravity", endpointId: targetId, modelId: "gemini-2.5-flash" }]);
+
+    // Regression: `?key=%20<handle>%20` on a non-Google endpoint must strip `key` and never leak the Handle upstream.
+    const sent: Array<Request> = [];
+    const nonGoogleGrant: ModelRelayGrant = {
+      kind: "granted",
+      handleId: "proc-oai-1",
+      cli: "codex",
+      workspace: "ws-1",
+      target: {
+        api: "openai-responses",
+        auth: "api-key",
+        baseUrl: "https://api.openai.com/v1",
+        headers: { authorization: "Bearer sk-real-openai" },
+      },
+    };
+    const oaiRes = await handleModelRelay(
+      new Request(`${modelRelayUrl("openai")}/responses?stream=true&key=%20${handle}%20`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      }),
+      {
+        authorize: async () => nonGoogleGrant,
+        fetch: async (request) => {
+          sent.push(request);
+          return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+        },
+        log: () => undefined,
+        now: () => 3_000,
+        usage: () => undefined,
+        limits: () => undefined,
+      },
+    );
+    expect(oaiRes.status).toBe(200);
+    expect(sent[0]!.url).toBe("https://api.openai.com/v1/responses?stream=true");
+    expect(sent[0]!.url).not.toContain(handle);
   });
 });

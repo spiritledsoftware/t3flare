@@ -10,6 +10,7 @@
 // API or sign-in kind adds rows rather than branches. Sources, with their read dates, are in
 // packages/models/test/fixtures/vendors.json; how each row is tested, in apps/environment/test/modelFailures.test.ts.
 import { type EndpointApi, type EndpointAuth, endpointLabel, SIGN_INS, signInOf } from "./endpoints.ts";
+import { isAntigravityRelayTargetId } from "./relay.ts";
 
 /** A failed answer as recorded: the HTTP status (200 for an error inside a stream that had begun), headers, body or pi-ai's text. */
 export interface FailedAnswer {
@@ -455,7 +456,9 @@ export const modelFailureMessage = (
   endpoint: Pick<FailedEndpoint, "id" | "auth">,
   status?: number,
 ): string => {
-  const name = endpointLabel(endpoint.id);
+  const antigravity = isAntigravityRelayTargetId(endpoint.id);
+  const name = antigravity ? "Antigravity" : endpointLabel(endpoint.id);
+  const where = antigravity ? "in Settings → Providers → Antigravity" : "on the Settings page";
   const signIn = signInOf(endpoint.auth);
   const http = status === undefined || status < 400 ? "" : ` (HTTP ${status})`;
   switch (failure.code) {
@@ -470,13 +473,13 @@ export const modelFailureMessage = (
     case "rate_limited":
       return `${name} is rate-limited${http}.`;
     case "key_refused":
-      return `${name} refused its API key${http}: check it on the Settings page.`;
+      return `${name} refused its API key${http}: check it ${where}.`;
     case "sign_in_refused":
       return signIn === undefined
-        ? `${name} refused its sign-in${http}: sign in again on the Settings page.`
+        ? `${name} refused its sign-in${http}: sign in again ${where}.`
         : `${name} refused its ${signIn.title} sign-in${http}: ${signIn.refused}`;
     case "credential_needed":
-      return `${name} refused the request without a credential${http}: check its auth on the Settings page.`;
+      return `${name} refused the request without a credential${http}: check its auth ${where}.`;
     case "plan_not_eligible":
       return signIn === undefined
         ? `${name}'s account or plan cannot be used for this request${http}.`

@@ -151,7 +151,13 @@ const handleOf = (headers: Headers, searchParams: URLSearchParams): string | nul
 
 /** Model id in a Google Generative AI / Vertex AI request path (`/…/models/<model>:<action>`), or null. */
 const googlePathModel = (rest: string): string | null => {
-  const match = /\/models\/([^/:]+)(?::[A-Za-z]+)?$/.exec(rest);
+  let decoded = rest;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    // Malformed escapes are already refused by `leavesBase`; fall back to raw `rest` defensively.
+  }
+  const match = /\/models\/([^/:]+)(?::[A-Za-z]+)?$/.exec(decoded);
   return match?.[1] ?? null;
 };
 
@@ -323,7 +329,8 @@ export const handleModelRelay = async (request: Request, deps: ModelRelayDeps): 
   // Never forward a Container Handle or dummy Google `?key=` query parameter upstream (Google's `?key=` overrides `x-goog-api-key`).
   if (
     target.searchParams.has("key") &&
-    (grant.target.api === "google-generative-ai" || target.searchParams.get("key") === handle)
+    (grant.target.api === "google-generative-ai" ||
+      target.searchParams.getAll("key").some((value) => value.trim() === handle))
   ) {
     target.searchParams.delete("key");
   }

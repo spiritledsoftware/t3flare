@@ -41,7 +41,7 @@ export const modelRoutedRelayUrl = modelRelayUrl(MODEL_ROUTED_ID);
 /**
  * Provider-instance relay target id namespace for Antigravity API-key modes (SPI-1462; ADR-0051 §4): `ag-` followed by
  * 32 lowercase hex digits (the first 128 bits of SHA-256 of the provider `instanceId`). Length 35 is strictly longer
- * than `ENDPOINT_ID`'s 32-character maximum, so it can never collide with any user-chosen Model endpoint id.
+ * than `ENDPOINT_ID`'s 32-character maximum, so it can never collide with any Owner-chosen Model endpoint id.
  */
 export const ANTIGRAVITY_RELAY_PREFIX = "ag-";
 export const ANTIGRAVITY_RELAY_TARGET_ID = /^ag-[0-9a-f]{32}$/;
@@ -111,7 +111,6 @@ export interface AntigravityRelayResolved {
   readonly enabled: boolean;
   readonly authMethod: AntigravityRelayAuthMethod;
   readonly apiKey: string | undefined;
-  readonly gcpProject: string;
   readonly gcpLocation: string;
   /** True when settings indicate a stored secret that is missing or unreadable in the secret store. */
   readonly unreadable?: boolean;

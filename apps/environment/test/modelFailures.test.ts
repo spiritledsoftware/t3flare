@@ -384,6 +384,20 @@ describe("classifyModelFailure: by auth, and what it leaves alone", () => {
     });
   });
 
+  it("points Antigravity provider-instance relay failures to Settings → Providers → Antigravity (SPI-1462)", () => {
+    const ag = { id: `ag-${"a".repeat(32)}`, api: "google-generative-ai" as const, auth: "api-key" as const };
+    const refused = classifyModelFailure(
+      { status: 403, headers: {}, body: '{"error":{"code":403,"status":"PERMISSION_DENIED"}}', at: AT },
+      ag,
+    );
+    expect(refused).toMatchObject({ code: "key_refused" });
+    expect(modelFailureMessage(refused!, ag, 403)).toBe(
+      "Antigravity refused its API key (HTTP 403): check it in Settings → Providers → Antigravity.",
+    );
+    const limited = classifyModelFailure({ status: 429, headers: {}, body: "", at: AT }, ag);
+    expect(modelFailureMessage(limited!, ag, 429)).toBe("Antigravity is rate-limited (HTTP 429).");
+  });
+
   it("a 503 that names no overload is unavailable, not overloaded: Commissary's answer when no credential can serve the model", () => {
     const commissary = { id: "commissary-messages", api: "anthropic-messages" as const, auth: "api-key" as const };
     const noAuth = '{"error":{"message":"no auth available","type":"server_error","code":"auth_unavailable"}}';

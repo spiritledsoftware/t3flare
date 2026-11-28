@@ -13,6 +13,7 @@
 //
 // Addressed as computer's proxy addresses its host.
 import { WorkspaceProxy as ComputerWorkspaceProxy } from "@cloudflare/computer";
+import { isRelayTargetId, MODEL_RELAY_PREFIX, MODEL_ROUTED_ID } from "@t3flare/models/relay";
 
 import { type EnvironmentDO, environmentStub, limitsSender, usageSender } from "./environment.ts";
 import { handleRelayRequest, isRelayPath } from "./workspace/mcpRelay.ts";
@@ -56,7 +57,8 @@ export class WorkspaceProxy extends ComputerWorkspaceProxy {
         }),
       ).catch((error: unknown) => {
         // The route logs its own failures; this is what escaped it, with what the path names (never a value).
-        const endpoint = /^\/t3flare\/model\/([a-z0-9-]{1,32})(?:\/|$)/.exec(pathname)?.[1] ?? null;
+        const segment = pathname.slice(MODEL_RELAY_PREFIX.length).split("/", 1)[0] ?? "";
+        const endpoint = isRelayTargetId(segment) || segment === MODEL_ROUTED_ID ? segment : null;
         console.warn(
           JSON.stringify({
             t3flare: "model-relay-failed",
