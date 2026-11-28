@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-// Unit tests for Antigravity direct CLI sign-in ACP usage extraction and recording (ADR-0051 §5, SPI-1464):
+// Unit tests for Antigravity CLI sign-in ACP usage extraction and recording (ADR-0051 §5, SPI-1464):
 // verifies `PromptResponse.usage` (`geminiPromptUsage` uncached input + cachedRead + thoughtTokens), `usage_update`
 // token breakdowns vs pure context-window updates, model tracking across `start`/`setModel`, SQLite `t3flare_usage`
 // persistence, and zero double-counting for Model-relayed `gemini-api-key` turns.
@@ -141,7 +141,7 @@ describe("wrapAntigravityDirectUsageRuntime dedupe & SQLite persistence (SPI-146
     const store = usageStore(fakeSql());
     const now = 1_700_000_000_000;
     let updateHandler: ((n: EffectAcpSchema.SessionNotification) => Effect.Effect<void>) | undefined;
-    let nextNotification: EffectAcpSchema.SessionNotification | undefined;
+    let nextNotifications: ReadonlyArray<EffectAcpSchema.SessionNotification> = [];
     let nextPromptResponse: EffectAcpSchema.PromptResponse = {
       stopReason: "end_turn",
       usage: { inputTokens: 300, cachedReadTokens: 50, outputTokens: 90, thoughtTokens: 15, totalTokens: 440 },
@@ -178,8 +178,10 @@ describe("wrapAntigravityDirectUsageRuntime dedupe & SQLite persistence (SPI-146
           updateHandler = handler;
         }),
       prompt: Effect.fn("prompt")(function* () {
-        if (updateHandler !== undefined && nextNotification !== undefined) {
-          yield* updateHandler(nextNotification);
+        if (updateHandler !== undefined) {
+          for (const notification of nextNotifications) {
+            yield* updateHandler(notification);
+          }
         }
         return nextPromptResponse;
       }),
@@ -202,25 +204,38 @@ describe("wrapAntigravityDirectUsageRuntime dedupe & SQLite persistence (SPI-146
     await Effect.runPromise(wrapped.start());
 
     // Turn 1: context-only usage_update + PromptResponse.usage -> recorded once using resolved model `gemini-3-pro`!
-    nextNotification = {
-      sessionId: "ag-s-1",
-      update: { sessionUpdate: "usage_update", used: 500, size: 1_048_576 },
-    } as unknown as EffectAcpSchema.SessionNotification;
+    nextNotifications = [
+      {
+        sessionId: "ag-s-1",
+        update: { sessionUpdate: "usage_update", used: 500, size: 1_048_576 },
+      } as unknown as EffectAcpSchema.SessionNotification,
+    ];
     await Effect.runPromise(wrapped.prompt([] as never));
     expect(batches).toHaveLength(1);
     expect(batches[0]?.[0]?.modelId).toBe("gemini-3-pro");
 
-    // Turn 2: switch model via setModel, send structured usage_update + PromptResponse -> deduped (recorded once)!
+    // Turn 2: switch model via setModel, send TWO token-bearing usage_update notifications + PromptResponse -> deduped (recorded once)!
     await Effect.runPromise(wrapped.setModel("gemini-3-flash"));
-    nextNotification = {
-      sessionId: "ag-s-1",
-      update: {
-        sessionUpdate: "usage_update",
-        used: 900,
-        size: 1_048_576,
-        _meta: { usage: { inputTokens: 100, outputTokens: 40 } },
-      },
-    } as unknown as EffectAcpSchema.SessionNotification;
+    nextNotifications = [
+      {
+        sessionId: "ag-s-1",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 900,
+          size: 1_048_576,
+          _meta: { usage: { inputTokens: 100, outputTokens: 40 } },
+        },
+      } as unknown as EffectAcpSchema.SessionNotification,
+      {
+        sessionId: "ag-s-1",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 950,
+          size: 1_048_576,
+          _meta: { usage: { inputTokens: 100, outputTokens: 40 } },
+        },
+      } as unknown as EffectAcpSchema.SessionNotification,
+    ];
     await Effect.runPromise(wrapped.prompt([] as never));
     expect(batches).toHaveLength(2);
     expect(batches[1]?.[0]).toMatchObject({ modelId: "gemini-3-flash", input: 100, output: 40 });

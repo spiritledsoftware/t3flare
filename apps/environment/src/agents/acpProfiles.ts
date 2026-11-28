@@ -578,7 +578,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
     "--disable-telemetry",
   ];
 
-  // ADR-0051 §2, SPI-1464: direct CLI sign-in (`oauth-personal` / `oauth-business`) talks straight to Google with
+  // ADR-0051 §2, SPI-1464: CLI sign-in (`oauth-personal` / `oauth-business`) talks straight to Google with
   // sealed opaque auth files materialized at mode 0600 inside `${home}` only — zero Model relay, Handle, or base URL.
   if (config.authMethod === "oauth-personal" || config.authMethod === "oauth-business") {
     if (config.authMethod === "oauth-business" && (!config.gcpProject?.trim() || !config.gcpLocation?.trim())) {
@@ -592,6 +592,9 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
         refused: "Sign in to Antigravity in Settings → Providers → Antigravity before starting a session",
       };
     }
+    // Always record GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY as dropped for OAuth/Enterprise launches;
+    // `t3flare-antigravity` also unsets both at Container exec time so Owner Variables cannot override routing.
+    const oauthDroppedEnv = [...new Set([...dropped(input.env), "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"])];
     return {
       argv,
       env: {
@@ -612,7 +615,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
       links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
       ...(thread === undefined ? {} : { thread }),
       authFiles: config.authFiles!,
-      droppedEnv: dropped(input.env),
+      droppedEnv: oauthDroppedEnv,
     } satisfies Launch;
   }
 

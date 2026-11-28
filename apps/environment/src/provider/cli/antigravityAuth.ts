@@ -1,5 +1,5 @@
 // @effect-diagnostics effectFnOpportunity:off globalDate:off cryptoRandomUUID:off globalJsonInEffect:off
-// Google Antigravity direct CLI sign-in & sign-out controller (ADR-0051 §2-3, SPI-1464):
+// Google Antigravity CLI sign-in & sign-out controller (ADR-0051 §2-3, SPI-1464):
 // runs unmodified `agy` inside the short-lived Auth runner Container (zero Projects/Workspaces required):
 // - `oauth-personal`: `agy acp --login` (DISPLAY/WAYLAND_DISPLAY unset, SSH_CONNECTION set,
 //   AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1) prints the Google copy-code link on stdout and reads the pasted code/URL on stdin;
@@ -46,6 +46,9 @@ export const ANTIGRAVITY_SIGN_IN_DRIVER = "antigravity";
 /** Off-PATH directory containing the `xdg-open` symlink to `t3flare-antigravity-browser` (M0 §4.4). */
 export const ANTIGRAVITY_BROWSER_SHIM_DIR = "/opt/t3flare/antigravity/browser";
 
+/** Absolute path to the Antigravity browser-capture helper binary in the Workspace image (M0 §4.4). */
+export const ANTIGRAVITY_BROWSER_HELPER = "/opt/t3flare/bin/t3flare-antigravity-browser";
+
 /** Relative path under the ephemeral process home where `agy` 1.5.19 writes its opaque OAuth token (`0600`, M0 §4.1). */
 export const ANTIGRAVITY_AUTH_TOKEN_FILE = "gemini/antigravity-acp/antigravity-oauth-token";
 
@@ -88,11 +91,23 @@ export const MAX_ANTIGRAVITY_AUTH_URL_LENGTH = 16_384;
  */
 const MAX_AUTH_OUTPUT_CHARS = 65_536;
 
-/** Maximum length of an OAuth `state` query parameter accepted in a Google authorization URL (matches stock `t3code`). */
-const MAX_STATE_LENGTH = 512;
+/**
+ * Maximum length of an OAuth `state` query parameter accepted in a Google authorization URL (512 chars; matches stock
+ * `t3code`). Guards DO memory and URL/callback state comparison against oversized CLI output.
+ */
+export const MAX_STATE_LENGTH = 512;
 
-/** Maximum length of a raw pasted copy-code token (matches stock `t3code`'s `antigravityLoginResponse`). */
-const MAX_RAW_CODE_LENGTH = 2_048;
+/**
+ * Maximum length of a raw pasted copy-code token (2,048 chars; matches stock `t3code`'s `antigravityLoginResponse`).
+ * Guards stdin writes into the Auth runner Container against oversized raw token pastes.
+ */
+export const MAX_RAW_CODE_LENGTH = 2_048;
+
+/**
+ * Headroom in characters for JSON string quoting/escaping around the authorization URL in a
+ * `ANTIGRAVITY_AUTH_BROWSER_MARKER` stderr line (64 chars). Guards DO stderr parsing against oversized JSON payloads.
+ */
+const MAX_BROWSER_MARKER_JSON_OVERHEAD = 64;
 
 /**
  * Poll interval in ms inside the Auth runner Container for `$T3FLARE_ANTIGRAVITY_BROWSER_FILE` during `oauth-business`
@@ -261,26 +276,36 @@ export interface AntigravityPendingAuth {
   readonly redirectPathname?: string;
 }
 
+export type AntigravityOAuthUrlResult =
+  | { readonly ok: true; readonly pending: AntigravityPendingAuth }
+  | { readonly ok: false; readonly detail: string };
+
 /**
- * Validates a Google OAuth authorization URL emitted by `agy` 1.5.19 (M0 §4.4):
+ * Validates a Google OAuth authorization URL emitted by `agy` 1.5.19 (M0 §4.4), naming `MAX_ANTIGRAVITY_AUTH_URL_LENGTH`
+ * or `MAX_STATE_LENGTH` and their values when exceeded (ADR-0049):
  * - accepts both `/o/oauth2/auth` (1.5.19) and `/o/oauth2/v2/auth`;
  * - for `oauth-personal`, requires `redirect_uri=https://antigravity.google/oauth-callback`;
  * - for `oauth-business`, accepts `http://localhost:<port>/…` or `http://127.0.0.1:<port>/…` with `1024 <= port <= 65535`.
  * Pure linear checks (no backtracking regexes).
  */
-export const parseAntigravityOAuthUrl = (
+export const validateAntigravityOAuthUrl = (
   rawUrl: string,
   mode: AntigravityOAuthMethod,
-): AntigravityPendingAuth | undefined => {
-  if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > MAX_ANTIGRAVITY_AUTH_URL_LENGTH) {
-    return undefined;
+): AntigravityOAuthUrlResult => {
+  const invalid = { ok: false as const, detail: "Invalid Google authorization URL." };
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) return invalid;
+  if (rawUrl.length > MAX_ANTIGRAVITY_AUTH_URL_LENGTH) {
+    return {
+      ok: false,
+      detail: `Google authorization URL exceeds MAX_ANTIGRAVITY_AUTH_URL_LENGTH (${MAX_ANTIGRAVITY_AUTH_URL_LENGTH} characters).`,
+    };
   }
-  if (hasControlChar(rawUrl) || hasWhitespace(rawUrl)) return undefined;
+  if (hasControlChar(rawUrl) || hasWhitespace(rawUrl)) return invalid;
   let url: URL;
   try {
     url = new URL(rawUrl);
   } catch {
-    return undefined;
+    return invalid;
   }
   if (
     url.origin !== GOOGLE_AUTH_ORIGIN ||
@@ -289,7 +314,7 @@ export const parseAntigravityOAuthUrl = (
     url.password !== "" ||
     url.hash !== ""
   ) {
-    return undefined;
+    return invalid;
   }
   if (
     url.searchParams.getAll("response_type").length !== 1 ||
@@ -297,33 +322,32 @@ export const parseAntigravityOAuthUrl = (
     url.searchParams.getAll("state").length !== 1 ||
     url.searchParams.getAll("redirect_uri").length !== 1
   ) {
-    return undefined;
+    return invalid;
   }
   const state = url.searchParams.get("state");
   const redirectUri = url.searchParams.get("redirect_uri");
-  if (
-    state === null ||
-    state.length === 0 ||
-    state.length > MAX_STATE_LENGTH ||
-    hasControlChar(state) ||
-    hasWhitespace(state) ||
-    redirectUri === null ||
-    redirectUri.length === 0
-  ) {
-    return undefined;
+  if (state === null || state.length === 0 || redirectUri === null || redirectUri.length === 0) {
+    return invalid;
   }
+  if (state.length > MAX_STATE_LENGTH) {
+    return {
+      ok: false,
+      detail: `Google authorization URL state exceeds MAX_STATE_LENGTH (${MAX_STATE_LENGTH} characters).`,
+    };
+  }
+  if (hasControlChar(state) || hasWhitespace(state)) return invalid;
   if (mode === "oauth-personal") {
-    if (redirectUri !== ANTIGRAVITY_PERSONAL_REDIRECT_URI) return undefined;
-    return { authorizationUrl: url.toString(), redirectUri, state };
+    if (redirectUri !== ANTIGRAVITY_PERSONAL_REDIRECT_URI) return invalid;
+    return { ok: true, pending: { authorizationUrl: url.toString(), redirectUri, state } };
   }
   if (hasControlChar(redirectUri) || hasWhitespace(redirectUri) || redirectUri.includes("#")) {
-    return undefined;
+    return invalid;
   }
   let redirect: URL;
   try {
     redirect = new URL(redirectUri);
   } catch {
-    return undefined;
+    return invalid;
   }
   const port = parsePortString(redirect.port);
   if (
@@ -335,15 +359,29 @@ export const parseAntigravityOAuthUrl = (
     redirect.hash !== "" ||
     redirect.search !== ""
   ) {
-    return undefined;
+    return invalid;
   }
   return {
-    authorizationUrl: url.toString(),
-    redirectUri,
-    state,
-    redirectPort: port,
-    redirectPathname: redirect.pathname,
+    ok: true,
+    pending: {
+      authorizationUrl: url.toString(),
+      redirectUri,
+      state,
+      redirectPort: port,
+      redirectPathname: redirect.pathname,
+    },
   };
+};
+
+/**
+ * Convenience wrapper over `validateAntigravityOAuthUrl` returning the validated authorization request or `undefined`.
+ */
+export const parseAntigravityOAuthUrl = (
+  rawUrl: string,
+  mode: AntigravityOAuthMethod,
+): AntigravityPendingAuth | undefined => {
+  const result = validateAntigravityOAuthUrl(rawUrl, mode);
+  return result.ok ? result.pending : undefined;
 };
 
 /**
@@ -380,7 +418,9 @@ export const extractAntigravityBusinessAuthorizationUrl = (
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (!line.startsWith(ANTIGRAVITY_AUTH_BROWSER_MARKER)) continue;
     const payload = line.slice(ANTIGRAVITY_AUTH_BROWSER_MARKER.length);
-    if (payload.length === 0 || payload.length > MAX_ANTIGRAVITY_AUTH_URL_LENGTH + 64) continue;
+    if (payload.length === 0 || payload.length > MAX_ANTIGRAVITY_AUTH_URL_LENGTH + MAX_BROWSER_MARKER_JSON_OVERHEAD) {
+      continue;
+    }
     try {
       const decoded: unknown = JSON.parse(payload);
       if (typeof decoded !== "string") continue;
@@ -435,7 +475,12 @@ export const parseAntigravityLoginCode = (pending: AntigravityPendingAuth, raw: 
     }
     return { ok: true, code: trimmed };
   }
-  if (trimmed.length > MAX_RAW_CODE_LENGTH) return { ok: false, detail: generic };
+  if (trimmed.length > MAX_RAW_CODE_LENGTH) {
+    return {
+      ok: false,
+      detail: `Sign-in code exceeds MAX_RAW_CODE_LENGTH (${MAX_RAW_CODE_LENGTH} characters). Copy only the code or full callback URL from the Antigravity sign-in page.`,
+    };
+  }
   for (let i = 0; i < trimmed.length; i++) {
     if (!isRawCodeChar(trimmed.charCodeAt(i))) return { ok: false, detail: generic };
   }
@@ -594,6 +639,7 @@ export const antigravityAuthRunnerInput = (input: AntigravityAuthRunnerAction): 
         env: {
           ...baseEnv,
           DISPLAY: ":99",
+          BROWSER: ANTIGRAVITY_BROWSER_HELPER,
           T3FLARE_ANTIGRAVITY_BROWSER_FILE: `${home}/browser-url.txt`,
         },
         authFiles: { [ANTIGRAVITY_AUTH_SETTINGS_FILE]: settingsB64 },
@@ -740,7 +786,7 @@ const defaultStartSession = (input: AuthRunnerRunInput): Promise<AuthRunnerHandl
 };
 
 /**
- * Builds the `AntigravityAuth` (`controller`, `withProcess`, `onSignedInElsewhere`) for Antigravity direct CLI sign-in
+ * Builds the `AntigravityAuth` (`controller`, `withProcess`, `onSignedInElsewhere`) for Antigravity CLI sign-in
  * (`oauth-personal` and `oauth-business`; ADR-0051, SPI-1464).
  */
 export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(function* (
@@ -928,36 +974,44 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
     const runWithServices = Effect.runPromiseWith(yield* Effect.context<never>());
     const readStdout = Effect.promise(async () => {
       const decoder = new TextDecoder();
-      for await (const chunk of handle.stdout) {
-        stdoutText = (stdoutText + decoder.decode(chunk, { stream: true })).slice(-MAX_AUTH_OUTPUT_CHARS);
-        if (flow.pending === undefined) {
-          const pending = extractAntigravityPersonalAuthorizationUrl(stdoutText);
-          if (pending !== undefined) {
-            flow.pending = pending;
-            await runWithServices(
-              lock.withPermits(1)(
-                Effect.gen(function* () {
-                  if (activeFlow !== flow || operation !== "auth") return;
-                  yield* publishFlow(flow, {
-                    ...flow.state,
-                    phase: "waiting",
-                    authorizationUrl: pending.authorizationUrl,
-                    message: "Open the Google sign-in link, then paste the code from the Antigravity page here.",
-                  });
-                }),
-              ),
-            );
+      try {
+        for await (const chunk of handle.stdout) {
+          stdoutText = (stdoutText + decoder.decode(chunk, { stream: true })).slice(-MAX_AUTH_OUTPUT_CHARS);
+          if (flow.pending === undefined) {
+            const pending = extractAntigravityPersonalAuthorizationUrl(stdoutText);
+            if (pending !== undefined) {
+              flow.pending = pending;
+              await runWithServices(
+                lock.withPermits(1)(
+                  Effect.gen(function* () {
+                    if (activeFlow !== flow || operation !== "auth") return;
+                    yield* publishFlow(flow, {
+                      ...flow.state,
+                      phase: "waiting",
+                      authorizationUrl: pending.authorizationUrl,
+                      message: "Open the Google sign-in link, then paste the code from the Antigravity page here.",
+                    });
+                  }),
+                ),
+              );
+            }
           }
         }
+        stdoutText = (stdoutText + decoder.decode()).slice(-MAX_AUTH_OUTPUT_CHARS);
+      } catch {
+        // `handle.complete()` reports process/transport failures.
       }
-      stdoutText = (stdoutText + decoder.decode()).slice(-MAX_AUTH_OUTPUT_CHARS);
     });
     const readStderr = Effect.promise(async () => {
       const decoder = new TextDecoder();
-      for await (const chunk of handle.stderr) {
-        stderrText = (stderrText + decoder.decode(chunk, { stream: true })).slice(-MAX_AUTH_OUTPUT_CHARS);
+      try {
+        for await (const chunk of handle.stderr) {
+          stderrText = (stderrText + decoder.decode(chunk, { stream: true })).slice(-MAX_AUTH_OUTPUT_CHARS);
+        }
+        stderrText = (stderrText + decoder.decode()).slice(-MAX_AUTH_OUTPUT_CHARS);
+      } catch {
+        // `handle.complete()` reports process/transport failures.
       }
-      stderrText = (stderrText + decoder.decode()).slice(-MAX_AUTH_OUTPUT_CHARS);
     });
     const stdoutFiber = yield* Effect.forkScoped(readStdout);
     const stderrFiber = yield* Effect.forkScoped(readStderr);
@@ -1009,67 +1063,78 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
     const readStdout = Effect.promise(async () => {
       const decoder = new TextDecoder();
       let buffer = "";
-      for await (const chunk of handle.stdout) {
-        buffer += decoder.decode(chunk, { stream: true });
-        let nl: number;
-        while ((nl = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          const msg = parseJsonRpcLine(line);
-          if (msg === undefined) continue;
-          if (msg.id === 1 && !initResolved) {
-            initResolved = true;
-            if (msg.error !== undefined) {
-              rpcAuthError = "Antigravity could not initialize Gemini Enterprise sign-in. Start sign-in again.";
+      try {
+        for await (const chunk of handle.stdout) {
+          buffer += decoder.decode(chunk, { stream: true });
+          let nl: number;
+          while ((nl = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, nl);
+            buffer = buffer.slice(nl + 1);
+            const msg = parseJsonRpcLine(line);
+            if (msg === undefined) continue;
+            if (msg.id === 1 && !initResolved) {
+              initResolved = true;
+              if (msg.error !== undefined) {
+                rpcAuthError = "Antigravity could not initialize Gemini Enterprise sign-in. Start sign-in again.";
+              }
+              resolveInit();
+            } else if (msg.id === 2 && !authResolved) {
+              authResolved = true;
+              if (msg.error !== undefined) {
+                rpcAuthError = safeAcpAuthErrorMessage(msg.error);
+              }
+              resolveAuth();
             }
-            resolveInit();
-          } else if (msg.id === 2 && !authResolved) {
-            authResolved = true;
-            if (msg.error !== undefined) {
-              rpcAuthError = safeAcpAuthErrorMessage(msg.error);
-            }
-            resolveAuth();
+          }
+          if (buffer.length > MAX_AUTH_OUTPUT_CHARS) {
+            buffer = buffer.slice(-MAX_AUTH_OUTPUT_CHARS);
           }
         }
-        if (buffer.length > MAX_AUTH_OUTPUT_CHARS) {
-          buffer = buffer.slice(-MAX_AUTH_OUTPUT_CHARS);
+      } catch (error) {
+        rpcAuthError ??= `Antigravity Gemini Enterprise sign-in stream failed: ${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        if (!initResolved) {
+          initResolved = true;
+          rpcAuthError ??= "Antigravity Gemini Enterprise sign-in stopped before initializing. Start sign-in again.";
+          resolveInit();
         }
-      }
-      if (!initResolved) {
-        initResolved = true;
-        resolveInit();
-      }
-      if (!authResolved) {
-        authResolved = true;
-        resolveAuth();
+        if (!authResolved) {
+          authResolved = true;
+          rpcAuthError ??= "Antigravity Gemini Enterprise sign-in stopped before completing. Start sign-in again.";
+          resolveAuth();
+        }
       }
     });
 
     const readStderr = Effect.promise(async () => {
       const decoder = new TextDecoder();
-      for await (const chunk of handle.stderr) {
-        stderrText = (stderrText + decoder.decode(chunk, { stream: true })).slice(-MAX_AUTH_OUTPUT_CHARS);
-        if (flow.pending === undefined) {
-          const pending = extractAntigravityBusinessAuthorizationUrl(stderrText);
-          if (pending !== undefined) {
-            flow.pending = pending;
-            await runWithServices(
-              lock.withPermits(1)(
-                Effect.gen(function* () {
-                  if (activeFlow !== flow || operation !== "auth") return;
-                  yield* publishFlow(flow, {
-                    ...flow.state,
-                    phase: "waiting",
-                    authorizationUrl: pending.authorizationUrl,
-                    message: "Open the Gemini Enterprise sign-in link, approve, then paste the redirect URL here.",
-                  });
-                }),
-              ),
-            );
+      try {
+        for await (const chunk of handle.stderr) {
+          stderrText = (stderrText + decoder.decode(chunk, { stream: true })).slice(-MAX_AUTH_OUTPUT_CHARS);
+          if (flow.pending === undefined) {
+            const pending = extractAntigravityBusinessAuthorizationUrl(stderrText);
+            if (pending !== undefined) {
+              flow.pending = pending;
+              await runWithServices(
+                lock.withPermits(1)(
+                  Effect.gen(function* () {
+                    if (activeFlow !== flow || operation !== "auth") return;
+                    yield* publishFlow(flow, {
+                      ...flow.state,
+                      phase: "waiting",
+                      authorizationUrl: pending.authorizationUrl,
+                      message: "Open the Gemini Enterprise sign-in link, approve, then paste the redirect URL here.",
+                    });
+                  }),
+                ),
+              );
+            }
           }
         }
+        stderrText = (stderrText + decoder.decode()).slice(-MAX_AUTH_OUTPUT_CHARS);
+      } catch {
+        // Stdout / `handle.complete()` own sign-in failure reporting.
       }
-      stderrText = (stderrText + decoder.decode()).slice(-MAX_AUTH_OUTPUT_CHARS);
     });
 
     const stdoutFiber = yield* Effect.forkScoped(readStdout);
@@ -1092,7 +1157,7 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
         );
         await initDone;
         if (rpcAuthError !== undefined) {
-          await handle.closeStdin();
+          await handle.closeStdin().catch(() => undefined);
           return;
         }
         await handle.write(
@@ -1106,7 +1171,7 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
           ),
         );
         await authDone;
-        await handle.closeStdin();
+        await handle.closeStdin().catch(() => undefined);
       },
       catch: (error) =>
         setupError(
@@ -1114,6 +1179,10 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
           `Antigravity Gemini Enterprise sign-in did not complete: ${error instanceof Error ? error.message : String(error)}`,
         ),
     });
+
+    if (rpcAuthError !== undefined) {
+      return yield* setupError("start", rpcAuthError);
+    }
 
     const result = yield* Effect.tryPromise({
       try: () => handle.complete(),
@@ -1270,64 +1339,78 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
                   timeoutMs: options.logoutTimeoutMs ?? ANTIGRAVITY_LOGOUT_TIMEOUT_MS,
                 }),
               ),
-            catch: () => undefined,
+            catch: () => setupError("logout", "Could not start Antigravity remote sign-out."),
           }),
           (acquired) => Effect.promise(() => acquired.stop().catch(() => undefined)),
         );
-        yield* Effect.promise(async () => {
-          let initDone!: () => void;
-          let logoutDone!: () => void;
-          let initResolved = false;
-          let logoutResolved = false;
-          const waitInit = new Promise<void>((r) => {
-            initDone = r;
-          });
-          const waitLogout = new Promise<void>((r) => {
-            logoutDone = r;
-          });
-          const reader = (async () => {
-            const decoder = new TextDecoder();
-            let buffer = "";
-            for await (const chunk of handle.stdout) {
-              buffer += decoder.decode(chunk, { stream: true });
-              let nl: number;
-              while ((nl = buffer.indexOf("\n")) !== -1) {
-                const msg = parseJsonRpcLine(buffer.slice(0, nl));
-                buffer = buffer.slice(nl + 1);
-                if (msg?.id === 1 && !initResolved) {
+        yield* Effect.tryPromise({
+          try: async () => {
+            let initDone!: () => void;
+            let logoutDone!: () => void;
+            let initResolved = false;
+            let logoutResolved = false;
+            const waitInit = new Promise<void>((r) => {
+              initDone = r;
+            });
+            const waitLogout = new Promise<void>((r) => {
+              logoutDone = r;
+            });
+            const reader = (async () => {
+              const decoder = new TextDecoder();
+              let buffer = "";
+              try {
+                for await (const chunk of handle.stdout) {
+                  buffer += decoder.decode(chunk, { stream: true });
+                  let nl: number;
+                  while ((nl = buffer.indexOf("\n")) !== -1) {
+                    const msg = parseJsonRpcLine(buffer.slice(0, nl));
+                    buffer = buffer.slice(nl + 1);
+                    if (msg?.id === 1 && !initResolved) {
+                      initResolved = true;
+                      initDone();
+                    } else if (msg?.id === 2 && !logoutResolved) {
+                      logoutResolved = true;
+                      logoutDone();
+                    }
+                  }
+                  if (buffer.length > MAX_AUTH_OUTPUT_CHARS) buffer = buffer.slice(-MAX_AUTH_OUTPUT_CHARS);
+                }
+              } catch {
+                // Best-effort remote logout; local credential deletion always runs.
+              } finally {
+                if (!initResolved) {
                   initResolved = true;
                   initDone();
-                } else if (msg?.id === 2 && !logoutResolved) {
+                }
+                if (!logoutResolved) {
                   logoutResolved = true;
                   logoutDone();
                 }
               }
-              if (buffer.length > MAX_AUTH_OUTPUT_CHARS) buffer = buffer.slice(-MAX_AUTH_OUTPUT_CHARS);
-            }
-            if (!initResolved) initDone();
-            if (!logoutResolved) logoutDone();
-          })();
-          await handle.write(
-            encoder.encode(
-              `${JSON.stringify({
-                jsonrpc: "2.0",
-                id: 1,
-                method: "initialize",
-                params: {
-                  protocolVersion: 1,
-                  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-                },
-              })}\n`,
-            ),
-          );
-          await waitInit;
-          await handle.write(
-            encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "logout", params: {} })}\n`),
-          );
-          await waitLogout;
-          await handle.closeStdin().catch(() => undefined);
-          await handle.stop().catch(() => undefined);
-          await reader.catch(() => undefined);
+            })();
+            await handle.write(
+              encoder.encode(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: 1,
+                    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+                  },
+                })}\n`,
+              ),
+            );
+            await waitInit;
+            await handle.write(
+              encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "logout", params: {} })}\n`),
+            );
+            await waitLogout;
+            await handle.closeStdin().catch(() => undefined);
+            await handle.stop().catch(() => undefined);
+            await reader.catch(() => undefined);
+          },
+          catch: () => setupError("logout", "Antigravity remote sign-out did not complete."),
         });
       }),
     ).pipe(
@@ -1472,8 +1555,8 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
       );
       const delivered = yield* Effect.tryPromise({
         try: () => prepared.handle.forwardCallback(prepared.forwardUrl),
-        catch: () => setupError("complete", "Could not deliver the sign-in response. Start sign-in again."),
-      });
+        catch: () => undefined,
+      }).pipe(Effect.orElseSucceed(() => ({ ok: false as const })));
       if (!delivered.ok) {
         yield* stopFlow(prepared.flow, "failed", "Could not deliver the sign-in response. Start sign-in again.");
         return yield* setupError("complete", "Could not deliver the sign-in response. Start sign-in again.");
@@ -1516,31 +1599,42 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
             if (flow !== undefined) yield* stopFlowResources(flow);
             yield* stopOwnedProcesses;
           });
+          const store = getStore();
+          let signedOut = false;
+          const deleteLocal = Effect.sync(() => {
+            store?.delete(ANTIGRAVITY_SIGN_IN_DRIVER, options.instanceId);
+          });
           const result = yield* restore(
             Effect.gen(function* () {
               yield* stopSessions.pipe(Effect.ensuring(stopRemaining));
-              const store = getStore();
               const existing =
                 store === undefined
                   ? undefined
                   : yield* Effect.promise(() =>
                       store.load(ANTIGRAVITY_SIGN_IN_DRIVER, options.instanceId).catch(() => undefined),
                     );
-              yield* Effect.ensuring(
-                existing !== undefined && Object.keys(existing.files).length > 0
-                  ? runRemoteLogout(existing.files)
-                  : Effect.void,
-                Effect.sync(() => {
-                  store?.delete(ANTIGRAVITY_SIGN_IN_DRIVER, options.instanceId);
-                }),
-              );
+              if (existing !== undefined && Object.keys(existing.files).length > 0) {
+                yield* runRemoteLogout(existing.files);
+              }
+              yield* deleteLocal;
               workersLog("log", {
                 t3flare: "antigravity-cli-sign-out",
                 instanceId: options.instanceId,
                 mode: options.authMethod,
               });
+              signedOut = true;
               yield* options.onSignedOut;
-            }),
+            }).pipe(
+              Effect.ensuring(
+                Effect.gen(function* () {
+                  yield* deleteLocal;
+                  if (!signedOut) {
+                    signedOut = true;
+                    yield* Effect.ignore(options.onSignedOut);
+                  }
+                }),
+              ),
+            ),
           ).pipe(Effect.exit);
           yield* lock.withPermits(1)(
             Effect.gen(function* () {

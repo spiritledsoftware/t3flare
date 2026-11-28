@@ -1,7 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off
 // Google Antigravity CLI profile (`antigravityLaunch`, SPI-1463, SPI-1464; ADR-0051, ADR-0016, ADR-0024):
 // verifies exact argv, dual HOME + GEMINI_HOME isolation, ephemeral settings.json, Model relay routing via `ag-<hash>`
 // for `gemini-api-key`, direct-to-Google `authFiles` materialization (zero relay/Handle) for `oauth-personal` and
 // `oauth-business`, zero secret leakage, Environment skills linking, and clean refusal of `agent-platform` (per M0).
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
   antigravityRelayTargetId,
@@ -168,6 +172,7 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
     });
     expect(personal.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
     expect(personal.env.GEMINI_API_KEY).toBeUndefined();
+    expect(personal.droppedEnv).toEqual(["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]);
     expect(personal.modelRelay).toBeUndefined();
     expect(personal.authFiles).toEqual({ [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 });
     expect(JSON.parse(personal.files![0]!.text)).toEqual({ auth: { type: "oauth-personal" } });
@@ -186,11 +191,20 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
     if ("refused" in business) throw new Error(business.refused);
     expect(business.modelRelay).toBeUndefined();
     expect(business.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+    // Dropped even when absent from input.env so Owner Variables never leak into OAuth/Enterprise turns.
+    expect(business.droppedEnv).toEqual(["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]);
     expect(business.authFiles).toEqual({ [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 });
     expect(JSON.parse(business.files![0]!.text)).toEqual({
       auth: { type: "oauth-business" },
       gcp: { project: "my-ent-proj", location: "us-central1" },
     });
+
+    // Wrapper unsets GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL when T3FLARE_MODEL_HANDLE is absent (OAuth/Enterprise).
+    const wrapperPath = path.resolve(import.meta.dirname, "../../sandbox-image/image/t3flare-antigravity");
+    const wrapperSource = fs.readFileSync(wrapperPath, "utf8");
+    const oauthExecSection = wrapperSource.slice(wrapperSource.lastIndexOf("fi\n"));
+    expect(oauthExecSection).toContain("-u GEMINI_API_KEY");
+    expect(oauthExecSection).toContain("-u GOOGLE_GEMINI_BASE_URL");
   });
 
   it("refuses `oauth-personal` and `oauth-business` when unsigned in or missing GCP project/location", () => {

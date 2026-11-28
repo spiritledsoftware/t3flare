@@ -6,7 +6,7 @@
 // for Container holds, Turn limit, Park after, and HTTP MCP relay for `t3-code` and Direct servers).
 //
 // Supported auth modes:
-// - `oauth-personal` & `oauth-business`: direct CLI sign-in via the Auth runner Container (`antigravityAuth.ts`),
+// - `oauth-personal` & `oauth-business`: CLI sign-in via the Auth runner Container (`antigravityAuth.ts`),
 //   opaque token sealed in `cliSignInStore` (`cli-sign-in/antigravity/<instanceId>`), materialized at mode 0600 inside
 //   each `agy` process's ephemeral Container-local home (direct to Google, zero Model relay), with ACP usage recorded
 //   in `t3flare_usage` (`antigravityUsage.ts`) and model refresh running in the Auth runner Container (zero Projects
@@ -437,7 +437,7 @@ export const makeAuthRunnerChildProcessSpawner = (
     }),
   );
 
-/** Direct CLI sign-in usage recording hook for Antigravity OAuth/Enterprise runtimes (ADR-0051 §5, SPI-1464). */
+/** CLI sign-in usage recording hook for Antigravity OAuth/Enterprise runtimes (ADR-0051 §5, SPI-1464). */
 export interface AntigravityDirectUsageRecorder {
   /** True ONLY for direct OAuth/Enterprise turns (never for Model-relayed `gemini-api-key` turns). */
   readonly active: () => boolean;
@@ -528,7 +528,7 @@ export const wrapAntigravityDirectUsageRuntime = (
           );
           if (updatedModel !== undefined) activeModel = updatedModel;
         }
-        if (recorder.active()) {
+        if (!turnUsageRecorded && recorder.active()) {
           recordEntries(
             extractAntigravityUsageUpdateNotification(notification, {
               session: recorder.sessionId(),
@@ -592,7 +592,7 @@ export interface AntigravityCliInstanceOverrides {
   readonly newAuthKey?: () => string;
   /** Override for tests: DO KV storage for warm secret-free catalog caching. */
   readonly kv?: KvStorage & { delete(key: string): unknown };
-  /** Override for tests: direct CLI sign-in usage recorder (defaults to `environmentServices().usage.record`). */
+  /** Override for tests: CLI sign-in usage recorder (defaults to `environmentServices().usage.record`). */
   readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
   /** Override for tests: clock for direct usage timestamps. */
   readonly now?: () => number;

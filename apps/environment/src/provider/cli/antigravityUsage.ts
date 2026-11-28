@@ -1,6 +1,6 @@
-// Google Antigravity direct CLI sign-in usage extraction (ADR-0051 §5, SPI-1464):
+// Google Antigravity CLI sign-in usage extraction (ADR-0051 §5, SPI-1464):
 // converts `agy acp` per-turn usage reports (`usage_update` token payloads or `PromptResponse.usage`) into
-// `@t3flare/models/usage` entries for `t3flare_usage`, ONLY for `oauth-personal` and `oauth-business` direct CLI
+// `@t3flare/models/usage` entries for `t3flare_usage`, ONLY for `oauth-personal` and `oauth-business` CLI
 // sign-in turns (relayed `gemini-api-key` turns are counted solely by the Model relay in `relayUsage.ts`, so they are
 // never passed here and never double-counted). Never polls Google's internal quota API. Pure.
 import { hasTokens, tokensOf, type UsageEntry } from "@t3flare/models/usage";
@@ -8,7 +8,7 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 /**
- * Reserved usage endpoint id for Antigravity direct CLI sign-in turns (`t3flare_usage.endpoint`), distinguishing them
+ * Reserved usage endpoint id for Antigravity CLI sign-in turns (`t3flare_usage.endpoint`), distinguishing them
  * from `ag-<32hex>` API-key Model relay rows while keeping `rateModel` as the bare model id for t3's rate table.
  */
 export const ANTIGRAVITY_CLI_SIGN_IN_ENDPOINT = "cli-sign-in";

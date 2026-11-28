@@ -8,7 +8,9 @@
 #   `$GEMINI_HOME/antigravity-acp`, and snapshots them back periodically (SQLite `VACUUM INTO`, never raw WAL symlinks
 #   on FUSE, and never auth files like `antigravity-oauth-token` or `plugin-secrets.json`).
 # - API-key Handle handoff (ADR-0016): when `T3FLARE_MODEL_HANDLE` is present, passes it as `GEMINI_API_KEY` and unsets
-#   `T3FLARE_MODEL_HANDLE` before execing `antigravity`; the snapshot worker runs with neither variable.
+#   `T3FLARE_MODEL_HANDLE` before execing `antigravity`; the snapshot worker runs with neither variable. When
+#   `T3FLARE_MODEL_HANDLE` is absent (OAuth / Enterprise CLI sign-in), explicitly unsets `GEMINI_API_KEY` and
+#   `GOOGLE_GEMINI_BASE_URL` so Owner Variables cannot redirect direct-to-Google traffic.
 # - The relay's host (`computer.internal`) is never proxied: Go's net/http honours HTTP_PROXY, which an Owner's Variable
 #   may set for the agent's commands, and would send API-key Model relay or MCP relay requests (with their Handles)
 #   through it. Auto-update is disabled unconditionally: CLI pins move only through commits and CLI bumps (ADR-0024).
@@ -153,6 +155,8 @@ if [ -n "${T3FLARE_MODEL_HANDLE:-}" ]; then
     /opt/t3flare/antigravity/antigravity "$@"
 fi
 exec /usr/bin/env \
+  -u GEMINI_API_KEY \
+  -u GOOGLE_GEMINI_BASE_URL \
   AGY_CLI_DISABLE_AUTO_UPDATE=true \
   no_proxy="$lower" \
   NO_PROXY="$upper" \

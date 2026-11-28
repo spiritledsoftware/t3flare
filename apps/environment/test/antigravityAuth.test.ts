@@ -1,10 +1,10 @@
 // @effect-diagnostics globalDate:off globalTimers:off
-// Unit tests for Antigravity direct CLI sign-in (`oauth-personal`, `oauth-business`) & sign-out via the Auth runner
+// Unit tests for Antigravity CLI sign-in (`oauth-personal`, `oauth-business`) & sign-out via the Auth runner
 // Container (ADR-0051, SPI-1464).
 import { MAX_CALLBACK_URL_LENGTH } from "@t3flare/harness-registry";
 import { IMAGE_NODE } from "@t3flare/sandbox-image/leakscan";
 import type { AuthRunnerCallbackAnswer } from "@t3flare/workspace-client";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId, ProviderSetupError } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -21,10 +21,14 @@ import {
   ANTIGRAVITY_AUTH_CAPTURE_FILES,
   ANTIGRAVITY_AUTH_SETTINGS_FILE,
   ANTIGRAVITY_AUTH_TOKEN_FILE,
+  ANTIGRAVITY_BROWSER_HELPER,
   ANTIGRAVITY_EXECUTABLE,
   ANTIGRAVITY_LOGIN_CODE_FIELD,
   ANTIGRAVITY_SIGN_IN_DRIVER,
+  MAX_ANTIGRAVITY_AUTH_URL_LENGTH,
   MAX_ANTIGRAVITY_CODE_LENGTH,
+  MAX_RAW_CODE_LENGTH,
+  MAX_STATE_LENGTH,
   antigravityAuthRunnerInput,
   extractAntigravityBusinessAuthorizationUrl,
   extractAntigravityPersonalAuthorizationUrl,
@@ -32,6 +36,7 @@ import {
   parseAntigravityBusinessCallbackUrl,
   parseAntigravityLoginCode,
   parseAntigravityOAuthUrl,
+  validateAntigravityOAuthUrl,
 } from "../src/provider/cli/antigravityAuth.ts";
 
 const KEY = "b".repeat(64);
@@ -217,6 +222,30 @@ describe("antigravityAuth pure helpers (SPI-1464)", () => {
       expect(oversized.detail).toContain("MAX_ANTIGRAVITY_CODE_LENGTH");
       expect(oversized.detail).toContain(String(MAX_ANTIGRAVITY_CODE_LENGTH));
     }
+    const oversizedRaw = parseAntigravityLoginCode(pending, "a".repeat(MAX_RAW_CODE_LENGTH + 1));
+    expect(oversizedRaw.ok).toBe(false);
+    if (!oversizedRaw.ok) {
+      expect(oversizedRaw.detail).toContain("MAX_RAW_CODE_LENGTH");
+      expect(oversizedRaw.detail).toContain(String(MAX_RAW_CODE_LENGTH));
+    }
+    const oversizedAuthUrl = validateAntigravityOAuthUrl(
+      `${PERSONAL_AUTH_URL}&pad=${"a".repeat(MAX_ANTIGRAVITY_AUTH_URL_LENGTH)}`,
+      "oauth-personal",
+    );
+    expect(oversizedAuthUrl.ok).toBe(false);
+    if (!oversizedAuthUrl.ok) {
+      expect(oversizedAuthUrl.detail).toContain("MAX_ANTIGRAVITY_AUTH_URL_LENGTH");
+      expect(oversizedAuthUrl.detail).toContain(String(MAX_ANTIGRAVITY_AUTH_URL_LENGTH));
+    }
+    const oversizedState = validateAntigravityOAuthUrl(
+      `https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=${"s".repeat(MAX_STATE_LENGTH + 1)}`,
+      "oauth-personal",
+    );
+    expect(oversizedState.ok).toBe(false);
+    if (!oversizedState.ok) {
+      expect(oversizedState.detail).toContain("MAX_STATE_LENGTH");
+      expect(oversizedState.detail).toContain(String(MAX_STATE_LENGTH));
+    }
   });
 
   it("validates oauth-business callback URLs, rewrites localhost -> 127.0.0.1, and names MAX_CALLBACK_URL_LENGTH", () => {
@@ -290,6 +319,7 @@ describe("antigravityAuth pure helpers (SPI-1464)", () => {
     expect(business.argv[1]).toBe("-e");
     expect(business.argv[3]).toBe(ANTIGRAVITY_EXECUTABLE);
     expect(business.env.DISPLAY).toBe(":99");
+    expect(business.env.BROWSER).toBe(ANTIGRAVITY_BROWSER_HELPER);
     expect(business.env.T3FLARE_ANTIGRAVITY_BROWSER_FILE).toBe("/var/lib/t3flare/cli/proc-ag-b/browser-url.txt");
     expect(business.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
     expect(business.capture).toEqual({ files: ANTIGRAVITY_AUTH_CAPTURE_FILES });
@@ -597,6 +627,197 @@ describe("makeAntigravityCliAuth (SPI-1464)", () => {
       const cancelled = await Effect.runPromise(auth.controller.cancel("client-1", started.flowId!));
       expect(cancelled.phase).toBe("cancelled");
       expect(loginRunner.stopped.count).toBeGreaterThanOrEqual(1);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.exit(Effect.void) as never));
+    }
+  });
+
+  it("stops activeFlow and allows immediate restart when oauth-business forwardCallback rejects", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const kv = memoryKv();
+    const store = cliSignInStore({ kv, sealed: sealedStore(kv, KEY) });
+    const runners: Array<FakeRunner> = [];
+    const scope = Scope.makeUnsafe();
+    try {
+      const auth = await Effect.runPromise(
+        makeAntigravityCliAuth({
+          instanceId: INSTANCE_ID,
+          authMethod: "oauth-business",
+          gcpProject: "ent-proj",
+          gcpLocation: "us-central1",
+          onSignedIn: Effect.void,
+          onSignedOut: Effect.void,
+          cliSignIns: () => store,
+          newKey: () => `proc-ag-rej-${runners.length + 1}`,
+          startSession: async (input) => {
+            const runner = makeFakeRunner(input.key ?? "proc-ag-rej");
+            runners.push(runner);
+            return {
+              ...runner.handle,
+              forwardCallback: async () => {
+                throw new Error("boom");
+              },
+            };
+          },
+        }).pipe(Effect.provide(SecureRandom.layerWebCrypto), Scope.provide(scope)),
+      );
+
+      const states: Array<string> = [];
+      const subFiber = Effect.runFork(
+        Stream.runForEach(auth.controller.subscribe("client-1"), (state) =>
+          Effect.sync(() => {
+            states.push(state.phase);
+          }),
+        ),
+      );
+
+      const started = await Effect.runPromise(auth.controller.start("client-1"));
+      await waitUntil(() => runners.length === 1);
+      const runner = runners[0]!;
+      await waitUntil(() => runner.writes.some((w) => w.includes('"method":"initialize"')));
+      await runner.emitStdout('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n');
+      await waitUntil(() => runner.writes.some((w) => w.includes('"method":"authenticate"')));
+      await runner.emitStderr(`${ANTIGRAVITY_AUTH_BROWSER_MARKER}${JSON.stringify(BUSINESS_AUTH_URL)}\n`);
+      await waitUntil(() => states.includes("waiting"));
+
+      const err = await Effect.runPromise(
+        Effect.flip(
+          auth.controller.complete!("client-1", {
+            flowId: started.flowId!,
+            callbackUrl: "http://localhost:43210/auth/callback?state=state-biz-1&code=4/0AbizCode",
+          }),
+        ),
+      );
+      expect(err).toBeInstanceOf(ProviderSetupError);
+      expect(err.detail).toContain("Could not deliver the sign-in response");
+      await waitUntil(() => states.at(-1) === "failed");
+      expect(runner.stopped.count).toBeGreaterThanOrEqual(1);
+
+      // Flow is not stranded: starting a new flow immediately succeeds.
+      const restarted = await Effect.runPromise(auth.controller.start("client-1"));
+      expect(restarted.phase).toBe("starting");
+      expect(restarted.flowId).not.toBe(started.flowId);
+      await Effect.runPromise(auth.controller.cancel("client-1", restarted.flowId!));
+
+      await Effect.runPromise(Fiber.interrupt(subFiber));
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.exit(Effect.void) as never));
+    }
+  });
+
+  it("fails oauth-business promptly instead of hanging when handle.stdout throws mid-sign-in", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const kv = memoryKv();
+    const store = cliSignInStore({ kv, sealed: sealedStore(kv, KEY) });
+    const stopped = { count: 0 };
+    const scope = Scope.makeUnsafe();
+    try {
+      const auth = await Effect.runPromise(
+        makeAntigravityCliAuth({
+          instanceId: INSTANCE_ID,
+          authMethod: "oauth-business",
+          gcpProject: "ent-proj",
+          gcpLocation: "us-central1",
+          timeoutMs: 30_000,
+          onSignedIn: Effect.void,
+          onSignedOut: Effect.void,
+          cliSignIns: () => store,
+          startSession: async (input) => {
+            const stderr = new ByteQueue(64 * 1024, "drop-oldest");
+            const failingStdout: AsyncIterable<Uint8Array> = {
+              async *[Symbol.asyncIterator]() {
+                yield enc.encode('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n');
+                throw new Error("transport reset");
+              },
+            };
+            return {
+              key: input.key ?? "proc-ag-err",
+              stdout: failingStdout as unknown as ByteQueue,
+              stderr,
+              exit: new Promise<number>(() => undefined),
+              async write() {},
+              async closeStdin() {},
+              async forwardCallback() {
+                return { ok: true, status: 200 };
+              },
+              async signal() {},
+              async complete() {
+                return new Promise<AuthRunnerRunResult>(() => undefined);
+              },
+              async stop() {
+                stopped.count++;
+                stderr.end();
+              },
+            };
+          },
+        }).pipe(Effect.provide(SecureRandom.layerWebCrypto), Scope.provide(scope)),
+      );
+
+      const states: Array<{ phase: string; message: string | null }> = [];
+      const subFiber = Effect.runFork(
+        Stream.runForEach(auth.controller.subscribe("client-1"), (state) =>
+          Effect.sync(() => {
+            states.push({ phase: state.phase, message: state.message });
+          }),
+        ),
+      );
+
+      await Effect.runPromise(auth.controller.start("client-1"));
+      await waitUntil(() => states.some((s) => s.phase === "failed"), 1_500);
+      expect(states.at(-1)?.phase).toBe("failed");
+      expect(states.at(-1)?.message).toContain("transport reset");
+      expect(stopped.count).toBeGreaterThanOrEqual(1);
+
+      await Effect.runPromise(Fiber.interrupt(subFiber));
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.exit(Effect.void) as never));
+    }
+  });
+
+  it("deletes sealed local credentials and notifies onSignedOut even when stopSessions fails during logout", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const kv = memoryKv();
+    const store = cliSignInStore({ kv, sealed: sealedStore(kv, KEY) });
+    await store.save(
+      ANTIGRAVITY_SIGN_IN_DRIVER,
+      INSTANCE_ID,
+      { files: { [ANTIGRAVITY_AUTH_TOKEN_FILE]: btoa('{"token":{}}') } },
+      { mode: "oauth-personal" },
+    );
+    let signedOutCount = 0;
+    const scope = Scope.makeUnsafe();
+    try {
+      const auth = await Effect.runPromise(
+        makeAntigravityCliAuth({
+          instanceId: INSTANCE_ID,
+          authMethod: "oauth-personal",
+          onSignedIn: Effect.void,
+          onSignedOut: Effect.sync(() => {
+            signedOutCount++;
+          }),
+          cliSignIns: () => store,
+          startSession: async () => {
+            throw new Error("should not be reached");
+          },
+        }).pipe(Effect.provide(SecureRandom.layerWebCrypto), Scope.provide(scope)),
+      );
+
+      const err = await Effect.runPromise(
+        Effect.flip(
+          auth.controller.logout(
+            Effect.fail(
+              new ProviderSetupError({
+                instanceId: INSTANCE_ID,
+                operation: "logout",
+                detail: "session stop failed",
+              }),
+            ),
+          ),
+        ),
+      );
+      expect(err).toBeInstanceOf(ProviderSetupError);
+      expect(store.has(ANTIGRAVITY_SIGN_IN_DRIVER, INSTANCE_ID)).toBe(false);
+      expect(signedOutCount).toBe(1);
     } finally {
       await Effect.runPromise(Scope.close(scope, Effect.exit(Effect.void) as never));
     }
