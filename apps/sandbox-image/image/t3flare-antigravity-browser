@@ -6,15 +6,21 @@
 # writes the `__T3_ANTIGRAVITY_AUTH_URL__<json>\n` marker to stderr for `$BROWSER` callers and exits 0 on EPIPE.
 # Uses the image's pinned Node by absolute path (SPI-1209). Nothing goes to stdout.
 exec /usr/local/share/mise/installs/node/26.13.0/bin/node -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const url = process.argv[1] ?? "";
 const target = process.env.T3FLARE_ANTIGRAVITY_BROWSER_FILE;
 if (target) {
-  const tmp = `${target}.tmp.${process.pid}`;
+  const tmp = `${target}.tmp.${crypto.randomBytes(8).toString("hex")}`;
   try {
-    fs.writeFileSync(tmp, `${url}\n`, { mode: 0o600 });
+    fs.writeFileSync(tmp, `${url}\n`, { mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, target);
-  } catch {}
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch {}
+    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "ERR";
+    process.stderr.write(`t3flare-antigravity-browser: failed to write capture file (${code})\n`);
+    process.exit(1);
+  }
 }
 process.stderr.on("error", () => process.exit(0)).write(
   "__T3_ANTIGRAVITY_AUTH_URL__" + JSON.stringify(url) + "\n",

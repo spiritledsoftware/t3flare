@@ -22,6 +22,8 @@ const SCRIPTS = [
   "t3flare-claude-agent-acp",
   "t3flare-claude-handle",
   "t3flare-opencode",
+  "t3flare-antigravity",
+  "t3flare-antigravity-browser",
 ];
 
 describe("the CLI launch path", () => {

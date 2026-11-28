@@ -31,7 +31,7 @@ Source: `https://antigravity.google/terms` (fetched 2026-11-28).
 
 - **Prohibited:** Extracting `agy`'s Google OAuth client ID/secret into `t3flare`'s Environment DO, running Google OAuth token exchange/refresh outside `agy`, proxying `agy`'s OAuth traffic to `daily-cloudcode-pa.googleapis.com` through `t3flare`'s Model relay (`--cloud_code_endpoint`), or letting non-Antigravity agents (Pi Durable, OpenCode, Pi) spend an Antigravity OAuth session.
 - **Aligned with Google's documented ACP integration:** Running the unmodified official `agy acp` binary as an ACP subprocess where `agy` itself runs sign-in (`agy acp --login` or ACP `authenticate`), owns its own token refresh, and talks directly to Google — matching how stock `t3code`, Zed, JetBrains, and VS Code run `agy acp`.
-- **API keys (`gemini-api-key`, Vertex AI `agent-platform`):** Governed by the Gemini API / Google Cloud API terms (pay-per-token), outside the consumer Antigravity OAuth restriction, so routing API-key requests through `t3flare`'s Model relay with a per-process Handle stays outside the third-party OAuth prohibition.
+- **API keys (`gemini-api-key`):** Governed by the Gemini API terms (pay-per-token), outside the consumer Antigravity OAuth restriction, so routing `gemini-api-key` requests through `t3flare`'s Model relay with a per-process Handle stays outside the third-party OAuth prohibition. (`agent-platform` in `agy` `1.5.19` does not accept `GOOGLE_API_KEY` Express Mode and ignores `GOOGLE_VERTEX_BASE_URL`; see §4.2.)
 
 ---
 
@@ -67,7 +67,7 @@ From `https://antigravity.google/docs/ide/extensions/acp` ("Flags") and `agy acp
 
 - `--gemini-dir <path>` / `--app-data-dir <subpath>`: isolates profile directory (`t3code` passes `--gemini-dir <profile> --app-data-dir antigravity-acp`).
 - `--login`: signs in with Google interactively by printing an authorization URL and reading the pasted code/redirect on stdin, then exits. Works over SSH / without a local browser.
-- `--process-per-session`: documented as *"Required for HTTP MCP servers that your editor configures."* Verified in M0 (§5): **not required** for single-session `agy acp` processes — HTTP MCP (`initialize`, `tools/list`, `tools/call` with `Authorization` header) works identically both with and without `--process-per-session`.
+- `--process-per-session`: documented as *"Required for HTTP MCP servers that your editor configures."* Verified in M0 (§4.3): **not required** for single-session `agy acp` processes — HTTP MCP (`initialize`, `tools/list`, `tools/call` with `Authorization` header) works identically both with and without `--process-per-session`.
 - `--disable-telemetry`: disables telemetry.
 
 ### Model availability note
@@ -102,7 +102,7 @@ Verified live against the pinned `agy` `1.5.19` (build `4821414830800896`) binar
 
 - **Exact env var:** `agy` `1.5.19` checks `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (logging `composite_token_storage.go: Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set`). Legacy `AGY_ACP_FORCE_FILE_STORAGE=1` (still set by `t3code`'s `antigravityAuthSupport.ts`) is absent from the `1.5.19` binary.
 - **Exact file path:** `$GEMINI_HOME/<app-data-dir>/antigravity-oauth-token` (i.e. `$GEMINI_HOME/antigravity-acp/antigravity-oauth-token` when invoked with `--gemini-dir $GEMINI_HOME --app-data-dir antigravity-acp`), mode `0600`. Both `oauth-personal` and `oauth-business` open this exact path (`strace`-confirmed).
-- **Format & cross-Container portability:** Plaintext JSON (`{"token":{"access_token", "token_type", "refresh_token", "expiry"}, "auth_method": "consumer", "user_tier", "project_id", ...}`) with **no encryption and no machine-key binding**. Verified by mounting the same `antigravity-oauth-token` into two distinct Containers with different hostnames (`agy-m0-box-a` vs `agy-m0-box-b`) and different `/etc/machine-id` values: both loaded the token (`keyringAuth: loaded token`) and authenticated cleanly.
+- **Format & cross-Container portability:** Plaintext JSON (`{"token":{"access_token", "token_type", "refresh_token", "expiry"}, "auth_method": "consumer", "user_tier", "project_id", ...}`) with **no encryption and no machine-key binding**. Verified by mounting the same `antigravity-oauth-token` into two distinct Containers with different hostnames (`agy-m0-container-a` vs `agy-m0-container-b`) and different `/etc/machine-id` values: both loaded the token (`keyringAuth: loaded token`) and authenticated cleanly.
 - **Concurrent reads:** Two concurrent `agy acp` processes reading the same `antigravity-oauth-token` simultaneously both succeeded with no lock contention or file corruption; when the token is unexpired, neither rewrote the file.
 - **Sign-out cleanup:** ACP `logout` deletes `$GEMINI_HOME/antigravity-acp/antigravity-oauth-token`.
 - **Note on plugin secret storage:** `agy` also logs `Using file-based secret storage at $HOME/.config/antigravity/plugin-secrets.json` and checks `$HOME/.config/antigravity/credential-user-scope`; downstream profiles should isolate `HOME` into the process's ephemeral Container-local directory alongside `GEMINI_HOME`.

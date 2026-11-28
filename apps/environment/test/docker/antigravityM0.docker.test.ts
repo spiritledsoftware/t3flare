@@ -8,7 +8,8 @@
 //    cross-Container portability (different hostnames and `/etc/machine-id`, no machine-key binding), concurrent reads
 //    from two processes without corruption or locking failure, and `logout` cleanup;
 // 3. `gemini-api-key` + `GOOGLE_GEMINI_BASE_URL` exact HTTP/1.1 request path and `x-goog-api-key` header, and
-//    `agent-platform` refusing `GOOGLE_API_KEY` Express Mode while ignoring `GOOGLE_VERTEX_BASE_URL` even under ADC;
+//    `agent-platform` refusing `GOOGLE_API_KEY` Express Mode (with and without `gcp.project`/`gcp.location`) while
+//    ignoring `GOOGLE_VERTEX_BASE_URL` even under ADC;
 // 4. HTTP MCP over ACP (`initialize`, `tools/list`, `tools/call` with `Authorization` header) working both without and
 //    with `--process-per-session`, plus `oauth-personal` `--login` URL emission and `oauth-business` `xdg-open` URL
 //    capture + loopback `/auth/callback` delivery.
@@ -20,6 +21,52 @@ import { CLIS } from "@t3flare/sandbox-image/clis";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { buildTestImage, docker, IMAGE, removeMounted } from "./cliHarness.ts";
+
+/**
+ * Shared Container-side ACP JSON-RPC stdio client helper interpolated into inline probe scripts so every probe reuses
+ * one `createAcpClient` implementation.
+ */
+const ACP_CLIENT_HELPER = `
+const createAcpClient = (args, { cwd, env, onPermission, onUpdate } = {}) => {
+  const child = spawn("/opt/t3flare/bin/antigravity", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  let nextId = 1;
+  const pending = new Map();
+  const send = (message) => child.stdin.write(JSON.stringify(message) + "\\n");
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+  let buffer = "";
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    let nl;
+    while ((nl = buffer.indexOf("\\n")) >= 0) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (!line.trim()) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id !== undefined && msg.method === undefined) {
+        const waiter = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) waiter?.reject(msg.error); else waiter?.resolve(msg.result);
+      } else if (msg.id !== undefined && msg.method === "session/request_permission") {
+        onPermission?.(msg.params);
+        const opt = (msg.params?.options ?? []).find((o) => o.kind === "allow_once") ?? msg.params?.options?.[0];
+        send({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: opt.optionId } } });
+      } else if (msg.method === "session/update") {
+        onUpdate?.(msg.params?.update);
+      }
+    }
+  });
+  const close = () => new Promise((resolve) => {
+    child.kill("SIGTERM");
+    setTimeout(resolve, 200);
+  });
+  return { child, request, close };
+};
+`;
 
 /** Runs an inline Node probe script inside a fresh Container from `IMAGE` and parses its final JSON line. */
 const runInContainer = <T>(
@@ -57,6 +104,8 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
       helperStderr: string;
       helperFile: string;
       helperMode: string;
+      failExit: number;
+      failStderr: string;
       xdgTarget: string;
       xdgOnDefaultPath: boolean;
     }>(`
@@ -69,6 +118,14 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         encoding: "utf8",
         env: { ...process.env, T3FLARE_ANTIGRAVITY_BROWSER_FILE: outFile },
       });
+      const failHelper = spawnSync(
+        "/opt/t3flare/bin/t3flare-antigravity-browser",
+        ["https://accounts.google.com/o/oauth2/auth?state=secret-state-value"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, T3FLARE_ANTIGRAVITY_BROWSER_FILE: "/nonexistent-dir/browser-url.txt" },
+        },
+      );
       const which = spawnSync("sh", ["-c", "command -v xdg-open"], { encoding: "utf8" });
       console.log(JSON.stringify({
         version: ver.stdout.trim(),
@@ -77,6 +134,8 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         helperStderr: helper.stderr,
         helperFile: fs.readFileSync(outFile, "utf8").trim(),
         helperMode: (fs.statSync(outFile).mode & 0o777).toString(8),
+        failExit: failHelper.status,
+        failStderr: failHelper.stderr,
         xdgTarget: fs.readlinkSync("/opt/t3flare/antigravity/browser/xdg-open"),
         xdgOnDefaultPath: which.status === 0,
       }));
@@ -87,6 +146,9 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
     expect(res.helperStderr).toBe('__T3_ANTIGRAVITY_AUTH_URL__"https://accounts.google.com/o/oauth2/auth?state=m0"\n');
     expect(res.helperFile).toBe("https://accounts.google.com/o/oauth2/auth?state=m0");
     expect(res.helperMode).toBe("600");
+    expect(res.failExit).toBe(1);
+    expect(res.failStderr).toContain("t3flare-antigravity-browser: failed to write capture file");
+    expect(res.failStderr).not.toContain("secret-state-value");
     expect(res.xdgTarget).toBe("/opt/t3flare/bin/t3flare-antigravity-browser");
     expect(res.xdgOnDefaultPath).toBe(false);
   });
@@ -118,6 +180,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
       const http = require("node:http");
       const os = require("node:os");
       const path = require("node:path");
+      ${ACP_CLIENT_HELPER}
 
       (async () => {
         const requests = [];
@@ -140,65 +203,38 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         fs.copyFileSync("/mounted/antigravity-oauth-token", target);
         fs.chmodSync(target, 0o600);
 
-        const runOnce = (id, doLogout) => new Promise((resolve) => {
+        const runOnce = async (id, doLogout) => {
           const logFile = path.join(home, "acp-" + id + ".log");
-          const child = spawn("/opt/t3flare/bin/antigravity", [
-            "acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp",
-            "--cloud_code_endpoint", "http://127.0.0.1:" + port,
-            "--disable-telemetry", "--log-file", logFile,
-          ], {
-            cwd: home,
-            env: { PATH: process.env.PATH, HOME: home, GEMINI_HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" },
-            stdio: ["pipe", "pipe", "pipe"],
-          });
-          let nextId = 1;
-          const pending = new Map();
-          const send = (m) => child.stdin.write(JSON.stringify(m) + "\\n");
-          const req = (method, params) => new Promise((res, rej) => {
-            const rid = nextId++;
-            pending.set(rid, { res, rej });
-            send({ jsonrpc: "2.0", id: rid, method, params });
-          });
-          let buf = "";
-          child.stdout.on("data", (c) => {
-            buf += c.toString("utf8");
-            let nl;
-            while ((nl = buf.indexOf("\\n")) >= 0) {
-              const line = buf.slice(0, nl);
-              buf = buf.slice(nl + 1);
-              if (!line.trim()) continue;
-              let msg;
-              try { msg = JSON.parse(line); } catch { continue; }
-              if (msg.id !== undefined && msg.method === undefined) {
-                const w = pending.get(msg.id);
-                pending.delete(msg.id);
-                if (msg.error) w?.rej(msg.error); else w?.res(msg.result);
-              }
-            }
-          });
-          (async () => {
-            let auth = null;
-            let logout = null;
-            try {
-              await req("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-              auth = await req("authenticate", { methodId: "oauth-personal" });
-              if (doLogout) logout = await req("logout", {});
-            } catch (e) {
-              auth = { error: e };
-            } finally {
-              child.kill("SIGTERM");
-              setTimeout(() => {
-                const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
-                resolve({
-                  auth,
-                  logout,
-                  usedFileStorage: log.includes("Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set"),
-                  loadedToken: log.includes("keyringAuth: loaded token"),
-                });
-              }, 200);
-            }
-          })();
-        });
+          const client = createAcpClient(
+            [
+              "acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp",
+              "--cloud_code_endpoint", "http://127.0.0.1:" + port,
+              "--disable-telemetry", "--log-file", logFile,
+            ],
+            {
+              cwd: home,
+              env: { PATH: process.env.PATH, HOME: home, GEMINI_HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" },
+            },
+          );
+          let auth = null;
+          let logout = null;
+          try {
+            await client.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+            auth = await client.request("authenticate", { methodId: "oauth-personal" });
+            if (doLogout) logout = await client.request("logout", {});
+          } catch (e) {
+            auth = { error: e };
+          } finally {
+            await client.close();
+          }
+          const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
+          return {
+            auth,
+            logout,
+            usedFileStorage: log.includes("Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set"),
+            loadedToken: log.includes("keyringAuth: loaded token"),
+          };
+        };
 
         const concurrency = Number(process.env.M0_CONCURRENCY || "1");
         const runs = await Promise.all(Array.from({ length: concurrency }, (_, i) => runOnce(i, false)));
@@ -234,10 +270,10 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         existsAfterLogout: boolean;
       }
 
-      const boxA = runInContainer<StorageProbeResult>(probeScript, {
+      const containerA = runInContainer<StorageProbeResult>(probeScript, {
         dockerArgs: [
           "--hostname",
-          "agy-m0-box-a",
+          "agy-m0-container-a",
           "-v",
           `${tokenFile}:/mounted/antigravity-oauth-token:ro`,
           "-v",
@@ -245,10 +281,10 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         ],
         env: { M0_CONCURRENCY: "1", M0_LOGOUT: "0" },
       });
-      const boxB = runInContainer<StorageProbeResult>(probeScript, {
+      const containerB = runInContainer<StorageProbeResult>(probeScript, {
         dockerArgs: [
           "--hostname",
-          "agy-m0-box-b",
+          "agy-m0-container-b",
           "-v",
           `${tokenFile}:/mounted/antigravity-oauth-token:ro`,
           "-v",
@@ -257,19 +293,19 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         env: { M0_CONCURRENCY: "2", M0_LOGOUT: "1" },
       });
 
-      expect(boxA.hostname).toBe("agy-m0-box-a");
-      expect(boxB.hostname).toBe("agy-m0-box-b");
-      expect(boxA.machineId).not.toBe(boxB.machineId);
+      expect(containerA.hostname).toBe("agy-m0-container-a");
+      expect(containerB.hostname).toBe("agy-m0-container-b");
+      expect(containerA.machineId).not.toBe(containerB.machineId);
       // Both Containers load the exact same file with zero machine-key binding.
-      for (const box of [boxA, boxB]) {
-        expect(box.runs.every((r) => r.usedFileStorage && r.loadedToken)).toBe(true);
-        expect(box.runs.every((r) => r.auth?._meta?.antigravity?.tier?.id === "standard-tier")).toBe(true);
-        expect(box.authHeaders).toContain("Bearer m0-synthetic-access-token");
-        expect(box.filePreserved).toBe(true);
+      for (const container of [containerA, containerB]) {
+        expect(container.runs.every((r) => r.usedFileStorage && r.loadedToken)).toBe(true);
+        expect(container.runs.every((r) => r.auth?._meta?.antigravity?.tier?.id === "standard-tier")).toBe(true);
+        expect(container.authHeaders).toContain("Bearer m0-synthetic-access-token");
+        expect(container.filePreserved).toBe(true);
       }
-      // Two concurrent processes in Box B read the same file cleanly, and `logout` deletes it.
-      expect(boxB.runs).toHaveLength(2);
-      expect(boxB.existsAfterLogout).toBe(false);
+      // Two concurrent processes in Container B read the same file cleanly, and `logout` deletes it.
+      expect(containerB.runs).toHaveLength(2);
+      expect(containerB.existsAfterLogout).toBe(false);
     } finally {
       removeMounted(shared);
     }
@@ -285,6 +321,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         allCarryHandleHeader: boolean;
       };
       vertexExpressError: { code: number; message: string };
+      vertexWithGcpKeyError: { code: number; message: string };
       vertexAdc: {
         authOk: boolean;
         connects: ReadonlyArray<string>;
@@ -298,60 +335,38 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
       const http = require("node:http");
       const os = require("node:os");
       const path = require("node:path");
+      ${ACP_CLIENT_HELPER}
 
-      const runAcp = (args, env, cwd, authMethod, prompt) => new Promise((resolve) => {
-        const child = spawn("/opt/t3flare/bin/antigravity", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-        let nextId = 1;
-        const pending = new Map();
-        const send = (m) => child.stdin.write(JSON.stringify(m) + "\\n");
-        const req = (method, params) => new Promise((res, rej) => {
-          const id = nextId++;
-          pending.set(id, { res, rej });
-          send({ jsonrpc: "2.0", id, method, params });
-        });
-        let buf = "";
+      const runAcp = async (args, env, cwd, authMethod, prompt) => {
         let text = "";
-        child.stdout.on("data", (c) => {
-          buf += c.toString("utf8");
-          let nl;
-          while ((nl = buf.indexOf("\\n")) >= 0) {
-            const line = buf.slice(0, nl);
-            buf = buf.slice(nl + 1);
-            if (!line.trim()) continue;
-            let msg;
-            try { msg = JSON.parse(line); } catch { continue; }
-            if (msg.id !== undefined && msg.method === undefined) {
-              const w = pending.get(msg.id);
-              pending.delete(msg.id);
-              if (msg.error) w?.rej(msg.error); else w?.res(msg.result);
-            } else if (msg.method === "session/update" && msg.params?.update?.sessionUpdate === "agent_message_chunk") {
-              text += msg.params.update.content?.text ?? "";
-            }
-          }
+        const client = createAcpClient(args, {
+          cwd,
+          env,
+          onUpdate: (update) => {
+            if (update?.sessionUpdate === "agent_message_chunk") text += update.content?.text ?? "";
+          },
         });
-        (async () => {
-          let authOk = false;
-          let authError = null;
-          let stopReason = null;
+        let authOk = false;
+        let authError = null;
+        let stopReason = null;
+        try {
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
           try {
-            await req("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-            try {
-              await req("authenticate", { methodId: authMethod });
-              authOk = true;
-            } catch (e) {
-              authError = e;
-            }
-            if (authOk && prompt !== undefined) {
-              const sess = await req("session/new", { cwd, mcpServers: [] });
-              const out = await req("session/prompt", { sessionId: sess.sessionId, prompt: [{ type: "text", text: prompt }] });
-              stopReason = out?.stopReason ?? null;
-            }
-          } finally {
-            child.kill("SIGTERM");
-            setTimeout(() => resolve({ authOk, authError, stopReason, text }), 200);
+            await client.request("authenticate", { methodId: authMethod });
+            authOk = true;
+          } catch (e) {
+            authError = e;
           }
-        })();
-      });
+          if (authOk && prompt !== undefined) {
+            const sess = await client.request("session/new", { cwd, mcpServers: [] });
+            const out = await client.request("session/prompt", { sessionId: sess.sessionId, prompt: [{ type: "text", text: prompt }] });
+            stopReason = out?.stopReason ?? null;
+          }
+        } finally {
+          await client.close();
+        }
+        return { authOk, authError, stopReason, text };
+      };
 
       (async () => {
         const work = fs.mkdtempSync(path.join(os.tmpdir(), "m0-wire-"));
@@ -407,7 +422,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
           "Say hello",
         );
 
-        // 2. agent-platform Express Mode with GOOGLE_API_KEY (refused by agy 1.5.19)
+        // 2a. agent-platform Express Mode with GOOGLE_API_KEY and no GCP project/location (refused -32602)
         const veHome = path.join(work, "ve");
         fs.mkdirSync(path.join(veHome, "antigravity-acp"), { recursive: true });
         fs.writeFileSync(path.join(veHome, "antigravity-acp/settings.json"), JSON.stringify({ auth: { type: "agent-platform" } }));
@@ -417,6 +432,27 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
             PATH: process.env.PATH,
             HOME: veHome,
             GEMINI_HOME: veHome,
+            GOOGLE_API_KEY: handle,
+            GOOGLE_VERTEX_BASE_URL: "http://127.0.0.1:" + port + "/t3flare/model/vertex",
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+          },
+          work,
+          "agent-platform",
+        );
+
+        // 2b. agent-platform with GOOGLE_API_KEY + gcp.project/gcp.location still demands ADC (ignores GOOGLE_API_KEY)
+        const vgHome = path.join(work, "vg");
+        fs.mkdirSync(path.join(vgHome, "antigravity-acp"), { recursive: true });
+        fs.writeFileSync(
+          path.join(vgHome, "antigravity-acp/settings.json"),
+          JSON.stringify({ auth: { type: "agent-platform" }, gcp: { project: "m0-gcp-proj", location: "us-central1" } }),
+        );
+        const vgRes = await runAcp(
+          ["acp", "--gemini-dir", vgHome, "--app-data-dir", "antigravity-acp", "--disable-telemetry"],
+          {
+            PATH: process.env.PATH,
+            HOME: vgHome,
+            GEMINI_HOME: vgHome,
             GOOGLE_API_KEY: handle,
             GOOGLE_VERTEX_BASE_URL: "http://127.0.0.1:" + port + "/t3flare/model/vertex",
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
@@ -487,6 +523,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
             allCarryHandleHeader: geminiReqs.length > 0 && geminiReqs.every((r) => r.apiKey === handle),
           },
           vertexExpressError: veRes.authError,
+          vertexWithGcpKeyError: vgRes.authError,
           vertexAdc: {
             authOk: vaRes.authOk,
             connects,
@@ -511,6 +548,8 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
     expect(res.vertexExpressError.message).toContain(
       "GOOGLE_API_KEY Express Mode without project/location is not supported",
     );
+    expect(res.vertexWithGcpKeyError.code).toBe(-32603);
+    expect(res.vertexWithGcpKeyError.message).toContain("could not find default credentials");
 
     expect(res.vertexAdc.authOk).toBe(true);
     expect(res.vertexAdc.localVertexHits).toBe(0);
@@ -546,6 +585,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
       const http = require("node:http");
       const os = require("node:os");
       const path = require("node:path");
+      ${ACP_CLIENT_HELPER}
 
       const probeHttpMcp = async (work, pps) => {
         const mcpCalls = [];
@@ -641,7 +681,9 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         const args = ["acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp", "--disable-telemetry"];
         if (pps) args.push("--process-per-session");
 
-        const child = spawn("/opt/t3flare/bin/antigravity", args, {
+        let text = "";
+        let permissionTitle = null;
+        const client = createAcpClient(args, {
           cwd: work,
           env: {
             PATH: process.env.PATH,
@@ -651,54 +693,23 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
             GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:" + port + "/relay/gemini",
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
           },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        let nextId = 1;
-        const pending = new Map();
-        const send = (m) => child.stdin.write(JSON.stringify(m) + "\\n");
-        const req = (method, params) => new Promise((res, rej) => {
-          const id = nextId++;
-          pending.set(id, { res, rej });
-          send({ jsonrpc: "2.0", id, method, params });
-        });
-        let buf = "";
-        let text = "";
-        let permissionTitle = null;
-        child.stdout.on("data", (c) => {
-          buf += c.toString("utf8");
-          let nl;
-          while ((nl = buf.indexOf("\\n")) >= 0) {
-            const line = buf.slice(0, nl);
-            buf = buf.slice(nl + 1);
-            if (!line.trim()) continue;
-            let msg;
-            try { msg = JSON.parse(line); } catch { continue; }
-            if (msg.id !== undefined && msg.method === undefined) {
-              const w = pending.get(msg.id);
-              pending.delete(msg.id);
-              if (msg.error) w?.rej(msg.error); else w?.res(msg.result);
-            } else if (msg.id !== undefined && msg.method === "session/request_permission") {
-              permissionTitle = msg.params?.toolCall?.title ?? null;
-              const opt = (msg.params?.options ?? []).find((o) => o.kind === "allow_once") ?? msg.params?.options?.[0];
-              send({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "selected", optionId: opt.optionId } } });
-            } else if (msg.method === "session/update" && msg.params?.update?.sessionUpdate === "agent_message_chunk") {
-              text += msg.params.update.content?.text ?? "";
-            }
-          }
+          onPermission: (params) => { permissionTitle = params?.toolCall?.title ?? null; },
+          onUpdate: (update) => {
+            if (update?.sessionUpdate === "agent_message_chunk") text += update.content?.text ?? "";
+          },
         });
         let stopReason = null;
         try {
-          await req("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-          await req("authenticate", { methodId: "gemini-api-key" });
-          const sess = await req("session/new", {
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+          await client.request("authenticate", { methodId: "gemini-api-key" });
+          const sess = await client.request("session/new", {
             cwd: work,
             mcpServers: [{ type: "http", name: "probe-mcp", url: "http://127.0.0.1:" + port + "/mcp", headers: [{ name: "Authorization", value: "Bearer m0-tool-handle" }] }],
           });
-          const out = await req("session/prompt", { sessionId: sess.sessionId, prompt: [{ type: "text", text: "Call m0_echo" }] });
+          const out = await client.request("session/prompt", { sessionId: sess.sessionId, prompt: [{ type: "text", text: "Call m0_echo" }] });
           stopReason = out?.stopReason ?? null;
         } finally {
-          child.kill("SIGTERM");
-          await new Promise((r) => setTimeout(r, 200));
+          await client.close();
           await new Promise((r) => srv.close(r));
         }
         return {
@@ -743,7 +754,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
         });
       });
 
-      const probeBusinessBrowser = (work) => new Promise((resolve) => {
+      const probeBusinessBrowser = async (work) => {
         const home = path.join(work, "biz");
         fs.mkdirSync(path.join(home, "antigravity-acp"), { recursive: true });
         fs.writeFileSync(
@@ -751,8 +762,7 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
           JSON.stringify({ auth: { type: "oauth-business" }, gcp: { project: "m0-proj", location: "us-central1" } }),
         );
         const browserFile = path.join(work, "biz-url.txt");
-        const child = spawn(
-          "/opt/t3flare/bin/antigravity",
+        const client = createAcpClient(
           ["acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp", "--disable-telemetry"],
           {
             cwd: work,
@@ -764,64 +774,36 @@ describe("Antigravity M0 Container verification (SPI-1460)", () => {
               AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
               T3FLARE_ANTIGRAVITY_BROWSER_FILE: browserFile,
             },
-            stdio: ["pipe", "pipe", "pipe"],
           },
         );
-        let nextId = 1;
-        const pending = new Map();
-        const send = (m) => child.stdin.write(JSON.stringify(m) + "\\n");
-        const req = (method, params) => new Promise((res, rej) => {
-          const id = nextId++;
-          pending.set(id, { res, rej });
-          send({ jsonrpc: "2.0", id, method, params });
-        });
-        let buf = "";
-        child.stdout.on("data", (c) => {
-          buf += c.toString("utf8");
-          let nl;
-          while ((nl = buf.indexOf("\\n")) >= 0) {
-            const line = buf.slice(0, nl);
-            buf = buf.slice(nl + 1);
-            if (!line.trim()) continue;
-            let msg;
-            try { msg = JSON.parse(line); } catch { continue; }
-            if (msg.id !== undefined && msg.method === undefined) {
-              const w = pending.get(msg.id);
-              pending.delete(msg.id);
-              if (msg.error) w?.rej(msg.error); else w?.res(msg.result);
-            }
+        let businessUrl = null;
+        let businessCallbackStatus = null;
+        let businessAuthError = null;
+        try {
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+          const authPromise = client.request("authenticate", { methodId: "oauth-business" }).catch((e) => {
+            businessAuthError = e?.message ?? String(e);
+          });
+          for (let i = 0; i < 40; i++) {
+            if (fs.existsSync(browserFile) && fs.readFileSync(browserFile, "utf8").trim()) break;
+            await new Promise((r) => setTimeout(r, 100));
           }
-        });
-        (async () => {
-          let businessUrl = null;
-          let businessCallbackStatus = null;
-          let businessAuthError = null;
-          try {
-            await req("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-            const authPromise = req("authenticate", { methodId: "oauth-business" }).catch((e) => {
-              businessAuthError = e?.message ?? String(e);
-            });
-            for (let i = 0; i < 40; i++) {
-              if (fs.existsSync(browserFile) && fs.readFileSync(browserFile, "utf8").trim()) break;
-              await new Promise((r) => setTimeout(r, 100));
-            }
-            businessUrl = fs.existsSync(browserFile) ? fs.readFileSync(browserFile, "utf8").trim() : null;
-            if (businessUrl) {
-              const u = new URL(businessUrl);
-              const cb = new URL(u.searchParams.get("redirect_uri"));
-              cb.hostname = "127.0.0.1";
-              cb.searchParams.set("error", "access_denied");
-              cb.searchParams.set("state", u.searchParams.get("state") ?? "");
-              const r = await fetch(cb.toString());
-              businessCallbackStatus = r.status;
-              await Promise.race([authPromise, new Promise((r2) => setTimeout(r2, 2000))]);
-            }
-          } finally {
-            child.kill("SIGTERM");
-            setTimeout(() => resolve({ businessUrl, businessCallbackStatus, businessAuthError }), 200);
+          businessUrl = fs.existsSync(browserFile) ? fs.readFileSync(browserFile, "utf8").trim() : null;
+          if (businessUrl) {
+            const u = new URL(businessUrl);
+            const cb = new URL(u.searchParams.get("redirect_uri"));
+            cb.hostname = "127.0.0.1";
+            cb.searchParams.set("error", "access_denied");
+            cb.searchParams.set("state", u.searchParams.get("state") ?? "");
+            const r = await fetch(cb.toString());
+            businessCallbackStatus = r.status;
+            await Promise.race([authPromise, new Promise((r2) => setTimeout(r2, 2000))]);
           }
-        })();
-      });
+        } finally {
+          await client.close();
+        }
+        return { businessUrl, businessCallbackStatus, businessAuthError };
+      };
 
       (async () => {
         const work = fs.mkdtempSync(path.join(os.tmpdir(), "m0-mcp-"));
