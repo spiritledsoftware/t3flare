@@ -74,8 +74,8 @@ export const CLI_ROOTS: Readonly<Record<CliAgent, CliRoots>> = {
       { directory: ".opencode/commands", nested: false },
     ],
   },
-  // SPI-1463: Antigravity (`agy` 1.5.19) reads user-level `$GEMINI_HOME/config/skills` first (where Environment skills
-  // are linked), then project-level `.gemini/skills`, `.agents/skills`, and `.agent/skills` at the cwd
+  // SPI-1463: Antigravity (`agy` 1.5.19) reads Owner `$GEMINI_HOME/config/skills` first (where Environment skills
+  // are linked), then Repo `.gemini/skills`, `.agents/skills`, and `.agent/skills` at the cwd
   // (`t3code/apps/server/src/provider/Drivers/AntigravitySkills.ts`).
   antigravity: {
     skills: [

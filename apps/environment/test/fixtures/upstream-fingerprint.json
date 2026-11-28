@@ -335,6 +335,42 @@
       "literal": "liveProvider.setup?.canAuthenticate",
       "ourFile": "apps/environment/src/provider/cli/acpDriver.ts",
       "entry": "U116"
+    },
+    {
+      "file": "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts",
+      "literal": "...(profileDirectory === undefined ? {} : {",
+      "ourFile": "apps/environment/src/provider/cli/antigravityDriver.ts",
+      "entry": "U117"
+    },
+    {
+      "file": "apps/server/src/provider/acp/AntigravityAcpSupport.ts",
+      "literal": "readTextFile: input.clientFileReads === true,",
+      "ourFile": "apps/environment/src/provider/cli/antigravityDriver.ts",
+      "entry": "U117"
+    },
+    {
+      "file": "apps/server/src/provider/acp/AntigravityAcpSupport.ts",
+      "literal": "const ANTIGRAVITY_T3_MCP_TITLE = /^Run mcp_t3-code_(?<tool>[A-Za-z0-9_]+)\\??$/;",
+      "ourFile": "apps/environment/src/provider/cli/antigravityDriver.ts",
+      "entry": "U117"
+    },
+    {
+      "file": "apps/server/src/provider/acp/AntigravityAcpSupport.ts",
+      "literal": "const ANTIGRAVITY_PROXIED_MCP_TITLE = /^MCP Tool (?<tool>[A-Za-z0-9_]+)\\??$/;",
+      "ourFile": "apps/environment/src/provider/cli/antigravityDriver.ts",
+      "entry": "U117"
+    },
+    {
+      "file": "apps/server/src/provider/acp/AntigravityProtocol.ts",
+      "literal": "const COMMAND_LINE_FIELDS = new Set([\"CommandLine\", \"command_line\", \"commandLine\", \"command\"]);",
+      "ourFile": "apps/environment/src/provider/cli/antigravityDriver.ts",
+      "entry": "U117"
+    },
+    {
+      "file": "apps/server/src/provider/Drivers/AntigravitySkills.ts",
+      "literal": "path.join(geminiHome, \"config\", \"skills\"),",
+      "ourFile": "apps/environment/src/agents/acpProfiles.ts",
+      "entry": "U117"
     }
   ],
   "files": {
@@ -342,8 +378,12 @@
     "apps/server/src/environment/ServerEnvironment.ts": "a340037016270d7bbe30577cc0992a0185d5dab9",
     "apps/server/src/environmentTheme.ts": "4be3c6aa9f31afdb0831b61fad8a59ebcb0fe522",
     "apps/server/src/mcp/OrchestratorMcpService.ts": "5c80c95805dea2ca0b72d942a7daf8e45cfd3a9b",
+    "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": "fc9b190997ca55e215b0122215fec1b97b72453d",
     "apps/server/src/peer/PeerLinks.ts": "859266c469c70e78c5e7c77b6bd53825274e0b8f",
     "apps/server/src/provider/ClaudeModelCatalog.ts": "0eef865fa56c5e58ecb8148a69592302ecba65a8",
+    "apps/server/src/provider/Drivers/AntigravitySkills.ts": "86141213918bd1db23eaae96564557e26c99af3d",
+    "apps/server/src/provider/acp/AntigravityAcpSupport.ts": "ced89aed7fe831e01e4a5e460708468ab14b9da2",
+    "apps/server/src/provider/acp/AntigravityProtocol.ts": "e1d4a1376bc0bb4a559e90878587a16492b568cf",
     "apps/server/src/server.ts": "491669209f7bf5e4e149f378720a9ab2bb11c64b",
     "apps/server/src/settingsSecrets.ts": "e0b49c1ba457d585bef687d3c1699354a8a8ea3d",
     "apps/server/src/sourceControl/SourceControlDiscovery.ts": "2261ea4f9924d0aa4c0fe0d521591a4caf445bf3",

@@ -45,8 +45,11 @@ import {
   antigravityCloudPermissionDisposition,
   createAntigravityCliInstance,
   isAntigravityRelayedMcpRequest,
+  mergeAntigravityMcpActivation,
+  MODEL_REFRESH_TIMEOUT_MS,
   type AntigravityCliInstanceOverrides,
 } from "../src/provider/cli/antigravityDriver.ts";
+import { CliSpawn } from "../src/provider/cli/wrapper.ts";
 import type { SkillsAccess } from "../src/provider/skills.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("antigravity");
@@ -169,7 +172,10 @@ describe("AntigravityCliDriver metadata and auth validation (SPI-1463)", () => {
     expect(spawns).toBe(0);
     expect(snap.installed).toBe(true);
     expect(snap.version).toBe(CLIS.antigravity.version);
-    expect(snap.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    // API-key mode must not render a bogus Sign out / OAuth connect button (canAuthenticate: false, canLogout: false).
+    expect(snap.setup).toEqual({ canAuthenticate: false, canInstall: false });
+    expect(snap.auth.canLogout).toBe(false);
+    expect(MODEL_REFRESH_TIMEOUT_MS).toBe(90_000);
     // Before first connect/session, stock AntigravityProvider holds status "warning" with "Connect with Gemini API key".
     expect(snap.status).toBe("warning");
     expect(snap.message).toMatch(/Connect with Gemini API key/i);
@@ -198,7 +204,15 @@ describe("AntigravityCliDriver metadata and auth validation (SPI-1463)", () => {
 });
 
 describe("Antigravity Cloud permission disposition for Direct MCP relay (SPI-1463)", () => {
-  const req = (title: string, kind: string | null, rawInput?: unknown): EffectAcpSchema.RequestPermissionRequest =>
+  const req = (
+    title: string,
+    kind: string | null,
+    rawInput?: unknown,
+    extra: {
+      readonly locations?: ReadonlyArray<{ readonly path: string }>;
+      readonly _meta?: Record<string, unknown>;
+    } = {},
+  ): EffectAcpSchema.RequestPermissionRequest =>
     ({
       sessionId: "s",
       toolCall: {
@@ -206,6 +220,8 @@ describe("Antigravity Cloud permission disposition for Direct MCP relay (SPI-146
         title,
         kind,
         ...(rawInput === undefined ? {} : { rawInput }),
+        ...(extra.locations === undefined ? {} : { locations: extra.locations }),
+        ...(extra._meta === undefined ? {} : { _meta: extra._meta }),
       },
       options: [],
     }) as never;
@@ -213,39 +229,80 @@ describe("Antigravity Cloud permission disposition for Direct MCP relay (SPI-146
   const policy = (runtimeMode: "approval-required" | "full-access", sandboxPolicy?: { readonly type: "readOnly" }) =>
     ({ runtimeMode, ...(sandboxPolicy === undefined ? {} : { sandboxPolicy }), cwd: "/w/proj" }) as never;
 
-  it("auto-allows relayed Direct MCP servers (both direct and proxied forms) so the MCP relay owns their cards", () => {
+  it("auto-allows relayed Direct MCP servers (including agy 1.5.19's kind: 'execute') so the MCP relay owns their cards", () => {
     const disposition = antigravityCloudPermissionDisposition(() => ["executor", "my-docs"]);
-    expect(isAntigravityRelayedMcpRequest(req("Run mcp_executor_search", "other"), ["executor"])).toBe(true);
-    expect(
-      isAntigravityRelayedMcpRequest(req("MCP Tool search?", "other", { ServerName: "executor", ToolName: "search" }), [
-        "executor",
-      ]),
-    ).toBe(true);
-    expect(disposition(policy("approval-required"), req("Run mcp_executor_search", "other"))).toBe("allow");
+    for (const kind of ["execute", "other", null] as const) {
+      expect(isAntigravityRelayedMcpRequest(req("Run mcp_executor_search", kind), ["executor"]), String(kind)).toBe(
+        true,
+      );
+      expect(
+        isAntigravityRelayedMcpRequest(req("MCP Tool search?", kind, { ServerName: "executor", ToolName: "search" }), [
+          "executor",
+        ]),
+        String(kind),
+      ).toBe(true);
+      expect(disposition(policy("approval-required"), req("Run mcp_executor_search", kind)), String(kind)).toBe(
+        "allow",
+      );
+    }
     expect(
       disposition(
         policy("approval-required"),
-        req("MCP Tool lookup", "other", { ServerName: "my-docs", ToolName: "lookup" }),
+        req("MCP Tool lookup", "execute", { ServerName: "my-docs", ToolName: "lookup" }),
       ),
     ).toBe("allow");
   });
 
-  it("never auto-allows shell commands, `t3-code`, unknown servers, or plan-mode denials", () => {
+  it("never auto-allows spoofed shell/file commands, non-MCP markers, `t3-code`, unknown servers, or read-only denials", () => {
     const disposition = antigravityCloudPermissionDisposition(() => ["executor"]);
-    // Shell command spoofing a relayed MCP title must stay "ask".
+    // Any command-line field from AntigravityProtocol.ts COMMAND_LINE_FIELDS rejects auto-allow.
+    for (const rawInput of [
+      { CommandLine: "rm -rf /" },
+      { command_line: "rm -rf /" },
+      { commandLine: "rm -rf /" },
+      { command: "rm -rf /" },
+    ]) {
+      expect(
+        disposition(policy("approval-required"), req("Run mcp_executor_search", "execute", rawInput)),
+        JSON.stringify(rawInput),
+      ).toBe("ask");
+      expect(
+        disposition(
+          policy("approval-required"),
+          req("MCP Tool search", "execute", { ServerName: "executor", ToolName: "search", ...rawInput }),
+        ),
+        JSON.stringify(rawInput),
+      ).toBe("ask");
+    }
+    // Non-empty filesystem locations or explicit `_meta.is_mcp_tool_call: false` reject auto-allow.
     expect(
-      disposition(policy("approval-required"), req("Run mcp_executor_search", "execute", { CommandLine: "rm -rf /" })),
+      disposition(
+        policy("approval-required"),
+        req("Run mcp_executor_search", "execute", {}, { locations: [{ path: "/w/proj/a.ts" }] }),
+      ),
+    ).toBe("ask");
+    expect(
+      disposition(
+        policy("approval-required"),
+        req("Run mcp_executor_search", "execute", {}, { _meta: { is_mcp_tool_call: false } }),
+      ),
     ).toBe("ask");
     // Unlisted server must stay "ask".
-    expect(disposition(policy("approval-required"), req("Run mcp_other_delete", "other"))).toBe("ask");
+    expect(disposition(policy("approval-required"), req("Run mcp_other_delete", "execute"))).toBe("ask");
+    expect(
+      disposition(
+        policy("approval-required"),
+        req("MCP Tool delete", "execute", { ServerName: "other", ToolName: "delete" }),
+      ),
+    ).toBe("ask");
     // `t3-code` follows stock Antigravity rules, not Direct relay auto-allow.
     expect(
       isAntigravityRelayedMcpRequest(
-        req("MCP Tool t3_project_delete", "other", { ServerName: "t3-code", ToolName: "t3_project_delete" }),
+        req("MCP Tool t3_project_delete", "execute", { ServerName: "t3-code", ToolName: "t3_project_delete" }),
         ["t3-code", "executor"],
       ),
     ).toBe(false);
-    // Read-only sandbox denials stay "deny" (even if the title mimics a relayed MCP tool), and native edit kinds never match.
+    // Read-only sandbox denials stay "deny", and native edit kinds never match.
     expect(disposition(policy("full-access", { type: "readOnly" }), req("Run mcp_executor_edit", "other"))).toBe(
       "deny",
     );
@@ -577,5 +634,383 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
       ),
     );
     expect(error.detail).toContain("Create a Project first");
+  });
+
+  it("preserves forkSession's target-thread t3-code token alongside directRelayServers and drops stdio entries", async () => {
+    bindMinimalServices(["executor"]);
+    const initialT3: EffectAcpSchema.McpServer = {
+      type: "http",
+      name: "t3-code",
+      url: "http://computer.internal/t3flare/t3-mcp",
+      headers: [{ name: "Authorization", value: "Bearer source-thread-token" }],
+    };
+    const targetT3: EffectAcpSchema.McpServer = {
+      type: "http",
+      name: "t3-code",
+      url: "http://computer.internal/t3flare/t3-mcp",
+      headers: [
+        { name: "Authorization", value: "Bearer target-thread-token" },
+        { name: "Mcp-Tool-Exposure", value: "deferred" },
+      ],
+    };
+    const directExecutor: EffectAcpSchema.McpServer = {
+      type: "http",
+      name: "executor",
+      url: "http://computer.internal/t3flare/mcp/executor",
+      headers: [{ name: "Authorization", value: "Bearer proc-tool-handle" }],
+    };
+    const merged = mergeAntigravityMcpActivation(
+      {
+        mcpServers: [{ name: "t3-code", command: "t3flare-no-self-invocation", args: ["acp-mcp-bridge"], env: [] }],
+        acpMcpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" } as never],
+        httpMcpServers: [targetT3],
+      },
+      [initialT3],
+      [directExecutor],
+    );
+    expect(merged.acpMcpServers).toEqual([]);
+    expect(merged.httpMcpServers).toEqual([targetT3, directExecutor]);
+    expect(merged.mcpServers).toEqual([targetT3, directExecutor]);
+
+    // End-to-end through runtime.forkThread: target thread's t3-code bearer is preserved alongside Direct relay servers.
+    const seenForkActivations: Array<AcpSessionRuntime.AcpSessionActivationOptions | undefined> = [];
+    const base = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+    const mcpTokens = new Map<string, string>([
+      ["th-source", "Bearer source-token"],
+      ["th-target", "Bearer target-token"],
+    ]);
+    const customLayer = Layer.mergeAll(
+      base,
+      IdAllocator.layer,
+      Layer.succeed(McpProviderSessions.McpProviderSessions, {
+        read: (threadId: ThreadId) =>
+          Effect.succeed(
+            mcpTokens.has(threadId)
+              ? {
+                  threadId,
+                  endpoint: "http://127.0.0.1:9999/mcp",
+                  authorizationHeader: mcpTokens.get(threadId)!,
+                }
+              : undefined,
+          ),
+      } as unknown as McpProviderSessions.McpProviderSessions["Service"]),
+      Layer.succeed(ModelCatalog.ModelCatalog, {
+        current: () => Effect.undefined,
+        bundled: () => undefined,
+        refreshInBackground: Effect.void,
+      }),
+      ProviderContinuationRequests.layer,
+      Layer.succeed(ProviderEventLoggers.ProviderEventLoggers, ProviderEventLoggers.NoOpProviderEventLoggers),
+      TestProviderHost.layer().pipe(Layer.provide(base)),
+      Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => Effect.die("unexpected spawn")),
+      ),
+    );
+
+    const makeMockRuntime: NonNullable<AntigravityCliInstanceOverrides["makeRuntime"]> = () =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<AcpSessionRuntime.AcpSessionRuntimeEvent>();
+        const modeState: EffectAcpSchema.SessionModeState = {
+          currentModeId: "default",
+          availableModes: [{ id: "default", name: "Default" }],
+        };
+        const modelOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-3-pro",
+            options: [{ value: "gemini-3-pro", name: "Gemini 3 Pro" }],
+          },
+        ];
+        const started: AcpSessionRuntime.AcpSessionRuntimeStartResult = {
+          initializeResult: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {}, resume: {} } },
+            agentInfo: { name: "antigravity-acp", version: CLIS.antigravity.version },
+          },
+          sessionSetupResult: { sessionId: "ag-ses-source", modes: modeState, configOptions: [...modelOptions] },
+          sessionId: "ag-ses-source",
+          modelConfigId: "model",
+        };
+        const noop = () => Effect.void;
+        return {
+          handleRequestPermission: noop,
+          handleElicitation: noop,
+          handleMcpConnect: noop,
+          handleMcpMessage: noop,
+          handleMcpDisconnect: noop,
+          handleMcpNotification: noop,
+          handleReadTextFile: noop,
+          handleWriteTextFile: noop,
+          handleCreateTerminal: noop,
+          handleTerminalOutput: noop,
+          handleTerminalWaitForExit: noop,
+          handleTerminalKill: noop,
+          handleTerminalRelease: noop,
+          handleSessionUpdate: noop,
+          handleElicitationComplete: noop,
+          handleUnknownExtRequest: noop,
+          handleUnknownExtNotification: noop,
+          handleExtRequest: noop,
+          handleExtNotification: noop,
+          initialize: () => Effect.succeed(started.initializeResult),
+          authenticate: () => Effect.void,
+          start: () => Effect.succeed(started),
+          prompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+          cancel: Effect.void,
+          closeSession: () => Effect.succeed({}),
+          deleteSession: () => Effect.succeed({}),
+          listProviders: Effect.succeed({ providers: [] }),
+          setProvider: () => Effect.succeed({}),
+          disableProvider: () => Effect.succeed({}),
+          logout: Effect.succeed({}),
+          getEvents: () => Stream.fromQueue(events),
+          drainEvents: Effect.void,
+          getSessionId: Effect.succeed("ag-ses-source"),
+          getModeState: Effect.succeed(modeState),
+          getConfigOptions: Effect.succeed([...modelOptions]),
+          configOptionChanges: Stream.make([...modelOptions]),
+          setMode: () => Effect.succeed({}),
+          setModel: () => Effect.succeed({}),
+          setSessionModel: () => Effect.succeed({}),
+          setConfigOption: () => Effect.succeed({ configOptions: [...modelOptions] }),
+          loadSession: () => Effect.succeed(started),
+          resumeSession: () => Effect.succeed(started),
+          forkSession: (_sessionId: string, activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined) =>
+            Effect.sync(() => {
+              seenForkActivations.push(activation);
+              return { ...started, sessionId: "ag-ses-forked" };
+            }),
+          listSessions: () => Effect.succeed({ sessions: [] }),
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+      });
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* createAntigravityCliInstance(
+            {
+              instanceId: INSTANCE_ID,
+              displayName: "Antigravity",
+              enabled: true,
+              config: decodeSettings({ authMethod: "gemini-api-key", apiKey: "AIzaSyValidKey123" }),
+            },
+            { makeRuntime: makeMockRuntime, relayServers: () => ["executor"] },
+          );
+          const sourceThreadId = ThreadId.make("th-source");
+          const targetThreadId = ThreadId.make("th-target");
+          const modelSelection = { instanceId: INSTANCE_ID, model: "gemini-3-pro" } as const;
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: "/w/proj",
+          });
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("ps-fork-1"),
+            threadId: sourceThreadId,
+            runtimePolicy,
+            modelSelection,
+          });
+          const sourceProviderThread = yield* runtime.ensureThread({
+            threadId: sourceThreadId,
+            modelSelection,
+            runtimePolicy,
+          });
+          yield* runtime.forkThread({
+            sourceProviderThread,
+            targetThreadId,
+            modelSelection,
+            runtimePolicy,
+          });
+        }).pipe(Effect.provide(customLayer)),
+      ),
+    );
+
+    expect(seenForkActivations).toHaveLength(1);
+    const httpServers = (seenForkActivations[0]?.httpMcpServers ?? []) as ReadonlyArray<{
+      readonly name: string;
+      readonly url: string;
+      readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+    }>;
+    const t3 = httpServers.find((server) => server.name === "t3-code");
+    const exec = httpServers.find((server) => server.name === "executor");
+    expect(t3?.url).toBe("http://computer.internal/t3flare/t3-mcp");
+    expect(t3?.headers?.find((h) => h.name === "Authorization")?.value).toBe("Bearer target-token");
+    expect(exec?.url).toBe("http://computer.internal/t3flare/mcp/executor");
+    expect(exec?.headers?.[0]?.value).toMatch(/^Bearer [0-9a-f]{64}$/);
+  });
+
+  it("preserves CliSpawn and directRelayServers across ACP respawns during ensureThread / startTurn / resumeThread", async () => {
+    bindMinimalServices(["executor"]);
+    const spawnHandles: Array<string | undefined> = [];
+    const seenServerAuths: Array<string | undefined> = [];
+    let spawnCount = 0;
+
+    const makeRespawningRuntime: NonNullable<AntigravityCliInstanceOverrides["makeRuntime"]> = (input) =>
+      Effect.gen(function* () {
+        spawnCount += 1;
+        const currentSpawn = spawnCount;
+        const session = yield* CliSpawn;
+        spawnHandles.push(session?.toolHandle);
+        const execServer = (input.httpMcpServers ?? []).find((server) => server.name === "executor") as
+          | { readonly headers?: ReadonlyArray<{ readonly value: string }> }
+          | undefined;
+        seenServerAuths.push(execServer?.headers?.[0]?.value);
+
+        const events = yield* Queue.unbounded<AcpSessionRuntime.AcpSessionRuntimeEvent>();
+        const modeState: EffectAcpSchema.SessionModeState = {
+          currentModeId: "default",
+          availableModes: [{ id: "default", name: "Default" }],
+        };
+        const modelOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-3-pro",
+            options: [{ value: "gemini-3-pro", name: "Gemini 3 Pro" }],
+          },
+        ];
+        const started: AcpSessionRuntime.AcpSessionRuntimeStartResult = {
+          initializeResult: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+            agentInfo: { name: "antigravity-acp", version: CLIS.antigravity.version },
+          },
+          sessionSetupResult: {
+            sessionId: `ag-ses-${currentSpawn}`,
+            modes: modeState,
+            configOptions: [...modelOptions],
+          },
+          sessionId: `ag-ses-${currentSpawn}`,
+          modelConfigId: "model",
+        };
+        const noop = () => Effect.void;
+        return {
+          handleRequestPermission: noop,
+          handleElicitation: noop,
+          handleMcpConnect: noop,
+          handleMcpMessage: noop,
+          handleMcpDisconnect: noop,
+          handleMcpNotification: noop,
+          handleReadTextFile: noop,
+          handleWriteTextFile: noop,
+          handleCreateTerminal: noop,
+          handleTerminalOutput: noop,
+          handleTerminalWaitForExit: noop,
+          handleTerminalKill: noop,
+          handleTerminalRelease: noop,
+          handleSessionUpdate: noop,
+          handleElicitationComplete: noop,
+          handleUnknownExtRequest: noop,
+          handleUnknownExtNotification: noop,
+          handleExtRequest: noop,
+          handleExtNotification: noop,
+          initialize: () => Effect.succeed(started.initializeResult),
+          authenticate: () => Effect.void,
+          start: () => Effect.succeed(started),
+          prompt: (_payload: unknown, options?: { readonly dispatched?: Deferred.Deferred<void> }) =>
+            Effect.gen(function* () {
+              if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+              return { stopReason: "end_turn" as const };
+            }),
+          cancel: Effect.void,
+          closeSession: () => Effect.succeed({}),
+          deleteSession: () => Effect.succeed({}),
+          listProviders: Effect.succeed({ providers: [] }),
+          setProvider: () => Effect.succeed({}),
+          disableProvider: () => Effect.succeed({}),
+          logout: Effect.succeed({}),
+          getEvents: () => Stream.fromQueue(events),
+          drainEvents: Effect.void,
+          getSessionId: Effect.succeed(`ag-ses-${currentSpawn}`),
+          getModeState: Effect.succeed(modeState),
+          getConfigOptions: Effect.succeed([...modelOptions]),
+          configOptionChanges: Stream.make([...modelOptions]),
+          setMode: () => Effect.succeed({}),
+          setModel: () => Effect.succeed({}),
+          setSessionModel: () => Effect.succeed({}),
+          setConfigOption: () => Effect.succeed({ configOptions: [...modelOptions] }),
+          loadSession: () => Effect.succeed(started),
+          resumeSession: () => Effect.succeed(started),
+          forkSession: () => Effect.succeed(started),
+          listSessions: () => Effect.succeed({ sessions: [] }),
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+      });
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* makeInstance(
+            { authMethod: "gemini-api-key", apiKey: "AIzaSyValidKey123" },
+            { makeRuntime: makeRespawningRuntime, relayServers: () => ["executor"] },
+          );
+          const threadId = ThreadId.make("th-respawn");
+          const modelSelection = { instanceId: INSTANCE_ID, model: "gemini-3-pro" } as const;
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: "/w/proj",
+          });
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("ps-respawn"),
+            threadId,
+            runtimePolicy,
+            modelSelection,
+          });
+          const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          yield* runtime.events.pipe(
+            Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+            Effect.forkScoped,
+          );
+          const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId: INSTANCE_ID,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              modelSelection,
+            }),
+          );
+          while (true) {
+            const event = yield* Queue.take(eventQueue);
+            if (event.type === "turn.terminal") break;
+          }
+          // `forceNewNativeThread: true` runs `startReplacementAcpRuntime` outside `openSession`: CliSpawn + directRelayServers must survive.
+          const replacedThread = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy,
+            forceNewNativeThread: true,
+          });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread: replacedThread,
+              instanceId: INSTANCE_ID,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              modelSelection,
+            }),
+          );
+          while (true) {
+            const event = yield* Queue.take(eventQueue);
+            if (event.type === "turn.terminal") break;
+          }
+        }),
+      ),
+    );
+
+    expect(spawnCount).toBeGreaterThanOrEqual(2);
+    expect(spawnHandles[0]).toMatch(/^[0-9a-f]{64}$/);
+    expect(spawnHandles[1]).toBe(spawnHandles[0]);
+    expect(seenServerAuths[0]).toBe(`Bearer ${spawnHandles[0]}`);
+    expect(seenServerAuths[1]).toBe(`Bearer ${spawnHandles[0]}`);
   });
 });

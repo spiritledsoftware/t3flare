@@ -16,7 +16,8 @@ import * as path from "node:path";
 
 import { antigravityRelayTargetId } from "@t3flare/models/relay";
 import { PROCESS_SHELL, processCommand } from "@t3flare/sandbox-image/process";
-import { SKILLS_MOUNT } from "@t3flare/skills";
+import { CLI_ROOTS, discoverSkills, SKILLS_MOUNT } from "@t3flare/skills";
+import { memoryFiles } from "@t3flare/skills/testing";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { profileLaunch } from "../../src/agents/cliProfiles.ts";
@@ -33,7 +34,11 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-agy-prof-ws-"));
     const envSkills = fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-agy-prof-skills-"));
 
-    fs.mkdirSync(path.join(workspace, "repo"), { recursive: true });
+    fs.mkdirSync(path.join(workspace, "repo", ".gemini", "skills", "repo-hello"), { recursive: true });
+    fs.writeFileSync(
+      path.join(workspace, "repo", ".gemini", "skills", "repo-hello", "SKILL.md"),
+      "---\nname: repo-hello\ndescription: Repo skill\n---\n\nHello from Repo.\n",
+    );
     fs.mkdirSync(path.join(workspace, ".t3flare"), { recursive: true });
     fs.mkdirSync(path.join(workspace, ".agents/skills"), { recursive: true });
     fs.mkdirSync(path.join(envSkills, "env-hello"), { recursive: true });
@@ -41,6 +46,16 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
       path.join(envSkills, "env-hello", "SKILL.md"),
       "---\nname: env-hello\ndescription: Environment skill\n---\n\nHello from Environment.\n",
     );
+    const repoDiscovered = await discoverSkills(
+      memoryFiles({
+        "/workspace/repo/.gemini/skills/repo-hello/SKILL.md": fs.readFileSync(
+          path.join(workspace, "repo", ".gemini", "skills", "repo-hello", "SKILL.md"),
+          "utf8",
+        ),
+      }),
+      { cwd: "/workspace/repo", root: "/workspace/repo", roots: CLI_ROOTS.antigravity.skills },
+    );
+    expect(repoDiscovered.skills.map((skill) => skill.name)).toEqual(["repo-hello"]);
 
     const makeLaunch = (key: string) => {
       const answer = profileLaunch(
@@ -196,18 +211,19 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
             fs.writeFileSync(path.join(localAcp, "brain", "plugin-secrets.json"), "SECRET_PLUGIN_TOKEN");
             fs.writeFileSync(path.join(localAcp, "annotations", "acp_token.json"), "SECRET_ACP_TOKEN");
 
-            // Check read-only Environment skill visibility inside Container 1.
+            // Check read-only Environment skill and Repo skill visibility inside Container 1.
             const skillText = fs.readFileSync("/var/lib/t3flare/cli/proc-ag-1/gemini/config/skills/env-hello/SKILL.md", "utf8");
+            const repoSkillText = fs.readFileSync("/w/fixture/.gemini/skills/repo-hello/SKILL.md", "utf8");
             let skillWritable = false;
             try {
               fs.writeFileSync("/var/lib/t3flare/cli/proc-ag-1/gemini/config/skills/env-hello/planted", "x");
               skillWritable = true;
             } catch {}
 
-            // End agy and wait for the snapshot worker's final sync on exit.
+            // End agy and wait for the detached snapshot worker's final sync on exit (<= 1 s tick + flush).
             child.kill("SIGTERM");
             await new Promise((r) => child.on("exit", r));
-            await new Promise((r) => setTimeout(r, 6000));
+            await new Promise((r) => setTimeout(r, 2500));
             await new Promise((r) => srv.close(r));
 
             const snapRoot = "/workspace/.t3flare/antigravity";
@@ -238,6 +254,7 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
               snapHasAnySecret,
               promptResult,
               skillReadable: skillText.includes("Environment skill"),
+              repoSkillReadable: repoSkillText.includes("Repo skill"),
               skillWritable,
               convFiles,
               integrity,
@@ -272,6 +289,7 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
         geminiKeyMatchesHandle: boolean;
         snapHasAnySecret: boolean;
         skillReadable: boolean;
+        repoSkillReadable: boolean;
         skillWritable: boolean;
         convFiles: ReadonlyArray<string>;
         integrity: string;
@@ -287,6 +305,7 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
       expect(res1.requests[0]!.url).toMatch(new RegExp(`^/t3flare/model/${targetId}/v1beta/models/`));
       expect(res1.requests[0]!.apiKey).toBe(handle);
       expect(res1.skillReadable).toBe(true);
+      expect(res1.repoSkillReadable).toBe(true);
       expect(res1.skillWritable).toBe(false);
       expect(res1.convFiles).toContain("test-conv.db");
       expect(res1.convFiles.some((f) => f.endsWith("-wal") || f.endsWith("-shm") || f.endsWith("-journal"))).toBe(

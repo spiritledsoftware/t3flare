@@ -14,6 +14,9 @@
 #   through it. Auto-update is disabled unconditionally: CLI pins move only through commits and CLI bumps (ADR-0024).
 set -eu
 
+# Guards FUSE write frequency and SQLite VACUUM INTO overhead while keeping conversation snapshots fresh for resume.
+SNAPSHOT_INTERVAL_SECONDS=5
+
 sync_tree() {
   src=$1
   dst=$2
@@ -54,6 +57,9 @@ sync_tree() {
 sync_antigravity() {
   snap_dir=$1
   local_acp=$2
+  case "$snap_dir" in
+    '' | *[!A-Za-z0-9/._-]*) return 1 ;;
+  esac
   if [ -d "$local_acp/conversations" ]; then
     for db in "$local_acp/conversations"/*.db; do
       [ -f "$db" ] || continue
@@ -87,9 +93,14 @@ if [ "${1:-}" = --t3flare-snapshot ]; then
   self=${2:?}
   snapshot_dir=${3:?}
   acp_dir=${4:?}
+  tick=0
   while kill -0 "$self" 2>/dev/null; do
-    /usr/bin/sleep 5
-    sync_antigravity "$snapshot_dir" "$acp_dir"
+    /usr/bin/sleep 1
+    tick=$((tick + 1))
+    if [ "$tick" -ge "$SNAPSHOT_INTERVAL_SECONDS" ]; then
+      tick=0
+      sync_antigravity "$snapshot_dir" "$acp_dir"
+    fi
   done
   sync_antigravity "$snapshot_dir" "$acp_dir"
   exit 0
@@ -115,7 +126,9 @@ if [ -n "${T3FLARE_EXEC:-}" ] && [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ]
   fi
   sync_tree "$snapshot_dir/brain" "$acp_dir/brain" "$acp_dir"
   sync_tree "$snapshot_dir/annotations" "$acp_dir/annotations" "$acp_dir"
-  /usr/bin/env -u T3FLARE_MODEL_HANDLE -u GEMINI_API_KEY \
+  # Run in its own session without T3FLARE_EXEC so KILL_SCRIPT ends antigravity first, letting the worker detect exit
+  # within 1 s, flush one final snapshot, and exit cleanly (no `trap` needed, keeping SPI-1209's shell lexer closed).
+  /usr/bin/setsid /usr/bin/env -u T3FLARE_MODEL_HANDLE -u GEMINI_API_KEY -u T3FLARE_EXEC \
     "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$acp_dir" </dev/null >/dev/null 2>&1 &
 fi
 

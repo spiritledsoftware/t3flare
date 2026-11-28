@@ -40,11 +40,13 @@ import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -95,6 +97,8 @@ const encodeRememberedRuntimeModes = Schema.encodeSync(RememberedRuntimeModes);
 const SELF_INVOCATION = { command: "t3flare-no-self-invocation", entrypoint: undefined } as const;
 const REFRESH_FAILED = "Could not refresh Antigravity models. The previous model list is unchanged.";
 const PYTHON_SOCKS_REQUIRED = "python-socks is required to use a SOCKS proxy";
+// Caps a disposable `agy acp` model-catalog probe so a stalled Container or upstream cannot wedge Settings refresh.
+export const MODEL_REFRESH_TIMEOUT_MS = 90_000;
 
 const LIFECYCLE: ReadonlySet<string> = new Set([
   "initialize",
@@ -108,7 +112,7 @@ const LIFECYCLE: ReadonlySet<string> = new Set([
 
 /**
  * The Antigravity provider-instance launch configuration carried through Effect context to `spawnCli` (`cliProcess.ts`),
- * keeping instance identity and relay routing strictly off untrusted spawn environment variables.
+ * keeping instance identity and relay routing strictly off untrusted spawn Variables.
  */
 export const AntigravitySpawn = Context.Reference<AntigravityLaunchConfig | undefined>("t3flare/AntigravitySpawn", {
   defaultValue: () => undefined,
@@ -140,8 +144,38 @@ export const antigravityCloudAuthIssue = (
 const PROXIED_MCP_TITLE = /^MCP Tool (?<tool>[A-Za-z0-9_]+)\??$/;
 // Matches `agy` 1.5.19's `Run mcp_<server>_<tool>` direct form (M0 §4.3).
 const DIRECT_MCP_PREFIX = "Run mcp_";
-// Native filesystem/shell/mode tool kinds can never be a relayed Direct MCP call.
-const NON_MCP_TOOL_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move", "execute", "switch_mode"]);
+// Native filesystem/mode tool kinds can never be a relayed Direct MCP call (`execute` is allowed because `agy` 1.5.19
+// sends MCP permission requests with `kind: "execute"`, matching `AntigravityAcpSupport.test.ts`).
+const NON_MCP_TOOL_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move", "switch_mode"]);
+// Shell command fields from `t3code`'s `AntigravityProtocol.ts` (`COMMAND_LINE_FIELDS`): presence rejects MCP auto-allow.
+const NATIVE_COMMAND_FIELDS = ["CommandLine", "command_line", "commandLine", "command"] as const;
+
+const isHttpMcpServer = (server: EffectAcpSchema.McpServer): boolean => "type" in server && server.type === "http";
+
+/**
+ * Merges a caller-supplied ACP activation's HTTP MCP servers (such as `forkSession`'s target-thread `t3-code` token)
+ * with t3flare's Direct MCP relay servers, dropping any stdio bridge entries so `t3flare-no-self-invocation` never
+ * reaches `agy`.
+ */
+export const mergeAntigravityMcpActivation = (
+  activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined,
+  fallbackT3Own: ReadonlyArray<EffectAcpSchema.McpServer>,
+  directRelayServers: ReadonlyArray<EffectAcpSchema.McpServer>,
+): AcpSessionRuntime.AcpSessionActivationOptions => {
+  const baseHttp =
+    activation?.httpMcpServers !== undefined ? activation.httpMcpServers.filter(isHttpMcpServer) : fallbackT3Own;
+  const seenNames = new Set(baseHttp.map((server) => server.name));
+  const merged: ReadonlyArray<EffectAcpSchema.McpServer> = [
+    ...baseHttp,
+    ...directRelayServers.filter((server) => server.name !== "t3-code" && !seenNames.has(server.name)),
+  ];
+  return {
+    ...activation,
+    mcpServers: merged,
+    acpMcpServers: [],
+    httpMcpServers: merged,
+  };
+};
 
 /**
  * Whether an Antigravity permission request is for a Direct MCP server routed through t3flare's MCP relay (ADR-0028).
@@ -154,8 +188,15 @@ export const isAntigravityRelayedMcpRequest = (
 ): boolean => {
   if (relayServers.length === 0) return false;
   if (typeof request.toolCall.kind === "string" && NON_MCP_TOOL_KINDS.has(request.toolCall.kind)) return false;
+  if (Array.isArray(request.toolCall.locations) && request.toolCall.locations.length > 0) return false;
+  const meta = unknownRecord(request.toolCall._meta);
+  if (meta?.is_mcp_tool_call === false) return false;
   const rawInput = unknownRecord(request.toolCall.rawInput);
-  if (typeof rawInput?.CommandLine === "string") return false;
+  if (rawInput !== undefined) {
+    for (const field of NATIVE_COMMAND_FIELDS) {
+      if (rawInput[field] !== undefined && rawInput[field] !== null) return false;
+    }
+  }
   const title = request.toolCall.title?.trim() ?? "";
   const proxiedTool = PROXIED_MCP_TITLE.exec(title)?.groups?.tool;
   if (proxiedTool !== undefined) {
@@ -177,6 +218,59 @@ export const isAntigravityRelayedMcpRequest = (
   }
   return false;
 };
+
+/**
+ * Propagates `CliSpawn` captured at `openSession` to every method of the returned session runtime so ACP respawns
+ * during `ensureThread`/`resumeThread`/`startTurn`/`forkThread` keep `session.toolHandle` and bind `session.process`.
+ */
+const provideSessionSpawn = (
+  inner: ProviderAdapter.ProviderAdapterV2["Service"],
+): ProviderAdapter.ProviderAdapterV2["Service"] =>
+  ProviderAdapter.ProviderAdapterV2.of({
+    ...inner,
+    openSession: (openInput) =>
+      Effect.gen(function* () {
+        const session = yield* CliSpawn;
+        const runtime = yield* inner.openSession(openInput);
+        if (session === undefined) return runtime;
+        const withSpawn = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(Effect.provideService(CliSpawn, session));
+        return {
+          ...runtime,
+          ensureThread: (arg) => withSpawn(runtime.ensureThread(arg)),
+          resumeThread: (arg) => withSpawn(runtime.resumeThread(arg)),
+          startTurn: (arg) => withSpawn(runtime.startTurn(arg)),
+          steerTurn: (arg) => withSpawn(runtime.steerTurn(arg)),
+          interruptTurn: (arg) => withSpawn(runtime.interruptTurn(arg)),
+          respondToRuntimeRequest: (arg) => withSpawn(runtime.respondToRuntimeRequest(arg)),
+          forkThread: (arg) => withSpawn(runtime.forkThread(arg)),
+          rollbackThread: (arg) => withSpawn(runtime.rollbackThread(arg)),
+          ...(runtime.injectHistory === undefined
+            ? {}
+            : { injectHistory: (arg) => withSpawn(runtime.injectHistory!(arg)) }),
+          ...(runtime.resumeTurn === undefined ? {} : { resumeTurn: (arg) => withSpawn(runtime.resumeTurn!(arg)) }),
+          ...(runtime.compactThread === undefined
+            ? {}
+            : { compactThread: (arg) => withSpawn(runtime.compactThread!(arg)) }),
+          ...(runtime.applyModelSelection === undefined
+            ? {}
+            : { applyModelSelection: (arg) => withSpawn(runtime.applyModelSelection!(arg)) }),
+          ...(runtime.applyThreadTitle === undefined
+            ? {}
+            : { applyThreadTitle: (arg) => withSpawn(runtime.applyThreadTitle!(arg)) }),
+          ...(runtime.stopTask === undefined ? {} : { stopTask: (arg) => withSpawn(runtime.stopTask!(arg)) }),
+          ...(runtime.awaitBackgroundTasks === undefined
+            ? {}
+            : { awaitBackgroundTasks: (arg) => withSpawn(runtime.awaitBackgroundTasks!(arg)) }),
+          ...(runtime.stopSubagent === undefined
+            ? {}
+            : { stopSubagent: (arg) => withSpawn(runtime.stopSubagent!(arg)) }),
+          ...(runtime.unloadThread === undefined
+            ? {}
+            : { unloadThread: (arg) => withSpawn(runtime.unloadThread!(arg)) }),
+        };
+      }),
+  });
 
 /**
  * Permission disposition for Antigravity in t3flare: auto-allows relayed Direct MCP servers (the MCP relay itself
@@ -307,16 +401,23 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     accentColor,
     continuationGroupKey: continuationIdentity.continuationKey,
   });
+  const sessions: CliSessions = new Map();
   const classifyModels = (draft: ServerProviderDraft): Effect.Effect<ServerProvider> =>
     currentCatalog.pipe(
-      Effect.map((catalog) => ({
-        ...stampIdentity(ModelCatalog.applyModelCatalog(draft, catalog)),
+      Effect.map((catalog) => {
+        const stamped = stampIdentity(ModelCatalog.applyModelCatalog(draft, catalog));
         // Binary is baked into the Workspace image (never host-installed, ADR-0024).
-        setup: {
-          canAuthenticate: settings.authMethod === "gemini-api-key",
-          canInstall: false,
-        },
-      })),
+        // For API-key modes, keys are configured in Settings (no OAuth sign-in / Sign out button);
+        // OAuth `canAuthenticate` / `canLogout` come online in SPI-1464.
+        return {
+          ...stamped,
+          auth: { ...stamped.auth, canLogout: false },
+          setup: {
+            canAuthenticate: false,
+            canInstall: false,
+          },
+        };
+      }),
     );
 
   const makeRuntime = Effect.fn("AntigravityCliDriver.makeRuntime")(function* (
@@ -337,9 +438,10 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       processEnvironment,
       mcpServers: _mcp,
       acpMcpServers: _acp,
-      httpMcpServers: _http,
+      httpMcpServers: inputHttpMcpServers,
       ...options
     } = runtimeInput;
+    const threadId = processEnvironment?.T3CODE_THREAD_ID;
     const t3Endpoint = processEnvironment?.T3_ACP_MCP_ENDPOINT;
     const t3Authorization = processEnvironment?.T3_ACP_MCP_AUTHORIZATION;
     const t3Own: ReadonlyArray<EffectAcpSchema.McpServer> =
@@ -353,7 +455,12 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             } as EffectAcpSchema.McpServer,
           ]
         : [];
-    const session = yield* CliSpawn;
+    const fromContext = yield* CliSpawn;
+    const session =
+      fromContext ??
+      (typeof threadId === "string"
+        ? [...sessions.values()].reverse().find((candidate) => candidate.thread === threadId)
+        : undefined);
     const directRelayServers: ReadonlyArray<EffectAcpSchema.McpServer> =
       session === undefined
         ? []
@@ -366,12 +473,11 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
                 headers: [{ name: "Authorization", value: `Bearer ${session.toolHandle}` }],
               }) as EffectAcpSchema.McpServer,
           );
-    const allMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> = [...directRelayServers, ...t3Own];
-    const relayActivation = {
-      mcpServers: allMcpServers,
-      acpMcpServers: [],
-      httpMcpServers: allMcpServers,
-    };
+    const relayActivation = mergeAntigravityMcpActivation(
+      inputHttpMcpServers === undefined ? undefined : { httpMcpServers: inputHttpMcpServers },
+      t3Own,
+      directRelayServers,
+    );
 
     const rawRuntime =
       overrides.makeRuntime !== undefined
@@ -383,7 +489,6 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             spawnConfig,
           })
         : yield* Effect.gen(function* () {
-            const threadId = processEnvironment?.T3CODE_THREAD_ID;
             const scopedSpawner = ChildProcessSpawner.make((command) => {
               const spawned = spawner.spawn(command).pipe(Effect.provideService(AntigravitySpawn, spawnConfig));
               return session === undefined ? spawned : spawned.pipe(Effect.provideService(CliSpawn, session));
@@ -440,16 +545,12 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
                 : Effect.void,
             ),
           ),
-      ...(allMcpServers.length === 0
-        ? {}
-        : {
-            loadSession: (sessionId, activation) =>
-              rawRuntime.loadSession(sessionId, { ...activation, ...relayActivation }),
-            resumeSession: (sessionId, activation) =>
-              rawRuntime.resumeSession(sessionId, { ...activation, ...relayActivation }),
-            forkSession: (sessionId, activation, meta) =>
-              rawRuntime.forkSession(sessionId, { ...activation, ...relayActivation }, meta),
-          }),
+      loadSession: (sessionId, activation) =>
+        rawRuntime.loadSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers)),
+      resumeSession: (sessionId, activation) =>
+        rawRuntime.resumeSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers)),
+      forkSession: (sessionId, activation, meta) =>
+        rawRuntime.forkSession(sessionId, mergeAntigravityMcpActivation(activation, t3Own, directRelayServers), meta),
     } satisfies typeof rawRuntime;
   });
 
@@ -564,7 +665,6 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
   );
 
   const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
-  const sessions: CliSessions = new Map();
   const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
 
   // Layer over stock `makeAntigravityAcpAdapterFlavor` (omitting `profileDirectory` so no host `node:sqlite` runs),
@@ -634,13 +734,13 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     },
     Effect.scoped,
     Effect.timeoutOrElse({
-      duration: "90 seconds",
+      duration: Duration.millis(MODEL_REFRESH_TIMEOUT_MS),
       orElse: () =>
         Effect.fail(
           new ProviderDriverError({
             driver: ANTIGRAVITY_CLI_DRIVER,
             instanceId,
-            detail: "Antigravity model refresh timed out. Try again or check your Antigravity settings.",
+            detail: `Antigravity model refresh timed out after ${MODEL_REFRESH_TIMEOUT_MS / 1_000} s (MODEL_REFRESH_TIMEOUT_MS). Try again or check your Antigravity settings.`,
           }),
         ),
     }),
@@ -690,7 +790,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
             ),
           ),
     // `agy` 1.5.19 steers a running turn with the next prompt in-place (`steerRestartsTurn: false`).
-    orchestrationAdapter: wrapCliAdapter(adapter, {
+    orchestrationAdapter: wrapCliAdapter(provideSessionSpawn(adapter), {
       sessions,
       steerRestartsTurn: false,
     }),
