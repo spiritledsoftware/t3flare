@@ -66,10 +66,12 @@ import {
   PINNED_MODE,
 } from "./acpFlavor.ts";
 import { t3McpForCli } from "./relayedMcp.ts";
-import { claudeModelId, claudeModelsOf } from "./claudeEndpoints.ts";
+import { claudeEndpoints, claudeModelId, claudeModelsOf, isClaudeRelayModel } from "./claudeEndpoints.ts";
+import { CLAUDE_SIGN_IN_DRIVER, makeClaudeCliAuth } from "./claudeAuth.ts";
 import { opencodeModelId, opencodeModelsOf } from "./opencodeEndpoints.ts";
 import { refreshOnEndpointsChanged } from "../../endpoints/changes.ts";
-import type { ModelEndpoints } from "@t3flare/models/endpoints";
+import { EMPTY_ENDPOINTS, type ModelEndpoints } from "@t3flare/models/endpoints";
+import type { UsageEntry } from "@t3flare/models/usage";
 import { jsonTextBytes } from "@t3flare/session-protocol";
 import { CliSpawn, CliTurn, type CliSessions, wrapCliAdapter } from "./wrapper.ts";
 import { relayUrl } from "../../agents/cliProfiles.ts";
@@ -213,25 +215,62 @@ const NEEDS_SETUP: Readonly<Record<AcpCli, string>> = {
   opencode: `${noEndpointFor("OpenCode", "Anthropic Messages, OpenAI Responses or OpenAI-compatible Completions")}.`,
 };
 
-/** A Claude Code or OpenCode snapshot: the CLI's endpoints' models, else needing setup (SPI-1176). */
-export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean) =>
+/** A Claude Code or OpenCode snapshot: its direct CLI sign-in / endpoints' models, else needing setup (SPI-1176, SPI-1466). */
+export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?: string) =>
   Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const services = environmentServices();
-    // SPI-1168, SPI-1169: each CLI's models are its endpoints'.
-    const models =
-      spec.cli === "claude"
-        ? claudeModelsOf(services.modelEndpoints?.())
-        : opencodeModelsOf(services.modelEndpoints?.());
-    return buildServerProvider({
+    if (spec.cli !== "claude") {
+      const models = opencodeModelsOf(services.modelEndpoints?.());
+      return buildServerProvider({
+        presentation: spec.presentation,
+        enabled,
+        checkedAt,
+        models,
+        slashCommands: CLI_BUILT_IN_COMMANDS[spec.cli],
+        probe: readinessOf(models, spec.version, NEEDS_SETUP[spec.cli], IGNORED_SETTINGS[spec.cli]),
+      });
+    }
+    const endpoints = services.modelEndpoints?.();
+    const cliSignIns = services.cliSignIns;
+    const signIn = cliSignIns?.status(CLAUDE_SIGN_IN_DRIVER, instanceId ?? spec.driver);
+    const directSignedIn = signIn?.signedIn === true;
+    const hasRelay = claudeEndpoints(endpoints).length > 0;
+    const models = claudeModelsOf(endpoints, { directSignedIn, version: spec.version });
+    const readyNote =
+      directSignedIn && hasRelay
+        ? "Runs Claude Code in the Workspace's Container using your Claude subscription (direct to Anthropic) or Anthropic Messages Model endpoints; the binary, home, launch arguments and custom models settings are not used."
+        : directSignedIn
+          ? "Runs Claude Code in the Workspace's Container using your Claude subscription directly to Anthropic; the binary, home, launch arguments and custom models settings are not used."
+          : IGNORED_SETTINGS.claude;
+    const setupNote =
+      cliSignIns?.available === true
+        ? "Sign in with your Claude subscription above, or add an Anthropic Messages Model endpoint on the Settings page (/_t3flare/settings), under Model endpoints."
+        : NEEDS_SETUP.claude;
+    const baseProbe = readinessOf(models, spec.version, setupNote, readyNote);
+    const auth =
+      cliSignIns?.available === true
+        ? directSignedIn
+          ? {
+              status: "authenticated" as const,
+              canLogout: true,
+              label: "Claude subscription",
+              ...(signIn.accountHint === null ? {} : { email: signIn.accountHint }),
+            }
+          : hasRelay
+            ? { status: "authenticated" as const, canLogout: false, label: "Model endpoints" }
+            : { status: "unauthenticated" as const, canLogout: false }
+        : baseProbe.auth;
+    const draft = buildServerProvider({
       presentation: spec.presentation,
       enabled,
       checkedAt,
       models,
       // SPI-1151: the built-ins that run here (none: t3's ACP adapter refuses `/compact` without a compacting flavor).
       slashCommands: CLI_BUILT_IN_COMMANDS[spec.cli],
-      probe: readinessOf(models, spec.version, NEEDS_SETUP[spec.cli], IGNORED_SETTINGS[spec.cli]),
+      probe: { ...baseProbe, auth },
     });
+    return cliSignIns?.available === true ? { ...draft, setup: { canAuthenticate: true, canInstall: false } } : draft;
   });
 
 export interface AcpFlavorOptions {
@@ -240,6 +279,12 @@ export interface AcpFlavorOptions {
   readonly spawn?: AcpAdapterV2Flavor["makeRuntime"];
   /** SPI-1168, SPI-1169: the Model endpoints as stored now, for the CLI's model ids (an endpoint's by its slug). Absent: none. */
   readonly modelEndpoints?: () => ModelEndpoints | undefined;
+  /** ADR-0051, SPI-1466: whether Claude Code has an active direct CLI sign-in. */
+  readonly directSignedIn?: () => boolean;
+  /** Pinned CLI version (for Claude Code direct model catalog resolution). */
+  readonly version?: string;
+  /** Override for recording direct CLI sign-in usage entries (tests); defaults to `environmentServices().usage.record`. */
+  readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
 }
 
 /** The flavor: plan §3.2's table, back to t3's own modes (owner, 2026-11-12). Every runtime is wrapped (`guardedRuntime`). */
@@ -251,7 +296,29 @@ export const acpFlavor = (
   driver,
   capabilities: acpCapabilities(cli),
   makeRuntime: (input) =>
-    (options.spawn ?? spawnRuntime(cli))(input).pipe(Effect.map((runtime) => guardedRuntime(cli, runtime))),
+    Effect.gen(function* () {
+      const session = yield* CliSpawn;
+      const runtime = yield* (options.spawn ?? spawnRuntime(cli))(input);
+      const directUsage =
+        cli === "claude"
+          ? {
+              active: () => session?.directCliSignIn === true,
+              sessionId: () => session?.process?.key ?? session?.thread ?? "",
+              fallbackModel: () => session?.model,
+              record:
+                options.recordDirectUsage ??
+                ((entries: ReadonlyArray<UsageEntry>) => {
+                  const services = environmentServices();
+                  services.usage.record(
+                    entries,
+                    services.modelEndpoints?.() ?? EMPTY_ENDPOINTS,
+                    DateTime.toEpochMillis(DateTime.nowUnsafe()),
+                  );
+                }),
+            }
+          : undefined;
+      return guardedRuntime(cli, runtime, directUsage === undefined ? {} : { directUsage });
+    }),
   // The agent is pinned to its asking mode (Claude's auto for t3's auto); t3's plan handling moves it to plan for a plan
   // turn and back (plan §5.1).
   ...(cli === "claude"
@@ -261,10 +328,16 @@ export const acpFlavor = (
   // Native mode choices in a model selection are never applied (plan §3.3): the generic option loop skips owned ids.
   ownedModelOptionIds: ["mode", ACP_SESSION_MODE_OPTION_ID],
   permissionDisposition: cliPermissionDisposition,
-  promptFailure: (cause) => cliPromptFailure(cause),
+  promptFailure: (cause) =>
+    cliPromptFailure(cause, { directCliSignIn: cli === "claude" && options.directSignedIn?.() === true }),
   requiresSignIn: () => false,
   resolveModelId: (selection) =>
-    (cli === "claude" ? claudeModelId : opencodeModelId)(selection.model, options.modelEndpoints?.()),
+    cli === "claude"
+      ? claudeModelId(selection.model, options.modelEndpoints?.(), {
+          directSignedIn: options.directSignedIn?.() === true,
+          ...(options.version === undefined ? {} : { version: options.version }),
+        })
+      : opencodeModelId(selection.model, options.modelEndpoints?.()),
   ...options.prompt,
   // Review F1: the plan is captured when Claude asks to leave plan mode (guardedRuntime), not after the turn settles.
   registerExtensions: ({ runtime, captureProposedPlan }) =>
@@ -340,14 +413,22 @@ export const acpPromptBuilder = (
  * mentions; Claude Code's are rewritten by the wrapper (`claudeMentionRewrite`) instead.
  */
 export const acpInstanceFlavor = (
-  spec: Pick<AcpCliDriverSpec, "cli" | "driver">,
+  spec: Pick<AcpCliDriverSpec, "cli" | "driver"> & { readonly version?: string },
   host: ProviderHost.ProviderHost["Service"],
   fileSystem: FileSystem.FileSystem,
   skills: SkillsAccess,
+  instanceId?: ProviderInstanceId,
 ): AcpAdapterV2Flavor =>
   acpFlavor(spec.cli, spec.driver, {
     prompt: acpPromptBuilder(host, fileSystem, spec.cli === "opencode" ? skills : undefined),
     modelEndpoints: () => environmentServices().modelEndpoints?.(),
+    ...(spec.version === undefined ? {} : { version: spec.version }),
+    ...(spec.cli === "claude"
+      ? {
+          directSignedIn: () =>
+            environmentServices().cliSignIns?.has(CLAUDE_SIGN_IN_DRIVER, instanceId ?? spec.driver) === true,
+        }
+      : {}),
   });
 
 /**
@@ -403,8 +484,8 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
     getSettings: settingsSource.getSettings,
     streamSettings: settingsSource.streamSettings,
     haveSettingsChanged: haveProviderSnapshotSettingsChanged,
-    initialSnapshot: (settings) => snapshotOf(spec, settings.provider.enabled).pipe(Effect.map(stamp)),
-    checkProvider: Effect.suspend(() => snapshotOf(spec, effective.enabled)).pipe(Effect.map(stamp)),
+    initialSnapshot: (settings) => snapshotOf(spec, settings.provider.enabled, instanceId).pipe(Effect.map(stamp)),
+    checkProvider: Effect.suspend(() => snapshotOf(spec, effective.enabled, instanceId)).pipe(Effect.map(stamp)),
   }).pipe(Effect.orDie);
   yield* Effect.forkScoped(snapshot.refresh);
   // SPI-1168, SPI-1169: the model list follows the Model endpoints at once, as Codex's does.
@@ -420,8 +501,40 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
   // SPI-1151: a picked Skill reaches the CLI as its own: Claude Code's mention rewritten (the wrapper), OpenCode's embedded.
   const skillsAccess = environmentSkillsAccess();
   const adapter = yield* makeAcpAdapterV2(
-    acpAdapterOptions(instanceId, acpInstanceFlavor(spec, host, fileSystem, skillsAccess), continuationRequests),
+    acpAdapterOptions(
+      instanceId,
+      acpInstanceFlavor(spec, host, fileSystem, skillsAccess, instanceId),
+      continuationRequests,
+    ),
   ).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, relayed));
+  const wrappedAdapter = wrapCliAdapter(adapter, {
+    sessions,
+    // SPI-1389: t3's ACP adapter steers by interrupting the turn and starting another.
+    steerRestartsTurn: true,
+    ...(spec.cli === "claude" ? { rewriteTurnText: claudeMentionRewrite(skillsAccess) } : {}),
+  });
+  // ADR-0051, SPI-1466: switching a Claude thread between a direct CLI sign-in model and a Model endpoint relay model
+  // must restart the session so the replacement process launches in the matching profile mode.
+  const orchestrationAdapter =
+    spec.cli === "claude"
+      ? {
+          ...wrappedAdapter,
+          planSelectionTransition: (transition: Parameters<typeof wrappedAdapter.planSelectionTransition>[0]) => {
+            const endpoints = environmentServices().modelEndpoints?.();
+            if (
+              isClaudeRelayModel(transition.current.model, endpoints) !==
+              isClaudeRelayModel(transition.target.model, endpoints)
+            ) {
+              return Effect.succeed({ type: "restart_session" as const });
+            }
+            return wrappedAdapter.planSelectionTransition(transition);
+          },
+        }
+      : wrappedAdapter;
+  const auth =
+    spec.cli === "claude"
+      ? yield* makeClaudeCliAuth({ instanceId, onChanged: snapshot.refresh.pipe(Effect.asVoid) })
+      : undefined;
   return {
     instanceId,
     driverKind: spec.driver,
@@ -430,6 +543,7 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
     accentColor,
     enabled,
     snapshot,
+    ...(auth === undefined ? {} : { auth }),
     // SPI-1151: the Workspace's Repo skills and commands at the CLI's roots, from the Workspace DO (never a spawn).
     // OpenCode's repo commands are not listed: over ACP their reply never reaches t3 (stage pcli).
     snapshotForCwd: cliSnapshotForCwdOf({
@@ -440,12 +554,7 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
       access: skillsAccess,
       repoCommands: spec.cli !== "opencode",
     }),
-    orchestrationAdapter: wrapCliAdapter(adapter, {
-      sessions,
-      // SPI-1389: t3's ACP adapter steers by interrupting the turn and starting another.
-      steerRestartsTurn: true,
-      ...(spec.cli === "claude" ? { rewriteTurnText: claudeMentionRewrite(skillsAccess) } : {}),
-    }),
+    orchestrationAdapter,
     textGeneration: makePiDurableTextGeneration(),
   } satisfies ProviderInstance;
 });

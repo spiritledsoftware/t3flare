@@ -3,6 +3,7 @@
 // process channel, as a streaming `ChildProcessHandle`. Fail closed: only the argv our drivers send, only in a
 // Workspace, only through a CLI profile (cliProfiles.ts) that fixes the binary, the environment and the home.
 import { CLI_MCP_START_SECONDS, cliToolTimeoutSec, DEFAULT_PI_SESSION_RETENTION_DAYS } from "@t3flare/harness-registry";
+import { parseEndpointSlug } from "@t3flare/models/endpoints";
 import { endpointsOfApi } from "@t3flare/models/relay";
 import { newHandle, toWorkspace } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,8 @@ import { nativeCallRecorder, nativeProtocolOf } from "../provider/cli/nativeCall
 import { CliSpawn } from "../provider/cli/wrapper.ts";
 import { takeEnvironmentSkillsAt } from "../provider/cli/environmentSkillsTake.ts";
 import { claudeRelayOf } from "../provider/cli/claudeEndpoints.ts";
+import { CLAUDE_SIGN_IN_DRIVER } from "../provider/cli/claudeAuth.ts";
+import { CLAUDE_CLI_DRIVER } from "../provider/cli/claudeDriver.ts";
 import { opencodeRelayOf } from "../provider/cli/opencodeEndpoints.ts";
 import { lineMapper, piLineFromPi, piLineToPi, piRelayOf } from "../provider/cli/piEndpoints.ts";
 import { currentTextGenerationModel } from "./seedSettings.ts";
@@ -166,6 +169,25 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
       name === "claude-agent-acp"
         ? claudeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel())
         : undefined;
+    // ADR-0051, SPI-1466: Claude Code direct CLI sign-in opaque auth files (loaded only when NOT targeting a relay
+    // Model endpoint slug, so relayed API-key launches never receive CLI sign-in auth files).
+    const targetsClaudeRelay =
+      name === "claude-agent-acp" &&
+      claudeRelay !== undefined &&
+      session?.model !== undefined &&
+      (() => {
+        const parsed = parseEndpointSlug(session.model);
+        return parsed !== undefined && claudeRelay.endpoints.includes(parsed.endpointId);
+      })();
+    const claudeDirectBundle =
+      name === "claude-agent-acp" &&
+      !targetsClaudeRelay &&
+      services.cliSignIns?.has(CLAUDE_SIGN_IN_DRIVER, CLAUDE_CLI_DRIVER) === true
+        ? yield* Effect.promise(() =>
+            services.cliSignIns!.load(CLAUDE_SIGN_IN_DRIVER, CLAUDE_CLI_DRIVER).catch(() => undefined),
+          )
+        : undefined;
+    const claudeDirect = claudeDirectBundle === undefined ? undefined : { authFiles: claudeDirectBundle.files };
     // SPI-1169: OpenCode on the endpoints whose API it speaks.
     const opencodeRelay =
       name === "opencode" ? opencodeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel()) : undefined;
@@ -203,6 +225,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
         endpoints: responsesEndpoints,
         ...(session?.model === undefined ? {} : { model: session.model }),
         ...(claudeRelay === undefined ? {} : { claudeRelay }),
+        ...(claudeDirect === undefined ? {} : { claudeDirect }),
         ...(opencodeRelay === undefined ? {} : { opencodeRelay }),
         ...(piRelay === undefined ? {} : { piRelay }),
         // SPI-1331 (ADR-0047 §9): the Owner's own config for the CLI first, as the Environment says now.
@@ -260,9 +283,13 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
           : {}),
       toolHandle,
       ...(launch.modelRelay === undefined ? {} : { modelRelay: launch.modelRelay }),
+      ...(launch.authFiles === undefined ? {} : { authFiles: launch.authFiles }),
       // SPI-1389: its turns park as soon as its MCP tool timeout allows, for its life.
       parkAfterMs,
     };
+    if (session !== undefined) {
+      session.directCliSignIn = launch.authFiles !== undefined && launch.modelRelay === undefined;
+    }
     // SPI-1153: the Workspace takes the Environment skill set first, so a CLI that reads its Skills at start (through
     // its link, or pi's flag) reads the current set. Bounded, and never the spawn's failure.
     yield* takeEnvironmentSkillsAt(cwd);

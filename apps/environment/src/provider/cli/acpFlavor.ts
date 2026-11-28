@@ -19,11 +19,13 @@ import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSession
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { UsageEntry } from "@t3flare/models/usage";
 import * as Effect from "effect/Effect";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type * as EffectAcpErrors from "effect-acp/errors";
 
 import { workersLog } from "../../platform/workersLog.ts";
+import { extractClaudeAcpNotificationUsage, extractClaudePromptResponseUsage } from "./claudeUsage.ts";
 
 export type AcpCli = "claude" | "opencode";
 
@@ -99,11 +101,14 @@ const errorText = (cause: unknown): string => {
 };
 
 /**
- * A prompt's failure (review F9): a refused credential is a permission error, never a sign-in the agent could start
- * (ADR-0016). Anything else is the provider's. On a Model endpoint the CLI wrapper puts the model relay's classification
- * of the process's last answer in its place when there is one (SPI-1172, `relayFailure.ts`).
+ * A prompt's failure (review F9): a refused credential is a permission error. On a Model endpoint the CLI wrapper puts
+ * the model relay's classification of the process's last answer in its place when there is one (SPI-1172,
+ * `relayFailure.ts`). On a direct CLI sign-in (ADR-0051, SPI-1466), guides the Owner to sign in again in Settings.
  */
-export const cliPromptFailure = (cause: unknown): OrchestrationV2ProviderFailure => {
+export const cliPromptFailure = (
+  cause: unknown,
+  options: { readonly directCliSignIn?: boolean } = {},
+): OrchestrationV2ProviderFailure => {
   const text = errorText(cause);
   const code = isAcpRequestError(cause) ? String(cause.code) : null;
   if (/auth(entication)?[_ ]required|not (logged|signed) in|\/login|invalid api key|\b401\b/i.test(text)) {
@@ -111,7 +116,9 @@ export const cliPromptFailure = (cause: unknown): OrchestrationV2ProviderFailure
       cause,
       class: "permission_error",
       message:
-        "The Model endpoint refused the agent's credential. Check the endpoint's key or sign-in on the Settings page; this agent never signs in to a vendor itself.",
+        options.directCliSignIn === true
+          ? "Claude Code's sign-in expired or was refused. Sign in again in Settings → Providers → Claude."
+          : "The Model endpoint refused the agent's credential. Check the endpoint's key or sign-in on the Settings page; this agent never signs in to a vendor itself.",
       code,
       retryable: false,
     });
@@ -160,6 +167,22 @@ export interface GuardSlot {
   capture: ((input: { readonly planMarkdown: string }) => Effect.Effect<void>) | undefined;
   /** A plan was handed to t3 during the running prompt: Claude's stop after the denied ExitPlanMode is the plan's end. */
   planCaptured: boolean;
+  /** Direct CLI sign-in usage was already recorded from a v2 `state_update` for the running prompt (prevents v1 dedupe). */
+  turnUsageRecorded: boolean;
+}
+
+/** Direct CLI sign-in usage recording hook for `guardedRuntime` (ADR-0051, SPI-1466). */
+export interface DirectUsageRecorder {
+  /** Checked lazily per turn: true ONLY when this session's process runs direct CLI sign-in (never on Model relay). */
+  readonly active: () => boolean;
+  readonly sessionId: () => string;
+  readonly fallbackModel: () => string | undefined;
+  readonly record: (entries: ReadonlyArray<UsageEntry>) => void;
+  readonly now?: () => number;
+}
+
+export interface GuardedRuntimeOptions {
+  readonly directUsage?: DirectUsageRecorder;
 }
 
 /** The slot of each runtime this module wrapped, for the flavor's `registerExtensions`. */
@@ -169,10 +192,20 @@ export const guardSlots = new WeakMap<object, GuardSlot>();
  * The runtime t3's adapter drives, wrapped:
  * - Claude's `ExitPlanMode` request in plan mode hands its plan to t3 (review F1) before t3's handler denies it, and the
  *   prompt Claude then stops as cancelled ends with its plan;
- * - `setMode` to Claude's auto mode falls back to the asking mode when the agent does not offer auto (t3's nearest).
+ * - `setMode` to Claude's auto mode falls back to the asking mode when the agent does not offer auto (t3's nearest);
+ * - Direct CLI sign-in turns (never relayed turns) record per-turn ACP usage into `t3flare_usage` (SPI-1466).
  */
-export const guardedRuntime = (cli: AcpCli, runtime: Runtime): Runtime => {
-  const slot: GuardSlot = { capture: undefined, planCaptured: false };
+export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRuntimeOptions = {}): Runtime => {
+  const slot: GuardSlot = { capture: undefined, planCaptured: false, turnUsageRecorded: false };
+  const recordDirectUsage = (entries: ReadonlyArray<UsageEntry>): void => {
+    if (entries.length === 0 || options.directUsage === undefined) return;
+    slot.turnUsageRecorded = true;
+    try {
+      options.directUsage.record(entries);
+    } catch {
+      // Usage recording must never break or fail an active agent turn.
+    }
+  };
   // ACP v1 reports the mode as a session mode; v2 as the `mode` config option.
   const inPlanMode = Effect.gen(function* () {
     if ((yield* runtime.getModeState)?.currentModeId === "plan") return true;
@@ -198,17 +231,38 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime): Runtime => {
         workersLog("warn", { t3flare: "acp-auto-unavailable", cli, fallback: PINNED_MODE[cli] });
         return yield* runtime.setMode(PINNED_MODE[cli]);
       }),
-    prompt: (payload, options) =>
+    prompt: (payload, promptOptions) =>
       Effect.gen(function* () {
         slot.planCaptured = false;
-        const result = yield* runtime.prompt(payload, options);
+        slot.turnUsageRecorded = false;
+        const result = yield* runtime.prompt(payload, promptOptions);
+        if (cli === "claude" && !slot.turnUsageRecorded && options.directUsage?.active() === true) {
+          recordDirectUsage(
+            extractClaudePromptResponseUsage(result, {
+              session: options.directUsage.sessionId(),
+              fallbackModel: options.directUsage.fallbackModel(),
+              now: (options.directUsage.now ?? Date.now)(),
+            }),
+          );
+        }
         // Review F1: denying ExitPlanMode makes Claude stop the prompt as cancelled; the plan turn ended with its plan.
         return slot.planCaptured && result.stopReason === "cancelled"
           ? { ...result, stopReason: "end_turn" as const }
           : result;
       }),
     handleSessionUpdate: (handler) =>
-      runtime.handleSessionUpdate((notification) => handler(planTurnEnd(slot, notification))),
+      runtime.handleSessionUpdate((notification) => {
+        if (cli === "claude" && options.directUsage?.active() === true) {
+          recordDirectUsage(
+            extractClaudeAcpNotificationUsage(notification, {
+              session: options.directUsage.sessionId(),
+              fallbackModel: options.directUsage.fallbackModel(),
+              now: (options.directUsage.now ?? Date.now)(),
+            }),
+          );
+        }
+        return handler(planTurnEnd(slot, notification));
+      }),
     handleRequestPermission: (handler) =>
       runtime.handleRequestPermission((params, context) =>
         Effect.gen(function* () {

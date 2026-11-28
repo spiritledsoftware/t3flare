@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
 import { spawnCli } from "../src/agents/cliProcess.ts";
 import type { ChannelStart } from "../src/agents/processChannel.ts";
+import type { CliSignInBundle } from "../src/credentials/cliSignIn.ts";
+import { CliSpawn, type CliSession } from "../src/provider/cli/wrapper.ts";
 
 const model = (id: string) => ({
   id,
@@ -31,7 +33,7 @@ const anthropic = (id: string, models: ReadonlyArray<string>) => ({
 });
 
 const started: Array<ChannelStart> = [];
-const bind = (options: { readonly endpoints: ModelEndpoints }) =>
+const bind = (options: { readonly endpoints: ModelEndpoints; readonly claudeSignIn?: CliSignInBundle | undefined }) =>
   bindEnvironmentServices({
     workspaces: {
       list: () => [],
@@ -47,6 +49,23 @@ const bind = (options: { readonly endpoints: ModelEndpoints }) =>
     },
     environmentSkills: () => ({ hash: () => undefined }),
     modelEndpoints: () => options.endpoints,
+    ...(options.claudeSignIn === undefined
+      ? {}
+      : {
+          cliSignIns: {
+            available: true,
+            has: () => true,
+            status: () => ({
+              signedIn: true,
+              updatedAt: 1,
+              fileCount: Object.keys(options.claudeSignIn!.files).length,
+            }),
+            load: async () => options.claudeSignIn,
+            save: async () => undefined,
+            delete: async () => false,
+            list: () => [],
+          },
+        }),
     faults: false,
     relayServers: () => [],
     processes: {
@@ -68,9 +87,10 @@ const bind = (options: { readonly endpoints: ModelEndpoints }) =>
     },
   } as unknown as EnvironmentServices);
 
-const spawnClaude = () =>
+const spawnClaude = (session?: CliSession) =>
   Effect.runPromiseExit(
     spawnCli(ChildProcess.make("claude-agent-acp", [], { cwd: "/w/demo" }) as ChildProcess.StandardCommand).pipe(
+      Effect.provideService(CliSpawn, session),
       Effect.scoped,
     ),
   );
@@ -110,5 +130,42 @@ describe("spawnCli for Claude Code", () => {
       "Claude Code has no Model endpoint to run on: it needs one that speaks Anthropic Messages and that lists a model",
     );
     expect(started).toEqual([]);
+  });
+
+  it("launches in direct CLI sign-in mode with authFiles and switches to relay mode for a relay Model endpoint slug", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const authFiles = {
+      "claude/.credentials.json": Buffer.from('{"claudeAiOauth":{"accessToken":"opaque"}}').toString("base64"),
+    };
+    bind({
+      endpoints: { revision: 1, endpoints: [anthropic("comm", ["claude-haiku-5-5"])] },
+      claudeSignIn: { files: authFiles },
+    });
+
+    const makeSession = (model: string): CliSession => ({
+      thread: "thread-1",
+      process: undefined,
+      runtimeMode: undefined,
+      interactionMode: undefined,
+      workspace: "demo",
+      turnActive: false,
+      limitFiber: undefined,
+      toolHandle: "h",
+      model,
+    });
+
+    const directSession = makeSession("claude-sonnet-5-5");
+    expect((await spawnClaude(directSession))._tag).toBe("Success");
+    expect(directSession.directCliSignIn).toBe(true);
+    expect(started[0]?.authFiles).toEqual(authFiles);
+    expect(started[0]?.modelRelay).toBeUndefined();
+    expect(settingsOf(started[0]!)).not.toHaveProperty("apiKeyHelper");
+
+    const relaySession = makeSession("comm/claude-haiku-5-5");
+    expect((await spawnClaude(relaySession))._tag).toBe("Success");
+    expect(relaySession.directCliSignIn).toBe(false);
+    expect(started[1]?.authFiles).toBeUndefined();
+    expect(started[1]?.modelRelay).toEqual(["comm"]);
+    expect(settingsOf(started[1]!).apiKeyHelper).toBe("/opt/t3flare/bin/t3flare-claude-handle");
   });
 });

@@ -275,6 +275,64 @@ describe("Claude Code on the Model endpoints through the model relay (SPI-1168)"
   });
 });
 
+describe("Claude Code on direct CLI sign-in (ADR-0051, SPI-1466)", () => {
+  const authFiles = {
+    "claude/.credentials.json": Buffer.from('{"claudeAiOauth":{"accessToken":"opaque"}}').toString("base64"),
+    "claude/.claude.json": Buffer.from('{"oauthAccount":{"emailAddress":"owner@example.com"}}').toString("base64"),
+  };
+
+  it("materializes sealed authFiles in the ephemeral home and talks directly to Anthropic without relay plumbing", () => {
+    const { claudeRelay: _none, ...withoutRelay } = context;
+    const answer = profileLaunch(
+      { cli: "claude", args: [], key: "proc-9", cwd: "/w/demo", env: {}, allowProbe: false },
+      { ...withoutRelay, claudeDirect: { authFiles } },
+    );
+    if ("refused" in answer) throw new Error(answer.refused);
+    expect(answer.modelRelay).toBeUndefined();
+    expect(answer.authFiles).toEqual(authFiles);
+    expect(answer.env).not.toHaveProperty("ANTHROPIC_BASE_URL");
+    expect(answer.env).not.toHaveProperty("CLAUDE_CODE_API_KEY_HELPER_TTL_MS");
+    expect(answer.env).toMatchObject({
+      HOME: "/root",
+      CLAUDE_CONFIG_DIR: "/var/lib/t3flare/cli/proc-9/claude",
+      CLAUDE_AGENT_ACP_EXPERIMENTAL_V2: "1",
+    });
+    const { json } = fileOf(answer, "/managed-settings.json");
+    for (const key of ["apiKeyHelper", "allowedProviders", "availableModels", "model"]) {
+      expect(json, key).not.toHaveProperty(key);
+    }
+    const env = json.env as Record<string, string>;
+    expect(env.ANTHROPIC_BASE_URL).toBe("");
+    for (const name of ["HTTPS_PROXY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+      expect(env[name], name).toBe("");
+    }
+  });
+
+  it("selects relay mode for a relay Model endpoint slug and direct mode for a direct model when both are configured", () => {
+    const dual: ProfileContext = { ...context, claudeDirect: { authFiles } };
+    const directAnswer = profileLaunch(
+      { cli: "claude", args: [], key: "proc-10", cwd: "/w/demo", env: {}, allowProbe: false },
+      { ...dual, model: "claude-sonnet-5-5" },
+    );
+    if ("refused" in directAnswer) throw new Error(directAnswer.refused);
+    expect(directAnswer.modelRelay).toBeUndefined();
+    expect(directAnswer.authFiles).toEqual(authFiles);
+    expect(fileOf(directAnswer, "/managed-settings.json").json).not.toHaveProperty("apiKeyHelper");
+
+    const relayAnswer = profileLaunch(
+      { cli: "claude", args: [], key: "proc-11", cwd: "/w/demo", env: {}, allowProbe: false },
+      { ...dual, model: "comm/claude-sonnet-5-5" },
+    );
+    if ("refused" in relayAnswer) throw new Error(relayAnswer.refused);
+    expect(relayAnswer.modelRelay).toEqual(["comm"]);
+    expect(relayAnswer.authFiles).toBeUndefined();
+    expect(fileOf(relayAnswer, "/managed-settings.json").json).toMatchObject({
+      apiKeyHelper: "/opt/t3flare/bin/t3flare-claude-handle",
+      allowedProviders: ["customEndpoint"],
+    });
+  });
+});
+
 /** Just enough JSON Schema (2020-12, the subset OpenCode's schema uses) to check our file against 2.2.7's. */
 const violations = (
   schema: Record<string, unknown>,

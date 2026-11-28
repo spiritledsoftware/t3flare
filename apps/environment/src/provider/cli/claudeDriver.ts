@@ -1,6 +1,7 @@
-// Claude Code in the Cloud Environment (step 4b, plan §3): t3's `claudeAgent` kind ("Claude") over t3's ACP adapter,
-// running `claude-agent-acp` in the Workspace's Container on the Anthropic Messages Model endpoints, through the model
-// relay (acpDriver.ts, acpFlavor.ts).
+// Claude Code in the Cloud Environment (step 4b, plan §3; ADR-0051, SPI-1466): t3's `claudeAgent` kind ("Claude")
+// over t3's ACP adapter, running `claude-agent-acp` in the Workspace's Container either directly to Anthropic using a
+// sealed CLI sign-in (`cli-sign-in/claude/<instanceId>`, signed in via the Auth runner Container) or on Anthropic
+// Messages Model endpoints through the model relay (acpDriver.ts, acpFlavor.ts, claudeAuth.ts).
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";

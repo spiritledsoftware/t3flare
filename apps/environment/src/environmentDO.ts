@@ -47,6 +47,7 @@ import { SWEEP_EVERY_MS, sweepSettingsOf } from "./agents/deletionSettings.ts";
 import { sweptSessionsIn } from "./agents/sweptSessions.ts";
 import { ProcessChannel } from "./agents/processChannel.ts";
 import { scratchProjectOf } from "./agents/scratch.ts";
+import { authRunnerRemoteOf } from "./agents/authRunner.ts";
 import { locate, workspaceRpc } from "./agents/workspaceClient.ts";
 import { workspaceRegistry } from "./agents/workspaces.ts";
 import type { AgentsBindings } from "./agents/rpc.ts";
@@ -266,6 +267,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // The Model endpoints as stored now (SPI-1162), secret-free: every agent's models (ADR-0034). Absent: none.
       modelEndpoints: () => this.#endpointStore().load(),
       cliSignIns: this.#cliSignInStore(),
+      ...(env.WORKSPACES === undefined
+        ? {}
+        : { authRunner: { remote: authRunnerRemoteOf(env.WORKSPACES), environmentEpoch: boot } }),
       github: () => this.github,
       workspaces: workspaceRegistry(ctx.storage.sql),
       sql: ctx.storage.sql,

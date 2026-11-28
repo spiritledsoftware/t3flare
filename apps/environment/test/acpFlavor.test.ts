@@ -120,6 +120,14 @@ describe("a prompt's failure", () => {
     }
   });
 
+  it("points to Settings → Providers → Claude when a direct CLI sign-in credential is refused (SPI-1466)", () => {
+    const failure = cliPromptFailure(acpError('Internal error: API Error: 401 {"error":"invalid token"}'), {
+      directCliSignIn: true,
+    });
+    expect(failure.class).toBe("permission_error");
+    expect(failure.message).toContain("Settings → Providers → Claude");
+  });
+
   it("no longer reads Commissary's texts: the retired proxy's 429 is the provider's (the relay classifies an endpoint's, SPI-1176)", () => {
     const failure = cliPromptFailure(
       acpError(

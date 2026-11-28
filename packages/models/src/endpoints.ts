@@ -294,9 +294,10 @@ export const ENDPOINT_ID = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 /**
  * Ids an endpoint may not take: `anthropic` begins old model selections (`anthropic/<id>`), which still sit in old threads
  * and settings and fall back to the default model (SPI-1176, `isRetiredSlug`), so no endpoint may answer
- * for them; `default` is t3's word for the default model.
+ * for them; `default` is t3's word for the default model; `cli-sign-in` is reserved for direct CLI sign-in usage rows
+ * (ADR-0051, SPI-1466).
  */
-export const RESERVED_ENDPOINT_IDS: ReadonlyArray<string> = ["anthropic", "default"];
+export const RESERVED_ENDPOINT_IDS: ReadonlyArray<string> = ["anthropic", "default", "cli-sign-in"];
 const HEADER_NAME = /^[A-Za-z0-9-]+$/;
 /** Headers that carry a credential: the key goes in its sealed field, never here. */
 const CREDENTIAL_HEADERS = new Set([

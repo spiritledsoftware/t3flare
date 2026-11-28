@@ -98,6 +98,42 @@ describe("the setup state in the drivers' snapshots", () => {
     expect(view(await Effect.runPromise(acp("claude")))).toMatchObject({ status: "ready", models: ["comm/c"] });
   });
 
+  it("Claude Code with CLI sign-in store enabled exposes canAuthenticate and direct sign-in status (SPI-1466)", async () => {
+    let signedIn = false;
+    bindEnvironmentServices({
+      modelEndpoints: () => ({ revision: 1, endpoints: [] }),
+      cliSignIns: {
+        available: true,
+        has: () => signedIn,
+        status: () =>
+          signedIn
+            ? { signedIn: true, updatedAt: 1, fileCount: 2, accountHint: "owner@example.com", mode: "claudeai" }
+            : { signedIn: false },
+        load: async () => undefined,
+        save: async () => undefined,
+        delete: async () => false,
+        list: () => [],
+      },
+    } as unknown as EnvironmentServices);
+
+    const signedOut = await Effect.runPromise(acp("claude"));
+    expect(signedOut.status).toBe("warning");
+    expect(signedOut.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(signedOut.auth).toMatchObject({ status: "unauthenticated", canLogout: false });
+    expect(signedOut.message).toContain("Sign in with your Claude subscription");
+
+    signedIn = true;
+    const ready = await Effect.runPromise(acp("claude"));
+    expect(ready.status).toBe("ready");
+    expect(ready.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(ready.auth).toMatchObject({
+      status: "authenticated",
+      canLogout: true,
+      email: "owner@example.com",
+    });
+    expect(ready.models.length).toBeGreaterThan(0);
+  });
+
   it("OpenCode: needs setup with no endpoint of its APIs", async () => {
     bind(endpoint("gem", "google-generative-ai", ["g"]));
     const empty = view(await Effect.runPromise(acp("opencode")));

@@ -1,16 +1,34 @@
-// Claude Code's Model endpoints (SPI-1168): the endpoints that speak Anthropic Messages. Claude Code runs on them
-// through the model relay (without one it is refused, SPI-1176): its one base URL is the relay's model-routed URL, so
-// it reaches every such endpoint in one process (a model switch between two endpoints stays in the thread's process),
-// and its models are the endpoints' slugs, which the relay reads from each request to pick its endpoint. The choice is
-// the Environment's, not the session's: Claude Code's managed settings are the Container's, shared by every Claude
-// process in it. Its background model (`ANTHROPIC_DEFAULT_HAIKU_MODEL`) is the text-generation model when that is one
-// of these endpoints' models. Pure.
+// Claude Code's Model endpoints (SPI-1168) and direct CLI sign-in models (ADR-0051, SPI-1466):
+// - On Model endpoints: the endpoints that speak Anthropic Messages, reached through the model relay (its one base URL
+//   is the relay's model-routed URL, its models are the endpoints' slugs, and its background model is the text model
+//   when one of these endpoints serves it).
+// - On a Claude Code CLI sign-in: stock Claude Code's native models (resolved from t3's bundled catalog for the pinned
+//   `claude` version), talking directly to Anthropic without the model relay.
+// Both can coexist: when signed in directly, native Claude models appear first (with the default) and any Anthropic
+// Messages Model endpoints remain selectable beside them. Pure.
 import type { ServerProviderModel } from "@t3tools/contracts";
-import { endpointSlug, type ModelEndpoint, type ModelEndpoints, selectionSlug } from "@t3flare/models/endpoints";
+import {
+  endpointSlug,
+  isRetiredSlug,
+  type ModelEndpoint,
+  type ModelEndpoints,
+  parseEndpointSlug,
+  selectionSlug,
+} from "@t3flare/models/endpoints";
 import { endpointsOfApi } from "@t3flare/models/relay";
+import { CLIS } from "@t3flare/sandbox-image/clis";
+import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
 
 import type { ClaudeRelay } from "../../agents/acpProfiles.ts";
 import { relayPickerModels, relayTextModel } from "./relayModels.ts";
+
+/** Label grouping direct CLI sign-in models when Model endpoint models are also offered in the picker. */
+export const CLAUDE_DIRECT_SUBPROVIDER = "Claude subscription";
+
+export interface ClaudeModelOptions {
+  readonly directSignedIn?: boolean;
+  readonly version?: string;
+}
 
 /**
  * The endpoints Claude Code reaches through the model relay: those that speak Anthropic Messages and list a model
@@ -88,18 +106,69 @@ export const claudeRelayOf = (
 };
 
 /**
- * Claude Code's model list: the Anthropic Messages endpoints' models by slug, grouped by endpoint (the endpoint's id
- * beside a label two endpoints share), with the effort picker on reasoning models, the first the default. Empty without
- * one: the provider then needs setup.
+ * Whether `slug` selects a model on one of the configured Anthropic Messages Model endpoints (as opposed to a direct
+ * Claude Code CLI sign-in model).
  */
-export const claudeModelsOf = (endpoints: ModelEndpoints | undefined): ReadonlyArray<ServerProviderModel> =>
-  relayPickerModels(claudeEndpoints(endpoints));
+export const isClaudeRelayModel = (slug: string, endpoints: ModelEndpoints | undefined): boolean => {
+  const parsed = parseEndpointSlug(slug);
+  if (parsed === undefined) return false;
+  return claudeEndpoints(endpoints).some((endpoint) => endpoint.id === parsed.endpointId);
+};
 
 /**
- * The model as Claude Code names it: an Anthropic Messages endpoint's by its slug (the relay routes by it). An old
- * model (`isRetiredSlug`: a bare id, t3's stock Claude default, `anthropic/<id>`) is the default model, the list's
- * first (`selectionSlug`). Any other slug (an endpoint that is gone) stays as it is: Claude Code's session does not
- * offer it, and t3's adapter refuses it before any request.
+ * Stock Claude Code's native models for a direct CLI sign-in (resolved from t3's bundled Claude model catalog for the
+ * pinned `claude` binary version). When `subProvider` is provided, groups them beside Model endpoint models.
  */
-export const claudeModelId = (slug: string, endpoints: ModelEndpoints | undefined): string =>
-  selectionSlug(slug, relayPickerModels(claudeEndpoints(endpoints))[0]?.slug);
+export const claudeDirectModels = (
+  version: string = CLIS.claude.version,
+  subProvider?: string,
+): ReadonlyArray<ServerProviderModel> => {
+  const models = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, version);
+  const hasDefault = models.some((model) => model.isDefault === true);
+  return models.map((model, index) => ({
+    ...model,
+    ...(subProvider === undefined ? {} : { subProvider }),
+    ...(!hasDefault && index === 0 ? { isDefault: true } : {}),
+  }));
+};
+
+/**
+ * Claude Code's model list:
+ * - with a direct CLI sign-in: native Claude models first (defaulting to stock Claude's default), followed by any
+ *   Anthropic Messages Model endpoints' models (grouped by endpoint);
+ * - without a CLI sign-in: the Anthropic Messages endpoints' models by slug (empty without one: needs setup).
+ */
+export const claudeModelsOf = (
+  endpoints: ModelEndpoints | undefined,
+  options: ClaudeModelOptions = {},
+): ReadonlyArray<ServerProviderModel> => {
+  const relay = relayPickerModels(claudeEndpoints(endpoints));
+  if (options.directSignedIn !== true) return relay;
+  const direct = claudeDirectModels(options.version, relay.length > 0 ? CLAUDE_DIRECT_SUBPROVIDER : undefined);
+  return [...direct, ...relay.map(({ isDefault: _drop, ...model }) => model)];
+};
+
+/**
+ * The model as Claude Code names it:
+ * - an Anthropic Messages Model endpoint model stays its `<endpointId>/<modelId>` slug (routed via Model relay);
+ * - with a direct CLI sign-in: bare native slugs (`claude-opus-5-5`, `default`, `opus`, …) pass directly to Claude
+ *   Code, and retired `anthropic/<id>` slugs fall back to the default direct model;
+ * - without a CLI sign-in: retired slugs (`isRetiredSlug`) fall back to the first relay endpoint model.
+ * Any unknown endpoint slug (a deleted endpoint) stays as-is so t3's adapter refuses it before any request.
+ */
+export const claudeModelId = (
+  slug: string,
+  endpoints: ModelEndpoints | undefined,
+  options: ClaudeModelOptions = {},
+): string => {
+  if (isClaudeRelayModel(slug, endpoints)) return slug;
+  if (options.directSignedIn === true) {
+    if (slug === "default" || parseEndpointSlug(slug) === undefined) return slug;
+    if (isRetiredSlug(slug)) {
+      const direct = claudeDirectModels(options.version);
+      return direct.find((model) => model.isDefault)?.slug ?? direct[0]?.slug ?? "default";
+    }
+    return slug;
+  }
+  return selectionSlug(slug, relayPickerModels(claudeEndpoints(endpoints))[0]?.slug);
+};

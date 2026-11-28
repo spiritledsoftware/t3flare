@@ -70,6 +70,11 @@ export interface CliSession {
   readonly toolHandle: string;
   /** The model the session was opened with (SPI-1167: Codex's process provider is its model's). */
   model?: string;
+  /**
+   * ADR-0051, SPI-1466: true when this session's CLI process was launched using a direct CLI sign-in (talking straight
+   * to its vendor with materialized `authFiles`, bypassing the Model relay); false/undefined on the Model relay.
+   */
+  directCliSignIn?: boolean;
 }
 
 /** Sessions of one driver instance, by provider session id: shared by its client factory and its wrapper. */

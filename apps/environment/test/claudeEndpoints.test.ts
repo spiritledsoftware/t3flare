@@ -5,7 +5,15 @@
 import type { ModelEndpoints } from "@t3flare/models/endpoints";
 import { describe, expect, it } from "vitest";
 
-import { claudeModelId, claudeModelsOf, claudeRelayOf, familyVersion } from "../src/provider/cli/claudeEndpoints.ts";
+import {
+  CLAUDE_DIRECT_SUBPROVIDER,
+  claudeDirectModels,
+  claudeModelId,
+  claudeModelsOf,
+  claudeRelayOf,
+  familyVersion,
+  isClaudeRelayModel,
+} from "../src/provider/cli/claudeEndpoints.ts";
 
 const model = (id: string, extra: { reasoning?: boolean; known?: boolean; output?: number } = {}) => ({
   id,
@@ -225,5 +233,38 @@ describe("Claude Code's Model endpoints", () => {
     expect(claudeModelId("gone/x", endpoints)).toBe("gone/x");
     // Nothing to fall back to without an endpoint: as it was.
     expect(claudeModelId("anthropic/claude-haiku-5-5", undefined)).toBe("anthropic/claude-haiku-5-5");
+  });
+
+  it("offers direct Claude Code models alongside Model endpoints when signed in directly (ADR-0051, SPI-1466)", () => {
+    const directOnly = claudeModelsOf(undefined, { directSignedIn: true, version: "2.1.331" });
+    expect(directOnly.length).toBeGreaterThan(0);
+    // Alone without relay endpoints, direct models stay flat (no redundant group header).
+    expect(directOnly.every((row) => row.subProvider === undefined)).toBe(true);
+    expect(directOnly.filter((row) => row.isDefault === true)).toHaveLength(1);
+
+    const dual = claudeModelsOf(endpoints, { directSignedIn: true, version: "2.1.331" });
+    expect(dual.filter((row) => row.isDefault === true)).toHaveLength(1);
+    expect(dual.find((row) => row.isDefault === true)?.subProvider).toBe(CLAUDE_DIRECT_SUBPROVIDER);
+    expect(dual.filter((row) => row.subProvider === "Commissary · comm").map((row) => row.slug)).toEqual([
+      "comm/claude-sonnet-5-5",
+      "comm/claude-haiku-5-5",
+    ]);
+
+    expect(isClaudeRelayModel("comm/claude-sonnet-5-5", endpoints)).toBe(true);
+    expect(isClaudeRelayModel("claude-sonnet-5-5", endpoints)).toBe(false);
+    expect(isClaudeRelayModel("", endpoints)).toBe(false);
+
+    const defaultDirect = claudeDirectModels("2.1.331").find((row) => row.isDefault)?.slug;
+    expect(defaultDirect).toBeTruthy();
+    expect(claudeModelId("claude-haiku-5-5", endpoints, { directSignedIn: true, version: "2.1.331" })).toBe(
+      "claude-haiku-5-5",
+    );
+    expect(claudeModelId("comm/claude-haiku-5-5", endpoints, { directSignedIn: true, version: "2.1.331" })).toBe(
+      "comm/claude-haiku-5-5",
+    );
+    expect(claudeModelId("anthropic/claude-haiku-5-5", endpoints, { directSignedIn: true, version: "2.1.331" })).toBe(
+      defaultDirect,
+    );
+    expect(claudeModelId("default", endpoints, { directSignedIn: true, version: "2.1.331" })).toBe("default");
   });
 });

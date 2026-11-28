@@ -75,8 +75,14 @@ export interface ProfileContext {
   readonly endpoints?: ReadonlyArray<RelayedEndpoint & CodexRouteEndpoint>;
   /** The model the CLI's session was opened with, when known (SPI-1167: Codex's process provider is its model's). */
   readonly model?: string;
-  /** SPI-1168: Claude Code on the Anthropic Messages endpoints through the model relay (`claudeRelayOf`). Absent: refused. */
+  /** SPI-1168: Claude Code on the Anthropic Messages endpoints through the model relay (`claudeRelayOf`). Absent: refused (unless `claudeDirect` is set). */
   readonly claudeRelay?: ClaudeRelay;
+  /**
+   * ADR-0051, SPI-1466: Claude Code direct CLI sign-in opaque auth files (relative POSIX paths under the ephemeral
+   * process home, e.g. `claude/.credentials.json`, mapped to base64). When set (and the launch is not targeting a
+   * Model endpoint slug), Claude Code runs directly against Anthropic with no Model relay or Handle.
+   */
+  readonly claudeDirect?: { readonly authFiles: Readonly<Record<string, string>> };
   /** SPI-1169: OpenCode on the endpoints whose API it speaks through the model relay (`opencodeRelayOf`). Absent: refused. */
   readonly opencodeRelay?: OpenCodeRelay;
   /** SPI-1170: pi on the endpoints through the model relay (`piRelayOf`). Absent: refused. */
@@ -152,6 +158,11 @@ export interface Launch {
   readonly thread?: string;
   /** The Model endpoints the process reaches through the relay (SPI-1167): the Workspace DO gives it a handle for these. */
   readonly modelRelay?: ReadonlyArray<string>;
+  /**
+   * Opaque CLI sign-in auth files materialized at mode `0600` strictly inside the process's ephemeral Container-local
+   * home (`/var/lib/t3flare/cli/<key>/…`), never in `/workspace`, removed on exit (ADR-0051, SPI-1461, SPI-1466).
+   */
+  readonly authFiles?: Readonly<Record<string, string>>;
   /** Names of t3's env keys not passed on (for the log). */
   readonly droppedEnv: ReadonlyArray<string>;
 }

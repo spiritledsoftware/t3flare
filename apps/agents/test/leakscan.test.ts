@@ -98,6 +98,7 @@ describe("the leak scanner", () => {
       fs.writeFileSync(path.join(synced, ".gemini", "antigravity-oauth-token"), '{"access_token":"agy"}');
       fs.writeFileSync(path.join(synced, ".config", "antigravity", "plugin-secrets.json"), '{"secret":"s"}');
       fs.writeFileSync(path.join(synced, ".claude", ".credentials.json"), '{"claudeAiOauth":{}}');
+      fs.writeFileSync(path.join(synced, ".claude", ".claude.json"), '{"oauthAccount":{}}');
       fs.writeFileSync(path.join(synced, "README.md"), "# ordinary repo file\n");
 
       const answer = scan({
@@ -109,6 +110,7 @@ describe("the leak scanner", () => {
       });
 
       expect(answer.hits.map((hit) => hit.name).toSorted()).toEqual([
+        "cli-auth-file:.claude.json",
         "cli-auth-file:.credentials.json",
         "cli-auth-file:antigravity-oauth-token",
         "cli-auth-file:google_accounts.json",
@@ -120,8 +122,9 @@ describe("the leak scanner", () => {
       expect(fs.existsSync(path.join(synced, ".gemini", "antigravity-oauth-token"))).toBe(false);
       expect(fs.existsSync(path.join(synced, ".config", "antigravity", "plugin-secrets.json"))).toBe(false);
       expect(fs.existsSync(path.join(synced, ".claude", ".credentials.json"))).toBe(false);
+      expect(fs.existsSync(path.join(synced, ".claude", ".claude.json"))).toBe(false);
       expect(fs.existsSync(path.join(synced, "README.md"))).toBe(true);
-      expect(fs.readdirSync(quarantine)).toHaveLength(5);
+      expect(fs.readdirSync(quarantine)).toHaveLength(6);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
