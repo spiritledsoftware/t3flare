@@ -9,6 +9,8 @@ import { type AdminCall, ensureModelEndpoint } from "../scripts/lib/modelEndpoin
 import { ENDPOINT_APIS, type EndpointApi } from "@t3flare/models/endpoints";
 
 import {
+  ANTIGRAVITY_API_KEY_VAR,
+  antigravityApiKeyOf,
   cliCoverage,
   keptReportJson,
   maskCommands,
@@ -103,6 +105,33 @@ describe("cliCoverage: every CLI the acceptance test runs has an endpoint for it
     expect(cliCoverage(["codex", "pi", "claude", "opencode"], [...anth, { api: "openai-responses" }])).toEqual([]);
     expect(cliCoverage(["pi", "codex"], []).map((entry) => entry.cli)).toEqual(["pi", "codex"]);
     expect(cliCoverage([], [])).toEqual([]);
+  });
+
+  it("resolves Antigravity's acceptance Gemini API key from T3FLARE_ANTIGRAVITY_API_KEY or a direct Google endpoint", () => {
+    const geminiKey = "AIzaSyAcceptanceTestKey1234";
+    expect(antigravityApiKeyOf({ [ANTIGRAVITY_API_KEY_VAR]: geminiKey })).toBe(geminiKey);
+    expect(
+      antigravityApiKeyOf({
+        T3FLARE_MODEL_ENDPOINT: JSON.stringify({
+          id: "google",
+          api: "google-generative-ai",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          apiKey: geminiKey,
+        }),
+      }),
+    ).toBe(geminiKey);
+    // A third-party gateway's key is NOT a Google Gemini API key.
+    expect(
+      antigravityApiKeyOf({
+        T3FLARE_MODEL_ENDPOINT: JSON.stringify({
+          id: "proxy",
+          api: "google-generative-ai",
+          baseUrl: "https://proxy.example.com/v1beta",
+          apiKey: KEY,
+        }),
+      }),
+    ).toBeUndefined();
+    expect(antigravityApiKeyOf({})).toBeUndefined();
   });
 });
 
@@ -276,6 +305,11 @@ describe("masking and scrubbing the endpoint's secrets", () => {
       `::add-mask::${KEY}`,
       `::add-mask::${HEADER_SECRET}`,
     ]);
+    expect(maskCommands({ [ANTIGRAVITY_API_KEY_VAR]: "AIzaSySecretKey99" })).toEqual(["::add-mask::AIzaSySecretKey99"]);
+    expect(maskCommands({ [ANTIGRAVITY_API_KEY_VAR]: "AIzaLineOneKey11\r\nAIzaLineTwoKey22\n" })).toEqual([
+      "::add-mask::AIzaLineOneKey11",
+      "::add-mask::AIzaLineTwoKey22",
+    ]);
   });
   it("masks nothing more when the setting is unset or unusable (GitHub masks the whole value)", () => {
     expect(maskCommands({})).toEqual([]);
@@ -323,10 +357,23 @@ describe("keptReportJson (the acceptance report and bump-report.json)", () => {
     expect(kept).not.toContain("quoted");
   });
 
-  it("scrubs the Owner's email (a secret in CI)", () => {
+  it("scrubs the Owner's email (a secret in CI) and any Antigravity acceptance API key", () => {
     expect(
       JSON.parse(keptReportJson({ who: "owner@example.com signed in" }, { T3FLARE_OWNER_EMAIL: "owner@example.com" })),
     ).toEqual({ who: "[redacted] signed in" });
+    expect(
+      JSON.parse(
+        keptReportJson({ detail: "failed with AIzaSySecretKey99" }, { [ANTIGRAVITY_API_KEY_VAR]: "AIzaSySecretKey99" }),
+      ),
+    ).toEqual({ detail: "failed with [redacted]" });
+    expect(
+      JSON.parse(
+        keptReportJson(
+          { detail: "leaked AIzaLineOneKey11 and AIzaLineTwoKey22" },
+          { [ANTIGRAVITY_API_KEY_VAR]: "AIzaLineOneKey11\r\nAIzaLineTwoKey22" },
+        ),
+      ),
+    ).toEqual({ detail: "leaked [redacted] and [redacted]" });
   });
 
   it("is the plain report when there is no endpoint", () => {

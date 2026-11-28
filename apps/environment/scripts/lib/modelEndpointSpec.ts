@@ -20,6 +20,9 @@
 // `mask-endpoint.ts` as the workflows' first step), because GitHub masks only the whole JSON string.
 
 export const MODEL_ENDPOINT_VAR = "T3FLARE_MODEL_ENDPOINT";
+/** Gemini API key for the `--antigravity` acceptance test (`gemini-api-key` mode via the Model relay; SPI-1465). */
+export const ANTIGRAVITY_API_KEY_VAR = "T3FLARE_ANTIGRAVITY_API_KEY"; // gitleaks:allow: an env var name, not a secret
+const ANTIGRAVITY_GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
 
 /**
  * The APIs an endpoint may speak: `ENDPOINT_APIS` of `@t3flare/models/endpoints`, restated so `infra` can read this file
@@ -169,15 +172,43 @@ export const modelEndpointSpec = (env: Readonly<Record<string, string | undefine
 export const stageEndpointSpec = (env: Readonly<Record<string, string | undefined>>): ModelEndpointSpecResult =>
   modelEndpointSpec(env);
 
+const isDirectGoogleGeminiBaseUrl = (baseUrl: string): boolean => {
+  try {
+    return new URL(baseUrl).origin === ANTIGRAVITY_GEMINI_ORIGIN;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The Gemini API key for `--antigravity` acceptance (SPI-1465): explicit `T3FLARE_ANTIGRAVITY_API_KEY`, or else the key
+ * of a direct `google-generative-ai` endpoint targeting `https://generativelanguage.googleapis.com` in
+ * `T3FLARE_MODEL_ENDPOINT`. A third-party gateway's key is ignored because Antigravity's `gemini-api-key` relay always
+ * talks to Google's official Generative Language endpoint.
+ */
+export const antigravityApiKeyOf = (env: Readonly<Record<string, string | undefined>>): string | undefined => {
+  const direct = env[ANTIGRAVITY_API_KEY_VAR]?.trim();
+  if (direct !== undefined && direct !== "") return direct;
+  const endpoint = stageEndpointSpec(env);
+  if (!endpoint.ok) return undefined;
+  const gemini = endpoint.specs.find(
+    (spec) => spec.api === "google-generative-ai" && isDirectGoogleGeminiBaseUrl(spec.baseUrl),
+  );
+  return gemini?.apiKey.trim() || undefined;
+};
+
 /** Shorter values are not masked or scrubbed: no credential is that short, and masking one would garble every log line. */
 export const MIN_SECRET_LENGTH = 4;
 
+const secretLinesOf = (value: string | undefined): ReadonlyArray<string> =>
+  (value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= MIN_SECRET_LENGTH);
+
 /** The values of `spec` no log, report or artifact may carry: its key and every header's value. */
 export const secretsOf = (spec: Pick<ModelEndpointSpec, "apiKey" | "headers">): ReadonlyArray<string> =>
-  [spec.apiKey, ...Object.values(spec.headers)]
-    .flatMap((value) => value.split(/\r?\n/))
-    .map((value) => value.trim())
-    .filter((value) => value.length >= MIN_SECRET_LENGTH);
+  [spec.apiKey, ...Object.values(spec.headers)].flatMap(secretLinesOf);
 
 /** `text` with each of `secrets` replaced. For plain text; a value to serialize goes through `scrubValue` first. */
 export const scrubSecrets = (text: string, secrets: ReadonlyArray<string>): string =>
@@ -202,26 +233,29 @@ export const scrubValue = (value: unknown, secrets: ReadonlyArray<string>): unkn
 
 /**
  * A report as kept (the acceptance test's, `bump-report.json`: an artifact), as indented JSON with the stage's Model
- * endpoint's key and header values scrubbed from it (`stageEndpointSpec(env)`), and the Owner's email (a secret in CI,
- * docs/deploy.md).
+ * endpoint's key and header values, any Antigravity acceptance API key, and the Owner's email scrubbed from it.
  */
 export const keptReportJson = (report: unknown, env: Readonly<Record<string, string | undefined>>): string => {
   const endpoint = stageEndpointSpec(env);
-  const ownerEmail = (env.T3FLARE_OWNER_EMAIL ?? "").trim();
   const secrets = [
     ...(endpoint.ok ? endpoint.specs.flatMap(secretsOf) : []),
-    ...(ownerEmail.length >= MIN_SECRET_LENGTH ? [ownerEmail] : []),
+    ...secretLinesOf(env[ANTIGRAVITY_API_KEY_VAR]),
+    ...secretLinesOf(env.T3FLARE_OWNER_EMAIL),
   ];
   return JSON.stringify(scrubValue(report, secrets), null, 2);
 };
 
 /**
- * GitHub's workflow commands that mask `T3FLARE_MODEL_ENDPOINT`'s key and header values, each on its own, for the rest of
- * the job. Nothing when it is unset or not an endpoint: the whole value is masked by GitHub already.
+ * GitHub's workflow commands that mask `T3FLARE_MODEL_ENDPOINT`'s key and header values (and any
+ * `T3FLARE_ANTIGRAVITY_API_KEY`), each on its own, for the rest of the job. Nothing when unset or unusable.
  */
 export const maskCommands = (env: Readonly<Record<string, string | undefined>>): ReadonlyArray<string> => {
+  const commands: Array<string> = [];
   const given = env[MODEL_ENDPOINT_VAR];
-  if (given === undefined || given.trim() === "") return [];
-  const parsed = parse(given);
-  return parsed.ok ? parsed.specs.flatMap(secretsOf).map((secret) => `::add-mask::${secret}`) : [];
+  if (given !== undefined && given.trim() !== "") {
+    const parsed = parse(given);
+    if (parsed.ok) commands.push(...parsed.specs.flatMap(secretsOf).map((secret) => `::add-mask::${secret}`));
+  }
+  commands.push(...secretLinesOf(env[ANTIGRAVITY_API_KEY_VAR]).map((secret) => `::add-mask::${secret}`));
+  return commands;
 };

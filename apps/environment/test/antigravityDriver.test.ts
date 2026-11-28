@@ -23,10 +23,13 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -56,6 +59,7 @@ import {
 } from "../src/provider/cli/antigravityDriver.ts";
 import { CliSpawn } from "../src/provider/cli/wrapper.ts";
 import type { SkillsAccess } from "../src/provider/skills.ts";
+import { CLI_UPDATE_COMMAND, cliMaintenance } from "../src/updates/cliUpdate.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -1537,5 +1541,116 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
     expect(spawnHandles[1]).toBe(spawnHandles[0]);
     expect(seenServerAuths[0]).toBe(`Bearer ${spawnHandles[0]}`);
     expect(seenServerAuths[1]).toBe(`Bearer ${spawnHandles[0]}`);
+  });
+});
+
+describe("AntigravityCliDriver in-app CLI update maintenance and version advisory (SPI-1465)", () => {
+  const advisoryLayer = Layer.mergeAll(
+    makeTestLayer(),
+    ProviderLatestVersions.layer,
+    Layer.succeed(HttpClient.HttpClient, {} as unknown as HttpClient.HttpClient),
+  );
+
+  const manifestFetch = (version: string) => async () =>
+    Response.json({
+      version,
+      url: `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-4821414830800896/linux-x64/cli_linux_x64.tar.gz`,
+      sha512: "a".repeat(128),
+    });
+
+  it("exposes t3flare-cli-update antigravity and enriches snapshots with behind_latest / current versionAdvisory", async () => {
+    bindMinimalServices();
+    const { capabilities, behindSnap, currentSnap } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const behindMaintenance = cliMaintenance(ANTIGRAVITY_CLI_DRIVER, "antigravity", {
+            configured: true,
+            fetch: manifestFetch("9.9.9"),
+          });
+          const behindInstance = yield* createAntigravityCliInstance(
+            {
+              instanceId: INSTANCE_ID,
+              displayName: "Antigravity",
+              enabled: true,
+              config: decodeSettings({ authMethod: "gemini-api-key", apiKey: "AIzaSyValidKey123" }),
+            },
+            { maintenance: behindMaintenance },
+          );
+          const capabilities = yield* behindInstance.snapshot.resolveMaintenance();
+          const behindFiber = yield* behindInstance.snapshot.streamChanges.pipe(
+            Stream.filter((snap) => snap.versionAdvisory !== undefined),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+          yield* behindInstance.snapshot.refresh;
+          yield* Effect.timeout(Fiber.join(behindFiber), "5 seconds");
+          const behindSnap = yield* behindInstance.snapshot.getSnapshot;
+
+          const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
+          yield* latestVersions.invalidateAll;
+
+          const currentMaintenance = cliMaintenance(ANTIGRAVITY_CLI_DRIVER, "antigravity", {
+            configured: true,
+            fetch: manifestFetch(CLIS.antigravity.version),
+          });
+          const currentInstance = yield* createAntigravityCliInstance(
+            {
+              instanceId: INSTANCE_ID,
+              displayName: "Antigravity",
+              enabled: true,
+              config: decodeSettings({ authMethod: "gemini-api-key", apiKey: "AIzaSyValidKey123" }),
+            },
+            { maintenance: currentMaintenance },
+          );
+          const currentFiber = yield* currentInstance.snapshot.streamChanges.pipe(
+            Stream.filter((snap) => snap.versionAdvisory !== undefined),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+          yield* currentInstance.snapshot.refresh;
+          yield* Effect.timeout(Fiber.join(currentFiber), "5 seconds");
+          const currentSnap = yield* currentInstance.snapshot.getSnapshot;
+
+          return { capabilities, behindSnap, currentSnap };
+        }),
+      ).pipe(Effect.provide(advisoryLayer)),
+    );
+
+    expect(capabilities.update).toMatchObject({
+      executable: CLI_UPDATE_COMMAND,
+      args: ["antigravity"],
+      lockKey: "t3flare-cli:antigravity",
+      command: `${CLI_UPDATE_COMMAND} antigravity`,
+    });
+    expect(behindSnap.versionAdvisory).toMatchObject({
+      status: "behind_latest",
+      currentVersion: CLIS.antigravity.version,
+      latestVersion: "9.9.9",
+      canUpdate: true,
+      updateCommand: `${CLI_UPDATE_COMMAND} antigravity`,
+    });
+    expect(currentSnap.versionAdvisory).toMatchObject({
+      status: "current",
+      currentVersion: CLIS.antigravity.version,
+      latestVersion: CLIS.antigravity.version,
+      canUpdate: true,
+    });
+  });
+
+  it("stays manual-only when updates are not configured", async () => {
+    bindMinimalServices();
+    const { capabilities, snap } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instance = yield* makeInstance({ authMethod: "gemini-api-key", apiKey: "AIzaSyValidKey123" });
+          return {
+            capabilities: yield* instance.snapshot.resolveMaintenance(),
+            snap: yield* instance.snapshot.getSnapshot,
+          };
+        }),
+      ),
+    );
+    expect(capabilities.update).toBeNull();
+    expect(snap.versionAdvisory).toBeUndefined();
   });
 });

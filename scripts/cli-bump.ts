@@ -1,20 +1,25 @@
 // @effect-diagnostics globalDate:off globalConsole:off nodeBuiltinImport:off
-// `pnpm run cli-bump --cli pi|codex|claude`: move one CLI agent's pin in the Workspace image to its newest version and
-// prove it (ADR-0037; in-app updates plan D22). `cli-bump.yml` runs it for t3's provider-update button.
+// `pnpm run cli-bump --cli pi|codex|claude|antigravity`: move one CLI agent's pin in the Workspace image to its newest
+// version and prove it (ADR-0037; in-app updates plan D22; SPI-1465). `cli-bump.yml` runs it for t3's provider-update
+// button.
 //
 //   pnpm run cli-bump --cli <cli> [--version <v>] [--commit] [--no-deploy] [--report <file>] [--stage <stage>]
 //                                  [--fail-at <step>]
 //
 //  1. Resolve the newest version (latest only): npm's `@openai/codex` (its versions are Codex's `rust-v*` releases),
-//     `@earendil-works/pi-coding-agent`, `@agentclientprotocol/claude-agent-acp`. The pin already there: unchanged, done.
+//     `@earendil-works/pi-coding-agent`, `@agentclientprotocol/claude-agent-acp`, or Google's official Antigravity
+//     `manifests/linux_amd64.json`. The pin already there: unchanged, done.
 //  2. Edit the pin:
 //     - Codex: the Dockerfile's CODEX_VERSION and CODEX_SHA256 (the musl release tarball, downloaded and hashed here),
 //       and clis.ts (with the arm64 tarball's hash, which test:docker builds with on an arm64 host);
+//     - Antigravity: Google's `manifests/linux_amd64.json` and `manifests/linux_arm64.json` (both tarballs downloaded
+//       and SHA-512 verified), the Dockerfile's ANTIGRAVITY_VERSION, ANTIGRAVITY_BUILD, and ANTIGRAVITY_SHA512, and
+//       clis.ts (with `sha512Arm64` for test:docker on an arm64 host);
 //     - pi: image/cli's package.json and its npm lock;
 //     - Claude: image/claude's package.json (the adapter) and its npm lock; the SDK follows the adapter's range, and
 //       Claude Code's version is the SDK's npm `claudeCodeVersion`;
-//     - all three: apps/sandbox-image/src/clis.ts (test/cliManifest.test.ts keeps it equal to the Dockerfile and checks
-//       it against t3's compatibility manifest).
+//     - all four: apps/sandbox-image/src/clis.ts, checked against t3's compatibility manifest (`cli-compatibility.ts`
+//       and `test/cliManifest.test.ts`).
 //  3. `pnpm run check`.
 //  4. Deploy the `bump` stage with the new image, its safe mode off, and the acceptance test's core plus that CLI's
 //     sub-test. The full test:docker and every CLI's sub-test run in the verify run after the land (D18).
@@ -24,8 +29,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { keptReportJson } from "../apps/environment/scripts/lib/modelEndpointSpec.ts";
-import { applyCliPin, CLI_PIN_FILES, defaultPinIo, latestPackageOf } from "../apps/environment/scripts/lib/cliPins.ts";
-import { isUpdatableCli, pinVersionOf, type UpdatableCli } from "../apps/environment/src/updates/pins.ts";
+import {
+  applyCliPin,
+  CLI_PIN_FILES,
+  defaultPinIo,
+  resolveLatestCliVersion,
+} from "../apps/environment/scripts/lib/cliPins.ts";
+import {
+  isUpdatableCli,
+  pinVersionOf,
+  UPDATABLE_CLIS,
+  type UpdatableCli,
+} from "../apps/environment/src/updates/pins.ts";
 import { CLIS } from "../apps/sandbox-image/src/clis.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -42,7 +57,7 @@ process.env.NPM_CONFIG_WORKSPACE_DIR = root;
 
 if (!isUpdatableCli(cli)) {
   console.error(
-    "usage: pnpm run cli-bump --cli pi|codex|claude [--version <v>] [--commit] [--no-deploy] [--report <file>]",
+    `usage: pnpm run cli-bump --cli ${UPDATABLE_CLIS.join("|")} [--version <v>] [--commit] [--no-deploy] [--report <file>]`,
   );
   process.exit(2);
 }
@@ -131,11 +146,12 @@ const rollback = () => {
   sh("git", ["checkout", "--", ...CLI_PIN_FILES], root);
 };
 
-const resolved = await step(`resolve ${which}'s newest version`, () => {
+const resolved = await step(`resolve ${which}'s newest version`, async () => {
   if (to !== undefined) return { ok: true, detail: `given: ${to}` };
-  const pkg = latestPackageOf(which);
-  to = defaultPinIo.npmView(`${pkg}@latest`, "version") || undefined;
-  return to === undefined ? { ok: false, detail: `npm has no latest ${pkg}` } : { ok: true, detail: `${from} → ${to}` };
+  to = await resolveLatestCliVersion(which, defaultPinIo);
+  return to === undefined
+    ? { ok: false, detail: `no newest version resolved for ${which}` }
+    : { ok: true, detail: `${from} → ${to}` };
 });
 if (!resolved) finish(false);
 if (to === from) finish(true, "unchanged: the pin is already the newest version");
@@ -144,6 +160,11 @@ const ok =
   (await step(`pin ${which} ${to}`, async () => {
     changedTo = await applyCliPin(root, which, to!);
     return { ok: true, detail: JSON.stringify(changedTo) };
+  })) &&
+  (await step(`check ${which} against t3code's compatibility manifest`, () => {
+    const version = changedTo.version ?? to!;
+    const result = sh(process.execPath, ["scripts/cli-compatibility.ts", which, version], environment);
+    return { ok: result.ok, detail: result.output };
   })) &&
   (await step("check (pnpm run check: patches, typecheck, lint, test; the CLI manifest)", () => {
     const result = sh("pnpm", ["run", "check"], root);

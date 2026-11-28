@@ -141,6 +141,20 @@
       "hash": "d66d61fc2ae79e04",
       "ourFile": "apps/environment/src/provider/cli/claudeUsage.ts",
       "entry": "U116"
+    },
+    {
+      "file": "apps/server/src/provider/antigravityCliRelease.ts",
+      "symbol": "ANTIGRAVITY_CLI_MANIFEST_BASE",
+      "hash": "aa3f5adc7ae260ac",
+      "ourFile": "apps/environment/scripts/lib/cliPins.ts",
+      "entry": "U90"
+    },
+    {
+      "file": "apps/server/src/provider/antigravityCliRelease.ts",
+      "symbol": "parseAntigravityCliRelease",
+      "hash": "8a3101649adbb269",
+      "ourFile": "apps/environment/scripts/lib/cliPins.ts",
+      "entry": "U90"
     }
   ],
   "literals": [
@@ -419,6 +433,18 @@
       "literal": "function sessionModelSlug(setup: SessionSetupResult): string | undefined {",
       "ourFile": "apps/environment/src/provider/cli/antigravityDriver.ts",
       "entry": "U117"
+    },
+    {
+      "file": "apps/server/src/provider/AntigravityProvider.ts",
+      "literal": "enrichSnapshot: ({ publishSnapshot }) =>",
+      "ourFile": "apps/environment/src/updates/cliUpdate.ts",
+      "entry": "U89"
+    },
+    {
+      "file": "apps/server/src/provider/AntigravityProvider.ts",
+      "literal": "snapshot: { ...managed, getSnapshot },",
+      "ourFile": "apps/environment/src/updates/cliUpdate.ts",
+      "entry": "U89"
     }
   ],
   "files": {
@@ -436,6 +462,7 @@
     "apps/server/src/provider/acp/AntigravityProtocol.ts": "e1d4a1376bc0bb4a559e90878587a16492b568cf",
     "apps/server/src/provider/antigravityAuthSupport.ts": "4bd6c0a179808b6b69e8959da6b1e782cd9cf2df",
     "apps/server/src/provider/antigravityCallback.ts": "ae9cc7de05b010924871f5462733611627303f4b",
+    "apps/server/src/provider/antigravityCliRelease.ts": "d53f8a820bf2e3cf2e4283ffae96a52ffbb0e402",
     "apps/server/src/server.ts": "491669209f7bf5e4e149f378720a9ab2bb11c64b",
     "apps/server/src/settingsSecrets.ts": "e0b49c1ba457d585bef687d3c1699354a8a8ea3d",
     "apps/server/src/sourceControl/SourceControlDiscovery.ts": "2261ea4f9924d0aa4c0fe0d521591a4caf445bf3",

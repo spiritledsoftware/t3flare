@@ -221,6 +221,12 @@ describe("a bump job's report, read by a trusted job", () => {
       callLand: false,
     });
     expect(readBumpReport(report(true), { kind: "cli", cli: "pi" })).toMatch(/not pi's/);
+    expect(
+      readBumpReport(JSON.stringify({ ok: true, cli: "antigravity", changed: true, to: "1.6.0" }), {
+        kind: "cli",
+        cli: "antigravity",
+      }),
+    ).toMatchObject({ changed: true, to: "1.6.0", callLand: true });
   });
 });
 
@@ -235,6 +241,10 @@ describe("landing or only deploying (F2)", () => {
     expect(landMode({ kind: "t3", tag: "v0.1.11-nightly.20261120.4979" }, { tag: "v0.1.11" })).toBe("deploy-only");
     expect(landMode({ kind: "cli", cli: "codex", version: "0.169.0" }, { cliVersion: "0.169.0" })).toBe("deploy-only");
     expect(landMode({ kind: "cli", cli: "codex", version: "0.169.0" }, { cliVersion: "0.167.2" })).toBe("land");
+    expect(landMode({ kind: "cli", cli: "antigravity", version: "1.6.0" }, { cliVersion: "1.6.0" })).toBe(
+      "deploy-only",
+    );
+    expect(landMode({ kind: "cli", cli: "antigravity", version: "1.6.0" }, { cliVersion: "1.5.19" })).toBe("land");
   });
 });
 

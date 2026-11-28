@@ -90,9 +90,16 @@ describe("bump branches", () => {
   it("are made and parsed in one place, and only valid pins make one", () => {
     expect(branchOf({ kind: "t3", tag: "v0.1.11-nightly.20261117.4851" })).toBe("bump/v0.1.11-nightly.20261117.4851");
     expect(branchOf({ kind: "cli", cli: "codex", version: "0.169.0" })).toBe("bump/cli-codex-0.169.0");
+    expect(branchOf({ kind: "cli", cli: "antigravity", version: "1.6.0" })).toBe("bump/cli-antigravity-1.6.0");
     expect(pinOfBranch("bump/cli-codex-0.169.0")).toEqual({ kind: "cli", cli: "codex", version: "0.169.0" });
+    expect(pinOfBranch("bump/cli-antigravity-1.6.0")).toEqual({ kind: "cli", cli: "antigravity", version: "1.6.0" });
     expect(pinOfBranch("bump/cli-codex-0.169.0-rc.1")).toBeUndefined();
     expect(pinOfBranch("main")).toBeUndefined();
+    expect(pinOf({ kind: "cli", cli: "antigravity", version: "1.6.0" })).toEqual({
+      kind: "cli",
+      cli: "antigravity",
+      version: "1.6.0",
+    });
     expect(pinOf({ kind: "cli", cli: "opencode", version: "1.0.0" })).toMatch(/not an updatable CLI/);
     expect(pinOf({ kind: "cli", cli: "codex", version: "1.0.0; rm" })).toMatch(/not an exact version/);
     expect(pinOf({ kind: "t3", tag: "v0.1.11-nightly.20261117.4851" })).toEqual({
@@ -114,6 +121,9 @@ describe("bump branches", () => {
       "bump/cli-codex-0.169.0",
       "bump/cli-codex-0.170.0",
       "bump/cli-claude-0.100.0",
+      "bump/cli-antigravity-1.5.19",
+      "bump/cli-antigravity-1.6.0",
+      "bump/cli-antigravity-1.7.0",
       "bump/cli-pi-0.0.1-beta",
       "feature/x",
     ];
@@ -137,6 +147,10 @@ describe("bump branches", () => {
     expect(landedBranches({ kind: "cli", cli: "codex", version: "0.169.0" }, branches)).toEqual([
       "bump/cli-codex-0.167.2",
       "bump/cli-codex-0.169.0",
+    ]);
+    expect(landedBranches({ kind: "cli", cli: "antigravity", version: "1.6.0" }, branches)).toEqual([
+      "bump/cli-antigravity-1.5.19",
+      "bump/cli-antigravity-1.6.0",
     ]);
   });
 });
@@ -189,6 +203,7 @@ describe("a pin as one string (A12)", () => {
     for (const pin of [
       { kind: "t3", tag: "v0.1.11-nightly.20261117.4851" },
       { kind: "cli", cli: "claude", version: "0.108.0" },
+      { kind: "cli", cli: "antigravity", version: "1.6.0" },
     ] as const)
       expect(parsePin(pinText(pin))).toEqual(pin);
     expect(parsePin("cli:codex:0.169.0:x")).toMatch(/not a pin/);

@@ -1,8 +1,9 @@
 name: CLI bump
 
-# ADR-0037 (in-app updates plan D22): move one CLI agent's pin in the Workspace image (the pi CLI, Codex or Claude Code)
-# to its newest version, prove it on the `bump` stage, and land it. t3's provider-update button dispatches it through the
-# Environment DO (`t3flare-cli-update <cli>`, D21), which finds the run by its name, `CLI update <update_id>`.
+# ADR-0037 (in-app updates plan D22; SPI-1465): move one CLI agent's pin in the Workspace image (the pi CLI, Codex,
+# Claude Code or Antigravity) to its newest version, prove it on the `bump` stage, and land it. t3's provider-update
+# button dispatches it through the Environment DO (`t3flare-cli-update <cli>`, D21), which finds the run by its name,
+# `CLI update <update_id>`.
 # `pnpm run cli-bump` (scripts/cli-bump.ts) does the work: a version equal to the pin ends the run as unchanged, and a
 # failure leaves the pin as it was. The gate is `pnpm run check`, a `bump` stage deploy with the new image, and the
 # acceptance test's core plus that CLI's sub-test; the full test:docker and every CLI's sub-test run in the verify run
@@ -28,7 +29,7 @@ on:
       cli:
         description: "The CLI agent to bump"
         type: choice
-        options: [pi, codex, claude]
+        options: [pi, codex, claude, antigravity]
       update_id:
         description: "The in-app Update's id, which names the run"
         required: false
@@ -80,6 +81,7 @@ jobs:
         run: node apps/environment/scripts/mask-endpoint.ts
         env:
           T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
+          T3FLARE_ANTIGRAVITY_API_KEY: ${{ secrets.T3FLARE_ANTIGRAVITY_API_KEY }}
 
       - name: CLI bump
         run: |
@@ -93,6 +95,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
+          T3FLARE_ANTIGRAVITY_API_KEY: ${{ secrets.T3FLARE_ANTIGRAVITY_API_KEY }}
           T3FLARE_GITHUB_APP_ID: ${{ secrets.T3FLARE_GITHUB_APP_ID }}
           T3FLARE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.T3FLARE_GITHUB_APP_PRIVATE_KEY }}
           T3FLARE_ACCESS_TEAM_DOMAIN: ${{ vars.T3FLARE_ACCESS_TEAM_DOMAIN }}

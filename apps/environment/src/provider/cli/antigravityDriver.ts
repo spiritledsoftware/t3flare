@@ -46,7 +46,7 @@ import {
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -97,6 +97,7 @@ import type { KvStorage } from "../../harness/keys.ts";
 import { workersLog } from "../../platform/workersLog.ts";
 import { cliSnapshotForCwd, environmentSkillsAccess, type SkillsAccess } from "../skills.ts";
 import { makePiDurableTextGeneration } from "../textGeneration.ts";
+import { cliMaintenance, withCliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import {
   ANTIGRAVITY_AUTH_TOKEN_FILE,
   ANTIGRAVITY_SIGN_IN_DRIVER,
@@ -596,6 +597,8 @@ export interface AntigravityCliInstanceOverrides {
   readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
   /** Override for tests: clock for direct usage timestamps. */
   readonly now?: () => number;
+  /** Override for tests: custom maintenance capabilities (defaults to `cliMaintenance(..., "antigravity")`). */
+  readonly maintenance?: ProviderMaintenanceCapabilities;
 }
 
 const safeServices = () => {
@@ -1190,14 +1193,14 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     };
   });
 
+  // In-app updates (ADR-0037, SPI-1465): on prod, t3's provider-update button lands an Antigravity CLI bump and the
+  // provider card shows version advisories from Google's official manifest.
+  const maintenance = overrides.maintenance ?? cliMaintenance(ANTIGRAVITY_CLI_DRIVER, "antigravity");
   const provider = yield* makeAntigravityProvider(settings, {
     stampIdentity: classifyModels,
     probe,
     auth: { type: settings.authMethod, label: antigravityAuthLabel(settings.authMethod) },
-    maintenanceCapabilities: makeManualOnlyProviderMaintenanceCapabilities({
-      provider: ANTIGRAVITY_CLI_DRIVER,
-      packageName: null,
-    }),
+    maintenanceCapabilities: maintenance,
     ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
     rememberRuntimeModes: (modes) =>
       Effect.sync(() => {
@@ -1228,6 +1231,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
         }),
     ),
   );
+  const snapshot = yield* withCliVersionAdvisory(provider.snapshot, maintenance, host);
 
   const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
   const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
@@ -1338,10 +1342,10 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     displayName,
     accentColor,
     enabled,
-    snapshot: provider.snapshot,
+    snapshot,
     snapshotForCwd: (cwd) =>
       !enabled
-        ? provider.snapshot.getSnapshot
+        ? snapshot.getSnapshot
         : provider.snapshotForCwd(cwd).pipe(
             Effect.flatMap((machine) => cliSnapshotForCwd(machine, cwd, skillsAccess, "antigravity", false)),
             Effect.mapError(

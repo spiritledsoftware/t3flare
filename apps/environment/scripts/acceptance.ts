@@ -27,6 +27,9 @@
 //     and the leak check (`lib/cliAcceptance.ts`).
 // 9. With `--claude` and/or `--opencode` (step 4b): a turn with an approved edit and command, a plan turn that edits
 //    nothing, and the leak check, on Claude Code or OpenCode in a Workspace's Container (`lib/acpAcceptance.ts`).
+// 9b. With `--antigravity` (SPI-1465; ADR-0051): an approval-required `gemini-api-key` turn through the Model relay
+//     (`GOOGLE_GEMINI_BASE_URL` + `antigravityRelayTargetId`), proving the pinned binary boots in a Container and
+//     leaves no credential leak (`lib/antigravityAcceptance.ts`).
 import { WsRpcGroup, WS_METHODS, ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -41,7 +44,14 @@ import { defaultTextModel } from "@t3flare/models/endpoints";
 import { t3ServerVersion, t3TrackSetting } from "../serverVersion.ts";
 import { adminClient, ensureModelEndpoint } from "./lib/modelEndpoint.ts";
 import { checkVersionAgreement } from "./lib/versionAgreement.ts";
-import { cliCoverage, keptReportJson, stageEndpointSpec } from "./lib/modelEndpointSpec.ts";
+import {
+  ANTIGRAVITY_API_KEY_VAR,
+  antigravityApiKeyOf,
+  cliCoverage,
+  keptReportJson,
+  MODEL_ENDPOINT_VAR,
+  stageEndpointSpec,
+} from "./lib/modelEndpointSpec.ts";
 
 const arg = (name: string, fallback: string) => {
   const index = process.argv.indexOf(`--${name}`);
@@ -155,6 +165,16 @@ const uncovered = cliCoverage(askedClis, endpointSpec.ok ? endpointSpec.specs : 
 for (const { cli, needs } of uncovered)
   check(`${cli}: the stage has a Model endpoint for it`, false, `${cli} needs ${needs}`);
 const runsCli = (cli: string) => askedClis.includes(cli as never) && !uncovered.some((entry) => entry.cli === cli);
+const askAntigravity = process.argv.includes("--antigravity");
+const antigravityApiKey = antigravityApiKeyOf(process.env);
+if (askAntigravity && antigravityApiKey === undefined) {
+  check(
+    "antigravity: the stage has a Gemini API key for it",
+    false,
+    `antigravity needs ${ANTIGRAVITY_API_KEY_VAR} (or a google-generative-ai endpoint for https://generativelanguage.googleapis.com in ${MODEL_ENDPOINT_VAR})`,
+  );
+}
+const runsAntigravity = askAntigravity && antigravityApiKey !== undefined;
 
 // 2. Auth.
 const descriptor = (await (await fetch(new URL("/.well-known/t3/environment", base))).json()) as Record<string, any>;
@@ -507,6 +527,14 @@ for (const cli of ["claude", "opencode"] as const) {
   const result = await acpAcceptance(cookie, cli);
   report[cli] = result;
   for (const failure of result.failures) failures.push(`${cli}: ${failure}`);
+}
+
+// 9b. Antigravity over ACP (SPI-1465; ADR-0051): `gemini-api-key` through the Model relay.
+if (runsAntigravity) {
+  const { antigravityAcceptance } = await import("./lib/antigravityAcceptance.ts");
+  const result = await antigravityAcceptance(cookie, antigravityApiKey);
+  report.antigravity = result;
+  for (const failure of result.failures) failures.push(`antigravity: ${failure}`);
 }
 
 // Disarm, and the bootstrap token is refused again.

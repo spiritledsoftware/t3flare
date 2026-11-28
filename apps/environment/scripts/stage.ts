@@ -39,7 +39,7 @@ import { buildAgentsWorker } from "../../agents/build.ts";
 import { isDurableObjectClassNotFound } from "./deploy-retry.ts";
 import { adminClient, ensureModelEndpoint } from "./lib/modelEndpoint.ts";
 import { allDeploySettings, deployPlan, devEnvNames, OPTIONAL_DEPLOY_SETTINGS } from "./lib/deployPlan.ts";
-import { MODEL_ENDPOINT_VAR, type ModelEndpointSpecResult } from "./lib/modelEndpointSpec.ts";
+import { ANTIGRAVITY_API_KEY_VAR, MODEL_ENDPOINT_VAR, type ModelEndpointSpecResult } from "./lib/modelEndpointSpec.ts";
 import { stageScript } from "./lib/stageScript.ts";
 
 const here = path.resolve(import.meta.dirname, "..");
@@ -297,7 +297,7 @@ switch (command) {
           ...stageSecrets(),
           // The Model endpoint's setting too (SPI-1175): acceptance.ts sets it up before its turns. And the Deployment
           // settings, the fixture repository among them, which the scripts read through lib/scriptSettings.ts.
-          ...deploySecrets([MODEL_ENDPOINT_VAR, ...OPTIONAL_DEPLOY_SETTINGS]),
+          ...deploySecrets([MODEL_ENDPOINT_VAR, ANTIGRAVITY_API_KEY_VAR, ...OPTIONAL_DEPLOY_SETTINGS]),
           T3_URL: access.url,
           T3FLARE_HARNESS_URL: access.url,
           // The Settings server's Owner-client endpoint (ADR-0035, plan D13), for the stage's MCP clients.

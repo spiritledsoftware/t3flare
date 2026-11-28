@@ -56,6 +56,7 @@ import * as path from "node:path";
 
 import { optionalSetting, requiredSettings } from "../apps/environment/scripts/lib/deploymentSettings.ts";
 import {
+  ANTIGRAVITY_API_KEY_VAR,
   MODEL_ENDPOINT_VAR,
   modelEndpointSecret,
   modelEndpointSpec,
@@ -209,6 +210,17 @@ export default Alchemy.Stack(
         name: MODEL_ENDPOINT_VAR,
         value: endpointSecret,
       });
+
+    const antigravityKey = yield* Config.Redacted(ANTIGRAVITY_API_KEY_VAR).pipe(Config.withDefault(Redacted.make("")));
+    const trimmedAntigravityKey = Redacted.value(antigravityKey).trim();
+    if (trimmedAntigravityKey !== "") {
+      yield* GitHub.Secret("BumpAntigravityApiKey", {
+        ...repo,
+        environment: bump,
+        name: ANTIGRAVITY_API_KEY_VAR,
+        value: Redacted.make(trimmedAntigravityKey),
+      });
+    }
 
     // prod (deploy-prod.yml): deployable from main only, retained on destroy like `bump`. Its own token, with the same
     // permissions (a prod deploy touches the same kinds of resource; Cloudflare cannot scope these groups to a stage),

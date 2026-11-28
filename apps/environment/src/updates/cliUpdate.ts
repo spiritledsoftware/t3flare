@@ -1,17 +1,18 @@
 // @effect-diagnostics globalFetch:off globalDate:off globalTimers:off effectFnOpportunity:off cryptoRandomUUID:off
-// CLI updates from t3's stock provider-update button (ADR-0037; in-app updates plan D21, D22): the pi CLI, Codex and
-// Claude Code each get a real `update` capability on a stage with an update target (D14; docs/deploy.md), whose command is
-// `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it through the `ChildProcessSpawner`, which is our
-// process router: it dispatches `cli-bump.yml` and blocks while it follows the run (t3's 30-minute timeout). CI resolves
-// the CLI's newest version, edits the image's pin, proves it on the `bump` stage and lands it; the prod deploy restarts
-// the Environment, and the card then shows the new version. A failed run exits 1 with its failed step and URL.
+// CLI updates from t3's stock provider-update button (ADR-0037; in-app updates plan D21, D22; SPI-1465): the pi CLI,
+// Codex, Claude Code and Antigravity each get a real `update` capability on a stage with an update target (D14;
+// docs/deploy.md), whose command is `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it through the
+// `ChildProcessSpawner`, which is our process router: it dispatches `cli-bump.yml` and blocks while it follows the run
+// (t3's 30-minute timeout). CI resolves the CLI's newest version, edits the image's pin, proves it on the `bump` stage
+// and lands it; the prod deploy restarts the Environment, and the card then shows the new version. A failed run exits 1
+// with its failed step and URL.
 //
-// `lookupLatestVersion` is the advisory the card compares the pin with (latest only, from npm; t3's
-// `ProviderLatestVersions` caches it): `@openai/codex` (its versions are the `rust-v*` releases),
-// `@earendil-works/pi-coding-agent`, and the `claudeCodeVersion` of the Claude Agent SDK the newest
-// `@agentclientprotocol/claude-agent-acp` pins. Pi Durable is ours and has no update; OpenCode stays manual (its 2.x
-// line is not on npm).
-import type { ProviderDriverKind, ServerProvider } from "@t3tools/contracts";
+// `lookupLatestVersion` is the advisory the card compares the pin with (latest only; t3's `ProviderLatestVersions`
+// caches it): npm's `@openai/codex` (its versions are the `rust-v*` releases), `@earendil-works/pi-coding-agent`, the
+// `claudeCodeVersion` of the Claude Agent SDK the newest `@agentclientprotocol/claude-agent-acp` pins, and Google's
+// official Antigravity CLI `manifests/linux_amd64.json` validated with t3's `parseAntigravityCliRelease`. Pi Durable is
+// ours and has no update; OpenCode stays manual (its 2.x line is not on npm).
+import type { ProviderDriverKind, ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -19,13 +20,23 @@ import {
   makeProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
+import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
+import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/src/provider/antigravityCliRelease.ts";
 
 import { environmentServices } from "../agents/bindings.ts";
-import { isUpdatableCli, pinVersionOf, type UpdatableCli } from "./pins.ts";
+import { isUpdatableCli, pinVersionOf, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 import { NO_UPDATE_TARGET, type Updates } from "./records.ts";
 
 /** The command t3's runner spawns; the process router answers it (`agents/processRouter.ts`). */
@@ -45,9 +56,14 @@ export const cliUpdateToken = (): string => (token ??= crypto.randomUUID());
 export const CLI_UPDATE_WORKFLOW = "cli-bump.yml";
 export const cliUpdateRunName = (id: string) => `CLI update ${id}`;
 
-const CLI_LABELS: Record<UpdatableCli, string> = { pi: "the pi CLI", codex: "Codex", claude: "Claude Code" };
+const CLI_LABELS: Record<UpdatableCli, string> = {
+  pi: "the pi CLI",
+  codex: "Codex",
+  claude: "Claude Code",
+  antigravity: "Antigravity",
+};
 
-/** How long one npm request may take (t3's own lookup allows 4 s). */
+/** How long one release-metadata request may take (t3's own lookup allows 4 s). */
 const LOOKUP_TIMEOUT_MS = 4_000;
 /** How often the command reads its run. */
 const POLL_MS = 20_000;
@@ -72,7 +88,7 @@ const stringField = (document: Record<string, unknown> | null, field: string): s
   return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 };
 
-/** The newest version of `cli` as its card compares it with the pin, or null when npm does not say. */
+/** The newest version of `cli` as its card compares it with the pin, or null when upstream does not say. */
 export const lookupLatestCliVersion = async (
   cli: UpdatableCli,
   fetchFn: Fetch = (url, init) => fetch(url, init),
@@ -81,6 +97,14 @@ export const lookupLatestCliVersion = async (
     if (cli === "codex") return stringField(await npmDocument(fetchFn, "@openai%2Fcodex/latest"), "version");
     if (cli === "pi")
       return stringField(await npmDocument(fetchFn, `${registryName(CLIS.pi.package)}/latest`), "version");
+    if (cli === "antigravity") {
+      const response = await fetchFn(`${ANTIGRAVITY_CLI_MANIFEST_BASE}/linux_amd64.json`, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+      });
+      if (!response.ok) return null;
+      return parseAntigravityCliRelease(await response.json(), "linux", "x64")?.version ?? null;
+    }
     const adapter = await npmDocument(fetchFn, `${registryName(CLIS.claude.package)}/latest`);
     const range = (adapter?.dependencies as Record<string, unknown> | undefined)?.["@anthropic-ai/claude-agent-sdk"];
     const sdk = typeof range === "string" ? /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(range)?.[0] : undefined;
@@ -99,7 +123,7 @@ const configuredUpdates = (): Updates | undefined => {
 
 /**
  * `cli`'s maintenance capabilities: with an update target, a real `update` (`t3flare-cli-update <cli>`, its own lock key)
- * and the npm advisory; without one, manual-only as before (ADR-0024).
+ * and the latest-version advisory; without one, manual-only as before (ADR-0024).
  */
 export const cliMaintenance = (
   provider: ProviderDriverKind,
@@ -147,6 +171,198 @@ export const cliVersionAdvisory = (maintenance: ProviderMaintenanceCapabilities)
       );
   });
 
+const versionOf = (snapshot: ServerProvider): string | null =>
+  snapshot.installedVersion !== undefined ? snapshot.installedVersion : snapshot.version;
+
+const isAdvisoryValidFor = (
+  snapshot: ServerProvider,
+  advisory: ServerProviderVersionAdvisory | undefined,
+): advisory is ServerProviderVersionAdvisory =>
+  advisory !== undefined &&
+  snapshot.enabled &&
+  snapshot.installed &&
+  versionOf(snapshot) !== null &&
+  advisory.currentVersion === versionOf(snapshot);
+
+const attachAdvisory = (
+  snapshot: ServerProvider,
+  advisory: ServerProviderVersionAdvisory | undefined,
+): ServerProvider => {
+  if (!isAdvisoryValidFor(snapshot, advisory)) {
+    const { versionAdvisory: _stale, ...rest } = snapshot;
+    return rest;
+  }
+  return { ...snapshot, versionAdvisory: advisory };
+};
+
+/**
+ * Layers `cliVersionAdvisory` around a `ManagedServerProvider` whose upstream builder (such as stock
+ * `makeAntigravityProvider`) already owns `makeManagedServerProvider`'s `enrichSnapshot` slot. When no update target or
+ * advisory service is present, returns `managed` unchanged.
+ */
+export const withCliVersionAdvisory = (
+  managed: ManagedServerProvider,
+  maintenance: ProviderMaintenanceCapabilities,
+  host: ProviderHost.ProviderHost["Service"],
+) =>
+  Effect.gen(function* () {
+    const enrichSnapshot = yield* cliVersionAdvisory(maintenance);
+    if (enrichSnapshot === undefined) return managed;
+    const scope = yield* Effect.scope;
+    const advisoryRef = yield* Ref.make<ServerProviderVersionAdvisory | undefined>(undefined);
+    const lastPublishedRef = yield* Ref.make<ServerProvider | undefined>(undefined);
+    const generationRef = yield* Ref.make(0);
+    const fiberRef = yield* Ref.make<Fiber.Fiber<void, unknown> | null>(null);
+    const enrichmentSemaphore = yield* Semaphore.make(1);
+    const refreshSemaphore = yield* Semaphore.make(1);
+    const refreshStateRef = yield* Ref.make<{
+      readonly active: boolean;
+      readonly streamTriggeredSnapshot: ServerProvider | undefined;
+      readonly suppressSnapshot: ServerProvider | undefined;
+    }>({ active: false, streamTriggeredSnapshot: undefined, suppressSnapshot: undefined });
+    const changesPubSub = yield* Effect.acquireRelease(PubSub.unbounded<ServerProvider>(), PubSub.shutdown);
+
+    const publishIfChanged = (snapshot: ServerProvider) =>
+      Effect.gen(function* () {
+        const shouldPublish = yield* Ref.modify(lastPublishedRef, (previous) =>
+          previous !== undefined && Equal.equals(previous, snapshot)
+            ? ([false, previous] as const)
+            : ([true, snapshot] as const),
+        );
+        if (shouldPublish) yield* PubSub.publish(changesPubSub, snapshot);
+      });
+
+    const validAdvisoryFor = (snapshot: ServerProvider) =>
+      Ref.modify(advisoryRef, (current) =>
+        isAdvisoryValidFor(snapshot, current) ? ([current, current] as const) : ([undefined, undefined] as const),
+      );
+
+    const restartEnrichment = (snapshot: ServerProvider) =>
+      enrichmentSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const previous = yield* Ref.getAndSet(fiberRef, null);
+          if (previous !== null) yield* Fiber.interrupt(previous).pipe(Effect.ignore);
+          const generation = yield* Ref.updateAndGet(generationRef, (current) => current + 1);
+          const targetVersion = versionOf(snapshot);
+          if (!snapshot.enabled || !snapshot.installed || targetVersion === null) {
+            yield* Ref.set(advisoryRef, undefined);
+            yield* publishIfChanged(attachAdvisory(snapshot, undefined));
+            return;
+          }
+          yield* validAdvisoryFor(snapshot);
+          const fiber = yield* Effect.gen(function* () {
+            const enableProviderUpdateChecks = yield* host.settings.get.pipe(
+              Effect.map((settings) => settings.enableProviderUpdateChecks),
+              Effect.orElseSucceed(() => undefined),
+            );
+            yield* enrichSnapshot({
+              settings: { enableProviderUpdateChecks },
+              snapshot,
+              publishSnapshot: (enriched) =>
+                Effect.gen(function* () {
+                  if ((yield* Ref.get(generationRef)) !== generation) return;
+                  const latest = yield* managed.getSnapshot;
+                  if (!latest.enabled || !latest.installed || versionOf(latest) !== targetVersion) {
+                    yield* Ref.set(advisoryRef, undefined);
+                    yield* publishIfChanged(attachAdvisory(latest, undefined));
+                    return;
+                  }
+                  yield* Ref.set(advisoryRef, enriched.versionAdvisory);
+                  yield* publishIfChanged(attachAdvisory(latest, enriched.versionAdvisory));
+                }),
+            });
+          }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
+          yield* Ref.set(fiberRef, fiber);
+        }),
+      );
+
+    yield* managed.streamChanges.pipe(
+      Stream.runForEach((snapshot) =>
+        Effect.gen(function* () {
+          const advisory = yield* validAdvisoryFor(snapshot);
+          const next = attachAdvisory(snapshot, advisory);
+          yield* Ref.set(lastPublishedRef, next);
+          yield* PubSub.publish(changesPubSub, next);
+          const shouldEnrich = yield* Ref.modify(refreshStateRef, (state) => {
+            if (state.suppressSnapshot !== undefined && Equal.equals(state.suppressSnapshot, snapshot)) {
+              return [false, { ...state, suppressSnapshot: undefined }] as const;
+            }
+            if (state.active) {
+              return [true, { ...state, streamTriggeredSnapshot: snapshot, suppressSnapshot: undefined }] as const;
+            }
+            return [true, { ...state, suppressSnapshot: undefined }] as const;
+          });
+          if (shouldEnrich) yield* restartEnrichment(snapshot);
+        }),
+      ),
+      Effect.ignoreCause({ log: true }),
+      Effect.forkIn(scope),
+    );
+
+    const serverSettingsChanges = yield* host.settings.subscribe;
+    yield* serverSettingsChanges.pipe(
+      Stream.map((settings) => settings.enableProviderUpdateChecks),
+      Stream.changes,
+      Stream.runForEach(() => managed.getSnapshot.pipe(Effect.flatMap(restartEnrichment))),
+      Effect.ignoreCause({ log: true }),
+      Effect.forkIn(scope),
+    );
+    yield* Effect.yieldNow;
+
+    const initial = yield* managed.getSnapshot;
+    if (initial.enabled && initial.installed && versionOf(initial) !== null) {
+      yield* restartEnrichment(initial);
+    }
+
+    return {
+      ...managed,
+      getSnapshot: Effect.gen(function* () {
+        const snapshot = yield* managed.getSnapshot;
+        const advisory = yield* validAdvisoryFor(snapshot);
+        return attachAdvisory(snapshot, advisory);
+      }),
+      refresh: refreshSemaphore.withPermits(1)(
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            yield* Ref.set(refreshStateRef, {
+              active: true,
+              streamTriggeredSnapshot: undefined,
+              suppressSnapshot: undefined,
+            });
+            const exit = yield* Effect.exit(restore(managed.refresh));
+            if (Exit.isFailure(exit)) {
+              yield* Ref.set(refreshStateRef, {
+                active: false,
+                streamTriggeredSnapshot: undefined,
+                suppressSnapshot: undefined,
+              });
+              return yield* exit;
+            }
+            const snapshot = exit.value;
+            const alreadyEnriched = yield* Ref.modify(refreshStateRef, (state) => {
+              const matched =
+                state.streamTriggeredSnapshot !== undefined && Equal.equals(state.streamTriggeredSnapshot, snapshot);
+              return [
+                matched,
+                {
+                  active: false,
+                  streamTriggeredSnapshot: undefined,
+                  suppressSnapshot: matched ? undefined : snapshot,
+                },
+              ] as const;
+            });
+            if (!alreadyEnriched) yield* restore(restartEnrichment(snapshot));
+            const advisory = yield* validAdvisoryFor(snapshot);
+            return attachAdvisory(snapshot, advisory);
+          }),
+        ),
+      ),
+      get streamChanges() {
+        return Stream.fromPubSub(changesPubSub);
+      },
+    } satisfies ManagedServerProvider;
+  });
+
 export interface CommandAnswer {
   readonly exitCode: number;
   readonly stdout: string;
@@ -168,7 +384,7 @@ export const runCliUpdate = async (
 ): Promise<CommandAnswer> => {
   const cli = argv[0];
   if (!isUpdatableCli(cli) || argv.length !== 1)
-    return { exitCode: 2, stdout: "", stderr: `usage: ${CLI_UPDATE_COMMAND} pi|codex|claude\n` };
+    return { exitCode: 2, stdout: "", stderr: `usage: ${CLI_UPDATE_COMMAND} ${UPDATABLE_CLIS.join("|")}\n` };
   const updates = "updates" in options ? options.updates : configuredUpdates();
   if (updates === undefined) return { exitCode: 1, stdout: "", stderr: `${NO_UPDATE_TARGET}\n` };
   const now = options.now ?? (() => Date.now());

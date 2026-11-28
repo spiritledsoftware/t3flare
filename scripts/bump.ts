@@ -45,7 +45,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { DETERMINISTIC_STEPS, findingSummary, HELD_BUMP_STEPS } from "../apps/environment/scripts/lib/land.ts";
-import { keptReportJson } from "../apps/environment/scripts/lib/modelEndpointSpec.ts";
+import { antigravityApiKeyOf, keptReportJson } from "../apps/environment/scripts/lib/modelEndpointSpec.ts";
 import {
   type Finding,
   REPORT_ONLY,
@@ -93,6 +93,7 @@ const ACCEPTANCE_ARGS = {
     "--pi",
     "--claude",
     "--opencode",
+    ...(antigravityApiKeyOf(process.env) === undefined ? [] : ["--antigravity"]),
   ],
   update: ["--threads", "12", "--runs", "4", "--real-turn"],
 } as const;
