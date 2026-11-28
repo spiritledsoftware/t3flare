@@ -191,7 +191,7 @@ How many days the Environment keeps a Workspace nothing references, a Tombstone,
 _Avoid_: retention, trash period, TTL
 
 **CLI agent**:
-A stock coding-agent CLI (Codex, Claude Code, OpenCode, pi) running as a process in a Container, through t3's own provider for it.
+A stock coding-agent CLI (Codex, Claude Code, OpenCode, pi, Antigravity) running as a process in a Container, through t3's own provider for it.
 _Avoid_: Mode 1, container agent
 
 **Pi**:
@@ -328,6 +328,10 @@ _Avoid_: image (that is the Workspace image), snapshot (alone), golden image, te
 **Builder**:
 A Container that belongs to no Workspace, in which a Base build or a Test base build runs.
 _Avoid_: build Workspace, image builder, CI
+
+**Auth runner**:
+A short-lived **Container** that belongs to no **Workspace**, in which a **CLI sign-in**, sign-out or model refresh runs.
+_Avoid_: auth Container, setup Container, Builder (that builds a Base snapshot)
 
 **Base build**:
 One run of the Image setup in the Builder, ending in a Base snapshot or a failure the Settings page shows.
@@ -510,8 +514,12 @@ The usage windows one Model endpoint answer reported in its vendor's rate-limit 
 _Avoid_: quota report, usage record (that counts tokens)
 
 **Subscription**:
-An Owner's own paid plan with a model vendor (ChatGPT, Claude Pro or Max, GitHub Copilot), signed in to as a Model endpoint on the Settings page, as opposed to an API key. It belongs to one Owner and one Deployment and is never shared.
+An Owner's own paid plan with a model vendor (ChatGPT, Claude Pro or Max, GitHub Copilot), signed in to as a **Model endpoint** on the **Settings page**, as opposed to an API key or a **CLI sign-in**. It belongs to one Owner and one Deployment and is never shared.
 _Avoid_: Subscription login, OAuth, account
+
+**CLI sign-in**:
+An Owner's sign-in owned directly by an unmodified **CLI agent** (Antigravity's Google or Gemini Enterprise account, and later Claude Code's Claude plan) talking straight to its vendor, never shared with **Pi Durable** or another **CLI agent** and never routed through the **Model relay**; its opaque auth files are kept sealed in the **Environment DO** and materialized only in that CLI's ephemeral **Container**-local home.
+_Avoid_: native sign-in, direct sign-in, vendor login, Subscription
 
 **Credential broker**:
 The Environment DO in its role as the one holder and refresher of every Subscription's tokens. A Session asks it for an access token when it needs one, and the Model relay at every request it carries for a CLI agent.

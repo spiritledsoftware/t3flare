@@ -1,0 +1,24 @@
+#!/bin/sh
+# Antigravity over ACP (SPI-1460, ADR-0051): Google's pinned `antigravity` binary, run unmodified. Every program is
+# named by its absolute path (SPI-1209): the image puts mise's shims first on PATH and trusts /workspace's mise
+# configuration, so a project could shadow `env`. Nothing goes to stdout: it is the ACP stream.
+#
+# The relay's host (`computer.internal`) is never proxied: Go's net/http honours HTTP_PROXY, which an Owner's Variable
+# may set for the agent's commands, and would send API-key Model relay or MCP relay requests (with their Handles)
+# through it. Auto-update is disabled unconditionally: CLI pins move only through commits and CLI bumps (ADR-0024).
+set -eu
+relay_host=computer.internal
+with_relay() {
+  case "$1" in
+    '*') printf '%s' "$1" ;;
+    '') printf '%s' "$relay_host" ;;
+    *) printf '%s,%s' "$1" "$relay_host" ;;
+  esac
+}
+lower=$(with_relay "${no_proxy-${NO_PROXY-}}")
+upper=$(with_relay "${NO_PROXY-${no_proxy-}}")
+exec /usr/bin/env \
+  AGY_CLI_DISABLE_AUTO_UPDATE=true \
+  no_proxy="$lower" \
+  NO_PROXY="$upper" \
+  /opt/t3flare/antigravity/antigravity "$@"

@@ -19,6 +19,10 @@ ARG CODEX_SHA256=8246e846c550ea21197fcc4067bc270dca895e94ea42ed6a282e6f4e0125b15
 # Step 4b: OpenCode's release binary (one per platform; npm's package installs the musl build beside it, M0 P7).
 ARG OPENCODE_VERSION=2.2.7
 ARG OPENCODE_SHA256=89a6cee227b54bc011179c528a5e63176032462b1a5e21723b616801cddc2ca7
+# SPI-1460 (ADR-0051): Google Antigravity CLI (`agy`) linux-x64 release binary, verified by SHA-512.
+ARG ANTIGRAVITY_VERSION=1.5.19
+ARG ANTIGRAVITY_BUILD=4821414830800896
+ARG ANTIGRAVITY_SHA512=8160da6ceef2b7b62bb4a630b54b3fb4ee5283377509230736880c4ba4815e848a25cf346954a98134b647eb2f5d34e0364e77fbf74367ffd7dc29c525ddd82d
 # The Container desktop (SPI-1447, ADR-0050): agent-desktop's release binary and noVNC's page
 # (apps/sandbox-image/src/desktop.ts holds the same values, apps/agents/test/containerDesktopScript.test.ts keeps them
 # equal).
@@ -67,6 +71,19 @@ RUN apt-get update \
  && mkdir /out && tar -xzf /opencode.tgz -C /out \
  && mv /out/opencode /opencode \
  && chmod 755 /opencode
+
+# Antigravity (SPI-1460, ADR-0051), the same way: Google's release binary, checked against its SHA-512 digest.
+FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS antigravity
+ARG ANTIGRAVITY_VERSION
+ARG ANTIGRAVITY_BUILD
+ARG ANTIGRAVITY_SHA512
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && curl -fsSL -o /antigravity.tgz https://storage.googleapis.com/antigravity-public/antigravity-cli/${ANTIGRAVITY_VERSION}-${ANTIGRAVITY_BUILD}/linux-x64/cli_linux_x64.tar.gz \
+ && echo "${ANTIGRAVITY_SHA512}  /antigravity.tgz" | sha512sum -c - \
+ && mkdir /out && tar -xzf /antigravity.tgz -C /out \
+ && mv /out/antigravity /antigravity \
+ && chmod 755 /antigravity
 
 # The Container desktop's two downloads, the same way: agent-desktop's release (the binary and the clipboard helper it
 # looks for beside itself), and noVNC's tagged source, of which only the page and its scripts are kept. noVNC is not
@@ -165,6 +182,15 @@ COPY --chmod=755 t3flare-claude-handle /opt/t3flare/bin/t3flare-claude-handle
 COPY claude-handle-unset.cjs /opt/t3flare/share/claude-handle-unset.cjs
 COPY --chmod=755 t3flare-opencode /opt/t3flare/bin/opencode
 COPY opencode-key-plugin /opt/t3flare/share/opencode-key-plugin
+
+# Antigravity over ACP (SPI-1460, ADR-0051), in its own layer so a pin bump rebuilds only this: Google's checked
+# binary, its launcher wrapper, and the Container-local browser helper (`xdg-open` shim off default PATH for Auth runner
+# `oauth-business` URL capture; M0 confirmed agy 1.5.19 invokes `xdg-open`, ignoring $BROWSER).
+COPY --from=antigravity --chown=0:0 /antigravity /opt/t3flare/antigravity/antigravity
+COPY --chmod=755 t3flare-antigravity /opt/t3flare/bin/antigravity
+COPY --chmod=755 t3flare-antigravity-browser /opt/t3flare/bin/t3flare-antigravity-browser
+RUN mkdir -p /opt/t3flare/antigravity/browser \
+ && ln -s /opt/t3flare/bin/t3flare-antigravity-browser /opt/t3flare/antigravity/browser/xdg-open
 
 # The Container desktop (SPI-1447, ADR-0050), after the CLI layers so a pin bump rebuilds only this: an X11 display on
 # Xvfb with openbox, a D-Bus session bus with the AT-SPI bus agent-desktop reads, x11vnc and websockify for noVNC's page,

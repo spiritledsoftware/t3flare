@@ -1,0 +1,23 @@
+#!/bin/sh
+# Container-local browser URL capture helper for Antigravity sign-in (SPI-1460, ADR-0051): captures the authorization
+# URL without launching a browser. In agy 1.5.19, `oauth-business` invokes `xdg-open <url>` on PATH (ignoring $BROWSER
+# and suppressing its stderr); the image links `/opt/t3flare/antigravity/browser/xdg-open` here so the Auth runner can
+# prepend that directory to PATH and read `$T3FLARE_ANTIGRAVITY_BROWSER_FILE` (written atomically, mode 0600). Also
+# writes the `__T3_ANTIGRAVITY_AUTH_URL__<json>\n` marker to stderr for `$BROWSER` callers and exits 0 on EPIPE.
+# Uses the image's pinned Node by absolute path (SPI-1209). Nothing goes to stdout.
+exec /usr/local/share/mise/installs/node/26.13.0/bin/node -e '
+const fs = require("node:fs");
+const url = process.argv[1] ?? "";
+const target = process.env.T3FLARE_ANTIGRAVITY_BROWSER_FILE;
+if (target) {
+  const tmp = `${target}.tmp.${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, `${url}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  } catch {}
+}
+process.stderr.on("error", () => process.exit(0)).write(
+  "__T3_ANTIGRAVITY_AUTH_URL__" + JSON.stringify(url) + "\n",
+  () => process.exit(0),
+);
+' -- "${1:-}"

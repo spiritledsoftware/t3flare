@@ -39,6 +39,42 @@ describe("the CLI manifest", () => {
     expect(testImage).toContain(`NODE_VERSION_DIR=/usr/local/share/mise/installs/node/${node}`);
     // Step 4b: Claude Code's launcher runs claude-agent-acp on the same Node.
     expect(fs.readFileSync(path.join(image, "t3flare-claude-agent-acp"), "utf8")).toContain(`${bin}/node `);
+    // SPI-1460: Antigravity's browser helper runs on the same Node to JSON-encode the URL to stderr.
+    expect(fs.readFileSync(path.join(image, "t3flare-antigravity-browser"), "utf8")).toContain(`${bin}/node `);
+  });
+
+  it("matches the Dockerfile's ARGs and launchers for Antigravity (SPI-1460)", () => {
+    const dockerfile = fs.readFileSync(path.join(image, "Dockerfile"), "utf8");
+    expect(/^ARG ANTIGRAVITY_VERSION=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.antigravity.version);
+    expect(/^ARG ANTIGRAVITY_BUILD=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.antigravity.build);
+    expect(/^ARG ANTIGRAVITY_SHA512=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.antigravity.sha512);
+    expect(CLIS.antigravity.sha512).toMatch(/^[0-9a-f]{128}$/);
+    expect(CLIS.antigravity.sha512Arm64).toMatch(/^[0-9a-f]{128}$/);
+    expect(dockerfile).toContain("COPY --chmod=755 t3flare-antigravity /opt/t3flare/bin/antigravity");
+    expect(dockerfile).toContain(
+      "COPY --chmod=755 t3flare-antigravity-browser /opt/t3flare/bin/t3flare-antigravity-browser",
+    );
+    expect(dockerfile).toContain(
+      "ln -s /opt/t3flare/bin/t3flare-antigravity-browser /opt/t3flare/antigravity/browser/xdg-open",
+    );
+    expect(fs.readFileSync(path.join(image, "t3flare-antigravity"), "utf8")).toContain(
+      "/opt/t3flare/antigravity/antigravity",
+    );
+    expect(fs.readFileSync(path.join(image, "t3flare-antigravity-browser"), "utf8")).toContain(
+      "__T3_ANTIGRAVITY_AUTH_URL__",
+    );
+    const testImage = fs.readFileSync(path.resolve(import.meta.dirname, "docker/Dockerfile"), "utf8");
+    expect(testImage).toContain("ARG ANTIGRAVITY_VERSION");
+    expect(testImage).toContain("ARG ANTIGRAVITY_BUILD");
+    expect(testImage).toContain("ARG ANTIGRAVITY_SHA512");
+    expect(testImage).toContain("ARG ANTIGRAVITY_SHA512_ARM64");
+    expect(testImage).toContain("COPY --chmod=755 t3flare-antigravity /opt/t3flare/bin/antigravity");
+    expect(testImage).toContain(
+      "COPY --chmod=755 t3flare-antigravity-browser /opt/t3flare/bin/t3flare-antigravity-browser",
+    );
+    expect(testImage).toContain(
+      "ln -s /opt/t3flare/bin/t3flare-antigravity-browser /opt/t3flare/antigravity/browser/xdg-open",
+    );
   });
 
   it("matches the Dockerfile's ARGs and Claude's lock (step 4b)", () => {
@@ -62,6 +98,7 @@ describe("the CLI manifest", () => {
       ["pi", CLIS.pi.version],
       ["claudeAgent", CLIS.claude.version],
       ["opencode", CLIS.opencode.version],
+      ["antigravity", CLIS.antigravity.version],
     ] as const;
     for (const [driver, version] of pins) {
       // SAFETY: the JSON is t3's ProviderCompatibilityPolicy array (model-manifest.json).

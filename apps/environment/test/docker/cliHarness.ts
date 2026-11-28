@@ -144,6 +144,39 @@ export const piLaunchOf = (key: string): Launch =>
     env: { T3_PI_RUNTIME_MODE: "approval-required" },
   });
 
+/** Builds `IMAGE` (`apps/environment/test/docker/Dockerfile`) with the pinned CLI ARGs from `clis.ts`. */
+export const buildTestImage = () => {
+  docker([
+    "build",
+    "-q",
+    "-t",
+    IMAGE,
+    "-f",
+    path.join(here, "Dockerfile"),
+    "--build-arg",
+    `CODEX_VERSION=${CLIS.codex.version}`,
+    "--build-arg",
+    `CODEX_SHA256=${CLIS.codex.sha256}`,
+    "--build-arg",
+    `CODEX_SHA256_ARM64=${CLIS.codex.sha256Arm64}`,
+    "--build-arg",
+    `OPENCODE_VERSION=${CLIS.opencode.version}`,
+    "--build-arg",
+    `OPENCODE_SHA256=${CLIS.opencode.sha256}`,
+    "--build-arg",
+    `OPENCODE_SHA256_ARM64=${CLIS.opencode.sha256Arm64}`,
+    "--build-arg",
+    `ANTIGRAVITY_VERSION=${CLIS.antigravity.version}`,
+    "--build-arg",
+    `ANTIGRAVITY_BUILD=${CLIS.antigravity.build}`,
+    "--build-arg",
+    `ANTIGRAVITY_SHA512=${CLIS.antigravity.sha512}`,
+    "--build-arg",
+    `ANTIGRAVITY_SHA512_ARM64=${CLIS.antigravity.sha512Arm64}`,
+    imageContext,
+  ]);
+};
+
 /** The image built, and the stand-in key host up on its internal network; `stop` removes both containers' network. */
 export const startHarness = (
   name: string,
@@ -167,27 +200,7 @@ export const startHarness = (
     docker(["network", "rm", network], { quiet: true });
   };
   stop();
-  docker([
-    "build",
-    "-q",
-    "-t",
-    IMAGE,
-    "-f",
-    path.join(here, "Dockerfile"),
-    "--build-arg",
-    `CODEX_VERSION=${CLIS.codex.version}`,
-    "--build-arg",
-    `CODEX_SHA256=${CLIS.codex.sha256}`,
-    "--build-arg",
-    `CODEX_SHA256_ARM64=${CLIS.codex.sha256Arm64}`,
-    "--build-arg",
-    `OPENCODE_VERSION=${CLIS.opencode.version}`,
-    "--build-arg",
-    `OPENCODE_SHA256=${CLIS.opencode.sha256}`,
-    "--build-arg",
-    `OPENCODE_SHA256_ARM64=${CLIS.opencode.sha256Arm64}`,
-    imageContext,
-  ]);
+  buildTestImage();
   docker(["network", "create", "--internal", network]);
   // The stand-in `computer.internal`: NXDOMAIN for every name; with `modelHandle`, a stand-in model relay (SPI-1168).
   docker([

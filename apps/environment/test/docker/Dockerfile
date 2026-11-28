@@ -11,6 +11,10 @@ ARG CODEX_SHA256_ARM64
 ARG OPENCODE_VERSION
 ARG OPENCODE_SHA256
 ARG OPENCODE_SHA256_ARM64
+ARG ANTIGRAVITY_VERSION
+ARG ANTIGRAVITY_BUILD
+ARG ANTIGRAVITY_SHA512
+ARG ANTIGRAVITY_SHA512_ARM64
 ARG NODE_VERSION_DIR=/usr/local/share/mise/installs/node/26.13.0
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap ca-certificates curl git procps sqlite3 util-linux \
@@ -39,3 +43,12 @@ COPY --chmod=755 t3flare-claude-handle /opt/t3flare/bin/t3flare-claude-handle
 COPY claude-handle-unset.cjs /opt/t3flare/share/claude-handle-unset.cjs
 COPY --chmod=755 t3flare-opencode /opt/t3flare/bin/opencode
 COPY opencode-key-plugin /opt/t3flare/share/opencode-key-plugin
+RUN if [ "$(uname -m)" = aarch64 ]; then folder=linux-arm; cpu=arm64; sha="$ANTIGRAVITY_SHA512_ARM64"; else folder=linux-x64; cpu=x64; sha="$ANTIGRAVITY_SHA512"; fi \
+ && curl -fsSL -o /tmp/antigravity.tgz https://storage.googleapis.com/antigravity-public/antigravity-cli/${ANTIGRAVITY_VERSION}-${ANTIGRAVITY_BUILD}/${folder}/cli_linux_${cpu}.tar.gz \
+ && echo "${sha}  /tmp/antigravity.tgz" | sha512sum -c - \
+ && mkdir -p /opt/t3flare/antigravity && tar -xzf /tmp/antigravity.tgz -C /opt/t3flare/antigravity \
+ && chmod 755 /opt/t3flare/antigravity/antigravity && rm /tmp/antigravity.tgz
+COPY --chmod=755 t3flare-antigravity /opt/t3flare/bin/antigravity
+COPY --chmod=755 t3flare-antigravity-browser /opt/t3flare/bin/t3flare-antigravity-browser
+RUN mkdir -p /opt/t3flare/antigravity/browser \
+ && ln -s /opt/t3flare/bin/t3flare-antigravity-browser /opt/t3flare/antigravity/browser/xdg-open
