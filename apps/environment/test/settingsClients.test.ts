@@ -621,9 +621,15 @@ describe("only the panel writes a client's mode", () => {
       )
       .map((file) => file.slice(root.length + 1));
     expect(called).toEqual(["harness/panel.ts"]);
-    // `setMode` as a name: the table's own module, and the panel that calls it, only (acpFlavor's is another thing).
+    // `setMode` as a name: the table's own module, and the panel that calls it, only (`acpFlavor.ts` and
+    // `antigravityDriver.ts` use ACP's `setMode`).
     const named = files(root)
-      .filter((file) => /\bsetMode\b/.test(readFileSync(file, "utf8")) && !file.endsWith("acpFlavor.ts"))
+      .filter(
+        (file) =>
+          /\bsetMode\b/.test(readFileSync(file, "utf8")) &&
+          !file.endsWith("acpFlavor.ts") &&
+          !file.endsWith("antigravityDriver.ts"),
+      )
       .map((file) => file.slice(root.length + 1))
       .sort((a, b) => a.localeCompare(b));
     expect(named).toEqual(["harness/panel.ts", "settings/clients.ts"]);
