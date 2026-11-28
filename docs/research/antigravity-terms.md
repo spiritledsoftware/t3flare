@@ -53,13 +53,13 @@ From `https://antigravity.google/docs/cli/acp`:
 
 From `https://antigravity.google/docs/ide/extensions/acp` ("Authentication"):
 
-| Method | ID | Documented behavior |
-| --- | --- | --- |
-| Log in with Google | `oauth-personal` | Browser sign-in for a personal Google account; headless/SSH uses `agy acp --login` (copy-code flow via `https://antigravity.google/oauth-callback`). |
-| Log in with Gemini Enterprise | `oauth-business` | Browser sign-in for a Gemini Enterprise account (with `gcp.project` and `gcp.location` in `settings.json`). |
-| Gemini API key | `gemini-api-key` | Reads `GEMINI_API_KEY` from the agent's environment. |
+| Method                           | ID               | Documented behavior                                                                                                                                                                                                                                                                  |
+| -------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Log in with Google               | `oauth-personal` | Browser sign-in for a personal Google account; headless/SSH uses `agy acp --login` (copy-code flow via `https://antigravity.google/oauth-callback`).                                                                                                                                 |
+| Log in with Gemini Enterprise    | `oauth-business` | Browser sign-in for a Gemini Enterprise account (with `gcp.project` and `gcp.location` in `settings.json`).                                                                                                                                                                          |
+| Gemini API key                   | `gemini-api-key` | Reads `GEMINI_API_KEY` from the agent's environment.                                                                                                                                                                                                                                 |
 | Gemini Enterprise Agent Platform | `agent-platform` | Formerly Vertex AI; uses Application Default Credentials with `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` (or `gcp.project` / `gcp.location` in `settings.json`), or Vertex express API key (`GOOGLE_API_KEY` per `t3code/apps/server/src/provider/antigravityAuthSupport.ts`). |
-| Log in from the terminal | `terminal-login` | Interactive terminal code paste for clients supporting ACP terminal auth. |
+| Log in from the terminal         | `terminal-login` | Interactive terminal code paste for clients supporting ACP terminal auth.                                                                                                                                                                                                            |
 
 ### Documented ACP flags relevant to `t3flare`
 
@@ -67,7 +67,7 @@ From `https://antigravity.google/docs/ide/extensions/acp` ("Flags") and `agy acp
 
 - `--gemini-dir <path>` / `--app-data-dir <subpath>`: isolates profile directory (`t3code` passes `--gemini-dir <profile> --app-data-dir antigravity-acp`).
 - `--login`: signs in with Google interactively by printing an authorization URL and reading the pasted code/redirect on stdin, then exits. Works over SSH / without a local browser.
-- `--process-per-session`: documented as *"Required for HTTP MCP servers that your editor configures."* Verified in M0 (§4.3): **not required** for single-session `agy acp` processes — HTTP MCP (`initialize`, `tools/list`, `tools/call` with `Authorization` header) works identically both with and without `--process-per-session`.
+- `--process-per-session`: documented as _"Required for HTTP MCP servers that your editor configures."_ Verified in M0 (§4.3): **not required** for single-session `agy acp` processes — HTTP MCP (`initialize`, `tools/list`, `tools/call` with `Authorization` header) works identically both with and without `--process-per-session`.
 - `--disable-telemetry`: disables telemetry.
 
 ### Model availability note
@@ -116,7 +116,7 @@ Verified live against the pinned `agy` `1.5.19` (build `4821414830800896`) binar
 - **`agent-platform` + `GOOGLE_VERTEX_BASE_URL` (M0 SURPRISE — blocks Model relay & Express API key):**
   - **`GOOGLE_API_KEY` Express Mode is unsupported by `agy` `1.5.19` ACP:** Calling `authenticate({ methodId: "agent-platform" })` with `GOOGLE_API_KEY` fails with JSON-RPC `-32602`:
     > `"Agent Platform authentication in CLI ACP requires Application Default Credentials with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION (or settings.json gcp.project and gcp.location); GOOGLE_API_KEY Express Mode without project/location is not supported (use \"gemini-api-key\" for Gemini Developer API keys)."`
-    Even when `gcp.project` and `gcp.location` are also set in `settings.json`, `agent-platform` ignores `GOOGLE_API_KEY` and demands Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` / `gcloud` ADC).
+    > Even when `gcp.project` and `gcp.location` are also set in `settings.json`, `agent-platform` ignores `GOOGLE_API_KEY` and demands Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` / `gcloud` ADC).
   - **`GOOGLE_VERTEX_BASE_URL` is ignored by `agent-platform`:** Even with valid ADC (`GOOGLE_APPLICATION_CREDENTIALS`) and both `GOOGLE_VERTEX_BASE_URL` and `GOOGLE_GENAI_USE_VERTEXAI=true` set, `agy` `1.5.19` sends requests directly to `https://<location>-aiplatform.googleapis.com/v1/projects/<project>/locations/<location>/publishers/google/models/<model>:streamGenerateContent?alt=sse` (confirmed via loopback `HTTPS_PROXY` CONNECT trap: `0` requests hit `GOOGLE_VERTEX_BASE_URL`, direct `CONNECT us-central1-aiplatform.googleapis.com:443`).
   - **Impact on downstream tickets (SPI-1462, SPI-1463):** `gemini-api-key` is the only API-key mode `agy` `1.5.19` supports through the Model relay. Under ADR-0024 (host-bound ADC refused) and ADR-0016, `agent-platform` cannot run via a Vertex express API key or Model relay in `agy` `1.5.19` and should be refused with a clear message pointing the Owner to `gemini-api-key` or `oauth-business`.
 
