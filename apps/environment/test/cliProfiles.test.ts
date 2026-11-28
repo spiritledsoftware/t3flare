@@ -457,7 +457,7 @@ describe("pi's profile", () => {
             id: "claude",
             label: "Claude",
             api: "anthropic-messages",
-            auth: "claude",
+            auth: "api-key",
             models: [endpointModel("claude-haiku-5-5")],
           },
         ],

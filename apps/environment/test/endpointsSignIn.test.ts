@@ -6,24 +6,30 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { MODEL_ENDPOINTS_DOCS, SIGN_IN_KINDS, SIGN_INS } from "@t3flare/models/endpoints";
+import {
+  defaultModelSlug,
+  defaultTextModel,
+  LEGACY_CLAUDE_NOTICE,
+  MODEL_ENDPOINTS_DOCS,
+  SIGN_IN_KINDS,
+  SIGN_INS,
+} from "@t3flare/models/endpoints";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AccessCaller } from "../src/access.ts";
-import { credentialBroker } from "../src/credentials/broker.ts";
+import { credentialBroker, signInStatusKey } from "../src/credentials/broker.ts";
 import { chatgptSignIn } from "../src/credentials/chatgpt.ts";
-import { claudeSignIn } from "../src/credentials/claude.ts";
 import { copilotSignIn } from "../src/credentials/copilot.ts";
 import { sealedStore } from "../src/credentials/sealed.ts";
 import type { Discovery } from "../src/endpoints/discover.ts";
-import { endpointStore } from "../src/endpoints/store.ts";
+import { ENDPOINTS_KEY, endpointStore } from "../src/endpoints/store.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { escapeHtml } from "../src/harness/page.ts";
 import { CSRF_HEADER, handleHarness, type HarnessDeps } from "../src/harness/panel.ts";
 import { SCRIPT } from "../src/harness/pageScript.ts";
 import { harnessStore } from "../src/harness/store.ts";
+import { snapshotModels } from "../src/provider/models.ts";
 import { fillEndpoints } from "./endpointsFixture.ts";
-import { fakeAnthropic } from "./fixtures/fakeAnthropicAuth.ts";
 import { fakeGitHubCopilot } from "./fixtures/fakeGitHubCopilot.ts";
 import { fakeOpenAI } from "./fixtures/fakeOpenAIAuth.ts";
 
@@ -57,7 +63,6 @@ const setup = async () => {
   let clock = NOW;
   const now = () => clock;
   const vendor = await fakeOpenAI({ now });
-  const anthropic = fakeAnthropic();
   const github = fakeGitHubCopilot({}, now);
   const sealed = sealedStore(kv, "e".repeat(64), now);
   const signIns = credentialBroker({
@@ -65,7 +70,6 @@ const setup = async () => {
     sealed,
     vendors: {
       chatgpt: chatgptSignIn({ fetch: vendor.fetch, now }),
-      claude: claudeSignIn({ fetch: anthropic.fetch, now }),
       copilot: copilotSignIn({ fetch: github.fetch, now }),
     },
     now,
@@ -118,15 +122,13 @@ const setup = async () => {
   /** Everything a token must never reach: the storage, the audit log, the console. */
   const leaks = () => {
     const places = [JSON.stringify([...kv.map.entries()]), JSON.stringify(store.auditLog(50)), logged.join("\n")];
-    return [...vendor.secrets(), ...anthropic.secrets(), ...github.secrets()].filter((token) =>
-      places.some((place) => place.includes(token)),
-    );
+    return [...vendor.secrets(), ...github.secrets()].filter((token) => places.some((place) => place.includes(token)));
   };
   return {
     kv,
+    sealed,
     store,
     vendor,
-    anthropic,
     github,
     advance: (ms: number) => void (clock += ms),
     signIns,
@@ -355,188 +357,182 @@ describe("ChatGPT plan usage on the Settings page", () => {
   });
 });
 
-/** Start and paste a Claude sign-in, as the owner does: the code Anthropic's page shows. */
-const claudeSignInFlow = async (context: Awaited<ReturnType<typeof setup>>) => {
-  const started = await context.post({
-    op: "start",
-    id: "claude",
-    signIn: "claude",
-    label: "Claude",
-    acknowledgedTerms: true,
-  });
-  const { authorizeUrl } = JSON.parse(started.text) as { authorizeUrl: string };
-  const shown = context.anthropic.approve(authorizeUrl, { email: "owner@example.com" });
-  // While the attempt waits for its paste, nothing secret of it is on the page, in the audit or in the storage.
-  const waiting = await context.page();
-  expect(context.leaks()).toEqual([]);
-  for (const secret of context.anthropic.secrets()) expect(waiting).not.toContain(secret);
-  const done = await context.post({ op: "complete", id: "claude", label: "Claude", pasted: shown });
-  return { started, done, waiting };
-};
-
 const CLAUDE_TARGET = { api: "anthropic-messages" as const, baseUrl: "https://api.anthropic.com", headers: {} };
 
-describe("Claude on the Settings page (SPI-1165)", () => {
-  it("offers the sign-in with its note: the owner's terms-of-service risk, a Pro or Max plan, no revocation", async () => {
-    const html = await (await setup()).page();
-    expect(html).toContain('data-sign-in-kind="claude"');
-    expect(html).toContain("Sign in with Claude");
-    expect(html).toContain("Your risk");
-    expect(html).toMatch(/Anthropic&#39;s terms may not allow|Anthropic's terms may not allow/);
-    expect(html).toMatch(/Pro or Max/);
-    expect(html).toMatch(/claude\.ai/);
-  });
-
-  it("starts at claude.ai, takes the pasted code, and saves a Claude endpoint with the models its token lists", async () => {
-    const context = await setup();
-    context.list({
-      ok: true,
-      models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }, { id: "claude-haiku-5-5" }],
-    });
-    const { started, done, waiting } = await claudeSignInFlow(context);
-    expect(JSON.parse(started.text).authorizeUrl).toMatch(/^https:\/\/claude\.ai\/oauth\/authorize\?/);
-    expect(waiting).toMatch(/waiting for its paste/);
-    expect(JSON.parse(done.text)).toMatchObject({ ok: true, email: "owner@example.com", models: 2 });
-    const [endpoint] = context.endpoints.load().endpoints;
-    expect(endpoint).toMatchObject({
-      id: "claude",
-      label: "Claude",
-      api: "anthropic-messages",
-      baseUrl: "https://api.anthropic.com",
-      auth: "claude",
-      headers: {},
-    });
-    // The list was read at Anthropic with the sign-in's token as a bearer, with its OAuth beta.
-    expect(context.discovered).toEqual([
+/** Seeds an Environment DO with a legacy `auth: "claude"` Model endpoint and sealed broker tokens from before SPI-1467. */
+const seedLegacyClaude = async (context: Awaited<ReturnType<typeof setup>>) => {
+  context.kv.put(ENDPOINTS_KEY, {
+    revision: 4,
+    endpoints: [
       {
+        id: "claude",
+        label: "Claude Plan",
+        api: "anthropic-messages",
         baseUrl: "https://api.anthropic.com",
-        apiKey: undefined,
-        headers: { authorization: `Bearer ${context.anthropic.accessTokens[0]}`, "anthropic-beta": "oauth-2025-04-20" },
-        signIn: "claude",
+        auth: "claude",
+        headers: {},
+        models: [
+          {
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            reasoning: true,
+            input: ["text", "image"],
+            contextWindow: 200_000,
+            maxTokens: 64_000,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            known: false,
+          },
+          {
+            id: "claude-haiku-4-5",
+            name: "Claude Haiku 4.5",
+            reasoning: false,
+            input: ["text"],
+            contextWindow: 200_000,
+            maxTokens: 16_000,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            known: false,
+          },
+        ],
       },
-    ]);
-    const html = await context.page();
-    expect(html).toContain("owner@example.com");
-    expect(html).toContain('data-sign-in-out="claude"');
-    expect(html).toContain("data-sign-in-revocation=");
-    expect(context.store.auditLog(5).map((entry) => entry.action)).toEqual([
-      "endpoint.sign-in",
-      "endpoint.sign-in.start",
-    ]);
-    expect(context.leaks()).toEqual([]);
-    for (const secret of context.anthropic.secrets()) expect(html + done.text).not.toContain(secret);
-    // The start's answer is the authorize URL (its state and challenge are the browser's to carry), and no token.
-    for (const token of context.anthropic.issued) expect(started.text).not.toContain(token);
+    ],
+  });
+  await context.sealed.put(
+    "endpoint/claude/oauth",
+    JSON.stringify({
+      type: "oauth",
+      signIn: "claude",
+      access: "sk-ant-oat01-legacy-access-token",
+      refresh: "sk-ant-ort01-legacy-refresh-token",
+      expires: NOW + 28_800_000,
+    }),
+  );
+  await context.sealed.put(
+    "endpoint/claude/sign-in-pending",
+    JSON.stringify({ signIn: "claude", state: "s", verifier: "v", startedAt: NOW - 1000 }),
+  );
+  context.kv.put(signInStatusKey("claude"), {
+    kind: "claude",
+    signedIn: true,
+    email: "owner@example.com",
+    clientId: null,
+    subject: null,
+    signedInAt: NOW - 60_000,
+    expiresAt: NOW + 28_800_000,
+    refreshedAt: null,
+    pendingSince: null,
+    problem: null,
+    problemAt: null,
+    baseUrl: null,
+  });
+  context.kv.put("t3flare:sign-ins:index", ["claude"]);
+};
+
+describe("retired Claude subscription on Model endpoints (ADR-0051, SPI-1467)", () => {
+  it("removes Sign in with Claude from the Settings page while keeping ChatGPT and Copilot", async () => {
+    const html = await (await setup()).page();
+    expect(html).not.toContain('data-sign-in-kind="claude"');
+    expect(html).not.toContain("Sign in with Claude");
+    expect(html).toContain('data-sign-in-kind="chatgpt"');
+    expect(html).toContain('data-sign-in-kind="copilot"');
   });
 
-  it("reads a signed-in Claude endpoint's model list again with its token as a bearer, with the OAuth beta", async () => {
+  it("refuses saving a new auth:'claude' endpoint and starting a 'claude' sign-in with the migration notice", async () => {
     const context = await setup();
-    await claudeSignInFlow(context);
-    const read = await context.post(
+    const saved = await context.post(
       {
+        op: "save",
         endpoint: {
           id: "claude",
           label: "Claude",
           api: "anthropic-messages",
           baseUrl: "https://api.anthropic.com",
           auth: "claude",
+          models: ["claude-sonnet-4-6"],
         },
       },
-      "endpoints/discover",
+      "endpoints",
     );
-    expect(read.status).toBe(200);
-    expect(context.discovered.at(-1)).toEqual({
-      baseUrl: "https://api.anthropic.com",
-      apiKey: undefined,
-      headers: { authorization: `Bearer ${context.anthropic.accessTokens[0]}`, "anthropic-beta": "oauth-2025-04-20" },
+    expect(saved.status).toBe(400);
+    expect(saved.text).toContain(LEGACY_CLAUDE_NOTICE);
+
+    const started = await context.post({
+      op: "start",
+      id: "claude",
       signIn: "claude",
+      label: "Claude",
+      acknowledgedTerms: true,
     });
-    for (const token of context.anthropic.issued) expect(read.text).not.toContain(token);
+    expect(started.status).toBe(400);
+    expect(started.text).toContain(LEGACY_CLAUDE_NOTICE);
+    expect(context.endpoints.load().endpoints).toEqual([]);
   });
 
-  it("drops a fresh grant whose endpoint cannot be saved (the endpoints' stored value full), and says where to remove it", async () => {
+  it("reads, lists, and renders a legacy auth:'claude' endpoint without crashing, excludes it from pickers/defaults, refuses its cached token, and deletes it cleanly", async () => {
     const context = await setup();
-    fillEndpoints(context.kv, 100);
-    const { done } = await claudeSignInFlow(context);
-    expect(JSON.parse(done.text)).toMatchObject({
+    await seedLegacyClaude(context);
+    // Also add an API-key endpoint so we verify defaults/pickers skip the legacy Claude endpoint and pick the active one.
+    const added = await context.post(
+      {
+        op: "save",
+        endpoint: {
+          id: "anthropic-api",
+          label: "Anthropic",
+          api: "anthropic-messages",
+          baseUrl: "https://api.anthropic.com",
+          auth: "api-key",
+          models: ["claude-haiku-4-5"],
+        },
+        apiKey: "sk-ant-api03-valid-key",
+      },
+      "endpoints",
+    );
+    expect(added.status).toBe(200);
+
+    // Pickers & defaults skip the legacy Claude endpoint and select the active API-key endpoint.
+    const loaded = context.endpoints.load();
+    expect(defaultModelSlug(loaded)).toBe("anthropic-api/claude-haiku-4-5");
+    expect(defaultTextModel(loaded)).toBe("anthropic-api/claude-haiku-4-5");
+    expect(snapshotModels(loaded).map((m) => m.slug)).toEqual(["anthropic-api/claude-haiku-4-5"]);
+
+    // Broker and store never hand out the lingering sealed legacy Claude token.
+    expect(await context.signIns.access("claude")).toEqual({
       ok: false,
-      error: expect.stringMatching(
-        /could not be saved \(the endpoints would take \d+ bytes stored, past the \d+ one Durable Object value holds\), so the sign-in was dropped here\. Anthropic offers no revocation to apps: .*claude\.ai/,
-      ),
-    });
-    expect(await context.signIns.read("claude")).toBeUndefined();
-    expect(context.leaks()).toEqual([]);
-  });
-
-  it("gives a Session the token for the endpoint's target only", async () => {
-    const context = await setup();
-    await claudeSignInFlow(context);
-    expect(await context.endpoints.credential({ endpointId: "claude", target: CLAUDE_TARGET })).toEqual({
-      apiKey: context.anthropic.accessTokens[0],
-      expiresAt: NOW + 28_800_000,
-    });
-    expect(
-      await context.endpoints.credential({
-        endpointId: "claude",
-        target: { ...CLAUDE_TARGET, baseUrl: "https://gw.example" },
-      }),
-    ).toEqual({ apiKey: null, changed: true });
-    // The relay does not carry a sign-in yet (SPI-1171).
-    expect((await context.endpoints.resolve("claude"))?.apiKey).toBeUndefined();
-  });
-
-  it("refuses another attempt's code at once, and keeps the attempt waiting", async () => {
-    const context = await setup();
-    const first = JSON.parse(
-      (await context.post({ op: "start", id: "claude", signIn: "claude", acknowledgedTerms: true })).text,
-    ) as { authorizeUrl: string };
-    const stale = context.anthropic.approve(first.authorizeUrl);
-    await context.post({ op: "start", id: "claude", signIn: "claude", acknowledgedTerms: true });
-    const done = await context.post({ op: "complete", id: "claude", pasted: stale });
-    expect(JSON.parse(done.text)).toMatchObject({
-      ok: false,
-      error: expect.stringMatching(/does not belong to the sign-in in progress/),
-    });
-    expect(context.anthropic.counts.exchanges).toBe(0);
-    expect(context.signIns.status("claude").pendingSince).not.toBeNull();
-    expect(context.leaks()).toEqual([]);
-  });
-
-  it("signs out: the tokens deleted here and the Sessions stopped; nothing sent to Anthropic, and the answer says where to remove the grant", async () => {
-    const context = await setup();
-    await claudeSignInFlow(context);
-    const sent = context.anthropic.requests.length;
-    const out = JSON.parse((await context.post({ op: "sign-out", id: "claude" })).text) as Record<string, unknown>;
-    expect(out).toMatchObject({
-      ok: true,
       signedOut: true,
-      revoked: false,
-      revocation: expect.stringMatching(/claude\.ai, under Settings, Claude Code/),
+      problem: LEGACY_CLAUDE_NOTICE,
     });
-    expect(context.anthropic.requests).toHaveLength(sent);
-    expect(context.stopped).toEqual(["claude"]);
-    expect(await context.endpoints.credential({ endpointId: "claude", target: CLAUDE_TARGET })).toMatchObject({
+    expect(await context.endpoints.credential({ endpointId: "claude", target: CLAUDE_TARGET })).toEqual({
       apiKey: null,
       signedOut: true,
+      problem: LEGACY_CLAUDE_NOTICE,
     });
-    expect(await context.page()).toContain('data-sign-in-again="claude"');
-    expect(context.leaks()).toEqual([]);
-  });
 
-  it("removing a signed-in Claude endpoint signs it out and says the grant stays at claude.ai", async () => {
-    const context = await setup();
-    await claudeSignInFlow(context);
-    const removed = JSON.parse((await context.post({ op: "remove", id: "claude" }, "endpoints")).text) as Record<
-      string,
-      unknown
-    >;
-    expect(removed).toMatchObject({ ok: true, revocation: expect.stringMatching(/claude\.ai/) });
+    // Listing endpoints and rendering Settings page succeed with the actionable migration notice + Delete button only.
+    const listRes = await handleHarness(new Request(`https://${HOST}/_t3flare/settings/api/endpoints`), context.deps);
+    expect(listRes.status).toBe(200);
+    const html = await context.page();
+    expect(html).toContain("data-legacy-claude-endpoint");
+    expect(html).toContain(escapeHtml(LEGACY_CLAUDE_NOTICE));
+    expect(html).toContain('data-endpoint-remove="claude"');
+    expect(html).not.toContain('data-sign-in-out="claude"');
+    expect(html).not.toContain('data-sign-in-again="claude"');
+    expect(html).not.toContain("sk-ant-oat01-legacy-access-token");
+
+    // Attempting to sign in or complete on the legacy endpoint is refused cleanly without crashing.
+    expect((await context.post({ op: "complete", id: "claude", pasted: "abc#def" })).status).toBe(400);
+
+    // Deleting the legacy endpoint succeeds, stops Sessions, and clears sealed tokens + KV sign-in status.
+    const removed = await context.post({ op: "remove", id: "claude" }, "endpoints");
+    expect(removed.status).toBe(200);
+    expect(JSON.parse(removed.text)).toMatchObject({ ok: true });
     expect(context.stopped).toEqual(["claude"]);
-    expect(await context.signIns.read("claude")).toBeUndefined();
-    expect(context.leaks()).toEqual([]);
+    expect(context.endpoints.load().endpoints.map((e) => e.id)).toEqual(["anthropic-api"]);
+    expect(await context.sealed.open("endpoint/claude/oauth")).toBeUndefined();
+    expect(await context.sealed.open("endpoint/claude/sign-in-pending")).toBeUndefined();
+    expect(context.kv.get(signInStatusKey("claude"))).toBeUndefined();
+    expect(context.signIns.known()).toEqual([]);
   });
 
-  it("refuses a Claude subscription's token as an API-key endpoint's key: only a Claude sign-in sends Claude Code's request shape", async () => {
+  it("refuses a Claude subscription's token as an API-key endpoint's key and points to Claude CLI sign-in", async () => {
     const context = await setup();
     const saved = await context.post(
       {
@@ -554,7 +550,7 @@ describe("Claude on the Settings page (SPI-1165)", () => {
       "endpoints",
     );
     expect(saved.status).toBe(400);
-    expect(saved.text).toMatch(/Claude subscription's token, not an API key: use Sign in with Claude/);
+    expect(saved.text).toMatch(/Claude subscription token, not an API key.*Settings → Providers → Claude/);
     expect(context.endpoints.load().endpoints).toEqual([]);
     expect(JSON.stringify([...context.kv.map.entries()])).not.toContain("sk-ant-oat01-copied");
   });
@@ -847,7 +843,6 @@ describe("the owner's acknowledgement of the vendor's terms before a sign-in", (
         expect(refused.text).toContain(terms.docs);
       }
       expect(context.signIns.status(kind).pendingSince).toBeNull();
-      expect(context.anthropic.requests).toHaveLength(0);
       expect(context.github.requests).toHaveLength(0);
       expect(context.store.auditLog(5)).toEqual([]);
       // With it, the same start goes ahead, and the audit records the acknowledgement.

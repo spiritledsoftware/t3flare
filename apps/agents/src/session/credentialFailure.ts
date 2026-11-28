@@ -1,6 +1,13 @@
 // Why the Environment gave no credential for a Model endpoint (SPI-1162, SPI-1164), as a Session's turn, text generation
 // and the model relay (SPI-1171) say it: typed, with a fixed text naming the endpoint and, for a sign-in, the sign-in.
-import { type EndpointCredential, endpointLabel, type ModelEndpoint, signInOf } from "@t3flare/models/endpoints";
+import {
+  type EndpointCredential,
+  endpointLabel,
+  isLegacyClaudeAuth,
+  LEGACY_CLAUDE_NOTICE,
+  type ModelEndpoint,
+  signInOf,
+} from "@t3flare/models/endpoints";
 import type { EndpointCredentialFailure } from "@t3flare/session-protocol";
 
 /** Why the Environment gave no credential for an endpoint, typed, with the turn's (or the text generation's) text. */
@@ -14,9 +21,10 @@ export const credentialFailure = (
     message: string,
     retryable: boolean,
   ): EndpointCredentialFailure => ({ endpointId: endpoint.id, kind, message, retryable });
-  const signIn = signInOf(endpoint.auth);
   if (changed === true)
     return failure("changed", `${named} changed or was removed since this Session took it: retry the turn.`, true);
+  if (isLegacyClaudeAuth(endpoint.auth)) return failure("signed_out", `${named}: ${LEGACY_CLAUDE_NOTICE}`, false);
+  const signIn = signInOf(endpoint.auth);
   if (signIn !== undefined) {
     const why = problem === undefined ? "" : ` (${problem})`;
     return signedOut === true

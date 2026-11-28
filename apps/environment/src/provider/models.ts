@@ -3,7 +3,13 @@
 import type { ModelCapabilities, ProviderOptionChoice, ServerProviderModel } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { DEFAULT_THINKING, THINKING_LEVELS } from "@t3flare/models";
-import { defaultModelSlug, EMPTY_ENDPOINTS, endpointSlug, type ModelEndpoints } from "@t3flare/models/endpoints";
+import {
+  defaultModelSlug,
+  EMPTY_ENDPOINTS,
+  endpointSlug,
+  isLegacyClaudeAuth,
+  type ModelEndpoints,
+} from "@t3flare/models/endpoints";
 
 const LABELS: Record<(typeof THINKING_LEVELS)[number], string> = {
   off: "Off",
@@ -38,10 +44,11 @@ const capabilitiesOf = (model: { readonly reasoning: boolean }): ModelCapabiliti
  * endpoint: the provider then needs setup (`driver.ts`).
  */
 export const snapshotModels = (endpoints: ModelEndpoints = EMPTY_ENDPOINTS): ReadonlyArray<ServerProviderModel> => {
+  const active = endpoints.endpoints.filter((endpoint) => !isLegacyClaudeAuth(endpoint.auth));
   const labels = new Map<string, number>();
-  for (const endpoint of endpoints.endpoints) labels.set(endpoint.label, (labels.get(endpoint.label) ?? 0) + 1);
+  for (const endpoint of active) labels.set(endpoint.label, (labels.get(endpoint.label) ?? 0) + 1);
   const defaultSlug = defaultModelSlug(endpoints);
-  return endpoints.endpoints.flatMap((endpoint) => {
+  return active.flatMap((endpoint) => {
     const group = (labels.get(endpoint.label) ?? 0) > 1 ? `${endpoint.label} · ${endpoint.id}` : endpoint.label;
     return endpoint.models.map((model) => {
       const slug = endpointSlug(endpoint.id, model.id);

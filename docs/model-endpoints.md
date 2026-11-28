@@ -26,12 +26,14 @@ agent names the API it needs), and a CLI agent's thread is refused at its start,
      endpoint lists, which can include models its server no longer answers: Commissary's list starts with dated ones
      (`claude-3-5-haiku-20241022`, `claude-3-7-sonnet-20250219`) that it answers with 503. For an endpoint already
      saved, **Edit** it and fix the Models field the same way.
-   - **A subscription sign-in**: ChatGPT (plan usage), Claude (a Pro or Max plan, Claude Code's sign-in) or GitHub
-     Copilot. Start the sign-in, complete it in your browser, paste what the vendor shows when asked. The Environment
-     keeps and refreshes the tokens ([ADR-0018](adr/0018-the-environment-do-is-the-credential-broker-and-each-environment-signs-in-itself.md)).
-     Each vendor's terms bear on this use of your plan, and complying with them is your responsibility: read
+   - **A subscription sign-in**: ChatGPT (plan usage) or GitHub Copilot. Start the sign-in, complete it in your browser,
+     paste what the vendor shows when asked. The Environment keeps and refreshes the tokens
+     ([ADR-0018](adr/0018-the-environment-do-is-the-credential-broker-and-each-environment-signs-in-itself.md)). Each
+     vendor's terms bear on this use of your plan, and complying with them is your responsibility: read
      [Subscription sign-ins and the vendors' terms](#subscription-sign-ins-and-the-vendors-terms) first. The panel asks
-     you to tick an acknowledgement before a sign-in starts. An API key is the supported path.
+     you to tick an acknowledgement before a sign-in starts. An API key is the supported path. (Claude Pro and Max
+     subscriptions do not use Model endpoints — sign in directly to Claude Code via **CLI sign-in** under
+     **Settings → Providers → Claude**, [ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md).)
    - **No auth**: an endpoint that needs no key (a gateway of your own).
 3. Turn on the agents you use (t3's Settings → Providers): Pi Durable, Codex, Claude Code, OpenCode, Pi.
 4. Optionally, add Commissary's MCP tools as a direct server ([below](#commissary)).
@@ -41,13 +43,13 @@ takes a change at its next turn. Nothing is redeployed.
 
 ### Which agent uses which endpoint
 
-| Agent            | Endpoints it runs on                                                                                | How                                                                                                                                                     |
-| ---------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Pi Durable**   | every endpoint, every API                                                                           | pi-ai in its Session, the key asked of the Environment at use time                                                                                      |
-| **Codex**        | OpenAI Responses endpoints, and a ChatGPT sign-in                                                   | the model relay, one Codex provider per endpoint ([ADR-0016](adr/0016-no-vendor-credential-enters-a-container-and-cli-agents-reach-the-model-proxy.md)) |
-| **Claude Code**  | Anthropic Messages endpoints, and a Claude sign-in                                                  | the model relay's model-routed URL                                                                                                                      |
-| **OpenCode**     | Anthropic Messages, OpenAI Responses and OpenAI-compatible Completions endpoints, and every sign-in | the model relay, one OpenCode provider per endpoint                                                                                                     |
-| **Pi** (the CLI) | every endpoint, and every sign-in                                                                   | the model relay, one pi provider per endpoint                                                                                                           |
+| Agent            | Endpoints it runs on                                                                                                    | How                                                                                                                                                                                            |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Pi Durable**   | every endpoint, every API                                                                                               | pi-ai in its Session, the key asked of the Environment at use time                                                                                                                             |
+| **Codex**        | OpenAI Responses endpoints, and a ChatGPT sign-in                                                                       | the model relay, one Codex provider per endpoint ([ADR-0016](adr/0016-no-vendor-credential-enters-a-container-and-cli-agents-reach-the-model-proxy.md))                                        |
+| **Claude Code**  | Anthropic Messages endpoints (or its own direct **CLI sign-in** under Settings → Providers → Claude)                    | the model relay's model-routed URL for Model endpoints; direct to Anthropic for CLI sign-in ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)) |
+| **OpenCode**     | Anthropic Messages, OpenAI Responses and OpenAI-compatible Completions endpoints, and ChatGPT / GitHub Copilot sign-ins | the model relay, one OpenCode provider per endpoint                                                                                                                                            |
+| **Pi** (the CLI) | every endpoint, and ChatGPT / GitHub Copilot sign-ins                                                                   | the model relay, one pi provider per endpoint                                                                                                                                                  |
 
 A CLI agent never holds an endpoint's credential: its process gets a per-process handle, which the Workers swap for the
 key or token outside the Container (ADR-0016's model relay refinements). An endpoint must list at least one model to
@@ -73,11 +75,13 @@ count.
 
 ## Subscription sign-ins and the vendors' terms
 
-A subscription sign-in uses your personal ChatGPT, Claude or GitHub Copilot plan through t3flare: the Environment holds
-the plan's tokens, renews them, and attaches them to the requests of the agents listed
+A subscription sign-in uses your personal ChatGPT or GitHub Copilot plan through t3flare: the Environment holds the
+plan's tokens, renews them, and attaches them to the requests of the agents listed
 [above](#which-agent-uses-which-endpoint), most of which are not the vendor's own apps. Each vendor's terms say
 something about that kind of use. This section quotes them, so you can decide with the vendor's own words in front of
-you.
+you. (Claude Pro and Max subscriptions are no longer supported on Model endpoints per
+[ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md): use Claude Code's
+direct **CLI sign-in** under **Settings → Providers → Claude**, or an **Anthropic API** endpoint with an API key.)
 
 - **You are responsible for complying with each vendor's terms.** Your plan, your account and your agreement with the
   vendor are yours; the vendor may act on an account it finds in breach of them.
@@ -92,44 +96,6 @@ and links here; the Environment refuses a start that does not carry that acknowl
 
 The quotes below are verbatim from the linked pages, read on 2026-11-19. Terms change: the linked page, not this one, is
 what applies.
-
-### Claude sign-in
-
-What t3flare does: the sign-in runs at claude.ai with Claude Code's OAuth client (as pi-ai does). The Environment then
-stores the plan's tokens, renews them, and sends the access token with requests from Pi Durable, Claude Code, OpenCode
-and pi.
-
-Anthropic's Claude Code legal page, section "Authentication and credential use"
-([code.claude.com/docs/en/legal-and-compliance](https://code.claude.com/docs/en/legal-and-compliance), read
-2026-11-19):
-
-> OAuth authentication is intended exclusively for purchasers of Claude Free, Pro, Max, Ultra, Team, and Enterprise
-> subscription plans and is designed to support ordinary use of Claude Code and other native Anthropic applications.
-
-> Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route
-> requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users. Moreover, developers may not
-> collect, store, or intermediate Claude.ai credentials or session tokens — sign-in to a Claude account must complete
-> through Anthropic's own flow.
-
-> Anthropic reserves the right to take measures to enforce these restrictions and may do so without prior notice.
-
-Anthropic's Usage Policy, "Do Not Abuse Our Platform" ([anthropic.com/legal/aup](https://www.anthropic.com/legal/aup),
-effective Nov 12, 2026, read 2026-11-19):
-
-> Resell, proxy, or otherwise provide access to Claude through unauthorized means, including services that route
-> requests through consumer subscriptions or misrepresent the product or client being used
-
-Anthropic's Consumer Terms of Service ([anthropic.com/legal/consumer-terms](https://www.anthropic.com/legal/consumer-terms),
-effective Oct 8, 2025, read 2026-11-19):
-
-> Except when you are accessing our Services via an Anthropic API Key or where we otherwise explicitly permit it, to
-> access the Services through automated or non-human means, whether through a bot, script, or otherwise.
-
-(one of the things the Terms say you may not do) and:
-
-> You may not share your Account login information, Anthropic API key, or Account credentials with anyone else.
-
-The supported path: an **Anthropic API** endpoint with an API key from the Claude Console.
 
 ### ChatGPT sign-in
 

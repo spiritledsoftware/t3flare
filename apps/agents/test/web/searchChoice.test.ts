@@ -28,10 +28,10 @@ const endpoint = (id: string, api: EndpointApi, auth: EndpointAuth, models: Read
 const of = (...endpoints: Array<ReturnType<typeof endpoint>>): ModelEndpoints => ({ revision: 1, endpoints });
 
 describe("searchChoice", () => {
-  // First in the owner's order: endpoints search must skip (another API, a sign-in), each with a small model of its own.
+  // First in the owner's order: endpoints search must skip (another API, a sign-in, a retired legacy Claude sign-in), each with a small model of its own.
   const endpoints = of(
     endpoint("resp", "openai-responses", "api-key", ["gpt-mini"]),
-    endpoint("plan", "anthropic-messages", "claude", ["claude-haiku-5-5"]),
+    endpoint("plan", "anthropic-messages", "claude" as unknown as EndpointAuth, ["claude-haiku-5-5"]),
     endpoint("anth", "anthropic-messages", "api-key", ["claude-sonnet-5-5", "claude-haiku-5-5"]),
     endpoint("open", "anthropic-messages", "none", ["claude-haiku-5-5"]),
   );
@@ -62,7 +62,8 @@ describe("searchChoice", () => {
 
   it("says so, pointing to the Settings page, when no usable endpoint lists a model (sign-ins only, or another API)", () => {
     const signInsOnly = of(
-      endpoint("plan", "anthropic-messages", "claude", ["claude-haiku-5-5"]),
+      endpoint("plan", "anthropic-messages", "claude" as unknown as EndpointAuth, ["claude-haiku-5-5"]),
+      endpoint("gpt", "openai-responses", "chatgpt", ["gpt-mini"]),
       endpoint("resp", "openai-responses", "api-key", ["gpt-mini"]),
     );
     expect(searchChoice("default", signInsOnly)).toEqual({

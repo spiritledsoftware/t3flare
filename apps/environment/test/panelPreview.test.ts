@@ -220,4 +220,23 @@ describe("panel-preview.ts serve", () => {
       record: { test: true, state: "ready" },
     });
   });
+
+  it("renders ChatGPT sign-in without Claude sign-in, shows the retired legacy Claude migration notice, and deletes it cleanly", async () => {
+    const preview = await serve();
+    const html = await (await fetch(preview.url)).text();
+    const csrf = csrfOf(html)!;
+    expect(html).toContain('data-sign-in-kind="chatgpt"');
+    expect(html).toContain('data-sign-in-kind="copilot"');
+    expect(html).not.toContain('data-sign-in-kind="claude"');
+    expect(html).toContain("data-legacy-claude-endpoint");
+    expect(html).toContain('data-endpoint-remove="claude-sub"');
+    expect(html).toContain("Settings → Providers → Claude");
+
+    const removed = await ownerPost(preview, csrf, "endpoints", { op: "remove", id: "claude-sub" });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toMatchObject({ ok: true });
+    const after = await (await fetch(preview.url)).text();
+    expect(after).not.toContain("data-legacy-claude-endpoint");
+    expect(after).toContain('data-endpoint-row="anthropic-api"');
+  });
 });

@@ -33,14 +33,25 @@ export const perImageBase64Of = (api: EndpointApi | undefined): number | undefin
  * The OAuth sign-ins an endpoint may have instead of a key (SPI-1164): the Credential broker (the Environment DO) holds
  * the sign-in's tokens and is their only refresher; a Session asks it for an access token at use time.
  * - `chatgpt`: ChatGPT plan usage through "Sign in with ChatGPT", on OpenAI's public Responses API.
- * - `claude`: a Claude Pro or Max plan through Claude Code's OAuth sign-in, on Anthropic's Messages API (SPI-1165).
  * - `copilot`: a GitHub Copilot plan through GitHub's device flow with the Copilot editor client, on Copilot's Responses
  *   API at the base URL its token names (SPI-1166).
+ * Claude Pro/Max subscriptions moved to Claude Code's direct CLI sign-in under Settings → Providers → Claude (ADR-0051,
+ * SPI-1466, SPI-1467).
  */
-export const SIGN_INS = ["chatgpt", "claude", "copilot"] as const;
+export const SIGN_INS = ["chatgpt", "copilot"] as const;
 export type SignIn = (typeof SIGN_INS)[number];
 
 export type EndpointAuth = "api-key" | "none" | SignIn;
+
+/** Legacy stored `auth` value for the retired Claude subscription Model endpoint (ADR-0051, SPI-1467). */
+export const LEGACY_CLAUDE_AUTH = "claude" as const;
+
+/** Whether a stored or submitted `auth` value is the retired Claude subscription sign-in (ADR-0051, SPI-1467). */
+export const isLegacyClaudeAuth = (auth: unknown): auth is typeof LEGACY_CLAUDE_AUTH => auth === LEGACY_CLAUDE_AUTH;
+
+/** Actionable notice shown when a legacy `auth: "claude"` Model endpoint is saved, listed, relayed, or used (SPI-1467). */
+export const LEGACY_CLAUDE_NOTICE =
+  "Claude subscription sign-in is no longer supported on Model endpoints (ADR-0051): delete this legacy endpoint and sign in via Claude Code's CLI sign-in (Settings → Providers → Claude), or use an Anthropic API key endpoint instead.";
 
 /** Whether an endpoint's auth is a sign-in (its credential is the broker's), not a key or none. */
 export const isSignIn = (auth: EndpointAuth): auth is SignIn => (SIGN_INS as ReadonlyArray<string>).includes(auth);
@@ -107,8 +118,7 @@ export interface SignInKind {
 export const MODEL_ENDPOINTS_DOCS = "https://github.com/spiritledsoftware/t3flare/blob/main/docs/model-endpoints.md";
 
 /**
- * Every sign-in's facts, by kind: the one table SPI-1165 and SPI-1166 add to. The endpoint's API and base URL are the
- * sign-in's, never the owner's.
+ * Every sign-in's facts, by kind. The endpoint's API and base URL are the sign-in's, never the owner's.
  */
 export const SIGN_IN_KINDS: Readonly<Record<SignIn, SignInKind>> = {
   chatgpt: {
@@ -134,33 +144,6 @@ export const SIGN_IN_KINDS: Readonly<Record<SignIn, SignInKind>> = {
       acknowledgement:
         "OpenAI's terms say I may not share my account credentials or make my account available to anyone else; I accept that complying with OpenAI's terms is my responsibility, and that an OpenAI API key is the supported path.",
       docs: `${MODEL_ENDPOINTS_DOCS}#chatgpt-sign-in`,
-    },
-  },
-  claude: {
-    api: "anthropic-messages",
-    baseUrl: "https://api.anthropic.com",
-    title: "Claude",
-    noteTitle: "Your risk",
-    note: "This signs in as Claude Code, with its OAuth client, as pi-ai does. Anthropic's terms may not allow a Claude plan's usage outside its own apps: that risk is yours, chosen knowingly. It needs a Claude Pro or Max plan. Anthropic offers no revocation to apps, so signing out here does not end the grant: remove it at claude.ai, under Settings, Claude Code.",
-    refused: "a Claude Pro or Max plan is needed; otherwise sign in with Claude again on the Settings page.",
-    about: "Use your Claude Pro or Max plan's usage for Pi Durable, on Anthropic's Messages API.",
-    paste: {
-      instructions:
-        "Open the sign-in and approve. Anthropic then shows a code: copy all of it (it holds a #) into the field, then Finish.",
-      placeholder: "code#state",
-    },
-    device: null,
-    credentialBaseUrl: null,
-    revocation:
-      "Anthropic offers no revocation to apps: the grant stays on your Claude account until you remove it at claude.ai, under Settings, Claude Code (Authorization tokens).",
-    // Anthropic takes a Claude sign-in's token as a bearer only with its OAuth beta (SPI-1161 Q4).
-    listHeaders: { "anthropic-beta": "oauth-2025-04-20" },
-    keepsEmail: false,
-    terms: {
-      vendor: "Anthropic",
-      acknowledgement:
-        "Anthropic says it does not permit third-party apps to route requests through Claude plan credentials or to store Claude.ai tokens; I accept that complying with Anthropic's terms is my responsibility, and that an Anthropic API key is the supported path.",
-      docs: `${MODEL_ENDPOINTS_DOCS}#claude-sign-in`,
     },
   },
   copilot: {
@@ -350,9 +333,11 @@ export const isRetiredSlug = (slug: string): boolean =>
 export const selectionSlug = (slug: string, defaultSlug: string | undefined): string =>
   isRetiredSlug(slug) ? (defaultSlug ?? slug) : slug;
 
-/** The default model (SPI-1176): the first model of the first endpoint, in the owner's order, that lists one. */
+/** The default model (SPI-1176): the first model of the first active endpoint, in the owner's order, that lists one. */
 export const defaultModelSlug = (endpoints: ModelEndpoints): string | undefined => {
-  const first = endpoints.endpoints.find((endpoint) => endpoint.models.length > 0);
+  const first = endpoints.endpoints.find(
+    (endpoint) => !isLegacyClaudeAuth(endpoint.auth) && endpoint.models.length > 0,
+  );
   return first === undefined ? undefined : endpointSlug(first.id, first.models[0]!.id);
 };
 
@@ -372,6 +357,7 @@ const SMALL_MODEL = /(?:^|[-_./:])(?:haiku|mini|nano|flash|lite|small|tiny)(?:$|
  */
 export const defaultTextModel = (endpoints: ModelEndpoints): string | undefined => {
   for (const endpoint of endpoints.endpoints) {
+    if (isLegacyClaudeAuth(endpoint.auth)) continue;
     const small = endpoint.models.filter((model) => SMALL_MODEL.test(model.id));
     if (small.length === 0) continue;
     const priced = small.filter((model) => model.known);
@@ -660,6 +646,7 @@ export const validateEndpoint = (
   if ("problem" in base) return { ok: false, error: base.problem };
   const baseUrl = base.url;
   const auth = value.auth ?? "api-key";
+  if (isLegacyClaudeAuth(auth)) return { ok: false, error: LEGACY_CLAUDE_NOTICE };
   if (auth !== "api-key" && auth !== "none" && !(SIGN_INS as ReadonlyArray<unknown>).includes(auth))
     return { ok: false, error: `auth is api-key, none or a sign-in (${SIGN_INS.join(", ")})` };
   if (isSignIn(auth as EndpointAuth)) {

@@ -154,22 +154,31 @@ describe("a Session's limit readings", () => {
     }
   });
 
-  it("reads them on a sign-in endpoint too (the Claude sign-in's own provider)", async () => {
+  it("reads them on a sign-in endpoint too (the ChatGPT sign-in's own provider)", async () => {
     const realNow = Date.now;
     Date.now = () => NOW;
     try {
       const signIn: ModelEndpoint = {
-        ...anthropicEndpoint,
-        id: "claude-plan",
-        auth: "claude",
-        baseUrl: "https://api.anthropic.com",
+        ...responsesEndpoint,
+        id: "chatgpt-plan",
+        auth: "chatgpt",
+        baseUrl: "https://api.openai.com/v1",
       };
       const { readings, models, endpoints } = sessionWith(signIn, (async () =>
-        anthropicAnswer(CLAUDE_HEADERS)) as unknown as typeof fetch);
+        responsesAnswer(CODEX_HEADERS)) as unknown as typeof fetch);
       await endpoints.take(50);
-      const message = await ask(models, "claude-plan", "claude-haiku-5-5");
+      const message = await ask(models, "chatgpt-plan", "gpt-6.1-sol");
       expect(message.stopReason).toBe("stop");
-      expect(readings).toEqual([{ endpointId: "claude-plan", at: NOW, windows: CLAUDE_WINDOWS }]);
+      expect(readings).toEqual([
+        {
+          endpointId: "chatgpt-plan",
+          at: NOW,
+          windows: [
+            { id: "primary", usedPercent: 12.5, resetsAt: IN_2H * 1000, windowMinutes: 300 },
+            { id: "secondary", usedPercent: 40, resetsAt: IN_5D * 1000, windowMinutes: 10080 },
+          ],
+        },
+      ]);
     } finally {
       Date.now = realNow;
     }

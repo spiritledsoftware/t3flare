@@ -74,7 +74,7 @@ const endpoints: ModelEndpoints = {
 };
 
 describe("OpenCode's Model endpoints", () => {
-  it("takes every sign-in through the relay (SPI-1171): ChatGPT, Claude and GitHub Copilot", () => {
+  it("takes active sign-ins through the relay (ChatGPT and GitHub Copilot) and excludes retired legacy auth:'claude'", () => {
     const chatgpt = {
       id: "chatgpt",
       label: "ChatGPT",
@@ -84,13 +84,13 @@ describe("OpenCode's Model endpoints", () => {
       headers: {},
       models: [model("gpt-6.1-sol")],
     };
-    const claude = {
+    const legacyClaude = {
       ...chatgpt,
       id: "claude",
       label: "Claude",
       api: "anthropic-messages" as const,
       baseUrl: "https://api.anthropic.com",
-      auth: "claude" as const,
+      auth: "claude" as unknown as "api-key",
       models: [model("claude-haiku-5-5")],
     };
     const copilot = {
@@ -107,10 +107,10 @@ describe("OpenCode's Model endpoints", () => {
       opencodeRelayOf({ revision: 1, endpoints: [chatgpt] }, undefined)?.endpoints.map((endpoint) => endpoint.id),
     ).toEqual(["chatgpt"]);
     expect(
-      opencodeEndpoints({ revision: 1, endpoints: [...endpoints.endpoints, chatgpt, claude, copilot] }).map(
+      opencodeEndpoints({ revision: 1, endpoints: [...endpoints.endpoints, chatgpt, legacyClaude, copilot] }).map(
         (endpoint) => endpoint.id,
       ),
-    ).toEqual(["comm", "openai", "or", "chatgpt", "claude", "copilot"]);
+    ).toEqual(["comm", "openai", "or", "chatgpt", "copilot"]);
   });
 
   it("takes the endpoints of the three APIs OpenCode speaks that list a model, in the owner's order", () => {

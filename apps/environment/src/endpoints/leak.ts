@@ -4,7 +4,7 @@
 // sign-in's refresh token is its GitHub token), read without renewing and hashed in the Environment DO
 // (`signInLeakPatterns`): none leaves it by value, none shorter than the scanner's minimum leaves at all, and none may be
 // in the Container.
-import { isSignIn, type ModelEndpoints } from "@t3flare/models/endpoints";
+import { isLegacyClaudeAuth, isSignIn, type ModelEndpoints } from "@t3flare/models/endpoints";
 import type { ModelRelayTarget } from "@t3flare/models/relay";
 import { type CredentialPattern, MIN_SCANNED_LENGTH, patternOf } from "@t3flare/sandbox-image/leakscan";
 
@@ -58,7 +58,7 @@ export const endpointLeakCredentials = async (source: LeakKeySource): Promise<Le
     if (target.ok && target.key !== null) credentials.push({ name: `endpoint:${id}`, value: target.key });
   };
   for (const endpoint of (await source.endpoints()).endpoints) {
-    if (isSignIn(endpoint.auth)) {
+    if (isSignIn(endpoint.auth) || isLegacyClaudeAuth(endpoint.auth)) {
       const hashed = await source.signIn(endpoint.id);
       patterns.push(...hashed.patterns);
       notScanned.push(...hashed.tooShort.map((name) => ({ name, where: "everywhere" as const })));

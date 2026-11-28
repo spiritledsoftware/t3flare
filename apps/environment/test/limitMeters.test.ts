@@ -77,7 +77,7 @@ const endpoints: ModelEndpoints = {
       label: "Claude plan",
       api: "anthropic-messages",
       baseUrl: "https://api.anthropic.com",
-      auth: "claude",
+      auth: "api-key",
       headers: {},
       models: [model],
     },

@@ -211,7 +211,7 @@ What t3flare passes to t3's generic ACP adapter (`makeAcpAdapterV2`) to run Clau
 _Avoid_: ACP driver, registry agent (t3's ACP Registry driver is another thing, refused)
 
 **Managed settings**:
-Claude Code's highest settings source, shared by every Claude process in a Container: where its requests go and how it gets its key, and the permissions a repository's `.claude/` cannot override. Its requests go to the Model relay's Model-routed URL with the process's Handle as its key. OpenCode's counterpart is its **system configuration**, `/etc/opencode/opencode.json`: where its requests go, the Model relay's per-endpoint URLs.
+Claude Code's highest settings source, written per process into each Claude process's ephemeral home (`${home}/managed-settings.json`, served to `claude` via `/etc/claude-code/managed-settings.json`'s static `policyHelper`, `t3flare-claude-policy`, and to `claude-agent-acp` via `claude-handle-unset.cjs`) so concurrent **CLI sign-in** and **Model relay** sessions in one Container stay isolated and a repository's `.claude/` cannot override any managed key. In relay mode, its requests go to the Model relay's Model-routed URL with the process's Handle as its key; in direct CLI sign-in mode, `apiKeyHelper` and `ANTHROPIC_BASE_URL` are pinned empty and `allowedProviders` is pinned to `["anthropic"]`. OpenCode's counterpart is its **system configuration**, `/etc/opencode/opencode.json`: where its requests go, the Model relay's per-endpoint URLs.
 
 ## Tools
 
@@ -514,11 +514,11 @@ The usage windows one Model endpoint answer reported in its vendor's rate-limit 
 _Avoid_: quota report, usage record (that counts tokens)
 
 **Subscription**:
-An Owner's own paid plan with a model vendor (ChatGPT, Claude Pro or Max, GitHub Copilot), signed in to as a **Model endpoint** on the **Settings page**, as opposed to an API key or a **CLI sign-in**. It belongs to one Owner and one Deployment and is never shared.
+An Owner's own paid plan with a model vendor (ChatGPT plan usage, or GitHub Copilot), signed in to as a **Model endpoint** on the **Settings page**, as opposed to an API key or a **CLI sign-in** (Claude Pro or Max lives under **CLI sign-in**, [ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)). It belongs to one Owner and one Deployment and is never shared.
 _Avoid_: Subscription login, OAuth, account
 
 **CLI sign-in**:
-An Owner's sign-in owned directly by an unmodified **CLI agent** (Antigravity's Google or Gemini Enterprise account, and later Claude Code's Claude plan) talking straight to its vendor, never shared with **Pi Durable** or another **CLI agent** and never routed through the **Model relay**; its opaque auth files are kept sealed in the **Environment DO** and materialized only in that CLI's ephemeral **Container**-local home.
+An Owner's sign-in owned directly by an unmodified **CLI agent** (Antigravity's Google or Gemini Enterprise account, and Claude Code's Claude Pro or Max plan) talking straight to its vendor, never shared with **Pi Durable** or another **CLI agent** and never routed through the **Model relay**; its opaque auth files are kept sealed in the **Environment DO** and materialized only in that CLI's ephemeral **Container**-local home.
 _Avoid_: native sign-in, direct sign-in, vendor login, Subscription
 
 **Credential broker**:

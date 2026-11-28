@@ -179,7 +179,7 @@ input.switch{appearance:none;margin:0}
 .callout{display:flex;gap:.625rem;align-items:flex-start;margin:0 1rem 1rem;padding:.625rem .75rem;border-radius:var(--radius);border:1px solid var(--err-line);background:var(--err-soft);font-size:.8125rem}
 .callout svg.i{margin-top:.125rem;color:var(--err)}
 .callout strong{display:block;font-weight:550}
-.callout p,.callout li{color:var(--fg);overflow-wrap:anywhere}
+.callout p,.callout li{color:var(--fg);overflow-wrap:anywhere;max-width:65ch}
 .callout .mono{font-size:.75rem}
 .callout-warn{border-color:var(--warn-line);background:var(--warn-soft)}
 .callout-warn svg.i{color:var(--warn)}

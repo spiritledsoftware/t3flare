@@ -3,12 +3,12 @@
 // mid-thread is the next request's), as a bearer, at the base URL the sign-in's kind allows (`signInRequestTarget`, the
 // Session's rule). This module is everything the relay does for a sign-in beyond that:
 //
-// - Only the kind's inference paths are carried (`SIGN_IN_RELAY_PATHS`: Messages, Responses), as a POST; any other path
-//   below the vendor's base URL (an account's or a key-minting call) is refused before the vendor is asked.
+// - Only the kind's inference paths are carried (`SIGN_IN_RELAY_PATHS`: Responses), as a POST; any other path
+//   below the vendor's base URL is refused before the vendor is asked.
 // - The body is read whole (the model-routed URL's cap) and shaped by the Session's own table (`SIGN_IN_REQUESTS`): the
-//   body's rules (ChatGPT plan usage's, Copilot's), then the relay's own headers and body rule (Claude's betas, headers
-//   and identity block; Copilot's dynamic headers). A body that is no JSON, or that the rules leave as it was, goes on
-//   byte for byte, and a request the CLI did not stream is not made a streamed one.
+//   body's rules (ChatGPT plan usage's, Copilot's), then the relay's own headers (Copilot's dynamic headers). A body
+//   that is no JSON, or that the rules leave as it was, goes on byte for byte, and a request the CLI did not stream is
+//   not made a streamed one.
 // - When the broker gives no token (signed out, its renewal refused, or a passing failure), the CLI gets an error in its
 //   API's own shape whose message names the sign-in (the Session's text), and the process's last answer is that failure,
 //   as SPI-1172's table classes it, so t3 shows it. A passing failure carries `retry-after` while the vendor's back-off

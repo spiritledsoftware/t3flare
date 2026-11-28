@@ -71,20 +71,25 @@ describe("Claude Code's Model endpoints", () => {
     expect(claudeRelayOf(undefined, undefined)).toBeUndefined();
   });
 
-  it("takes a Claude sign-in through the relay (SPI-1171), and no other sign-in", () => {
-    const signIn = {
+  it("excludes retired legacy auth:'claude' and non-Anthropic sign-ins from the Model relay (ADR-0051, SPI-1467)", () => {
+    const legacyClaude = {
       ...endpoints.endpoints[1]!,
       id: "claude",
       baseUrl: "https://api.anthropic.com",
-      auth: "claude" as const,
+      auth: "claude" as unknown as "api-key",
     };
-    expect(claudeRelayOf({ revision: 1, endpoints: [signIn] }, undefined)?.endpoints).toEqual(["claude"]);
-    expect(claudeRelayOf({ revision: 1, endpoints: [signIn, endpoints.endpoints[2]!] }, undefined)?.endpoints).toEqual([
-      "claude",
-      "comm2",
-    ]);
+    expect(claudeRelayOf({ revision: 1, endpoints: [legacyClaude] }, undefined)).toBeUndefined();
+    expect(
+      claudeRelayOf({ revision: 1, endpoints: [legacyClaude, endpoints.endpoints[2]!] }, undefined)?.endpoints,
+    ).toEqual(["comm2"]);
+    expect(claudeModelsOf({ revision: 1, endpoints: [legacyClaude] })).toEqual([]);
     // A Copilot sign-in speaks Responses, not Claude Code's API; a ChatGPT one too. Neither is Claude Code's.
-    const copilot = { ...signIn, id: "copilot", api: "openai-responses" as const, auth: "copilot" as const };
+    const copilot = {
+      ...endpoints.endpoints[1]!,
+      id: "copilot",
+      api: "openai-responses" as const,
+      auth: "copilot" as const,
+    };
     expect(claudeRelayOf({ revision: 1, endpoints: [copilot] }, undefined)).toBeUndefined();
   });
 

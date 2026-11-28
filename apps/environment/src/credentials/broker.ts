@@ -27,7 +27,15 @@
 // survives an isolate's restart (the spike: pi-ai's in-memory `login()` does not). What the panel shows is a status
 // record with no secret: signed in or not, the account's email, the token's expiry, the attempt's start, the last
 // problem. Each sign-in kind's vendor (signIn.ts) does the talking; nothing here logs a token.
-import { type Credential, type CredentialStore, SIGN_IN_KINDS, type SignIn } from "@t3flare/models/endpoints";
+import {
+  type Credential,
+  type CredentialStore,
+  isLegacyClaudeAuth,
+  isSignIn,
+  LEGACY_CLAUDE_NOTICE,
+  type SignIn,
+  signInOf,
+} from "@t3flare/models/endpoints";
 import type { SignInRefusal } from "@t3flare/models/relay";
 
 import type { NamedSecret } from "../endpoints/leak.ts";
@@ -158,13 +166,16 @@ const completing = new WeakMap<object, Map<string, Promise<SignInCompletion>>>()
 
 const log = (event: Record<string, unknown>) => console.log(JSON.stringify({ t3flare: "sign-in", ...event }));
 
-const isSignedIn = (
-  credential: Credential | undefined,
-): credential is SignInCredential & Credential & { readonly signIn: SignIn } =>
+const hasOAuthTokens = (credential: Credential | undefined): credential is SignInCredential & Credential =>
   credential?.type === "oauth" &&
   typeof credential.access === "string" &&
   typeof credential.refresh === "string" &&
   typeof credential.signIn === "string";
+
+const isSignedIn = (
+  credential: Credential | undefined,
+): credential is SignInCredential & Credential & { readonly signIn: SignIn } =>
+  hasOAuthTokens(credential) && isSignIn(credential.signIn as SignIn);
 
 export const credentialBroker = (deps: BrokerDeps): CredentialBroker => {
   const { kv, sealed, vendors } = deps;
@@ -198,11 +209,12 @@ export const credentialBroker = (deps: BrokerDeps): CredentialBroker => {
   };
   /**
    * The account's fields as a sign-out leaves them: its subject always forgotten, its email kept only where its kind's
-   * next sign-in is hinted with it (`SignInKind.keepsEmail`: ChatGPT's); otherwise (Claude) neither is kept.
+   * next sign-in is hinted with it (`SignInKind.keepsEmail`: ChatGPT's); otherwise neither is kept.
    */
   const forgotten = (endpointId: string): Pick<SignInStatus, "subject" | "email"> => {
     const { kind, email } = status(endpointId);
-    return { subject: null, email: kind !== null && SIGN_IN_KINDS[kind].keepsEmail ? email : null };
+    const known = kind === null ? undefined : signInOf(kind);
+    return { subject: null, email: known?.keepsEmail === true ? email : null };
   };
   const notSignedIn = (endpointId: string): BrokerAccess => ({
     ok: false,
@@ -328,6 +340,8 @@ export const credentialBroker = (deps: BrokerDeps): CredentialBroker => {
   };
   const access = async (endpointId: string): Promise<BrokerAccess> => {
     const stored = await read(endpointId);
+    if (hasOAuthTokens(stored) && isLegacyClaudeAuth(stored.signIn))
+      return { ok: false, signedOut: true, problem: LEGACY_CLAUDE_NOTICE };
     if (!isSignedIn(stored)) return notSignedIn(endpointId);
     return fresh(stored) ? granted(stored.signIn, stored) : serial(endpointId, () => renew(endpointId));
   };
@@ -378,7 +392,13 @@ export const credentialBroker = (deps: BrokerDeps): CredentialBroker => {
 
   const completeAttempt = async (endpointId: string, text: string, pasted: string): Promise<SignInCompletion> => {
     const pending = JSON.parse(text) as PendingSignIn & { readonly signIn: SignIn };
-    const vendor = vendors[pending.signIn];
+    if (isLegacyClaudeAuth(pending.signIn)) {
+      await serial(endpointId, async () => {
+        if ((await sealed.open(pendingName(endpointId))) === text) sealed.remove(pendingName(endpointId));
+      });
+      return { ok: false, problem: LEGACY_CLAUDE_NOTICE };
+    }
+    const vendor = isSignIn(pending.signIn) ? vendors[pending.signIn] : undefined;
     if (vendor === undefined)
       return { ok: false, problem: "No sign-in is waiting for a pasted address: start the sign-in again." };
     // No lapse of t3flare's own (SPI-1366): the vendor's exchange refuses a code past its life, and a new start or a
@@ -509,7 +529,7 @@ export const credentialBroker = (deps: BrokerDeps): CredentialBroker => {
     status,
     secrets: async (endpointId) => {
       const stored = await read(endpointId);
-      return isSignedIn(stored)
+      return hasOAuthTokens(stored)
         ? [
             { name: `sign-in:${endpointId}:access`, value: stored.access },
             { name: `sign-in:${endpointId}:refresh`, value: stored.refresh },

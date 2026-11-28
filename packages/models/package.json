@@ -13,7 +13,6 @@
     "./limits": "./src/limits.ts",
     "./redact": "./src/redact.ts",
     "./failures": "./src/failures.ts",
-    "./claudeOAuth": "./src/claudeOAuth.ts",
     "./copilotOAuth": "./src/copilotOAuth.ts"
   },
   "scripts": {

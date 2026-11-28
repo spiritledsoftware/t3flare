@@ -1,11 +1,12 @@
 // The model relay's target (SPI-1167): what the Environment answers a Workspace DO for an endpoint, from the store's
 // `resolve`: the endpoint's base URL, its own headers and its key in the header its API takes, or why not.
+import { LEGACY_CLAUDE_NOTICE } from "@t3flare/models/endpoints";
 import { relayTargetOf } from "@t3flare/models/relay";
 import { describe, expect, it } from "vitest";
 
 import { sealedStore } from "../src/credentials/sealed.ts";
 import type { BrokerAccess } from "../src/credentials/broker.ts";
-import { endpointStore } from "../src/endpoints/store.ts";
+import { ENDPOINTS_KEY, endpointStore } from "../src/endpoints/store.ts";
 
 const memory = () => {
   const map = new Map<string, unknown>();
@@ -121,14 +122,6 @@ describe("the model relay's target", () => {
       auth: "chatgpt",
       models: ["gpt-5-mini"],
     };
-    const claude = {
-      id: "claude",
-      label: "Claude",
-      api: "anthropic-messages",
-      baseUrl: "https://api.anthropic.com",
-      auth: "claude",
-      models: ["claude-haiku-5-5"],
-    };
     const copilot = {
       id: "copilot",
       label: "GitHub Copilot",
@@ -162,18 +155,29 @@ describe("the model relay's target", () => {
       expect(signIns.asked).toEqual(["chatgpt", "chatgpt"]);
     });
 
-    it("sends a Claude sign-in's token as a bearer, never as Anthropic's API key header", async () => {
-      const { store } = setup(undefined, broker([{ ok: true, accessToken: "sk-ant-oat01-relay", expiresAt: 1 }]));
-      await store.save(claude, {});
-      const answer = await target(store, "claude");
-      expect(answer).toEqual({
-        ok: true,
-        api: "anthropic-messages",
-        auth: "claude",
-        baseUrl: "https://api.anthropic.com",
-        headers: { authorization: "Bearer sk-ant-oat01-relay" },
-        key: "sk-ant-oat01-relay",
+    it("refuses a retired legacy auth:'claude' endpoint in storage with 410 and the migration notice (SPI-1467)", async () => {
+      const signIns = broker([{ ok: true, accessToken: "should-never-be-called", expiresAt: 1 }]);
+      const { kv, store } = setup(undefined, signIns);
+      kv.put(ENDPOINTS_KEY, {
+        revision: 1,
+        endpoints: [
+          {
+            id: "claude",
+            label: "Claude",
+            api: "anthropic-messages",
+            baseUrl: "https://api.anthropic.com",
+            auth: "claude",
+            headers: {},
+            models: [],
+          },
+        ],
       });
+      expect(await target(store, "claude")).toEqual({
+        ok: false,
+        status: 410,
+        message: `The Model endpoint "claude": ${LEGACY_CLAUDE_NOTICE}`,
+      });
+      expect(signIns.asked).toEqual([]);
     });
 
     it("takes a Copilot token's base URL and editor headers only where its kind allows that host", async () => {
@@ -237,11 +241,11 @@ describe("the model relay's target", () => {
 
     it("refuses a sign-in in an Environment with no Credential broker as signed out", async () => {
       const { store } = setup();
-      await store.save(claude, {});
-      expect(await target(store, "claude")).toMatchObject({
+      await store.save(chatgpt, {});
+      expect(await target(store, "chatgpt")).toMatchObject({
         ok: false,
         status: 401,
-        signIn: { kind: "claude", signedOut: true },
+        signIn: { kind: "chatgpt", signedOut: true },
       });
     });
   });

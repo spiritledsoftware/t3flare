@@ -65,11 +65,11 @@ describe("pi's endpoints", () => {
 });
 
 describe("pi's endpoints and sign-ins", () => {
-  it("takes every sign-in through the relay (SPI-1171): ChatGPT, Claude and GitHub Copilot", () => {
+  it("takes active sign-ins through the relay (ChatGPT and GitHub Copilot) and excludes retired legacy auth:'claude'", () => {
     const chatgpt = { ...endpoint("chatgpt", "openai-responses", [model("gpt-6.1-sol")]), auth: "chatgpt" as const };
-    const claude = {
+    const legacyClaude = {
       ...endpoint("claude", "anthropic-messages", [model("claude-haiku-5-5")]),
-      auth: "claude" as const,
+      auth: "claude" as unknown as "api-key",
     };
     const copilot = { ...endpoint("copilot", "openai-responses", [model("gpt-6.1-sol")]), auth: "copilot" as const };
     expect(piEndpoints({ revision: 1, endpoints: [chatgpt] }).map((entry) => entry.id)).toEqual(["chatgpt"]);
@@ -79,10 +79,10 @@ describe("pi's endpoints and sign-ins", () => {
     ]);
     const both = endpoints(endpoint("comm", "anthropic-messages", [model("c")]));
     expect(
-      piRelayOf({ revision: 1, endpoints: [chatgpt, claude, copilot, ...both.endpoints] })?.endpoints.map(
+      piRelayOf({ revision: 1, endpoints: [chatgpt, legacyClaude, copilot, ...both.endpoints] })?.endpoints.map(
         (entry) => entry.id,
       ),
-    ).toEqual(["chatgpt", "claude", "copilot", "comm"]);
+    ).toEqual(["chatgpt", "copilot", "comm"]);
   });
 });
 

@@ -16,7 +16,6 @@
 // sign-in's (SPI-1166) stored base URL is a stand-in: the broker gives the one its token names, with the editor headers,
 // beside each token.
 import { storedValueProblem } from "@t3flare/harness-registry";
-import { CLAUDE_OAUTH_TOKEN_MARK } from "@t3flare/models/claudeOAuth";
 import {
   EMPTY_ENDPOINTS,
   type EndpointApi,
@@ -26,7 +25,9 @@ import {
   type EndpointInput,
   type EndpointModel,
   type EndpointModelInput,
+  isLegacyClaudeAuth,
   isSignIn,
+  LEGACY_CLAUDE_NOTICE,
   type ModelEndpoint,
   type ModelEndpoints,
   sameTarget,
@@ -34,6 +35,9 @@ import {
 } from "@t3flare/models/endpoints";
 import { knownModel } from "@t3flare/models/known";
 import { NO_CREDENTIAL_BROKER } from "@t3flare/models/relay";
+
+/** Prefix of a Claude subscription OAuth access token: refused as a Model endpoint API key (ADR-0051, SPI-1467). */
+const CLAUDE_OAUTH_TOKEN_MARK = "sk-ant-oat";
 
 import type { BrokerAccess, CredentialBroker } from "../credentials/broker.ts";
 import { CredentialsKeyMissing, type SealedMark, type SealedStore } from "../credentials/sealed.ts";
@@ -138,6 +142,7 @@ export const endpointStore = (
       // The one bound on how many endpoints and models: they are one Durable Object value together.
       const tooLarge = storedValueProblem("the endpoints", withEndpoint(current, withMetadata(valid.endpoint)));
       if (tooLarge !== undefined) return tooLarge;
+      if (seen !== undefined && isLegacyClaudeAuth(seen.auth)) return LEGACY_CLAUDE_NOTICE;
       if (
         seen !== undefined &&
         seen.auth !== valid.endpoint.auth &&
@@ -152,10 +157,10 @@ export const endpointStore = (
       if (given !== undefined) {
         // One word, as a header value takes it; its length is bounded by the sealed value that holds it (SPI-1366).
         if (/\s/.test(given)) return "the API key is one word";
-        // pi-ai sends such a token with Claude Code's request shape (SPI-1165), which only a Claude sign-in's requests take;
-        // and a subscription's token renews only through its sign-in here (ADR-0018: never copied in from elsewhere).
+        // pi-ai sends such a token with Claude Code's request shape, and Anthropic prohibits routing Claude plan OAuth
+        // tokens through third-party proxies (ADR-0051, SPI-1467).
         return given.includes(CLAUDE_OAUTH_TOKEN_MARK)
-          ? "that is a Claude subscription's token, not an API key: use Sign in with Claude instead"
+          ? "that is a Claude subscription token, not an API key: use an Anthropic API key here, or sign in via Claude Code's CLI sign-in (Settings → Providers → Claude)"
           : undefined;
       }
       // Keyless: only an existing API-key endpoint keeps its key, and only at the same target.
@@ -220,6 +225,7 @@ export const endpointStore = (
     resolve: async (id) => {
       const endpoint = load().endpoints.find((entry) => entry.id === id);
       if (endpoint === undefined) return undefined;
+      if (isLegacyClaudeAuth(endpoint.auth)) return { endpoint, apiKey: undefined, unreadable: false };
       // A sign-in's token is the broker's, asked for now (SPI-1171: the model relay asks at every request, so a token
       // renewed mid-thread is the next request's), never kept here.
       if (isSignIn(endpoint.auth))
@@ -236,6 +242,7 @@ export const endpointStore = (
     credential: async ({ endpointId, target }) => {
       const endpoint = load().endpoints.find((entry) => entry.id === endpointId);
       if (endpoint === undefined || !sameTarget(endpoint, target)) return { apiKey: null, changed: true };
+      if (isLegacyClaudeAuth(endpoint.auth)) return { apiKey: null, signedOut: true, problem: LEGACY_CLAUDE_NOTICE };
       if (endpoint.auth === "none") return { apiKey: null };
       if (isSignIn(endpoint.auth)) {
         if (signIns === undefined) return { apiKey: null, signedOut: true, problem: NO_CREDENTIAL_BROKER.problem };

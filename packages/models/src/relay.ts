@@ -10,7 +10,10 @@ import {
   ENDPOINT_ID,
   type EndpointApi,
   type EndpointAuth,
+  endpointLabel,
+  isLegacyClaudeAuth,
   isSignIn,
+  LEGACY_CLAUDE_NOTICE,
   type ModelEndpoint,
   type ModelEndpoints,
   type SignIn,
@@ -216,24 +219,27 @@ export interface RelayedEndpoint {
 export type RelayCli = "codex" | "claude" | "opencode" | "pi";
 
 /**
- * The sign-ins each CLI takes through the relay (SPI-1171), as the ticket's matrix gives them: Codex the ChatGPT sign-in
- * (a Responses provider), Claude Code the Claude sign-in, OpenCode and pi every one. An endpoint with a key or none is
- * every CLI's whose API it speaks.
+ * The sign-ins each CLI takes through the relay (SPI-1171; updated ADR-0051 / SPI-1467): Codex the ChatGPT sign-in
+ * (a Responses provider), OpenCode and pi every active sign-in (ChatGPT, GitHub Copilot). Claude Code's Claude plan
+ * runs via direct CLI sign-in (never through the Model relay). An endpoint with a key or none is every CLI's whose API
+ * it speaks.
  */
 export const RELAYED_SIGN_INS: Readonly<Record<RelayCli, ReadonlyArray<SignIn>>> = {
   codex: ["chatgpt"],
-  claude: ["claude"],
+  claude: [],
   opencode: SIGN_INS,
   pi: SIGN_INS,
 };
 
 /**
- * The endpoints the model relay carries for `cli`: every one with a key or none, and the sign-ins `cli` takes
- * (`RELAYED_SIGN_INS`). Every CLI's list of endpoints starts here, so none lists one it cannot reach.
+ * The endpoints the model relay carries for `cli`: every active one with a key or none, and the sign-ins `cli` takes
+ * (`RELAYED_SIGN_INS`). Retired legacy `auth: "claude"` endpoints are excluded. Every CLI's list of endpoints starts
+ * here, so none lists one it cannot reach.
  */
 export const relayedEndpoints = (endpoints: ModelEndpoints | undefined, cli: RelayCli): ReadonlyArray<ModelEndpoint> =>
   (endpoints?.endpoints ?? []).filter(
-    (endpoint) => !isSignIn(endpoint.auth) || RELAYED_SIGN_INS[cli].includes(endpoint.auth),
+    (endpoint) =>
+      !isLegacyClaudeAuth(endpoint.auth) && (!isSignIn(endpoint.auth) || RELAYED_SIGN_INS[cli].includes(endpoint.auth)),
   );
 
 /** The endpoints relayed for `cli` that speak `api`, in the owner's order: those it reaches through the relay. */
@@ -288,8 +294,7 @@ export const forwardedHeadersOf = (api: EndpointApi): ReadonlySet<string> =>
 
 /**
  * The header a credential goes in at the relay: an API key in its API's (`credentialHeaderOf`); a sign-in's access token
- * always as a bearer (`authorization`), on every sign-in's API (an Anthropic subscription token is refused as
- * `x-api-key`: SPI-1161 Q4).
+ * always as a bearer (`authorization`), on every sign-in's API.
  */
 export const credentialHeaderFor = (
   api: EndpointApi,
@@ -370,12 +375,11 @@ export interface RelayResolved {
 
 /**
  * The paths below a sign-in's base URL the relay carries, by kind: its inference calls only, as the CLIs make them
- * (Anthropic Messages, with Claude Code's token count; OpenAI Responses), each a POST. Any other path (an account's
- * `/api/oauth/…`, a key-minting call) is refused before the vendor is asked, so a subscription's token never goes there.
+ * (OpenAI Responses), each a POST. Any other path is refused before the vendor is asked, so a subscription's token
+ * never goes there.
  */
 export const SIGN_IN_RELAY_PATHS: Readonly<Record<SignIn, ReadonlyArray<string>>> = {
   chatgpt: ["/responses"],
-  claude: ["/v1/messages", "/v1/messages/count_tokens"],
   copilot: ["/responses"],
 };
 
@@ -420,6 +424,8 @@ export const relayTargetOf = (resolved: RelayResolved | undefined, endpointId: s
   if (resolved === undefined)
     return { ok: false, status: 404, message: `no Model endpoint ${endpointId}: it was removed, or never saved` };
   const { endpoint, apiKey } = resolved;
+  if (isLegacyClaudeAuth(endpoint.auth))
+    return { ok: false, status: 410, message: `${endpointLabel(endpointId)}: ${LEGACY_CLAUDE_NOTICE}` };
   if (isSignIn(endpoint.auth))
     return signInRelayTarget(endpoint, endpoint.auth, resolved.signIn ?? { ok: false, ...NO_CREDENTIAL_BROKER });
   if (endpoint.auth === "none")

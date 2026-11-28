@@ -6,7 +6,7 @@
 //   t3's `error`, which t3 shows as a notice beside the still-shown meters: when it was last read.
 // - **A passed reset shows reset** (0 % used, no reset time), as the vendor's window is, until an answer reads it again.
 import type { UsageLimitSourceSnapshot } from "@t3tools/contracts";
-import type { ModelEndpoints } from "@t3flare/models/endpoints";
+import { isLegacyClaudeAuth, type ModelEndpoints } from "@t3flare/models/endpoints";
 import { familyOfWindow, type LimitFamily, windowKind, windowLabel } from "@t3flare/models/limits";
 
 import type { StoredWindow } from "./limits.ts";
@@ -62,6 +62,7 @@ export const limitSnapshots = (
   now: number,
 ): ReadonlyArray<UsageLimitSourceSnapshot> =>
   endpoints.endpoints.flatMap((endpoint): ReadonlyArray<UsageLimitSourceSnapshot> => {
+    if (isLegacyClaudeAuth(endpoint.auth)) return [];
     const own = windows.filter((window) => window.endpoint === endpoint.id);
     if (own.length === 0) return [];
     const families = [...new Set(own.map((window) => familyOfWindow(window.id)))];

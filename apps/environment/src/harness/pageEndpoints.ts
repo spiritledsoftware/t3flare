@@ -6,10 +6,11 @@
 // SPI-1164: one "Sign in with <title>" form per sign-in kind (`SIGN_IN_KINDS`; ChatGPT plan usage first): start, open
 // the authorize link, paste what it gives back (ChatGPT's: the 127.0.0.1 address the browser lands on, a page that does not
 // load), and see the account or why it failed. A sign-in endpoint's card shows its account and token expiry, with Sign
-// out. Each says plainly what is verified of it (its kind's `note`). SPI-1165 adds Claude, whose vendor offers no
-// revocation: its Sign out says where the owner removes the grant (its kind's `revocation`). SPI-1166 adds GitHub Copilot,
-// a device sign-in (its kind's `device`): the form shows the code to enter at GitHub's device page, and asks the
-// Environment at GitHub's interval whether it was approved, with no paste; its card shows the API host its token names.
+// out. Each says plainly what is verified of it (its kind's `note`). SPI-1166 adds GitHub Copilot, a device sign-in
+// (its kind's `device`): the form shows the code to enter at GitHub's device page, and asks the Environment at GitHub's
+// interval whether it was approved, with no paste; its card shows the API host its token names. SPI-1467 retires the
+// legacy `auth: "claude"` Model endpoint (ADR-0051): any existing one in storage renders a migration notice card with a
+// Delete button pointing the Owner to Claude Code's CLI sign-in (`Settings → Providers → Claude`).
 // Each form's Start stays disabled until the owner ticks its acknowledgement of the vendor's terms (its kind's `terms`:
 // one sentence, linking to the docs that quote them), which the start carries and the Environment requires. A signed-out
 // card's Sign in leads to its kind's form, so every start passes that checkbox.
@@ -18,7 +19,9 @@ import {
   type EndpointApi,
   type EndpointPreset,
   isDeviceSignIn,
+  isLegacyClaudeAuth,
   isSignIn,
+  LEGACY_CLAUDE_NOTICE,
   type ModelEndpoint,
   SIGN_IN_KINDS,
   SIGN_INS,
@@ -59,7 +62,10 @@ const signInFacts = (escape: Escape, status: SignInStatus | undefined): string =
   const account = status.signedIn
     ? escape(status.email ?? "signed in")
     : '<span class="pill pill-warn">not signed in</span>';
-  const awaited = status.kind !== null && isDeviceSignIn(status.kind) ? "approval at the vendor" : "its paste";
+  const awaited =
+    status.kind !== null && isSignIn(status.kind) && isDeviceSignIn(status.kind)
+      ? "approval at the vendor"
+      : "its paste";
   return `<div><dt>Account</dt><dd>${account}</dd></div>${status.signedIn && status.expiresAt !== null ? `<div><dt>Token</dt><dd>renews before ${escape(when(status.expiresAt))}</dd></div>` : ""}${
     status.pendingSince === null
       ? ""
@@ -67,7 +73,23 @@ const signInFacts = (escape: Escape, status: SignInStatus | undefined): string =
   }${status.problem === null ? "" : `<div><dt>Problem</dt><dd class="sign-in-problem">${escape(status.problem)}</dd></div>`}`;
 };
 
+/**
+ * A retired legacy `auth: "claude"` Model endpoint still in storage (ADR-0051, SPI-1467): renders without crashing,
+ * directs the Owner to delete it and sign in via Claude Code's CLI sign-in (`Settings → Providers → Claude`), and
+ * offers only Delete (which removes the endpoint and cleans up any stored broker tokens).
+ */
+const legacyClaudeCard = (escape: Escape, endpoint: EndpointsView["endpoints"][number]): string => {
+  const id = escape(`endpoint-${endpoint.id}`);
+  return `<article class="group server" aria-labelledby="${id}" data-endpoint-row="${escape(endpoint.id)}" data-legacy-claude-endpoint>
+<div class="server-head"><div><div class="server-name"><h3 id="${id}">${escape(endpoint.label)}</h3><span class="ident">${escape(endpoint.id)}</span><span class="pill pill-warn">Retired</span></div><p class="server-url">${escape(endpoint.baseUrl)}</p></div>
+<dl class="facts"><div><dt>Auth</dt><dd>Claude subscription</dd></div><div><dt>Models</dt><dd>${endpoint.models.length}</dd></div></dl></div>
+<div class="callout callout-warn" role="note">${icon("warn")}<div><strong>Move to Claude Code CLI sign-in</strong><p>${escape(LEGACY_CLAUDE_NOTICE)}</p></div></div>
+<div class="server-actions"><button type="button" class="btn" data-endpoint-remove="${escape(endpoint.id)}" data-endpoint-legacy="claude" aria-label="Delete ${escape(endpoint.label)}">${icon("trash")}Delete legacy endpoint</button></div>
+</article>`;
+};
+
 const endpointCard = (escape: Escape, endpoint: EndpointsView["endpoints"][number]): string => {
+  if (isLegacyClaudeAuth(endpoint.auth)) return legacyClaudeCard(escape, endpoint);
   if (isSignIn(endpoint.auth)) return signInCard(escape, endpoint, endpoint.auth);
   const id = escape(`endpoint-${endpoint.id}`);
   // What the form needs to edit it: never the key, which the endpoint keeps unless a new one is typed.
@@ -397,7 +419,10 @@ for (const button of document.querySelectorAll("button[data-sign-in-out]")) {
 for (const button of document.querySelectorAll("button[data-endpoint-remove]")) {
   button.addEventListener("click", async () => {
     const id = button.dataset.endpointRemove;
-    if (!confirm("Remove the endpoint " + id + " and its key? A thread on one of its models fails its next turn until another model is picked.")) return;
+    const prompt = button.dataset.endpointLegacy === "claude"
+      ? "Delete the retired Claude subscription endpoint " + id + " and clear any stored tokens?"
+      : "Remove the endpoint " + id + " and its key? A thread on one of its models fails its next turn until another model is picked.";
+    if (!confirm(prompt)) return;
     const response = await post("/_t3flare/settings/api/endpoints", { op: "remove", id }, button);
     if (response === undefined) return;
     const answer = await response.json();

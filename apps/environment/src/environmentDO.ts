@@ -67,7 +67,6 @@ import { auditWorkspace, harnessStore } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
-import { claudeSignIn } from "./credentials/claude.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
 import { sealedStore, type ValueSealer, valueSealer } from "./credentials/sealed.ts";
 import {
@@ -590,7 +589,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       sealed: sealedStore(this.ctx.storage.kv, this.env.T3FLARE_CREDENTIALS_KEY),
       vendors: {
         chatgpt: chatgptSignIn(this.#vendorAccess()),
-        claude: claudeSignIn(this.#vendorAccess()),
         copilot: copilotSignIn(this.#vendorAccess()),
       },
     });

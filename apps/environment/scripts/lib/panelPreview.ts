@@ -34,8 +34,11 @@ import {
 import type { WorkspacesApi } from "../../src/agents/workspaceActions.ts";
 import { type SweepSettings, sweepSettingsOf } from "../../src/agents/deletionSettings.ts";
 import type { WorkspaceRecord } from "../../src/agents/workspaces.ts";
+import { credentialBroker, signInStatusKey } from "../../src/credentials/broker.ts";
+import { chatgptSignIn } from "../../src/credentials/chatgpt.ts";
+import { copilotSignIn } from "../../src/credentials/copilot.ts";
 import { sealedStore } from "../../src/credentials/sealed.ts";
-import { endpointStore } from "../../src/endpoints/store.ts";
+import { ENDPOINTS_KEY, endpointStore } from "../../src/endpoints/store.ts";
 import { changeSkills } from "../../src/harness/ops.ts";
 import { handleHarness, type HarnessDeps, WORKSPACES_API_PATH } from "../../src/harness/panel.ts";
 import { SETTINGS_PAGE_PATH } from "../../src/harness/paths.ts";
@@ -295,7 +298,88 @@ export const panelPreview = async (options: PreviewOptions) => {
   };
 
   const kv = fixture.kv;
-  const endpoints = endpointStore(kv, sealedStore(kv, CREDENTIALS_KEY, now));
+  const sealed = sealedStore(kv, CREDENTIALS_KEY, now);
+  const offlineFetch: typeof fetch = async () => {
+    throw new Error(`${NOT_IN_PREVIEW}sign-ins do not contact vendors in the local preview`);
+  };
+  const signIns = credentialBroker({
+    kv,
+    sealed,
+    vendors: {
+      chatgpt: chatgptSignIn({ fetch: offlineFetch, now }),
+      copilot: copilotSignIn({ fetch: offlineFetch, now }),
+    },
+    now,
+  });
+  const endpoints = endpointStore(kv, sealed, signIns);
+  // Seed one API-key endpoint and one retired legacy `auth: "claude"` endpoint (with a sealed legacy broker token) so
+  // the local preview shows the migration notice + working Delete button alongside the ChatGPT/Copilot sign-in forms.
+  await quietly(async () => {
+    const saved = await endpoints.save(
+      {
+        id: "anthropic-api",
+        label: "Anthropic",
+        api: "anthropic-messages",
+        baseUrl: "https://api.anthropic.com",
+        auth: "api-key",
+        headers: {},
+        models: [{ id: "claude-sonnet-4-6" }, { id: "claude-haiku-4-5" }],
+      },
+      { apiKey: "sk-ant-api03-preview-placeholder-key" },
+    );
+    if (!saved.ok) throw new Error(`the preview's API-key endpoint could not be seeded: ${saved.error}`);
+    const current = endpoints.load();
+    kv.put(ENDPOINTS_KEY, {
+      revision: current.revision + 1,
+      endpoints: [
+        ...current.endpoints,
+        {
+          id: "claude-sub",
+          label: "Claude (legacy subscription)",
+          api: "anthropic-messages",
+          baseUrl: "https://api.anthropic.com",
+          auth: "claude",
+          headers: {},
+          models: [
+            {
+              id: "claude-sonnet-4-6",
+              name: "Claude Sonnet 4.6",
+              reasoning: true,
+              input: ["text", "image"],
+              contextWindow: 200_000,
+              maxTokens: 64_000,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              known: false,
+            },
+          ],
+        },
+      ],
+    });
+    await sealed.put(
+      "endpoint/claude-sub/oauth",
+      JSON.stringify({
+        type: "oauth",
+        signIn: "claude",
+        access: "preview-legacy-access",
+        refresh: "preview-legacy-refresh",
+        expires: now() + 3_600_000,
+      }),
+    );
+    kv.put(signInStatusKey("claude-sub"), {
+      kind: "claude",
+      signedIn: true,
+      email: "owner@example.com",
+      clientId: null,
+      subject: null,
+      signedInAt: now() - 3_600_000,
+      expiresAt: now() + 3_600_000,
+      refreshedAt: null,
+      pendingSince: null,
+      problem: null,
+      problemAt: null,
+      baseUrl: null,
+    });
+  });
   const deps: HarnessDeps = {
     ...fixture.panel({ kind: "owner", subject: PREVIEW_SUBJECT }),
     host,
@@ -307,6 +391,7 @@ export const panelPreview = async (options: PreviewOptions) => {
     }),
     endpoints: {
       store: endpoints,
+      signIns,
       discover: async () => ({ ok: false, error: `${NOT_IN_PREVIEW}no model list is read; type the model's id` }),
     },
     workspaces: seededWorkspaces(now(), () =>

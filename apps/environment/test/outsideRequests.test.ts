@@ -4,7 +4,7 @@ import { OUTSIDE_REQUEST_MS, outsideRequestTimedOut, outsideTimeoutClause } from
 import { outsideRequestTimedOut as mcpOutsideRequestTimedOut } from "@t3flare/mcp/oauth-http";
 import { describe, expect, it } from "vitest";
 
-import { refreshClaude } from "../src/credentials/claude.ts";
+import { refreshCopilot } from "../src/credentials/copilot.ts";
 import { githubReader } from "../src/skills/contents.ts";
 import { actionsClient } from "../src/updates/actions.ts";
 
@@ -28,7 +28,7 @@ describe("the outside request time limit", () => {
   });
 
   it("is named when a sign-in's renewal times out", async () => {
-    const renewed = await refreshClaude(
+    const renewed = await refreshCopilot(
       { fetch: timesOut, now: () => 0 },
       { type: "oauth", access: "a", refresh: "r", expires: 0 },
     );

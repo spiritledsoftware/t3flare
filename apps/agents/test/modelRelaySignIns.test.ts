@@ -1,14 +1,13 @@
 // A sign-in endpoint on the model relay (SPI-1171): the CLI's request goes with the Credential broker's token of that
 // request as a bearer, shaped by the sign-in's rules (the Session's own table, `SIGN_IN_REQUESTS`), and a sign-in that
 // gives no token answers the CLI naming the sign-in, in its API's shape, and is the process's last answer for t3.
-import { createModels, type FetchFunction } from "@earendil-works/pi-ai";
-import type { EndpointCredential, ModelEndpoint, SignIn } from "@t3flare/models/endpoints";
+import { LEGACY_CLAUDE_NOTICE, type SignIn } from "@t3flare/models/endpoints";
 import type { RelaySignInRefusal, RelayTarget } from "@t3flare/models/relay";
 import type { UsageEntry } from "@t3flare/models/usage";
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 import { describe, expect, it } from "vitest";
 
-import { endpointProviders } from "../src/session/models.ts";
+import { credentialFailure } from "../src/session/credentialFailure.ts";
 import { planUsagePayload } from "../src/session/planUsage.ts";
 import {
   handleModelRelay,
@@ -18,18 +17,11 @@ import {
 } from "../src/workspace/modelRelay.ts";
 
 const HANDLE = "b".repeat(64);
-const OAT = "sk-ant-oat01-relayed-token";
-const IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 const target = (auth: SignIn, token: string, extra: Partial<RelayTarget> = {}): RelayTarget => ({
-  api: auth === "claude" ? "anthropic-messages" : "openai-responses",
+  api: "openai-responses",
   auth,
-  baseUrl:
-    auth === "claude"
-      ? "https://api.anthropic.com"
-      : auth === "chatgpt"
-        ? "https://api.openai.com/v1"
-        : "https://api.business.githubcopilot.com",
+  baseUrl: auth === "chatgpt" ? "https://api.openai.com/v1" : "https://api.business.githubcopilot.com",
   headers: { authorization: `Bearer ${token}` },
   ...extra,
 });
@@ -207,199 +199,29 @@ describe("a ChatGPT sign-in on the model relay", () => {
   });
 });
 
-/** The request pi-ai sends on `endpoint` with `credential`: one prompt with a system prompt and a `bash` tool. */
-const piAiRequest = async (endpoint: ModelEndpoint, credential: EndpointCredential): Promise<Request> => {
-  let captured: Request | undefined;
-  const fetch = (async (input: unknown, init?: RequestInit) => {
-    captured = input instanceof Request ? input.clone() : new Request(String(input), init);
-    return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-      headers: { "content-type": "text/event-stream" },
-    });
-  }) as FetchFunction;
-  const models = createModels();
-  for (const provider of endpointProviders(
-    { revision: 1, endpoints: [endpoint] },
-    { credential: async () => credential, fetch },
-  ))
-    models.setProvider(provider);
-  const tool = {
-    name: "bash",
-    description: "Run a command",
-    parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
-  };
-  await models.completeSimple(
-    models.getModel(endpoint.id, endpoint.models[0]!.id)!,
-    { systemPrompt: "Be brief.", messages: [{ role: "user", content: "hi", timestamp: 0 }], tools: [tool as never] },
-    { maxTokens: 500 },
-  );
-  return captured!;
-};
-
-const claudeModel = {
-  id: "claude-test-1",
-  name: "Claude Test",
-  reasoning: false,
-  input: ["text" as const],
-  contextWindow: 200_000,
-  maxTokens: 8_000,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  known: false,
-};
-const claudeEndpoint = (auth: "claude" | "api-key"): ModelEndpoint => ({
-  id: "claude",
-  label: "Claude",
-  api: "anthropic-messages",
-  baseUrl: "https://api.anthropic.com",
-  auth,
-  headers: {},
-  models: [claudeModel],
-});
-
-describe("a Claude sign-in on the model relay", () => {
-  it("gives a CLI's API-key-shaped request the headers, betas and identity pi-ai gives the token itself", async () => {
-    // What a pi-ai CLI sends on the relay: an API key's shape with its handle as the key, at the relay's URL.
-    const cli = await piAiRequest(
-      { ...claudeEndpoint("api-key"), baseUrl: "http://computer.internal/t3flare/model/claude" },
-      { apiKey: HANDLE },
-    );
-    expect(cli.headers.get("x-api-key")).toBe(HANDLE);
-    // What pi-ai sends with the subscription's token: the shape to reach.
-    const own = await piAiRequest(claudeEndpoint("claude"), { apiKey: OAT });
-    const h = harness([granted(target("claude", OAT))]);
-    expect((await handleModelRelay(cli, h.deps)).status).toBe(200);
-    const sent = h.sent[0]!;
-    expect(sent.url).toBe(own.url);
-    for (const name of [
-      "authorization",
-      "anthropic-beta",
-      "user-agent",
-      "x-app",
-      "anthropic-dangerous-direct-browser-access",
-      "anthropic-version",
-      "content-type",
-    ]) {
-      expect(sent.headers[name], name).toBe(own.headers.get(name) ?? undefined);
-    }
-    expect(sent.headers).not.toHaveProperty("x-api-key");
-    const ownBody = (await own.json()) as { system: Array<{ text: string }> };
-    expect((JSON.parse(sent.text) as { system: Array<{ text: string }> }).system.map((block) => block.text)).toEqual(
-      ownBody.system.map((block) => block.text),
-    );
-    expect(JSON.stringify(sent)).not.toContain(HANDLE);
-  });
-
-  it("keeps a CLI's own betas after Claude Code's, and leaves a system that already holds the identity as it is", async () => {
-    const h = harness([granted(target("claude", OAT))]);
-    const body = JSON.stringify({
-      model: "claude-haiku-5-5",
-      system: [
-        { type: "text", text: "x-anthropic-billing-header: cc" },
-        { type: "text", text: `${IDENTITY}\n\nMore.` },
-      ],
-      messages: [],
-    });
-    await handleModelRelay(
-      post("claude/v1/messages", body, {
-        "x-api-key": HANDLE,
-        authorization: "",
-        "anthropic-beta": "interleaved-thinking-2025-05-14, claude-code-20250219",
-      }),
-      h.deps,
-    );
-    expect(h.sent[0]!.headers["anthropic-beta"]).toBe(
-      "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
-    );
-    expect(h.sent[0]!.text).toBe(body);
-  });
-
-  it("puts the identity first in a string system or none", async () => {
-    const h = harness([granted(target("claude", OAT))]);
-    await handleModelRelay(
-      post("claude/v1/messages", JSON.stringify({ model: "m", system: "Be brief.", messages: [] })),
-      h.deps,
-    );
-    await handleModelRelay(post("claude/v1/messages", JSON.stringify({ model: "m", messages: [] })), h.deps);
-    expect(JSON.parse(h.sent[0]!.text).system).toEqual([
-      { type: "text", text: IDENTITY },
-      { type: "text", text: "Be brief." },
-    ]);
-    expect(JSON.parse(h.sent[1]!.text).system).toEqual([{ type: "text", text: IDENTITY }]);
-  });
-
-  it("shapes a model-routed request (Claude Code's) after routing it to the sign-in", async () => {
-    const h = harness([granted(target("claude", OAT))]);
-    const response = await handleModelRelay(
-      post("_/v1/messages", JSON.stringify({ model: "claude/claude-haiku-5-5", system: "Be brief.", messages: [] }), {
-        "x-api-key": HANDLE,
-      }),
-      h.deps,
-    );
-    expect(response.status).toBe(200);
-    const sent = JSON.parse(h.sent[0]!.text) as { model: string; system: Array<{ text: string }> };
-    expect(sent.model).toBe("claude-haiku-5-5");
-    expect(sent.system.map((block) => block.text)).toEqual([IDENTITY, "Be brief."]);
-    expect(h.sent[0]!.headers.authorization).toBe(`Bearer ${OAT}`);
-  });
-
-  it("redacts the token from an error answer that echoes it, whatever its shape", async () => {
-    // A token no generic shape catches (not `sk-…`, no `Bearer ` before it in the echo): only the target's own bearer does.
-    const plainToken = "Zq7xYw3Rk9Lm2Np5Tv8Bc4Df6Gh1Jk0";
-    const h = harness([granted(target("claude", plainToken))], () =>
-      Response.json(
-        { type: "error", error: { type: "authentication_error", message: `bad token ${plainToken}` } },
-        { status: 401 },
-      ),
-    );
-    const response = await handleModelRelay(post("claude/v1/messages", '{"model":"m","messages":[]}'), h.deps);
-    expect(response.status).toBe(401);
-    expect(await response.text()).not.toContain(plainToken);
-    expect(h.outcomes.at(-1)).toMatchObject({
-      code: "sign_in_refused",
-      message: expect.stringContaining("Claude sign-in"),
-    });
-  });
-});
-
 describe("a sign-in's paths on the model relay", () => {
   it("refuses every path but the sign-in's inference calls, sending nothing anywhere (no account or key-minting call)", async () => {
-    const h = harness([granted(target("claude", OAT))]);
-    for (const path of [
-      "claude/api/oauth/claude_cli/create_api_key",
-      "claude/api/oauth/profile",
-      "claude/v1/models",
-      "claude/v1/messages/batches",
-      "claude/v1/messages/",
-    ]) {
-      const response = await handleModelRelay(post(path, "{}"), h.deps);
-      expect(response.status, path).toBe(404);
-      expect(await response.text()).not.toContain(OAT);
-    }
+    const chatgpt = harness([granted(target("chatgpt", "oai-access-1"))]);
+    for (const path of ["chatgpt/models", "chatgpt/files", "chatgpt/chat/completions", "chatgpt/responses/compact"])
+      expect((await handleModelRelay(post(path, "{}"), chatgpt.deps)).status, path).toBe(404);
     // Only a POST: no GET, HEAD, PUT or DELETE (review 2).
     for (const method of ["GET", "HEAD", "PUT", "DELETE", "PATCH"]) {
-      const request = new Request("http://computer.internal/t3flare/model/claude/v1/messages", {
+      const request = new Request("http://computer.internal/t3flare/model/chatgpt/responses", {
         method,
         headers: { authorization: `Bearer ${HANDLE}` },
         ...(method === "GET" || method === "HEAD" ? {} : { body: "{}" }),
       });
-      expect((await handleModelRelay(request, h.deps)).status, method).toBe(404);
+      expect((await handleModelRelay(request, chatgpt.deps)).status, method).toBe(404);
     }
-    // The path as written: no case-folded match.
-    for (const path of ["claude/V1/messages", "claude/v1/Messages", "claude/v1/MESSAGES/count_tokens"])
-      expect((await handleModelRelay(post(path, "{}"), h.deps)).status, path).toBe(404);
-    const chatgpt = harness([granted(target("chatgpt", "oai-access-1"))]);
-    for (const path of ["chatgpt/models", "chatgpt/files", "chatgpt/chat/completions", "chatgpt/responses/compact"])
-      expect((await handleModelRelay(post(path, "{}"), chatgpt.deps)).status, path).toBe(404);
     const copilot = harness([granted(target("copilot", "tid=copilot-1"))]);
     for (const path of ["copilot/chat/completions", "copilot/models", "copilot/v1/messages", "copilot/Responses"])
       expect((await handleModelRelay(post(path, "{}"), copilot.deps)).status, path).toBe(404);
-    expect([...h.sent, ...chatgpt.sent, ...copilot.sent]).toEqual([]);
-    expect(h.logs.at(-1)).toMatchObject({ status: 404 });
+    expect([...chatgpt.sent, ...copilot.sent]).toEqual([]);
+    expect(chatgpt.logs.at(-1)).toMatchObject({ status: 404 });
   });
 
   it("carries each sign-in's inference calls", async () => {
     const cases: ReadonlyArray<readonly [SignIn, string, string]> = [
-      ["claude", "claude/v1/messages?beta=true", "https://api.anthropic.com/v1/messages?beta=true"],
-      ["claude", "claude/v1/messages/count_tokens", "https://api.anthropic.com/v1/messages/count_tokens"],
       ["chatgpt", "chatgpt/responses", "https://api.openai.com/v1/responses"],
       ["copilot", "copilot/responses", "https://api.business.githubcopilot.com/responses"],
     ];
@@ -411,6 +233,23 @@ describe("a sign-in's paths on the model relay", () => {
       ).toBe(200);
       expect(h.sent[0]!.url).toBe(url);
     }
+  });
+
+  it("redacts a sign-in token from an error answer that echoes it, whatever its shape", async () => {
+    const plainToken = "Zq7xYw3Rk9Lm2Np5Tv8Bc4Df6Gh1Jk0";
+    const h = harness([granted(target("chatgpt", plainToken))], () =>
+      Response.json(
+        { error: { type: "invalid_request_error", code: "invalid_api_key", message: `bad token ${plainToken}` } },
+        { status: 401 },
+      ),
+    );
+    const response = await handleModelRelay(post("chatgpt/responses", '{"model":"m","input":"hi"}'), h.deps);
+    expect(response.status).toBe(401);
+    expect(await response.text()).not.toContain(plainToken);
+    expect(h.outcomes.at(-1)).toMatchObject({
+      code: "sign_in_refused",
+      message: expect.stringContaining("ChatGPT sign-in"),
+    });
   });
 });
 
@@ -478,20 +317,6 @@ describe("a sign-in that gives no token", () => {
     expect(h.logs.at(-1)).toMatchObject({ status: 401, signIn: "chatgpt", failure: { code: "sign_in_refused" } });
   });
 
-  it("answers Anthropic's shape for a Claude sign-in", async () => {
-    const h = harness([
-      refused({ api: "anthropic-messages", kind: "claude", signedOut: true, problem: "it is not signed in" }, 401),
-    ]);
-    const answer = (await (await handleModelRelay(post("claude/v1/messages", "{}"), h.deps)).json()) as {
-      type: string;
-      error: { type: string; message: string };
-    };
-    expect(answer).toMatchObject({
-      type: "error",
-      error: { type: "authentication_error", message: expect.stringContaining("not signed in to Claude") },
-    });
-  });
-
   it("tells a CLI when to retry a passing failure the vendor asked to wait out, so its retries do not spin", async () => {
     const h = harness([
       refused(
@@ -514,6 +339,19 @@ describe("a sign-in that gives no token", () => {
       code: "unavailable",
       retryable: true,
       message: expect.stringContaining("could not get a GitHub Copilot token"),
+    });
+  });
+
+  it("reports an actionable migration failure for a retired legacy auth:'claude' endpoint (SPI-1467)", () => {
+    const failure = credentialFailure(
+      { id: "claude", auth: "claude" as unknown as "api-key" },
+      { apiKey: null, signedOut: true, problem: LEGACY_CLAUDE_NOTICE },
+    );
+    expect(failure).toEqual({
+      endpointId: "claude",
+      kind: "signed_out",
+      message: `The Model endpoint "claude": ${LEGACY_CLAUDE_NOTICE}`,
+      retryable: false,
     });
   });
 });

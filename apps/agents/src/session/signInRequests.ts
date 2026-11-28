@@ -9,17 +9,12 @@
 //
 // - ChatGPT plan usage: no `configuration_update` items, so the effort goes as `reasoning.effort`; no Responses
 //   `tool_search`; OpenAI's refused fields left out (planUsage.ts).
-// - Claude (SPI-1165): nothing of ours in a Session: pi-ai gives a Claude subscription's token (`sk-ant-oat…`) Claude
-//   Code's request shape itself (Bearer auth, its betas, user agent and identity block, and its tool names;
-//   anthropic-messages.js `isOAuthToken`; `claudeSignInShape.test.ts` pins it; an API key never takes it). On the relay
-//   the betas, headers and identity block are added (claudeSignIn.ts); the tool names are the CLI's own.
 // - GitHub Copilot (SPI-1166): what pi-ai does for its own `github-copilot` provider, which a sign-in endpoint is not
 //   (copilot.ts): the dynamic headers per request, and no thinking-off `reasoning`. Its base URL and editor headers are
 //   its token's, from the Credential broker.
 import type { Context, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type { SignIn } from "@t3flare/models/endpoints";
 
-import { claudeRelayHeaders, claudeRelayPayload } from "./claudeSignIn.ts";
 import { copilotHeaders, copilotPayload, copilotRelayHeaders } from "./copilot.ts";
 import { PLAN_USAGE_COMPAT, planUsagePayload } from "./planUsage.ts";
 
@@ -40,6 +35,5 @@ export interface SignInRequests {
 
 export const SIGN_IN_REQUESTS: Readonly<Partial<Record<SignIn, SignInRequests>>> = {
   chatgpt: { payload: planUsagePayload, compat: PLAN_USAGE_COMPAT },
-  claude: { relay: { headers: claudeRelayHeaders, payload: claudeRelayPayload } },
   copilot: { payload: copilotPayload, headers: copilotHeaders, relay: { headers: copilotRelayHeaders } },
 };
