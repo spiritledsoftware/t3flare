@@ -165,7 +165,9 @@ export const normalizeCliSignInRoot = (raw: string): string => {
     throw new Error("t3flare: CLI sign-in capture root must be a string");
   }
   if (raw === "" || raw === ".") return "";
-  const trimmed = raw.replace(/\/+$/, "");
+  let end = raw.length;
+  while (end > 0 && raw.charCodeAt(end - 1) === 47) end -= 1;
+  const trimmed = raw.slice(0, end);
   if (trimmed === "" || trimmed === ".") {
     if (raw.startsWith("/")) {
       throw new Error("t3flare: CLI sign-in capture root must be relative, not absolute");

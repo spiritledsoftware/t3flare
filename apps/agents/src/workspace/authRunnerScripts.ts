@@ -185,7 +185,9 @@ const walkDir = (relDir) => {
 
 try {
   if (typeof input.captureRoot === "string") {
-    const trimmed = input.captureRoot.replace(/\/+$/, "");
+    let end = input.captureRoot.length;
+    while (end > 0 && input.captureRoot.charCodeAt(end - 1) === 47) end -= 1;
+    const trimmed = input.captureRoot.slice(0, end);
     if (trimmed === "" || trimmed === ".") {
       walkDir("");
     } else {
