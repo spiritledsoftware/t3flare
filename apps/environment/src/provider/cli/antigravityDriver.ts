@@ -243,6 +243,7 @@ const provideSessionSpawn = (
           steerTurn: (arg) => withSpawn(runtime.steerTurn(arg)),
           interruptTurn: (arg) => withSpawn(runtime.interruptTurn(arg)),
           respondToRuntimeRequest: (arg) => withSpawn(runtime.respondToRuntimeRequest(arg)),
+          readThreadSnapshot: (arg) => withSpawn(runtime.readThreadSnapshot(arg)),
           forkThread: (arg) => withSpawn(runtime.forkThread(arg)),
           rollbackThread: (arg) => withSpawn(runtime.rollbackThread(arg)),
           ...(runtime.injectHistory === undefined
@@ -795,7 +796,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       steerRestartsTurn: false,
     }),
     textGeneration: makePiDurableTextGeneration(),
-    auth: authFlow.controller,
+    // API-key instances have no OAuth sign-in or `/logout` prompt interception; SPI-1464 wires `authFlow.controller` for OAuth modes.
     refreshModels,
   } satisfies ProviderInstance;
 });

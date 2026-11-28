@@ -595,7 +595,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
         mode: 0o600,
       },
     ],
-    // SPI-1463: Environment skills in Antigravity's highest-precedence user Skill root (`$GEMINI_HOME/config/skills`).
+    // SPI-1463: Environment skills in Antigravity's highest-precedence Owner Skill root (`$GEMINI_HOME/config/skills`).
     links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
     ...(thread === undefined ? {} : { thread }),
     modelRelay: [targetId],

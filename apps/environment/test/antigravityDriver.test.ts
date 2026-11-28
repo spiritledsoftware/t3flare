@@ -17,6 +17,7 @@ import { ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE, antigravityRelayTargetId } 
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import { SKILLS_MOUNT, type SkillDiscovery } from "@t3flare/skills";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
@@ -155,7 +156,7 @@ describe("AntigravityCliDriver metadata and auth validation (SPI-1463)", () => {
   it("reports installed pinned image version without spawning a Container", async () => {
     bindMinimalServices();
     let spawns = 0;
-    const snap = await Effect.runPromise(
+    const { snap, hasAuthController } = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const instance = yield* makeInstance(
@@ -165,16 +166,21 @@ describe("AntigravityCliDriver metadata and auth validation (SPI-1463)", () => {
               spawns += 1;
             },
           );
-          return yield* instance.snapshot.getSnapshot;
+          const providerInstance: ProviderInstance = instance;
+          return {
+            snap: yield* instance.snapshot.getSnapshot,
+            hasAuthController: providerInstance.auth !== undefined,
+          };
         }),
       ),
     );
     expect(spawns).toBe(0);
     expect(snap.installed).toBe(true);
     expect(snap.version).toBe(CLIS.antigravity.version);
-    // API-key mode must not render a bogus Sign out / OAuth connect button (canAuthenticate: false, canLogout: false).
+    // API-key mode must not render a bogus Sign out / OAuth connect button or intercept `/logout` in chat.
     expect(snap.setup).toEqual({ canAuthenticate: false, canInstall: false });
     expect(snap.auth.canLogout).toBe(false);
+    expect(hasAuthController).toBe(false);
     expect(MODEL_REFRESH_TIMEOUT_MS).toBe(90_000);
     // Before first connect/session, stock AntigravityProvider holds status "warning" with "Connect with Gemini API key".
     expect(snap.status).toBe("warning");

@@ -40,7 +40,7 @@ export const dotfilesSeed = (cli: DotfilesCli, home: string): ReadonlyArray<Proc
         },
       ];
     case "antigravity":
-      // SPI-1463 (ADR-0051): copy only Owner skills and instruction files from ~/.gemini into the ephemeral GEMINI_HOME;
+      // SPI-1463 (ADR-0051): copy only the Owner's Skills and instruction files from ~/.gemini into the ephemeral GEMINI_HOME;
       // never copy antigravity-acp/, auth tokens, or plugin secrets. Environment skills merge over config/skills.
       return [
         { from: `${OWNER_HOME}/.gemini/config/skills`, to: `${home}/gemini/config/skills` },
