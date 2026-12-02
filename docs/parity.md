@@ -1,6 +1,6 @@
 # t3flare parity matrix (t3code `v0.1.10-nightly.20261112.4606`)
 
-See also [§6](#6-pi-harness-parity-the-owners-pi-setup-vs-the-durable-agent) for the owner's pi harness. The checklist for "t3code parity": everything stock t3code does on a laptop works in t3flare, or is refused by a recorded decision. First audit 2026-11-11 (read-only, code and step reports); update rows as steps land. Stale step-3-era rows refreshed against the code and the step 3, 3+, 4a, 4b, tools and SPI-1061 reports on 2026-11-13 (parity batch 2). Anchors (`ws.ts:NNNN`) are from the first audit and drift; grep the symbol. Gaps and decisions are tracked in Linear (project ian-pascoe/t3flare).
+See also [§6](#6-pi-harness-parity-the-owners-pi-setup-vs-the-durable-agent) for the owner's pi harness. The checklist for "t3code parity": everything stock t3code does on a laptop works in t3flare, or is refused by a recorded decision. First audit 2026-11-11 (read-only, code and step reports); update rows as steps land. Stale step-3-era rows refreshed against the code and the step 3, 3+, 4a, 4b, tools and SPI-1061 reports on 2026-11-13 (parity batch 2). Anchors (`ws.ts:NNNN`) are from the first audit and drift; grep the symbol. Gaps and decisions are tracked in GitHub Issues (older rows cite retired Linear `SPI-####` ids).
 
 **Paths:** `srv/` = `t3code/apps/server/src/`, `con/` = `t3code/packages/contracts/src/`, `env/` = `apps/environment/src/`.
 
@@ -192,7 +192,7 @@ Written down (SPI-1004, SPI-1006):
 
 ## 6. Pi harness parity (the owner's pi setup vs the Durable agent)
 
-The second checklist, beside the matrix above: what the owner's local pi harness offers, and whether t3flare's Durable agent (pi-durable in `apps/agents/src/session/SessionDO.ts`) has it. First audit 2026-11-12, against the owner's `~/.pi/agent` (core pi, npm packages, `ian-pascoe/pi-extensions`, local extensions, `mcp.json`). Update rows as ports land; each gap has a Linear ticket (project t3flare).
+The second checklist, beside the matrix above: what the owner's local pi harness offers, and whether t3flare's Durable agent (pi-durable in `apps/agents/src/session/SessionDO.ts`) has it. First audit 2026-11-12, against the owner's `~/.pi/agent` (core pi, npm packages, `ian-pascoe/pi-extensions`, local extensions, `mcp.json`). Update rows as ports land; new gaps are tracked in GitHub Issues (older rows cite retired Linear `SPI-####` ids).
 
 The CLI agents (Codex, Pi CLI, Claude Code, OpenCode) run with clean, managed profiles (steps 4a, 4b), so none of the owner's extensions load there either; this checklist is about the Durable agent.
 

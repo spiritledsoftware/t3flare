@@ -22,17 +22,16 @@
 
 ## Maintainer
 
-These apply only with the Maintainer's access: write access to the Canonical repository, `spiritledsoftware/t3flare`, and its Linear project.
+These apply only with the Maintainer's access: write access to the Canonical repository, `spiritledsoftware/t3flare`.
 
 - A pull request squash-merged into the Canonical repository's `main` deploys the Maintainer's `prod` through `.github/workflows/deploy-prod.yml` ([ADR-0039](docs/adr/0039-outside-changes-are-checked-without-secrets-and-a-maintainers-merge-is-the-deploy.md)).
 - An in-app Update lands by itself: `land.yml` fast-forwards `main` with a deploy key, whose push starts `deploy-prod.yml` ([ADR-0037](docs/adr/0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md)). Never dispatch `bump.yml` with `land`, `cli-bump.yml` without `dry_run`, or `land.yml` without `dry_run` by hand: each deploys prod.
-- Issues are worked in Linear (team SPI, project t3flare); GitHub Issues sync one-way into it. See `docs/agents/issue-tracker.md`.
 
 ## Agent skills
 
 ### Issue tracker
 
-Contributors use GitHub Issues through `gh`; the Maintainer works them in Linear. See `docs/agents/issue-tracker.md`.
+GitHub Issues on `spiritledsoftware/t3flare` through `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

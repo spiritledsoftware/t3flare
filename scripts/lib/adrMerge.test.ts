@@ -109,6 +109,17 @@ void describe("adrMerge", () => {
     conflict(adrMerge(ADR + revised, ADR, ADR + refinement(1) + refinement(2)));
   });
 
+  void it("joins distinct GitHub issue refinements and conflicts when the same #n refinement is revised", () => {
+    const ghRefinement = (n: number, body = `GitHub refinement ${n}.`) =>
+      `\n## Refinement (#${n}, 2026-12-02)\n\n${body}\n`;
+    assert.equal(
+      merged(adrMerge(ADR + ghRefinement(1), ADR, ADR + ghRefinement(2))),
+      ADR + ghRefinement(1) + ghRefinement(2),
+    );
+    const revised = "\n## Refinement (#1, 2026-12-03): revised\n\nNew wording throughout.\n";
+    conflict(adrMerge(ADR + revised, ADR, ADR + ghRefinement(1) + ghRefinement(2)));
+  });
+
   void it("conflicts when theirs already holds ours' append and adds another", () => {
     conflict(adrMerge(ADR + refinement(1), ADR, ADR + refinement(1) + refinement(2)));
     conflict(adrMerge(ADR + refinement(1) + refinement(2), ADR, ADR + refinement(1)));

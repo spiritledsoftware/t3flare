@@ -100,5 +100,6 @@ before it merges.
 
 ## `SPI-####` ids
 
-Comments, ADRs and docs cite ids such as `SPI-1262`. They are the Maintainer's Linear issue ids, kept as written. Linear
-is not public, so treat one as a label for a past decision, and read the ADR or the code around it for the reason.
+Comments, ADRs and docs cite ids such as `SPI-1262`. They are retired Linear issue ids from before t3flare moved to
+GitHub Issues, kept as written. Treat one as a label for a past decision, and read the ADR or the code around it for
+the reason (open issues migrated to GitHub carry their old `SPI-####` id in their footer).

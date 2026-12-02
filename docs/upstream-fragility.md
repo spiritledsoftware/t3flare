@@ -2179,7 +2179,7 @@ Entries whose dependency is gone. Their ids are not reused.
 
 ## Gaps in detection
 
-Checks worth adding, each closing a silent or late path above. Each has a ticket in Linear (team SPI, project t3flare).
+Checks worth adding, each closing a silent or late path above. Open tickets were migrated from Linear to GitHub Issues (older `SPI-####` links are kept as historical references).
 
 | #   | Check                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Covers                                                                                  | Ticket                                                          |
 | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
