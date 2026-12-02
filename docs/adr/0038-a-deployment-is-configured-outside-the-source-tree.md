@@ -70,3 +70,9 @@ ADR-0037 §11's repository), read it as the Maintainer's Deployment's setting.
 - The Maintainer's Deployment needs its values set in the Canonical repository's variables before the change that
   removes the constants merges; a missing one fails that deploy and `prod` stays on the previous version. After it, the
   Access policy and the Update button are checked, since the update target alone fails open.
+
+## Refinement (2026-12-02): `T3FLARE_LINEAR_SYNC` retired
+
+t3flare migrated its issue tracker from Linear to GitHub Issues on `spiritledsoftware/t3flare` and removed
+`.github/workflows/linear-project.yml` and `tools/linear-project.sh`. `T3FLARE_LINEAR_SYNC` is retired and no longer
+read anywhere.

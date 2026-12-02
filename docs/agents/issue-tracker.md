@@ -1,118 +1,71 @@
 # Issue tracker
 
-Issues are filed on GitHub, at `spiritledsoftware/t3flare`, and the Maintainer works them in Linear. Which half applies depends on your access: without the Maintainer's Linear (no Executor Linear app, no signed-in `linear` CLI), you are a contributor.
+Issues and specs for this repo live in **GitHub Issues** on `spiritledsoftware/t3flare`, reached through `gh` with `--repo spiritledsoftware/t3flare`.
 
-## Contributors: GitHub Issues
+Without triage/write access on `spiritledsoftware/t3flare` (a contributor), labels, assignees, sub-issues, blocking links and closing are the Maintainer's: suggest a label or a close in a comment instead.
 
-GitHub Issues are your tracker. Use `gh` with `--repo spiritledsoftware/t3flare`.
+## Conventions
 
-- **Create an issue**: `gh issue create --title "…" --body-file body.md`. Give the body the sections of the matching form in `.github/ISSUE_TEMPLATE/` (`bug.yml`, `feature.yml`). A question goes to Discussions, Q&A, and a vulnerability to private reporting (`SECURITY.md`), never an issue.
-- **Read an issue**: `gh issue view <n> --comments`. An `SPI-123` cited in the code or docs is the Maintainer's Linear id; you cannot open it, so read the ADR or code around it instead.
-- **List issues**: `gh issue list [--label <name>] [--state open]`.
-- **Comment on an issue**: `gh issue comment <n> --body-file comment.md`.
-- **Labels and closing** are the Maintainer's. Suggest a label or a close in a comment.
-- **When a skill says "publish to the issue tracker"**: create a GitHub issue as above. **"Fetch the relevant ticket"**: read it as above.
-- **Pull requests**: `Fixes #<n>` in the body closes the GitHub issue when it merges.
+- **Create an issue**: `gh issue create --repo spiritledsoftware/t3flare --title "…" --body-file body.md [--label <name>]`. Give bug reports and feature requests the sections of the matching form in `.github/ISSUE_TEMPLATE/` (`bug.yml`, `feature.yml`). Questions go to Discussions, Q&A, and vulnerabilities to private reporting (`SECURITY.md`), never an issue.
+- **Read an issue**: `gh issue view <n> --repo spiritledsoftware/t3flare --comments` (or `--json number,title,body,state,labels,assignees,comments`). Historical `SPI-####` ids cited in code, comments or ADRs are retired Linear ids from before the move to GitHub Issues: read the ADR or code around them, or search `gh issue list --repo spiritledsoftware/t3flare --state all --search "SPI-####"` to find a migrated open issue.
+- **List issues**: `gh issue list --repo spiritledsoftware/t3flare [--label <name>] [--state open] [--limit 100]`.
+- **Make an issue a sub-issue of a parent**: GitHub native sub-issues, via GraphQL with `GraphQL-Features: sub_issues` (node ids come from `gh issue view <n> --repo spiritledsoftware/t3flare --json id --jq .id`):
+  ```sh
+  gh api graphql -H "GraphQL-Features: sub_issues" \
+    -f query='mutation($parent: ID!, $child: ID!) { addSubIssue(input: { issueId: $parent, subIssueId: $child }) { issue { number } subIssue { number } } }' \
+    -f parent="<parent node id>" -f child="<child node id>"
+  ```
+- **Comment on an issue**: `gh issue comment <n> --repo spiritledsoftware/t3flare --body-file comment.md`.
+- **Apply / remove labels**: `gh issue edit <n> --repo spiritledsoftware/t3flare --add-label <name>` / `--remove-label <name>`. Label names are in `docs/agents/triage-labels.md`.
+- **Close**: comment first, then `gh issue close <n> --repo spiritledsoftware/t3flare [--reason completed|not_planned]`. For a duplicate, add the `duplicate` label and note `Duplicate of #<n>` in the comment before closing as `not_planned`.
 
-The rest of this file is the Maintainer's. Stop here.
+## Pull requests
 
-## Maintainer: Linear
-
-Issues and specs for this repo live in **Linear**: workspace `spiritledsoftware`, team **SPI** (Spirit-Led Software), project **t3flare**. The team also holds other repos' projects, so create every issue for this repo in project `t3flare`, and scope every read to it.
-
-**GitHub Issues are the public intake.** Outside users open issues on GitHub. A one-way sync (GitHub → Linear) copies each new one into team SPI, carrying its GitHub URL as an attachment. Comments in its synced thread sync both ways (**Comment on an issue**), and closing it in Linear closes it on GitHub. The sync puts the copy in no project; the workflow `linear project` (`.github/workflows/linear-project.yml`, `tools/linear-project.sh`) moves it into t3flare once it appears. Dispatch that workflow with an issue number to retry one whose run failed (an issue opened before the sync existed has no copy to move). Work every issue in Linear and refer to it by its Linear identifier (`SPI-123`). Never create issues with `gh issue create`. A GitHub number (`#12`) resolves to the Linear issue that carries its URL (**Read an issue** below).
-
-### How to reach Linear
-
-1. **Executor (default).** Executor's Linear app, through its MCP tools `call` / `execute`, under `tools.linear.*` with account `acc_0c3d8286-c8a7-491e-ae0c-e433e1367c79`.
-   - Every tool takes `{ accountId, input: { arguments: { … }, select: "<GraphQL selection>" } }`.
-   - A mutation returns a payload, not the object: select inside it (`success issue { identifier url }` for an issue create or update, `success` for a comment or relation). Selecting the object's fields at the top level fails with a bare HTTP 400.
-   - Issue ids accept identifiers (`SPI-123`).
-   - A call may pause for the user's approval. Show the request and resume it; never repeat the call.
-2. **The `linear` CLI (fallback)**, `@schpet/linear-cli`, installed globally through mise and signed in with `linear auth login`. Use it when:
-   - Executor's tools aren't available in the session;
-   - its Linear app fails;
-   - the user declines an approval.
-
-   With the CLI:
-   - Pass `--team SPI` to every query (no repo default is configured).
-   - Pass `--no-input` to writes.
-   - Pass markdown through `--description-file` / `--body-file`.
-   - Use `linear api` (GraphQL on stdin) for anything without a dedicated command.
-
-Both reach the same API, so the GraphQL selections below work in either.
-
-| Thing               | Value                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Team `SPI`          | `86ad747a-262a-4ab8-a716-3a7b3cd5a6af`                                                                                                                                                                                                                                                                                                                                                                                      |
-| Project `t3flare`   | `0a340963-af92-4293-905e-e3b171540e13`                                                                                                                                                                                                                                                                                                                                                                                      |
-| States (name: type) | Backlog: backlog `0b2345bf-8a16-4fd5-8150-ab08e0d74a26` · Todo: unstarted `ad8f9e8b-f89d-4623-8571-68607c315057` · Blocked: unstarted `e417759b-5003-44fd-bfdd-fc6159afb145` · In Progress: started `a52ed858-c23e-4098-8fd1-a313fb0f2204` · In Review: started `62d08185-be69-4fe5-873a-1710a52fb9aa` · Done: completed `d8e326e4-cff3-4cca-a760-5b19efccf264` · Canceled: canceled `9bff72eb-c2dc-4f1a-a6a5-c7522d98fc15` |
-
-Label ids are in `docs/agents/triage-labels.md`. For any other label: `tools.linear.query_issueLabels` with `filter: { name: { eq: "<name>" }, team: { key: { eq: "SPI" } } }`, or `linear label list --team SPI --json`.
-
-### Conventions
-
-- **Create an issue**:
-  - Executor: `tools.linear.mutation_issueCreate`, `arguments: { input: { teamId, projectId, title, description, labelIds?, parentId? } }`, `select: "success issue { identifier url }"`.
-  - CLI: `linear issue create --team SPI --project t3flare --title "…" --description-file body.md [--label <name>] [--parent SPI-1] --no-input`.
-- **Read an issue**:
-  - Executor: `tools.linear.query_issue`, `arguments: { id: "SPI-123" }`, `select: "identifier title description url state { name type } labels { nodes { name } } assignee { name } parent { identifier } children { nodes { identifier title state { type } } } comments { nodes { body createdAt user { name } } } attachments { nodes { url } }"`.
-  - CLI: `linear issue view SPI-123 --json`.
-  - From a GitHub number: Executor `tools.linear.query_attachmentsForURL`, `arguments: { url: "https://github.com/spiritledsoftware/t3flare/issues/<n>" }`, `select: "nodes { sourceType issue { identifier } }"`; take the node whose `sourceType` is `github` (the sync's; another issue may link the same URL by hand). An issue synced before the repository moved (2026-11-19) carries `https://github.com/ian-pascoe/t3flare/issues/<n>`: try that URL when the new one finds nothing. The CLI uses the same query through `linear api`.
-- **List issues**:
-  - Executor: `tools.linear.query_issues`, `arguments: { first: 100, filter: { project: { id: { eq: "<t3flare>" } }, state: { type: { nin: ["completed", "canceled"] } }, labels: { name: { eq: "<label>" } } } }`, `select: "nodes { identifier title state { name } labels { nodes { name } } assignee { name } }"`.
-  - CLI: `linear issue query --team SPI --project t3flare [--label <name>] [--state backlog --state unstarted --state started] --json`.
-- **Make an issue a sub-issue of a parent**:
-  - Executor: `parentId: "SPI-1"` at creation, or `tools.linear.mutation_issueUpdate` with `arguments: { id, input: { parentId } }`.
-  - CLI: `--parent SPI-1` on `issue create` / `issue update`.
-- **Comment on an issue**:
-  - Executor: `tools.linear.mutation_commentCreate`, `arguments: { input: { issueId: "SPI-123", body } }`.
-  - CLI: `linear issue comment add SPI-123 --body-file comment.md`.
-  - A plain comment stays in Linear. To reach the reporter of a synced GitHub issue (a `needs-info` question, a won't-fix reason), reply in its **synced thread**: the root comment whose body starts "This comment thread is synced to a corresponding GitHub issue" (read the issue's `comments { nodes { id body parent { id } } }`, or `linear issue comment list SPI-123 --json`). Executor: add `parentId: "<root comment id>"`; CLI: `--reply-to <root comment id>`. A reply there shows on GitHub.
-- **Apply / remove labels**:
-  - Executor: `tools.linear.mutation_issueAddLabel` / `mutation_issueRemoveLabel`, `arguments: { id: "SPI-123", labelId }`.
-  - CLI: `linear issue update SPI-123 --add-label <name>` / `--remove-label <name>`.
-- **Close**:
-  - Comment first, then set the state to Done, or Canceled for won't-do: Executor `tools.linear.mutation_issueUpdate`, `arguments: { id, input: { stateId } }`; CLI `linear issue update SPI-123 --state Done`.
-  - A duplicate is a relation: `mutation_issueRelationCreate` with `type: "duplicate"`, or `linear issue relation add SPI-2 duplicate SPI-1`.
-  - Closing a synced issue closes its GitHub copy.
-
-### Pull requests
-
-Code and PRs stay on GitHub (`gh`, the `code-host` skill). To close an issue from a PR, put `Fixes SPI-123` in the PR body (Linear's magic words). Linear's GitHub integration links the PR and moves the issue to Done when it merges. Use the Linear identifier for synced GitHub issues too: closing in Linear closes the GitHub copy.
+Code and PRs are on GitHub (`gh`, the `code-host` skill). Put `Fixes #<n>` in the PR body to close the issue when the PR merges.
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_ When `yes`, read and act on external PRs with `gh` (`gh pr view <n> --comments`, `gh pr diff <n>`, `gh pr comment`, `gh pr edit --add-label`, `gh pr close`), and list them with `gh api --paginate 'repos/{owner}/{repo}/pulls?state=open' --jq '.[] | select(.author_association | IN("OWNER","MEMBER","COLLABORATOR") | not) | {number, title, author: .user.login, labels: [.labels[].name]}'`.
 
-### When a skill says "publish to the issue tracker"
+## When a skill says "publish to the issue tracker"
 
-Create a Linear issue in team SPI, project t3flare.
+Create a GitHub issue on `spiritledsoftware/t3flare` as above.
 
-### When a skill says "fetch the relevant ticket"
+## When a skill says "fetch the relevant ticket"
 
-Read it as in **Read an issue** above; a GitHub number resolves through its URL.
+Read the GitHub issue as in **Read an issue** above.
 
-### Wayfinding operations
+## Wayfinding operations
 
-Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
+Used by `/wayfinder`. The **map** is a single issue with native GitHub **sub-issues** as tickets.
 
-- **Map**: an issue labelled `wayfinder:map` in project t3flare, holding the Notes / Decisions-so-far / Fog body. None yet.
+- **Map**: an issue labelled `wayfinder:map`, holding the Notes / Decisions-so-far / Fog body.
 - **Child ticket**: a sub-issue of the map (**Make an issue a sub-issue of a parent**), labelled `wayfinder:<type>` (`research` / `prototype` / `grilling` / `task`). Once claimed, it is assigned to the driving dev.
-- **Blocking**: Linear's `blocks` relation, from the blocker to the blocked ticket.
-  - Executor: `tools.linear.mutation_issueRelationCreate`, `arguments: { input: { type: "blocks", issueId: "<blocker>", relatedIssueId: "<child>" } }`.
-  - CLI: `linear issue relation add <child> blocked-by <blocker>`.
-  - A ticket is unblocked when every blocker is completed or canceled.
-- **Frontier query**: one query lists every child with its state, labels, assignee and blockers.
-  - Executor: `tools.linear.query_issue` with `arguments: { id: "<map>" }` and the block below as its `select`.
-  - CLI: `linear api --variable id=<map>` with `query($id: String!) { issue(id: $id) { … } }` on stdin, the block below in place of `…`.
-
-  ```graphql
-  children(first: 250) { nodes { identifier title state { type } labels { nodes { name } } assignee { name }
-    inverseRelations { nodes { type issue { identifier state { type } } } } } }
+- **Blocking**: GitHub native issue dependencies (`addBlockedBy`), from the blocked child to its blocker (both node ids from `gh issue view <n> --json id --jq .id`):
+  ```sh
+  gh api graphql -H "GraphQL-Features: issue_dependencies" \
+    -f query='mutation($child: ID!, $blocker: ID!) { addBlockedBy(input: { issueId: $child, blockingIssueId: $blocker }) { issue { number } blockingIssue { number } } }' \
+    -f child="<child node id>" -f blocker="<blocker node id>"
   ```
-
-  A child's `blocks` entries in `inverseRelations` are its blockers. Keep the children whose state type is not `completed` / `canceled`, that have no assignee, and whose blockers are all `completed` / `canceled`; the first one wins.
-
-- **Claim**, the session's first write:
-  - Executor: `tools.linear.mutation_issueUpdate`, `arguments: { id, input: { assigneeId: "<viewer id>" } }` (`tools.linear.query_viewer`, `select: "id"`).
-  - CLI: `linear issue update <n> --assignee @me`.
-- **Resolve**: comment the answer, set the state to Done (**Close**), then append a context pointer (gist + link) to the map's Decisions-so-far. Read the map's description first: `issueUpdate`'s `description` replaces it whole, and the CLI's `--description-file` does the same.
+  A ticket is unblocked when every blocker's state is `CLOSED`.
+- **Frontier query**: one query lists every sub-issue with its state, labels, assignees and blockers:
+  ```sh
+  gh api graphql -H "GraphQL-Features: sub_issues,issue_dependencies" -F number=<map> -f query='
+  query($number: Int!) {
+    repository(owner: "spiritledsoftware", name: "t3flare") {
+      issue(number: $number) {
+        subIssues(first: 100) {
+          nodes {
+            number
+            title
+            state
+            labels(first: 20) { nodes { name } }
+            assignees(first: 10) { nodes { login } }
+            blockedBy(first: 50) { nodes { number state } }
+          }
+        }
+      }
+    }
+  }'
+  ```
+  Keep sub-issues whose `state` is `OPEN`, that have no assignees, and whose `blockedBy` nodes are all `CLOSED`; the first one wins.
+- **Claim**, the session's first write: `gh issue edit <n> --repo spiritledsoftware/t3flare --add-assignee @me`.
+- **Resolve**: comment the answer, close the sub-issue (`gh issue close <n> --repo spiritledsoftware/t3flare --reason completed`), then append a context pointer (gist + `#<n>`) to the map's Decisions-so-far. Read the map's body first (`gh issue view <map> --repo spiritledsoftware/t3flare --json body --jq .body`), since `gh issue edit --body-file` replaces it whole.

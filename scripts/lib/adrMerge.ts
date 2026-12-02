@@ -69,9 +69,10 @@ const mergeFile = (ours: string, base: string, theirs: string, args: ReadonlyArr
   }
 };
 
-// The ticket of a `## Refinement (SPI-<n>, …)` heading, whatever its date or wording: a revised copy of a refinement
-// keeps its ticket.
-const refinementTicket = (line: string): Array<string> => /^## Refinement \(([A-Z]+-\d+)\b/.exec(line)?.slice(1) ?? [];
+// The ticket of a `## Refinement (#<n>, …)` (or retired `SPI-<n>`) heading, whatever its date or wording: a revised
+// copy of a refinement keeps its ticket.
+const refinementTicket = (line: string): Array<string> =>
+  /^## Refinement \((#\d+|[A-Z]+-\d+)\b/.exec(line)?.slice(1) ?? [];
 
 /**
  * Joins the one conflict hunk of a diff3 merge when it is two appends at the file's end: its base is empty, nothing
