@@ -236,11 +236,12 @@ describe("t3's status over the Workspace's passive answers, on a repo with a sub
 });
 
 /** t3's reads of the working tree, as opposed to its `.git`-only reads (refs, config), which keep their last answer. */
-const isWorkingTreeRead = (argv: ReadonlyArray<string>) =>
-  argv[0] === "status" ||
-  argv[0] === "diff-index" ||
-  argv[0] === "ls-files" ||
-  (argv[0] === "-c" && argv[2] === "diff");
+const isWorkingTreeRead = (argv: ReadonlyArray<string>) => {
+  let at = 0;
+  while (argv[at] === "-c") at += 2;
+  const cmd = argv[at];
+  return cmd === "status" || cmd === "diff-index" || cmd === "ls-files" || cmd === "diff";
+};
 
 /** The working-tree reads answered since the Container stopped, each as `<route> <asGit> <argv>`, for one readable diff. */
 const workingTreeReads = (reads: ReadonlyArray<StoppedRead>) =>

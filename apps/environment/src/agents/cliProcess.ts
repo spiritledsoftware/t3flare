@@ -104,12 +104,14 @@ export const handleOf = (
     );
   };
   const toCli = lines?.toCli === undefined ? undefined : lineMapper(lines.toCli);
+  const exitCode = Effect.map(
+    Effect.promise(() => process.exit),
+    (code) => ChildProcessSpawner.ExitCode(code),
+  );
   return ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(process.pid),
-    exitCode: Effect.map(
-      Effect.promise(() => process.exit),
-      (code) => ChildProcessSpawner.ExitCode(code),
-    ),
+    exitCode,
+    exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
     isRunning: Effect.sync(() => process.running),
     kill: () => Effect.sync(() => process.kill()),
     stdin: Sink.forEach((chunk: Uint8Array) =>

@@ -171,8 +171,8 @@ export const CLAUDE_EXECUTABLE = "/opt/t3flare/claude/node_modules/@anthropic-ai
 
 /** t3's env keys these profiles read; everything else is dropped. */
 const READ_ENV = new Set(["T3CODE_THREAD_ID"]);
-/** Antigravity also reads `T3_MCP_URL` and `T3_MCP_BEARER_TOKEN` to materialize `$GEMINI_HOME/config/mcp_config.json`. */
-const ANTIGRAVITY_READ_ENV = new Set(["T3CODE_THREAD_ID", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN"]);
+/** Antigravity also reads `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN` and `T3_MCP_TOOL_EXPOSURE` to materialize `$GEMINI_HOME/config/mcp_config.json`. */
+const ANTIGRAVITY_READ_ENV = new Set(["T3CODE_THREAD_ID", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "T3_MCP_TOOL_EXPOSURE"]);
 const dropped = (env: LaunchInput["env"], readEnv: ReadonlySet<string> = READ_ENV): ReadonlyArray<string> =>
   Object.keys(env).filter((key) => env[key] !== undefined && !readEnv.has(key));
 
@@ -590,9 +590,13 @@ const antigravityMcpEnv = (
   }
   const t3Url = inputEnv.T3_MCP_URL;
   const t3Token = inputEnv.T3_MCP_BEARER_TOKEN;
+  const t3Exposure = inputEnv.T3_MCP_TOOL_EXPOSURE;
   if (typeof t3Url === "string" && T3_MCP_URL_PATTERN.test(t3Url) && typeof t3Token === "string" && t3Token !== "") {
     out.T3_MCP_URL = t3Url;
     out.T3_MCP_BEARER_TOKEN = t3Token;
+    if (t3Exposure === "deferred" || t3Exposure === "deferred-proxy") {
+      out.T3_MCP_TOOL_EXPOSURE = t3Exposure;
+    }
   }
   return out;
 };

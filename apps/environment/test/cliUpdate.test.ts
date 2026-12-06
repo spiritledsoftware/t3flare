@@ -283,6 +283,7 @@ describe("withCliVersionAdvisory", () => {
       ),
       Layer.succeed(ProviderLatestVersions.ProviderLatestVersions, {
         cached: (_key, load) => load,
+        lastKnown: () => Effect.succeed(null),
         invalidate: () => Effect.void,
         invalidateAll: Effect.void,
       } as ProviderLatestVersions.ProviderLatestVersions["Service"]),

@@ -218,11 +218,14 @@ const sameHttpMcpServer = (
   b: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
 ): boolean => a.name === b.name && a.url === b.url && normalizeHeaders(a.headers) === normalizeHeaders(b.headers);
 
+const T3_MCP_TOOL_EXPOSURE_MODES: ReadonlySet<string> = new Set(["deferred", "deferred-proxy"]);
+
 /**
  * Extracts the spawn-time `t3-code` HTTP MCP server (and its raw bearer token for `T3_MCP_BEARER_TOKEN`).
  * Enforces the same `T3_MCP_URL_PATTERN` boundary as `acpProfiles.ts` and normalizes `server.headers` to
- * `Authorization` alone (matching what `t3flare-antigravity` writes into `mcp_config.json`), so any activation carrying
- * an unsupported URL or extra headers is not silently stripped from ACP.
+ * `Authorization` plus any valid `t3-tool-exposure` (matching what `t3flare-antigravity` writes into
+ * `mcp_config.json`), so any activation carrying an unsupported URL or other extra headers is not silently stripped
+ * from ACP.
  */
 export const resolveAntigravityT3Mcp = (
   inputHttpMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
@@ -231,21 +234,31 @@ export const resolveAntigravityT3Mcp = (
   readonly server: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>;
   readonly url: string;
   readonly bearerToken: string;
+  readonly toolExposure?: "deferred" | "deferred-proxy";
 } | null => {
   const fromInput = inputHttpMcpServers?.find((server) => isHttpMcpServer(server) && server.name === "t3-code");
   if (fromInput !== undefined && isHttpMcpServer(fromInput) && T3_MCP_URL_PATTERN.test(fromInput.url)) {
     const auth = fromInput.headers?.find((header) => header.name.toLowerCase() === "authorization")?.value;
     const bearerToken = typeof auth === "string" ? auth.replace(/^Bearer\s+/i, "") : "";
+    const rawExposure = fromInput.headers?.find((header) => header.name.toLowerCase() === "t3-tool-exposure")?.value;
+    const toolExposure =
+      typeof rawExposure === "string" && T3_MCP_TOOL_EXPOSURE_MODES.has(rawExposure)
+        ? (rawExposure as "deferred" | "deferred-proxy")
+        : undefined;
     if (typeof auth === "string" && bearerToken !== "") {
       return {
         server: {
           type: "http",
           name: "t3-code",
           url: fromInput.url,
-          headers: [{ name: "Authorization", value: auth }],
+          headers: [
+            { name: "Authorization", value: auth },
+            ...(toolExposure === undefined ? [] : [{ name: "t3-tool-exposure", value: toolExposure }]),
+          ],
         } as Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
         url: fromInput.url,
         bearerToken,
+        ...(toolExposure === undefined ? {} : { toolExposure }),
       };
     }
   }
@@ -489,12 +502,14 @@ export const makeAuthRunnerChildProcessSpawner = (
         );
       const stdout = streamOf(handle.stdout);
       const stderr = streamOf(handle.stderr);
+      const exitCode = Effect.map(
+        Effect.promise(() => exitPromise),
+        (code) => ChildProcessSpawner.ExitCode(code),
+      );
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.map(
-          Effect.promise(() => exitPromise),
-          (code) => ChildProcessSpawner.ExitCode(code),
-        ),
+        exitCode,
+        exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
         isRunning: Effect.sync(() => running),
         kill: () => Effect.promise(() => handle.stop().catch(() => undefined)),
         stdin: Sink.forEach((chunk: Uint8Array) => Effect.promise(() => handle.write(chunk))).pipe(
@@ -956,7 +971,13 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     );
     const spawnEnv: Record<string, string> = {
       ...(typeof threadId === "string" ? { T3CODE_THREAD_ID: threadId } : {}),
-      ...(spawnT3Mcp === null ? {} : { T3_MCP_URL: spawnT3Mcp.url, T3_MCP_BEARER_TOKEN: spawnT3Mcp.bearerToken }),
+      ...(spawnT3Mcp === null
+        ? {}
+        : {
+            T3_MCP_URL: spawnT3Mcp.url,
+            T3_MCP_BEARER_TOKEN: spawnT3Mcp.bearerToken,
+            ...(spawnT3Mcp.toolExposure === undefined ? {} : { T3_MCP_TOOL_EXPOSURE: spawnT3Mcp.toolExposure }),
+          }),
     };
 
     const rawRuntime =
@@ -1270,7 +1291,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     stampIdentity: classifyModels,
     probe,
     auth: { type: settings.authMethod, label: antigravityAuthLabel(settings.authMethod) },
-    maintenanceCapabilities: maintenance,
+    resolveMaintenance: Effect.succeed(maintenance),
     ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
     rememberRuntimeModes: (modes) =>
       Effect.sync(() => {

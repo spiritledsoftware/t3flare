@@ -159,6 +159,10 @@ const versionHandle = () =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+    exitStatus: Effect.succeed<ChildProcessSpawner.ExitStatus>({
+      _tag: "Exited",
+      code: ChildProcessSpawner.ExitCode(0),
+    }),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     stdin: Sink.drain,
@@ -183,7 +187,8 @@ export const spawnHtmlBrowser = (command: ChildProcess.StandardCommand, deps: Ht
     if (args.includes("--version")) return versionHandle();
     if (!args.includes("--remote-debugging-pipe")) return yield* spawnError("only --remote-debugging-pipe is bridged");
     const input = command.options.additionalFds?.fd3;
-    const inputStream = input?.type === "input" ? input.stream : undefined;
+    const inputStream =
+      typeof input === "object" && input !== null && input.type === "input" ? input.stream : undefined;
     if (inputStream === undefined) return yield* spawnError("fd 3 carries no CDP stream");
 
     const { socket, release } = yield* Effect.tryPromise({
@@ -271,9 +276,11 @@ export const spawnHtmlBrowser = (command: ChildProcess.StandardCommand, deps: Ht
     ).pipe(Effect.ensuring(Effect.sync(() => end(0))), Effect.ignore, Effect.forkScoped);
     yield* Effect.addFinalizer(() => Effect.sync(() => end(0)));
 
+    const exitCode = Effect.map(Deferred.await(exited), ChildProcessSpawner.ExitCode);
     return ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(1),
-      exitCode: Effect.map(Deferred.await(exited), ChildProcessSpawner.ExitCode),
+      exitCode,
+      exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
       isRunning: Effect.sync(() => open),
       kill: () => Effect.sync(() => end(143)),
       stdin: Sink.drain,

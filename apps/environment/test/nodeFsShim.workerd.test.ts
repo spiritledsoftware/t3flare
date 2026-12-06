@@ -148,4 +148,27 @@ describe("node:fs shim descriptors", () => {
       expect(events).toEqual([]);
     });
   });
+
+  it("answers callback lstat and exclusive linkSync on the State directory (v0.1.14)", async () => {
+    await inObject("lstat-and-link", async () => {
+      store.mkdir("/t3/l", { recursive: true });
+      fs.writeFileSync("/t3/l/src", "payload");
+      fs.symlinkSync("/t3/l/src", "/t3/l/sym");
+      const lstat = (path: string) =>
+        new Promise<{ isSymbolicLink(): boolean; isFile(): boolean }>((resolve, reject) =>
+          fs.lstat(path, (error: Error | null, stats?: { isSymbolicLink(): boolean; isFile(): boolean }) =>
+            error ? reject(error) : resolve(stats!),
+          ),
+        );
+      expect((await lstat("/t3/l/sym")).isSymbolicLink()).toBe(true);
+      expect((await lstat("/t3/l/src")).isFile()).toBe(true);
+      await expect(lstat("/t3/l/missing")).rejects.toThrow(/ENOENT/);
+
+      fs.linkSync("/t3/l/src", "/t3/l/lock");
+      expect(fs.readFileSync("/t3/l/lock", "utf8")).toBe("payload");
+      expect(() => fs.linkSync("/t3/l/src", "/t3/l/lock")).toThrow(/EEXIST/);
+      expect(() => fs.linkSync("/t3/l/missing", "/t3/l/other")).toThrow(/ENOENT/);
+      expect(() => fs.linkSync("/t3/l", "/t3/l/dirlink")).toThrow(/EPERM/);
+    });
+  });
 });

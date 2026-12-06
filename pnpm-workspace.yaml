@@ -9,13 +9,13 @@ packages:
   - t3code/packages/contracts
   - t3code/packages/effect-acp
   - t3code/packages/effect-codex-app-server
+  - t3code/packages/issue-tracker-jira
   - t3code/packages/issue-tracker-linear
   - t3code/packages/provider-acp
   - t3code/packages/provider-acp-registry
   - t3code/packages/provider-core
   - t3code/packages/provider-cursor
   - t3code/packages/provider-fx
-  - t3code/packages/provider-grok
   - t3code/packages/provider-kiro
   - t3code/packages/provider-muse
   - t3code/packages/provider-opencode
@@ -61,24 +61,28 @@ catalog:
   "@alchemy.run/drizzle": 2.0.0-beta.85
   "@alchemy.run/planetscale": 2.0.0-beta.85
   "@alchemy.run/test": 2.0.0-beta.85
-  "@clerk/backend": 3.33.0
-  "@clerk/clerk-js": 6.47.0
-  "@clerk/electron": 0.1.20
+  "@clerk/backend": 3.36.0
+  "@clerk/clerk-js": 6.50.1
+  "@clerk/electron": 0.1.25
   "@clerk/electron-passkeys": 0.0.3
-  "@clerk/expo": 4.17.6
-  "@clerk/react": 6.19.6
-  "@clerk/shared": 4.49.0
+  "@clerk/expo": 4.18.1
+  "@clerk/react": 6.20.1
+  "@clerk/shared": 4.53.0
   "@distilled.cloud/cloudflare": 1.0.0-rc.18
-  "@effect/atom-react": 4.1.5
-  "@effect/graphql-generator": 4.1.5
-  "@effect/openapi-generator": 4.1.5
-  "@effect/platform-bun": 4.1.5
-  "@effect/platform-node": 4.1.5
-  "@effect/platform-node-shared": 4.1.5
-  "@effect/sql-pg": 4.1.5
-  "@effect/sql-sqlite-do": 4.1.5
-  "@effect/vitest": 4.1.5
+  "@effect/atom-react": 4.2.0
+  "@effect/graphql-generator": 4.2.0
+  "@effect/openapi-generator": 4.2.0
+  "@effect/platform-bun": 4.2.0
+  "@effect/platform-node": 4.2.0
+  "@effect/platform-node-shared": 4.2.0
+  "@effect/sql-pg": 4.2.0
+  "@effect/sql-sqlite-do": 4.2.0
+  "@effect/vitest": 4.2.0
   "@electron-webauthn/macos": 1.3.1
+  "@formatjs/intl-displaynames": 6.8.13
+  "@formatjs/intl-getcanonicallocales": 2.5.6
+  "@formatjs/intl-locale": 4.2.13
+  "@formatjs/intl-pluralrules": 5.4.6
   "@legendapp/list": 3.9.0
   "@noble/curves": 1.9.1
   "@noble/hashes": 1.8.0
@@ -94,9 +98,10 @@ catalog:
   "@types/react-dom": ~19.3.0
   "@types/ws": 8.18.2
   alchemy: 2.0.0-beta.85
-  effect: 4.1.5
+  effect: 4.2.0
   electron-webauthn: 1.3.1
   jose: 6.2.2
+  jsonc-parser: 3.3.1
   lightningcss: 1.33.0
   objc-js: 1.5.0
   pele: ^1.8.0
@@ -118,12 +123,15 @@ catalog:
   rehype-raw: 7.0.0
   rehype-sanitize: 6.0.0
   remark-breaks: 4.0.0
+  remark-cjk-friendly: 2.3.4
+  remark-cjk-friendly-gfm-strikethrough: 2.3.3
   remark-gfm: 4.0.1
   remark-parse: 11.0.0
   remark-rehype: 11.1.2
   unified: 11.0.5
 overrides:
   react-native-image-viewing: 0.2.2
+  "@react-native/normalize-colors": 0.88.1
   "@exodus/bytes": 1.15.1
   mdast-util-math: 3.0.0
   micromark-extension-llm-math: 3.1.0
@@ -132,8 +140,8 @@ overrides:
   alchemy: "catalog:"
   expo-audio: 58.0.12
   expo-network: 58.0.5
-  "@clerk/expo-native-components": 0.4.8
-  "@cursor/sdk": 1.5.0
+  "@clerk/expo-native-components": 1.0.0
+  "@cursor/sdk": 1.5.5
   expo-sharing: 58.0.23
   expo-widgets: 58.0.29
   "@ff-labs/fff-node": 0.11.0
@@ -143,15 +151,17 @@ overrides:
   "@react-navigation/native-stack": 7.21.0
   dbus-next: 0.10.2
   node-pty: 1.2.0-beta.15
+  "@vitest/browser": 5.1.1
   react-native-gesture-handler: 3.5.0
   react-native-reanimated: 4.8.0
+  react-native-worklets: 0.14.0
   react-native-keyboard-controller: 1.23.0
   react-native-pdf-jsi: 6.1.0
   react-native-webview: 14.0.1
   react-native-svg: 15.16.1
-  gt-react-native: 11.4.18
   app-builder-lib: 26.16.1
   electron-updater: 6.8.9
+  "@opencode-ai/sdk": 1.15.13
   expo-modules-core: 58.1.0
   "@exodus/bytes>@noble/hashes": 1.8.0
   "@react-navigation/core": 7.24.0
@@ -232,16 +242,21 @@ overrides:
   "@clack/core@1.0.0-alpha.6>sisteransi": 1.0.5
   "@clack/prompts@1.0.0-alpha.6>@clack/core": 1.0.0-alpha.6
   "@clack/prompts@1.0.0-alpha.6>sisteransi": 1.0.5
-  "@effect/platform-node-shared@4.1.5>ws": 8.22.0
-  "@effect/platform-node@4.1.5>undici": 8.12.4
+  "@effect/platform-node-shared@4.2.0>ws": 8.22.0
+  "@effect/platform-node@4.2.0>undici": 8.12.4
   "@electron/get@5.1.0>debug": 4.4.3
   "@electron/get@5.1.0>env-paths": 3.0.0
   "@electron/get@5.1.0>semver": 7.8.5
   "@electron/get@5.1.0>undici": 7.30.2
   "@emnapi/core@1.10.0>@emnapi/wasi-threads": 1.2.1
   "@emnapi/core@1.11.3>@emnapi/wasi-threads": 1.2.3
-  "@generaltranslation/vue-extractor@0.1.23>entities": 7.0.1
-  "@generaltranslation/vue-extractor@0.1.23>semver": 7.8.5
+  "@generaltranslation/auth@0.1.0-samsara.3>open": 10.2.0
+  "@generaltranslation/compiler@2.0.0-samsara.14>magic-string": 0.30.21
+  "@generaltranslation/compiler@2.0.0-samsara.14>unplugin": 2.3.11
+  "@generaltranslation/svelte-extractor@1.0.0-samsara.15>magic-string": 1.4.5
+  "@generaltranslation/vue-extractor@1.0.0-samsara.7>entities": 7.0.1
+  "@generaltranslation/vue-extractor@1.0.0-samsara.7>es-module-lexer": 2.3.2
+  "@generaltranslation/vue-extractor@1.0.0-samsara.7>semver": 7.8.5
   "@jest/types@29.6.3>chalk": 4.1.2
   "@modelcontextprotocol/sdk@1.32.2>ajv": 8.20.0
   "@modelcontextprotocol/sdk@1.32.2>ajv-formats": 3.0.1
@@ -251,7 +266,9 @@ overrides:
   "@noble/curves@1.9.1>@noble/hashes": 1.8.0
   "@pierre/diffs@1.7.0-beta.4>@pierre/highlights": 0.5.1
   "@pierre/diffs@1.7.0-beta.4>diff": 9.0.0
+  "@pierre/diffs@1.7.0-beta.4>hast-util-to-html": 9.0.5
   "@react-native/babel-preset@0.88.1>flow-parser": 0.327.0
+  "@react-native/babel-preset@0.88.1>react-refresh": 0.14.2
   "@react-native/codegen@0.88.1>flow-parser": 0.327.0
   "@react-native/codegen@0.88.1>yargs": 17.7.2
   "@react-native/community-cli-plugin@0.88.1>commander": 12.1.0
@@ -266,6 +283,7 @@ overrides:
   "@redis/client@6.2.1>cluster-key-slot": 1.1.2
   "@rolldown/binding-wasm32-wasi@1.0.0-rc.17>@emnapi/core": 1.10.0
   "@rolldown/binding-wasm32-wasi@1.0.0-rc.17>@emnapi/runtime": 1.10.0
+  "@shikijs/core@4.6.0>hast-util-to-html": 9.0.7
   "@tailwindcss/node@4.3.3>magic-string": 0.30.21
   "@tanstack/pacer@0.18.0>@tanstack/store": 0.8.1
   "@tanstack/react-pacer@0.19.4>@tanstack/react-store": 0.8.1
@@ -275,17 +293,20 @@ overrides:
   "@tanstack/router-core@1.171.8>cookie-es": 3.1.1
   "@tanstack/router-generator@1.167.12>magic-string": 0.30.21
   "@tanstack/router-plugin@1.168.13>chokidar": 5.0.0
+  "@tanstack/router-plugin@1.168.13>unplugin": 3.0.0
   "@tanstack/router-utils@1.162.1>diff": 8.0.3
   "@testing-library/dom@10.4.2>aria-query": 5.3.0
   "@testing-library/dom@10.4.2>pretty-format": 27.5.1
   "@types/hast@3.0.5>@types/unist": 3.0.3
   "@types/mdast@4.0.4>@types/unist": 3.0.3
+  "@vercel/config@0.3.0>@vercel/routing-utils": 6.2.0
   "@vercel/routing-utils@6.2.0>ajv": 6.15.0
   "@vercel/routing-utils@6.2.0>path-to-regexp": 6.3.0
-  "@vitejs/plugin-react@6.1.2>@rolldown/pluginutils": 1.0.1
+  "@vitejs/plugin-react@6.3.0>@rolldown/pluginutils": 1.0.1
   "@vitest/browser@5.1.1>magic-string": 1.4.5
   "@vitest/browser@5.1.1>pngjs": 7.0.0
   "@vitest/browser@5.1.1>ws": 8.22.0
+  "@vitest/mocker@5.1.1>estree-walker": 3.0.3
   "@vitest/mocker@5.1.1>magic-string": 1.4.5
   "@vitest/snapshot@5.1.1>magic-string": 1.4.5
   "@voidzero-dev/vite-plus-core@8.3.8001>@oxc-project/types": 0.159.0
@@ -343,6 +364,7 @@ overrides:
   express@5.2.1>send: 1.2.1
   express@5.2.1>serve-static: 2.2.1
   express@5.2.1>statuses: 2.0.2
+  fast-xml-parser@5.7.3>@nodable/entities: 2.1.1
   finalhandler@1.1.2>debug: 2.6.9
   finalhandler@1.1.2>encodeurl: 1.0.2
   finalhandler@1.1.2>on-finished: 2.3.0
@@ -353,16 +375,19 @@ overrides:
   finalhandler@2.1.1>statuses: 2.0.2
   flow-parser@0.327.0>flow-estree: 0.327.0
   flow-parser@0.331.0>flow-estree: 0.331.0
-  generaltranslation@9.5.9>@noble/hashes: 2.4.0
-  gt@2.27.0>@clack/prompts: 1.0.0-alpha.6
-  gt@2.27.0>chalk: 5.6.2
-  gt@2.27.0>commander: 12.1.0
-  gt@2.27.0>open: 10.2.0
-  gt@2.27.0>semver: 7.8.5
+  generaltranslation@10.0.0-samsara.14>@noble/hashes: 2.4.0
+  gt@3.0.0-samsara.16>@clack/prompts: 1.0.0-alpha.6
+  gt@3.0.0-samsara.16>chalk: 5.6.2
+  gt@3.0.0-samsara.16>commander: 12.1.0
+  gt@3.0.0-samsara.16>dotenv: 16.6.1
+  gt@3.0.0-samsara.16>open: 10.2.0
+  gt@3.0.0-samsara.16>semver: 7.8.5
+  gt@3.0.0-samsara.16>string-width: 7.2.0
   hast-util-from-parse5@8.0.3>@types/unist: 3.0.3
   hast-util-raw@9.1.0>@types/unist: 3.0.3
   hast-util-raw@9.1.0>parse5: 7.3.0
   hast-util-to-html@9.0.5>@types/unist: 3.0.3
+  hast-util-to-html@9.0.7>@types/unist: 3.0.3
   hast-util-to-jsx-runtime@2.3.6>@types/unist: 3.0.3
   http-errors@2.0.1>statuses: 2.0.2
   https-proxy-agent@7.0.6>debug: 4.4.3
@@ -389,7 +414,7 @@ overrides:
   mdast-util-from-markdown@2.0.3>@types/unist: 3.0.3
   mdast-util-frontmatter@2.0.1>escape-string-regexp: 5.0.0
   mdast-util-mdx-jsx@3.2.0>@types/unist: 3.0.3
-  mdast-util-to-markdown@2.1.2>@types/unist: 3.0.3
+  mdast-util-to-markdown@2.2.4>@types/unist: 3.0.3
   metro-babel-transformer@0.87.1>flow-parser: 0.331.0
   metro-file-map@0.87.1>debug: 4.4.3
   metro-source-map@0.87.1>source-map: 0.5.7
@@ -416,12 +441,32 @@ overrides:
   open@8.4.2>is-docker: 2.2.1
   open@8.4.2>is-wsl: 2.2.0
   openid-client@6.8.8>jose: 6.2.17
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-android-arm-eabi: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-android-arm64: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-darwin-arm64: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-darwin-x64: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-freebsd-x64: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-arm-gnueabihf: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-arm-musleabihf: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-arm64-gnu: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-arm64-musl: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-ppc64-gnu: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-riscv64-gnu: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-riscv64-musl: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-s390x-gnu: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-x64-gnu: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-linux-x64-musl: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-openharmony-arm64: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-win32-arm64-msvc: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-win32-ia32-msvc: 0.152.0
+  oxc-transform-react@0.152.0>@oxc-transform-react/binding-win32-x64-msvc: 0.152.0
   p-locate@3.0.0>p-limit: 2.3.0
   parse-entities@4.0.2>@types/unist: 2.0.11
   parse5@7.3.0>entities: 6.0.1
   parse5@8.0.1>entities: 8.1.0
   pino-pretty@13.2.0>sonic-boom: 5.0.2
   pino@10.4.0>sonic-boom: 4.2.1
+  postcss@8.5.33>nanoid: 3.3.20
   pretty-format@27.5.1>ansi-regex: 5.0.1
   pretty-format@27.5.1>ansi-styles: 5.2.0
   pretty-format@27.5.1>react-is: 17.0.2
@@ -433,6 +478,7 @@ overrides:
   react-native@0.88.1>ansi-regex: 5.0.1
   react-native@0.88.1>flow-parser: 0.327.0
   react-native@0.88.1>pretty-format: 29.7.0
+  react-native@0.88.1>react-refresh: 0.14.2
   react-native@0.88.1>semver: 7.8.5
   react-native@0.88.1>ws: 7.5.11
   react-native@0.88.1>yargs: 17.7.2
@@ -450,6 +496,7 @@ overrides:
   rolldown@1.0.0-rc.17>@rolldown/binding-linux-x64-gnu: 1.0.0-rc.17
   rolldown@1.0.0-rc.17>@rolldown/binding-linux-x64-musl: 1.0.0-rc.17
   rolldown@1.0.0-rc.17>@rolldown/binding-openharmony-arm64: 1.0.0-rc.17
+  rolldown@1.0.0-rc.17>@rolldown/binding-wasm32-wasi: 1.0.0-rc.17
   rolldown@1.0.0-rc.17>@rolldown/binding-win32-arm64-msvc: 1.0.0-rc.17
   rolldown@1.0.0-rc.17>@rolldown/binding-win32-x64-msvc: 1.0.0-rc.17
   rolldown@1.0.0-rc.17>@rolldown/pluginutils: 1.0.0-rc.17
@@ -478,7 +525,10 @@ overrides:
   string_decoder@1.1.1>safe-buffer: 5.1.2
   string-width@4.2.3>emoji-regex: 8.0.0
   string-width@4.2.3>strip-ansi: 6.0.1
+  string-width@7.2.0>emoji-regex: 10.6.0
+  string-width@7.2.0>strip-ansi: 7.2.0
   strip-ansi@6.0.1>ansi-regex: 5.0.1
+  strip-ansi@7.2.0>ansi-regex: 6.2.2
   sumchecker@3.0.1>debug: 4.4.3
   supports-color@7.2.0>has-flag: 4.0.0
   supports-color@8.1.1>has-flag: 4.0.0
@@ -495,12 +545,14 @@ overrides:
   unist-util-stringify-position@4.0.0>@types/unist: 3.0.3
   unist-util-visit-parents@6.0.2>@types/unist: 3.0.3
   unist-util-visit@5.1.0>@types/unist: 3.0.3
+  unplugin@2.3.11>picomatch: 4.0.7
   unplugin@3.0.0>picomatch: 4.0.7
   unrun@0.2.39>rolldown: 1.0.0-rc.17
   vfile-location@5.0.3>@types/unist: 3.0.3
   vfile-message@4.0.3>@types/unist: 3.0.3
   vfile@6.0.3>@types/unist: 3.0.3
   vite-plus@1.8.0>@oxc-project/types: 0.159.0
+  vitest@5.1.1>es-module-lexer: 2.3.2
   vitest@5.1.1>magic-string: 1.4.5
   vitest@5.1.1>picomatch: 4.0.7
   whatwg-url@16.0.1>tr46: 6.0.0
@@ -518,15 +570,12 @@ overrides:
   yargs@17.7.2>string-width: 4.2.3
   yargs@17.7.2>yargs-parser: 21.1.1
 packageExtensions:
-  "@clerk/expo@*":
-    dependencies:
-      "@expo/config-plugins": 58.0.13
-  "@clerk/expo-native-components@*":
-    dependencies:
-      "@expo/config-plugins": 58.0.13
   "@effect/vitest@*":
     dependencies:
       vite-plus: "catalog:"
+  react-native-image-viewing@*:
+    peerDependencies:
+      expo-image: "*"
 patchedDependencies:
   "@exodus/bytes@1.15.1": t3code/patches/@exodus__bytes@1.15.1.patch
   mdast-util-math@3.0.0: t3code/patches/mdast-util-math@3.0.0.patch
@@ -535,17 +584,19 @@ patchedDependencies:
   micromark-extension-gfm-table@2.1.1: t3code/patches/micromark-extension-gfm-table@2.1.1.patch
   micromark@4.0.2: t3code/patches/micromark@4.0.2.patch
   mdast-util-to-hast@13.2.1: t3code/patches/mdast-util-to-hast@13.2.1.patch
-  "@effect/vitest@4.1.5": t3code/patches/@effect__vitest@4.1.5.patch
+  "@effect/vitest@4.2.0": t3code/patches/@effect__vitest@4.2.0.patch
   "@ff-labs/fff-node@0.11.0": t3code/patches/@ff-labs__fff-node@0.11.0.patch
   "@pierre/diffs@1.7.0-beta.4": t3code/patches/@pierre__diffs@1.7.0-beta.4.patch
   node-pty@1.2.0-beta.15: t3code/patches/node-pty@1.2.0-beta.15.patch
   "@muse-code/sdk@1.4.6": t3code/patches/@muse-code__sdk@1.4.6.patch
-  "@effect/platform-node-shared@4.1.5": t3code/patches/@effect__platform-node-shared@4.1.5.patch
-  "@cursor/sdk@1.5.0": t3code/patches/@cursor__sdk@1.5.0.patch
+  "@effect/platform-node-shared@4.2.0": t3code/patches/@effect__platform-node-shared@4.2.0.patch
+  "@cursor/sdk@1.5.5": t3code/patches/@cursor__sdk@1.5.5.patch
   alchemy@2.0.0-beta.85: t3code/patches/alchemy@2.0.0-beta.85.patch
-  effect@4.1.5: t3code/patches/effect@4.1.5.patch
-  "@generaltranslation/format@0.1.9": t3code/patches/@generaltranslation__format@0.1.9.patch
-  gt-i18n@1.0.40: t3code/patches/gt-i18n@1.0.40.patch
+  effect@4.2.0: t3code/patches/effect@4.2.0.patch
+  "@vitest/browser@5.1.1": t3code/patches/@vitest__browser@5.1.1.patch
+  "@zip.js/zip.js@2.25.0": t3code/patches/@zip.js__zip.js@2.25.0.patch
+  "@react-native/normalize-colors@0.88.1": t3code/patches/@react-native__normalize-colors@0.88.1.patch
+  "@opencode-ai/sdk@1.15.13": t3code/patches/@opencode-ai__sdk@1.15.13.patch
   "@alchemy.run/cloudflare@2.0.0-beta.85": patches/deps/@alchemy.run__cloudflare@2.0.0-beta.85.patch
   "@cloudflare/computer@0.11.2": patches/deps/@cloudflare__computer@0.11.2.patch
   "@earendil-works/pi-durable@1.5.0": patches/deps/@earendil-works__pi-durable@1.5.0.patch
@@ -558,6 +609,7 @@ peerDependencyRules:
     vite: "*"
     "@react-navigation/native-stack>react-native-screens": "*"
     ws@7>utf-8-validate: "6"
+    "@vitejs/plugin-react>oxc-transform-react": "0.145"
     oxlint>oxlint-tsgolint: 7.0.2004
 permissions:
   "@tanstack/router-plugin":
@@ -565,6 +617,8 @@ permissions:
   drizzle-kit:
     skills: false
   expo-sqlite:
+    skills: false
+  nitro-ui-cli:
     skills: false
 publicHoistPattern:
   - "@cursor/sdk-*"
@@ -581,22 +635,22 @@ minimumReleaseAgeExclude:
   - "@anthropic-ai/claude-agent-sdk@0.3.321"
   - "@pierre/diffs@1.7.0-beta.4"
   - "@pierre/highlights@0.5.0"
-  - "@cursor/sdk-darwin-arm64@1.5.0"
-  - "@cursor/sdk-darwin-x64@1.5.0"
-  - "@cursor/sdk-linux-arm64@1.5.0"
-  - "@cursor/sdk-linux-x64@1.5.0"
-  - "@cursor/sdk-win32-x64@1.5.0"
-  - "@cursor/sdk@1.5.0"
-  - "@effect/atom-react@4.1.5"
-  - "@effect/graphql-generator@4.1.5"
-  - "@effect/openapi-generator@4.1.5"
-  - "@effect/platform-bun@4.1.5"
-  - "@effect/platform-node-shared@4.1.5"
-  - "@effect/platform-node@4.1.5"
-  - "@effect/sql-pg@4.1.5"
-  - "@effect/sql-sqlite-do@4.1.5"
-  - "@effect/vitest@4.1.5"
-  - effect@4.1.5
+  - "@cursor/sdk-darwin-arm64@1.5.5"
+  - "@cursor/sdk-darwin-x64@1.5.5"
+  - "@cursor/sdk-linux-arm64@1.5.5"
+  - "@cursor/sdk-linux-x64@1.5.5"
+  - "@cursor/sdk-win32-x64@1.5.5"
+  - "@cursor/sdk@1.5.5"
+  - "@effect/atom-react@4.2.0"
+  - "@effect/graphql-generator@4.2.0"
+  - "@effect/openapi-generator@4.2.0"
+  - "@effect/platform-bun@4.2.0"
+  - "@effect/platform-node-shared@4.2.0"
+  - "@effect/platform-node@4.2.0"
+  - "@effect/sql-pg@4.2.0"
+  - "@effect/sql-sqlite-do@4.2.0"
+  - "@effect/vitest@4.2.0"
+  - effect@4.2.0
   - "@voidzero-dev/vite-plus-core@8.3.8001"
   - "@voidzero-dev/vite-plus-darwin-arm64@1.8.0"
   - "@voidzero-dev/vite-plus-darwin-x64@1.8.0"
@@ -607,11 +661,43 @@ minimumReleaseAgeExclude:
   - "@voidzero-dev/vite-plus-win32-arm64-msvc@1.8.0"
   - "@voidzero-dev/vite-plus-win32-x64-msvc@1.8.0"
   - vite-plus@1.8.0
-  - "@clerk/backend@3.33.0"
-  - "@clerk/clerk-js@6.47.0"
-  - "@clerk/electron@0.1.20"
-  - "@clerk/expo-native-components@0.4.8"
-  - "@clerk/expo@4.17.6"
-  - "@clerk/react@6.19.6"
-  - "@clerk/shared@4.49.0"
+  - "@clerk/backend@3.36.0"
+  - "@clerk/clerk-js@6.50.1"
+  - "@clerk/electron@0.1.25"
+  - "@clerk/expo-native-components@1.0.0"
+  - "@clerk/expo@4.18.1"
+  - "@clerk/react@6.20.1"
+  - "@clerk/shared@4.53.0"
+  - "@generaltranslation/api@0.7.0-samsara.4"
+  - "@generaltranslation/auth@0.1.0-samsara.3"
+  - "@generaltranslation/compiler@2.0.0-samsara.14"
+  - "@generaltranslation/format@1.0.0-samsara.13"
+  - "@generaltranslation/icu@1.0.0-samsara.11"
+  - "@generaltranslation/python-extractor@1.0.0-samsara.8"
+  - "@generaltranslation/react-core@12.0.0-samsara.15"
+  - "@generaltranslation/supported-locales@2.1.49-samsara.6"
+  - "@generaltranslation/svelte-extractor@1.0.0-samsara.15"
+  - "@generaltranslation/vue-extractor@1.0.0-samsara.7"
+  - generaltranslation@10.0.0-samsara.14
+  - gt-i18n@2.0.0-samsara.15
+  - gt-react-native@12.0.0-samsara.15
+  - gt-react@12.0.0-samsara.15
+  - gt@3.0.0-samsara.16
+  - nitro-hermes@0.3.0
+  - nitro-hermes-darwin-arm64@0.0.0-g26fbb82fad39d9d06901adb1d6d630dacc84c877.b3bb940fc2ef06cd7
+  - nitro-hermes-linux-x64@0.0.0-g26fbb82fad39d9d06901adb1d6d630dacc84c877.b3bb940fc2ef06cd7
+  - nitro-hermes-windows64@0.0.0-g26fbb82fad39d9d06901adb1d6d630dacc84c877.b3bb940fc2ef06cd7
+  - nitro-mmkv@0.3.0
+  - nitro-networking@0.3.0
+  - nitro-ui-bundler@0.3.0
+  - nitro-ui-cli@0.3.0
+  - nitro-ui-core@0.3.0
+  - nitro-ui-dev@0.3.0
+  - nitro-ui-glass@0.3.0
+  - nitro-ui-harness@0.3.0
+  - nitro-ui-layout@0.3.0
+  - nitro-ui-layout-starlight@0.3.0
+  - nitro-ui-navigation@0.3.0
+  - nitro-ui-renderer@0.3.0
+  - nitro-ui-runtime@0.3.0
 verifyDepsBeforeRun: error

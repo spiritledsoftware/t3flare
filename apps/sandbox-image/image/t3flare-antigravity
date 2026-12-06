@@ -145,6 +145,7 @@ if [ -n "${T3FLARE_EXEC:-}" ] && [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ]
     -u T3FLARE_RELAY_SERVERS \
     -u T3_MCP_URL \
     -u T3_MCP_BEARER_TOKEN \
+    -u T3_MCP_TOOL_EXPOSURE \
     "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$acp_dir" </dev/null >/dev/null 2>&1 &
 fi
 
@@ -160,9 +161,14 @@ const geminiHome = process.env.GEMINI_HOME;
 const servers = Object.create(null);
 const t3Url = process.env.T3_MCP_URL ?? "";
 const t3Token = process.env.T3_MCP_BEARER_TOKEN ?? "";
+const t3Exposure = process.env.T3_MCP_TOOL_EXPOSURE ?? "";
 if (/^https:\/\/[^/?#]+\/mcp$/.test(t3Url) && t3Token) {
   const auth = /^Bearer\s+/i.test(t3Token) ? t3Token : `Bearer ${t3Token}`;
-  servers["t3-code"] = { url: t3Url, headers: { Authorization: auth } };
+  const headers = { Authorization: auth };
+  if (t3Exposure === "deferred" || t3Exposure === "deferred-proxy") {
+    headers["t3-tool-exposure"] = t3Exposure;
+  }
+  servers["t3-code"] = { url: t3Url, headers };
 }
 const relayList = process.env.T3FLARE_RELAY_SERVERS ?? "";
 const toolHandle = process.env.T3FLARE_TOOL_HANDLE ?? "";
@@ -213,6 +219,7 @@ if [ -n "${T3FLARE_MODEL_HANDLE:-}" ]; then
     -u T3FLARE_RELAY_SERVERS \
     -u T3_MCP_URL \
     -u T3_MCP_BEARER_TOKEN \
+    -u T3_MCP_TOOL_EXPOSURE \
     GEMINI_API_KEY="$handle" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true \
     no_proxy="$lower" \
@@ -226,6 +233,7 @@ exec /usr/bin/env \
   -u T3FLARE_RELAY_SERVERS \
   -u T3_MCP_URL \
   -u T3_MCP_BEARER_TOKEN \
+  -u T3_MCP_TOOL_EXPOSURE \
   AGY_CLI_DISABLE_AUTO_UPDATE=true \
   no_proxy="$lower" \
   NO_PROXY="$upper" \

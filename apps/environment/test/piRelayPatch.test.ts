@@ -109,17 +109,22 @@ const TOOLS: ReadonlyArray<ToolInfo> = [
   },
   // pi's resource tools come from its MCP extension too, but are not a relayed server's tool.
   { name: "read_mcp_resource", sourceInfo: { path: "builtin:mcp" } },
-  { name: "bash", sourceInfo: { path: "builtin:bash" } },
-  { name: "write", sourceInfo: { path: "builtin:write" } },
+  { name: "bash", sourceInfo: { path: "builtin:bash", source: "builtin" } },
+  { name: "write", sourceInfo: { path: "builtin:write", source: "builtin" } },
 ];
 
 /** Whether the hook asked (and, the answer being no, blocked) a call of `toolName` in `mode`. */
-const asks = async (hook: Hook, mode: string, toolName: string): Promise<boolean> => {
+const asks = async (
+  hook: Hook,
+  mode: string,
+  toolName: string,
+  input: Record<string, unknown> = {},
+): Promise<boolean> => {
   process.env.T3_PI_RUNTIME_MODE = mode;
   const confirm = vi.fn(async () => false);
   const result = await hook(
-    { type: "tool_call", toolName, toolCallId: "call-1", input: {} },
-    { ui: { confirm, notify: () => undefined }, signal: undefined },
+    { type: "tool_call", toolName, toolCallId: "call-1", input },
+    { cwd: process.cwd(), ui: { confirm, notify: () => undefined }, signal: undefined },
   );
   expect(result?.block === true).toBe(confirm.mock.calls.length > 0);
   return confirm.mock.calls.length > 0;
@@ -189,9 +194,10 @@ describe("Patch 0007: pi's relay tools are judged by the relay", () => {
         expect([mode, tool, await asks(stock, mode, tool)]).toEqual([mode, tool, true]);
       }
     }
-    // Unchanged: auto-accept-edits lets file changes through, and approval-required asks for them.
-    expect(await asks(patched, "auto-accept-edits", "write")).toBe(false);
-    expect(await asks(patched, "approval-required", "write")).toBe(true);
+    // Unchanged: auto-accept-edits lets workspace file changes through, and approval-required asks for them.
+    const workspaceWrite = { path: "new-file.txt" };
+    expect(await asks(patched, "auto-accept-edits", "write", workspaceWrite)).toBe(false);
+    expect(await asks(patched, "approval-required", "write", workspaceWrite)).toBe(true);
   });
 
   it("asks for a built-in MCP tool when pi cannot list its tools' sources", async () => {

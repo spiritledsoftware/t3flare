@@ -1041,9 +1041,11 @@ export const spawn = (command: ChildProcess.Command) =>
         Stream.filter((bytes) => bytes.byteLength > 0),
       );
 
+    const exitCode = Effect.map(answer, (result) => ChildProcessSpawner.ExitCode(result.exitCode));
     return ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(1),
-      exitCode: Effect.map(answer, (result) => ChildProcessSpawner.ExitCode(result.exitCode)),
+      exitCode,
+      exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
       isRunning: Effect.succeed(false),
       kill: () => Effect.void,
       stdin: Sink.forEach((chunk: Uint8Array) =>
