@@ -230,7 +230,6 @@ export function copyFileSync(from: unknown, to: unknown): void {
 export function linkSync(existingPath: unknown, newPath: unknown): void {
   const from = pathOf(existingPath);
   const to = pathOf(newPath);
-  if (isReal(from) || isReal(to)) return real.linkSync(from, to);
   const entry = store.resolve(from);
   if (entry === undefined) throw new store.FsError("ENOENT", "link", from);
   if (entry.kind === "dir") throw new store.FsError("EPERM", "link", from);

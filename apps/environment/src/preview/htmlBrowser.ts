@@ -26,6 +26,7 @@ import type * as ChildProcess from "effect/process/ChildProcess";
 
 import { HTML_BROWSER_KEEP_ALIVE_SECONDS } from "@t3flare/harness-registry";
 
+import { exitedFields } from "../platform/childProcess.ts";
 import type { BrowserRunBinding } from "./browserRun.ts";
 import type { CdpWebSocket } from "./cdpSocket.ts";
 import { openCdpSocket } from "./cdpSocket.ts";
@@ -158,11 +159,7 @@ const decoder = new TextDecoder();
 const versionHandle = () =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
-    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-    exitStatus: Effect.succeed<ChildProcessSpawner.ExitStatus>({
-      _tag: "Exited",
-      code: ChildProcessSpawner.ExitCode(0),
-    }),
+    ...exitedFields(Effect.succeed(ChildProcessSpawner.ExitCode(0))),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     stdin: Sink.drain,
@@ -276,11 +273,9 @@ export const spawnHtmlBrowser = (command: ChildProcess.StandardCommand, deps: Ht
     ).pipe(Effect.ensuring(Effect.sync(() => end(0))), Effect.ignore, Effect.forkScoped);
     yield* Effect.addFinalizer(() => Effect.sync(() => end(0)));
 
-    const exitCode = Effect.map(Deferred.await(exited), ChildProcessSpawner.ExitCode);
     return ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(1),
-      exitCode,
-      exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
+      ...exitedFields(Effect.map(Deferred.await(exited), ChildProcessSpawner.ExitCode)),
       isRunning: Effect.sync(() => open),
       kill: () => Effect.sync(() => end(143)),
       stdin: Sink.drain,

@@ -13,7 +13,6 @@ import * as RelayClient from "@t3tools/shared/relayClient";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
@@ -100,12 +99,7 @@ import * as ThreadHandoff from "t3/src/peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";
 import * as PeerMcpClient from "t3/src/peer/PeerMcpClient.ts";
 import * as McpSessionRegistry from "t3/src/mcp/McpSessionRegistry.ts";
-import * as McpClientOAuth from "t3/src/mcp/McpClientOAuth.ts";
-import * as McpGateway from "t3/src/mcp/McpGateway.ts";
 import * as AgentMcpServers from "t3/src/mcp/AgentMcpServers.ts";
-import * as McpServerIcons from "t3/src/mcp/McpServerIcons.ts";
-import * as McpSignInNotices from "t3/src/mcp/McpSignInNotices.ts";
-import * as McpGatewayHttp from "t3/src/mcp/McpGatewayHttp.ts";
 import * as PreviewAutomationBroker from "t3/src/mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "t3/src/device/DeviceService.ts";
 import * as PreviewManager from "t3/src/preview/Manager.ts";
@@ -882,16 +876,9 @@ export const make = (options: CompositionOptions) => {
       LinkThreadHttp.layer,
       Ws.layer,
     ),
-    McpGatewayHttp.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          ProjectionStoreV2.layer,
-          McpSignInNotices.layer.pipe(
-            Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer)),
-          ),
-        ),
-      ),
-    ),
+    // t3flare (ADR-0028): `McpGatewayHttp.layer` (`/mcp/up/*`) is not mounted here; every outbound MCP and OAuth
+    // request runs in the bindings-free, `global_fetch_strictly_public` MCP Worker, never from the Environment DO, and
+    // `mcpGatewayEnabled` is locked off in `managedPolicy.ts`.
     McpHttpServer.layer.pipe(
       // t3flare (SPI-1454): `delegate_task`'s check fetches a parent's commit the project's clone lacks.
       Layer.provide(layerDelegateBaseFetch),
@@ -1002,12 +989,10 @@ export const make = (options: CompositionOptions) => {
       return Layer.mergeAll(layerRoutes, layerHttpListening, layerConnect).pipe(
         Layer.provide(layerRouteCloudLink),
         Layer.provideMerge(layerRuntimeServices),
-        // As t3's `server.ts` (since v0.1.14), over our DO KV secret store (`layerSecretStore`).
-        Layer.provideMerge(
-          McpGateway.layer.pipe(Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(layerSecretStore)))),
-        ),
+        // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` are omitted so no outbound MCP,
+        // OAuth discovery, or icon fetches ever run from the privileged Environment DO (every t3 consumer reads them
+        // via `Effect.serviceOption`; only `AgentMcpServers` is statically required by `ws.ts`).
         Layer.provideMerge(AgentMcpServers.layer),
-        Layer.provideMerge(McpServerIcons.layer),
         Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
         Layer.provide(layerActivation),
         Layer.provideMerge(RelayTracing.layerServerRelayBroker.pipe(Layer.provide(layerManagedPolicy))),

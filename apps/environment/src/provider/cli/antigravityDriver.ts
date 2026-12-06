@@ -48,6 +48,12 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  MCP_TOOL_EXPOSURE_HEADER,
+  type McpToolExposureMode,
+  parseMcpToolExposureMode,
+} from "@t3tools/provider-core/server/mcpSession";
+import { exitedFields } from "../../platform/childProcess.ts";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -218,8 +224,6 @@ const sameHttpMcpServer = (
   b: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
 ): boolean => a.name === b.name && a.url === b.url && normalizeHeaders(a.headers) === normalizeHeaders(b.headers);
 
-const T3_MCP_TOOL_EXPOSURE_MODES: ReadonlySet<string> = new Set(["deferred", "deferred-proxy"]);
-
 /**
  * Extracts the spawn-time `t3-code` HTTP MCP server (and its raw bearer token for `T3_MCP_BEARER_TOKEN`).
  * Enforces the same `T3_MCP_URL_PATTERN` boundary as `acpProfiles.ts` and normalizes `server.headers` to
@@ -234,17 +238,15 @@ export const resolveAntigravityT3Mcp = (
   readonly server: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>;
   readonly url: string;
   readonly bearerToken: string;
-  readonly toolExposure?: "deferred" | "deferred-proxy";
+  readonly toolExposure?: McpToolExposureMode;
 } | null => {
   const fromInput = inputHttpMcpServers?.find((server) => isHttpMcpServer(server) && server.name === "t3-code");
   if (fromInput !== undefined && isHttpMcpServer(fromInput) && T3_MCP_URL_PATTERN.test(fromInput.url)) {
     const auth = fromInput.headers?.find((header) => header.name.toLowerCase() === "authorization")?.value;
     const bearerToken = typeof auth === "string" ? auth.replace(/^Bearer\s+/i, "") : "";
-    const rawExposure = fromInput.headers?.find((header) => header.name.toLowerCase() === "t3-tool-exposure")?.value;
-    const toolExposure =
-      typeof rawExposure === "string" && T3_MCP_TOOL_EXPOSURE_MODES.has(rawExposure)
-        ? (rawExposure as "deferred" | "deferred-proxy")
-        : undefined;
+    const toolExposure = parseMcpToolExposureMode(
+      fromInput.headers?.find((header) => header.name.toLowerCase() === MCP_TOOL_EXPOSURE_HEADER)?.value,
+    );
     if (typeof auth === "string" && bearerToken !== "") {
       return {
         server: {
@@ -253,7 +255,7 @@ export const resolveAntigravityT3Mcp = (
           url: fromInput.url,
           headers: [
             { name: "Authorization", value: auth },
-            ...(toolExposure === undefined ? [] : [{ name: "t3-tool-exposure", value: toolExposure }]),
+            ...(toolExposure === undefined ? [] : [{ name: MCP_TOOL_EXPOSURE_HEADER, value: toolExposure }]),
           ],
         } as Extract<EffectAcpSchema.McpServer, { readonly type: "http" }>,
         url: fromInput.url,
@@ -502,14 +504,14 @@ export const makeAuthRunnerChildProcessSpawner = (
         );
       const stdout = streamOf(handle.stdout);
       const stderr = streamOf(handle.stderr);
-      const exitCode = Effect.map(
-        Effect.promise(() => exitPromise),
-        (code) => ChildProcessSpawner.ExitCode(code),
-      );
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode,
-        exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
+        ...exitedFields(
+          Effect.map(
+            Effect.promise(() => exitPromise),
+            (code) => ChildProcessSpawner.ExitCode(code),
+          ),
+        ),
         isRunning: Effect.sync(() => running),
         kill: () => Effect.promise(() => handle.stop().catch(() => undefined)),
         stdin: Sink.forEach((chunk: Uint8Array) => Effect.promise(() => handle.write(chunk))).pipe(

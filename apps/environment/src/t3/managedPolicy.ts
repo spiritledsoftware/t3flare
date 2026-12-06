@@ -33,6 +33,8 @@ export const T3FLARE_POLICY = {
     automaticGitFetchInterval: { value: 0, locked: false },
     // The preview tunnel is not mounted (fragility U4, `previewTunnelSetting`).
     enablePreviewTunnel: off,
+    // t3's in-process MCP gateway is unmounted (ADR-0028: all outbound MCP/OAuth runs in the bindings-free MCP Worker).
+    mcpGatewayEnabled: off,
   },
   limits: {
     // t3's product analytics (PostHog, `ingest.t3.codes`) is off in the Cloud Environment (owner decision D1, SPI-995).

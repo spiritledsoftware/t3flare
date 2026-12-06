@@ -88,9 +88,12 @@ export const SHADOWS: Record<string, string> = {
   "apps/server/src/preview/ServerBrowserContexts.ts": path.join(here, "src/shadows/serverBrowserContexts.ts"),
 };
 
-/** Node builtins workerd lacks, replaced for every importer. */
+/** Builtins and host-fs packages replaced for every importer in the Environment Worker bundle. */
 const BUILTIN_STUBS: Record<string, string> = {
   "node:sea": shim("node-sea.ts"),
+  // `proper-lockfile` uses `graceful-fs` inside node_modules (bypassing `FS_ALIASES`) and fails with ENOENT on
+  // workerd's empty virtual fs (e.g. `environmentTheme.ts`'s publish lock). One DO is the only process on `/t3`.
+  "proper-lockfile": shim("proper-lockfile.ts"),
 };
 
 /**

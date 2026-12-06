@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import * as store from "../src/platform/stateStore.ts";
 import * as fs from "../src/shims/node-fs.ts";
 import * as fsp from "../src/shims/node-fs-promises.ts";
+import * as lockfile from "../src/shims/proper-lockfile.ts";
 
 declare global {
   namespace Cloudflare {
@@ -169,6 +170,22 @@ describe("node:fs shim descriptors", () => {
       expect(() => fs.linkSync("/t3/l/src", "/t3/l/lock")).toThrow(/EEXIST/);
       expect(() => fs.linkSync("/t3/l/missing", "/t3/l/other")).toThrow(/ENOENT/);
       expect(() => fs.linkSync("/t3/l", "/t3/l/dirlink")).toThrow(/EPERM/);
+    });
+  });
+
+  it("provides in-isolate mutual exclusion in the proper-lockfile shim over State directory paths (v0.1.14)", async () => {
+    await inObject("proper-lockfile", async () => {
+      store.mkdir("/t3/themes", { recursive: true });
+      const lockOpts = { lockfilePath: "/t3/themes/.t3-theme-publish.lock" };
+      const release = await lockfile.lock("/t3/themes", lockOpts);
+      expect(await lockfile.check("/t3/themes", lockOpts)).toBe(true);
+      await expect(lockfile.lock("/t3/themes", lockOpts)).rejects.toMatchObject({ code: "ELOCKED" });
+      await release();
+      expect(await lockfile.check("/t3/themes", lockOpts)).toBe(false);
+      // Missing target fails ENOENT when realpath is enabled (default), succeeds when realpath: false.
+      await expect(lockfile.lock("/t3/themes/missing")).rejects.toThrow(/ENOENT/);
+      const releaseNoRealpath = await lockfile.lock("/t3/themes/missing", { realpath: false });
+      await releaseNoRealpath();
     });
   });
 });

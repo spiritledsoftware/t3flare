@@ -10,8 +10,8 @@
 # - Lazy MCP configuration: in agy 1.5.19, ACP `session/new` `mcpServers` are eager-loaded into a ~48 KB budget and
 #   overflow tools are silently dropped, whereas Streamable HTTP entries in `$GEMINI_HOME/config/mcp_config.json` enable
 #   lazy loading (`call_mcp_tool`) with zero drops. Writes `$GEMINI_HOME/config/mcp_config.json` atomically at mode 0600
-#   from `T3_MCP_URL`/`T3_MCP_BEARER_TOKEN` and `T3FLARE_RELAY_SERVERS`/`T3FLARE_TOOL_HANDLE` using the pinned Node
-#   binary, then unsets all four variables before execing `antigravity` or starting the snapshot worker.
+#   from `T3_MCP_URL`/`T3_MCP_BEARER_TOKEN`/`T3_MCP_TOOL_EXPOSURE` and `T3FLARE_RELAY_SERVERS`/`T3FLARE_TOOL_HANDLE`
+#   using the pinned Node binary, then unsets all five variables before execing `antigravity` or starting the snapshot worker.
 # - API-key Handle handoff (ADR-0016): when `T3FLARE_MODEL_HANDLE` is present, passes it as `GEMINI_API_KEY` and unsets
 #   `T3FLARE_MODEL_HANDLE` before execing `antigravity`; the snapshot worker runs with neither variable. When
 #   `T3FLARE_MODEL_HANDLE` is absent (OAuth / Enterprise CLI sign-in), explicitly unsets `GEMINI_API_KEY` and

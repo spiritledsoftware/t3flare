@@ -33,6 +33,7 @@ import { lineMapper, piLineFromPi, piLineToPi, piRelayOf } from "../provider/cli
 import { currentTextGenerationModel } from "./seedSettings.ts";
 import { PI_T3_MCP_EXTENSION_SOURCE } from "../../../../t3code/packages/provider-pi/src/server/mcpExtensionSource.ts";
 import * as StateStore from "../platform/stateStore.ts";
+import { exitedFields } from "../platform/childProcess.ts";
 import { workersLog } from "../platform/workersLog.ts";
 
 /** The CLI binaries this route answers, by the name t3 spawns. */
@@ -104,14 +105,14 @@ export const handleOf = (
     );
   };
   const toCli = lines?.toCli === undefined ? undefined : lineMapper(lines.toCli);
-  const exitCode = Effect.map(
-    Effect.promise(() => process.exit),
-    (code) => ChildProcessSpawner.ExitCode(code),
-  );
   return ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(process.pid),
-    exitCode,
-    exitStatus: Effect.map(exitCode, (code): ChildProcessSpawner.ExitStatus => ({ _tag: "Exited", code })),
+    ...exitedFields(
+      Effect.map(
+        Effect.promise(() => process.exit),
+        (code) => ChildProcessSpawner.ExitCode(code),
+      ),
+    ),
     isRunning: Effect.sync(() => process.running),
     kill: () => Effect.sync(() => process.kill()),
     stdin: Sink.forEach((chunk: Uint8Array) =>
