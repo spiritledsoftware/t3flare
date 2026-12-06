@@ -45,10 +45,13 @@ const OTHERS = ["ls-files", "--others", "--exclude-standard", "-z", "--"];
 /** t3's pathspec for one file of the diff panel. */
 const one = (path: string) => `:(top,literal)${path}`;
 
+const HARDENED = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
 const SHAPES: ReadonlyArray<ReadonlyArray<string>> = [
   ["status", "--porcelain=2", "--branch", "-z", "--no-ahead-behind"],
+  [...HARDENED, "status", "--porcelain=2", "--branch", "-z", "--no-ahead-behind"],
   ["status", "--porcelain=2", "--branch", "-z", "--untracked-files=normal"],
   ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"],
+  [...HARDENED, "diff-index", "-M", "--numstat", "-z", "HEAD", "--"],
   OTHERS,
   [...PATCH, "HEAD", "--"],
   [...STATS, "HEAD", "--"],

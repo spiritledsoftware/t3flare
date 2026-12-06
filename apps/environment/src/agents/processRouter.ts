@@ -29,6 +29,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as ChildProcess from "effect/process/ChildProcess";
 
 import * as StateStore from "../platform/stateStore.ts";
+import { exitedFields } from "../platform/childProcess.ts";
 import { HTML_BROWSER_KEEP_ALIVE_SECONDS, ROUTER_TRACE_ENTRIES } from "@t3flare/harness-registry";
 
 import { checkpointMsNow, cloneMsNow, environmentServices } from "./bindings.ts";
@@ -1043,7 +1044,7 @@ export const spawn = (command: ChildProcess.Command) =>
 
     return ChildProcessSpawner.makeHandle({
       pid: ChildProcessSpawner.ProcessId(1),
-      exitCode: Effect.map(answer, (result) => ChildProcessSpawner.ExitCode(result.exitCode)),
+      ...exitedFields(Effect.map(answer, (result) => ChildProcessSpawner.ExitCode(result.exitCode))),
       isRunning: Effect.succeed(false),
       kill: () => Effect.void,
       stdin: Sink.forEach((chunk: Uint8Array) =>

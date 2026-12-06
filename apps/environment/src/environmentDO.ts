@@ -59,6 +59,7 @@ import * as ModuleState from "./host/moduleState.ts";
 import * as Pairing from "./host/pairing.ts";
 import { isRefusedRelayRoute } from "./host/relayRoutes.ts";
 import { bindStateStorage, readFile as readStateFile } from "./platform/stateStore.ts";
+import { resetLocks } from "./shims/proper-lockfile.ts";
 import { readSecretText } from "./platform/secretStore.ts";
 import type { AccessCaller } from "./access.ts";
 import { harnessSecrets } from "./harness/secrets.ts";
@@ -223,6 +224,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     // The sign-in's poll and the publishes the holds stood for went with the reset (step 3+).
     Idle.holds.clear();
     resetTerminals();
+    resetLocks();
     // Before any t3 code runs: the `node:fs` shim and FileSystem Layer read this.
     bindStateStorage({ sql: ctx.storage.sql, transactionSync: (closure) => ctx.storage.transactionSync(closure) });
     const boot = (ctx.storage.kv.get<number>(BOOT_COUNT_KEY) ?? 0) + 1;

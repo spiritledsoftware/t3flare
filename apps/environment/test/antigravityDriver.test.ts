@@ -1266,6 +1266,7 @@ describe("AntigravityCliDriver adapter, MCP relay, skills, and model refresh (SP
       base,
       IdAllocator.layer,
       Layer.succeed(McpProviderSessions.McpProviderSessions, {
+        recoversToolResultImages: () => Effect.void,
         read: (threadId: ThreadId) =>
           Effect.succeed(
             mcpTokens.has(threadId)

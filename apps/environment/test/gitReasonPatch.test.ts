@@ -26,6 +26,7 @@ import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents
 import { T3FLARE_FATAL } from "../src/agents/gitRoutes.ts";
 import * as ProcessRouter from "../src/agents/processRouter.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
+import { exitedFields } from "../src/platform/childProcess.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const T3 = path.resolve(here, "../../../t3code");
@@ -157,7 +158,7 @@ const failingSpawner = (stderr: string) =>
       Effect.succeed(
         ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(128)),
+          ...exitedFields(Effect.succeed(ChildProcessSpawner.ExitCode(128))),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,
           stdin: Sink.drain,

@@ -79,6 +79,12 @@ const REVIEW_PREFIX = [
 const same = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) =>
   left.length === right.length && left.every((value, at) => value === right[at]);
 
+/** Leading config flags t3 prepends to working-tree reads (since v0.1.14, `WORKSPACE_GIT_HARDENED_CONFIG_ARGS`). */
+const HARDENED_PREFIX = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+
+const stripHardenedPrefix = (argv: ReadonlyArray<string>): ReadonlyArray<string> =>
+  same(argv.slice(0, HARDENED_PREFIX.length), HARDENED_PREFIX) ? argv.slice(HARDENED_PREFIX.length) : argv;
+
 const STATUS_SHAPE = ["status", "--porcelain=2", "--branch", "-z"];
 const UNTRACKED_NORMAL = "--untracked-files=normal";
 const NO_AHEAD_BEHIND = "--no-ahead-behind";
@@ -106,28 +112,29 @@ export const kindOf = (
   argv: ReadonlyArray<string>,
   env: Readonly<Record<string, string>> | undefined,
 ): StaleShape | undefined => {
-  const statusFlags = argv.slice(STATUS_SHAPE.length);
+  const args = stripHardenedPrefix(argv);
+  const statusFlags = args.slice(STATUS_SHAPE.length);
   const statusShape = [[], [UNTRACKED_NORMAL]].some((flag) =>
     [[], [NO_AHEAD_BEHIND]].some((nab) => same(statusFlags, [...flag, ...nab])),
   );
-  if (same(argv.slice(0, STATUS_SHAPE.length), STATUS_SHAPE) && statusShape) {
+  if (same(args.slice(0, STATUS_SHAPE.length), STATUS_SHAPE) && statusShape) {
     return { kind: "status", base: "HEAD" };
   }
-  if (same(argv, ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"]))
+  if (same(args, ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"]))
     return { kind: "diff-index-numstat", base: "HEAD" };
   for (const [shape, withTree] of [
     [OTHERS_SHAPE, false],
     [OTHERS_WITH_TREE_SHAPE, true],
   ] as const) {
-    if (!same(argv.slice(0, shape.length), shape)) continue;
-    const one = pathspecs(argv.slice(shape.length));
+    if (!same(args.slice(0, shape.length), shape)) continue;
+    const one = pathspecs(args.slice(shape.length));
     if (one === undefined) return undefined;
     return { kind: "ls-files-others", base: "HEAD", ...one, ...(withTree ? { withTree } : {}) };
   }
   // The review diffs: HEAD or a merge base against the working tree; with untracked files staged in a temporary index
   // (`GIT_INDEX_FILE`) they are last-answer-only.
-  if (env?.GIT_INDEX_FILE !== undefined || !same(argv.slice(0, REVIEW_PREFIX.length), REVIEW_PREFIX)) return undefined;
-  const rest = argv.slice(REVIEW_PREFIX.length).filter((arg) => arg !== "--minimal");
+  if (env?.GIT_INDEX_FILE !== undefined || !same(args.slice(0, REVIEW_PREFIX.length), REVIEW_PREFIX)) return undefined;
+  const rest = args.slice(REVIEW_PREFIX.length).filter((arg) => arg !== "--minimal");
   const dashes = rest.indexOf("--");
   const base = rest[dashes - 1];
   if (dashes < 1 || base === undefined || !(base === "HEAD" || /^[0-9a-f]{40}$/.test(base))) return undefined;

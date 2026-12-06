@@ -1,8 +1,8 @@
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index 48aeff2437..216edbe57c 100644
+index 49719d6..981e3db 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
-@@ -358,10 +358,32 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -463,6 +463,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
        NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath));
    };
  
@@ -31,8 +31,11 @@ index 48aeff2437..216edbe57c 100644
    pi.on("tool_call", async (event, ctx) => {
      const mode = runtimeMode();
      if (mode === "full-access") return;
--    if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
-+    if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName) || isRelayedMcpTool(event.toolName)) {
-       return;
-     }
-     if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
+@@ -470,6 +492,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     if (toolName === "tool_search" && hasBuiltinToolSearch()) return;
+     if (READ_ONLY_TOOLS.has(toolName) && isBuiltinTool(toolName)) return;
+     if (isReadOnlyMcpTool(toolName)) return;
++    if (isRelayedMcpTool(toolName)) return;
+     if (
+       mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(toolName) &&
+       isBuiltinTool(toolName) && await isWorkspaceEdit(toolName, input, ctx.cwd)

@@ -251,6 +251,7 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
         T3CODE_THREAD_ID: "thread-mcp-1",
         T3_MCP_URL: "https://t3.example/mcp",
         T3_MCP_BEARER_TOKEN: "t3-secret-token",
+        T3_MCP_TOOL_EXPOSURE: "deferred-proxy",
       },
       context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }, { relay }),
     );
@@ -259,6 +260,7 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
     expect(apiAnswer.env[RELAY_SERVERS_ENV]).toBe("settings,executor");
     expect(apiAnswer.env.T3_MCP_URL).toBe("https://t3.example/mcp");
     expect(apiAnswer.env.T3_MCP_BEARER_TOKEN).toBe("t3-secret-token");
+    expect(apiAnswer.env.T3_MCP_TOOL_EXPOSURE).toBe("deferred-proxy");
     expect(apiAnswer.droppedEnv).toEqual([]);
     // Tokens stay out of `launch.files` (and thus out of `processCommand` argv).
     expect(JSON.stringify(apiAnswer.files)).not.toContain("a".repeat(64));
@@ -322,7 +324,13 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
       "/usr/bin/env -u NODE_OPTIONS -u T3FLARE_MODEL_HANDLE /usr/local/share/mise/installs/node/",
     );
     expect(wrapperSource).toContain("' </dev/null >/dev/null");
-    for (const envName of ["T3FLARE_TOOL_HANDLE", "T3FLARE_RELAY_SERVERS", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN"]) {
+    for (const envName of [
+      "T3FLARE_TOOL_HANDLE",
+      "T3FLARE_RELAY_SERVERS",
+      "T3_MCP_URL",
+      "T3_MCP_BEARER_TOKEN",
+      "T3_MCP_TOOL_EXPOSURE",
+    ]) {
       const occurrences = wrapperSource.split(`-u ${envName}`).length - 1;
       expect(occurrences, `-u ${envName} in snapshot worker + both exec branches`).toBeGreaterThanOrEqual(3);
     }
@@ -338,6 +346,7 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
           GEMINI_HOME: tmpDir,
           T3_MCP_URL: "https://t3.example/mcp",
           T3_MCP_BEARER_TOKEN: "raw-t3-token",
+          T3_MCP_TOOL_EXPOSURE: "deferred-proxy",
           T3FLARE_RELAY_SERVERS:
             "settings, executor, t3-code, ., .., __proto__, constructor, prototype, ../bad, my-srv1",
           T3FLARE_TOOL_HANDLE: "b".repeat(64),
@@ -352,7 +361,7 @@ describe("Antigravity CLI profile (SPI-1463)", () => {
         mcpServers: {
           "t3-code": {
             url: "https://t3.example/mcp",
-            headers: { Authorization: "Bearer raw-t3-token" },
+            headers: { Authorization: "Bearer raw-t3-token", "t3-tool-exposure": "deferred-proxy" },
           },
           settings: {
             url: "http://computer.internal/t3flare/mcp/settings",

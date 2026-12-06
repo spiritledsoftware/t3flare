@@ -71,10 +71,27 @@ describe("what a Durable agent run publishes (plan section 4.1)", () => {
     expect(phaseOf({ status: "completed", activityRunStatus: "completed", latestRunStopRequested: true })).toBeNull();
   });
 
-  it("a linked thread (delegated from the laptop) publishes like any top-level thread (D4)", () => {
+  it("a linked thread (delegated from the laptop) publishes live/waiting phases, not terminal ones (v0.1.14)", () => {
+    const delegatedFrom = { environmentId: "laptop" };
+    expect(phaseOf({ delegatedFrom })?.phase).toBe("running");
     expect(
-      phaseOf({ status: "completed", activityRunStatus: "completed", delegatedFrom: { environmentId: "laptop" } })
-        ?.phase,
-    ).toBe("completed");
+      phaseOf({
+        status: "waiting",
+        activityRunStatus: "waiting",
+        pendingRuntimeRequest: request("command"),
+        delegatedFrom,
+      })?.phase,
+    ).toBe("waiting_for_approval");
+    expect(
+      phaseOf({
+        status: "waiting",
+        activityRunStatus: "waiting",
+        pendingRuntimeRequest: request("user_input"),
+        delegatedFrom,
+      })?.phase,
+    ).toBe("waiting_for_input");
+    // Since v0.1.14 (t3 #45297), a delegated thread's completion/failure reaches the user through its parent.
+    expect(phaseOf({ status: "completed", activityRunStatus: "completed", delegatedFrom })).toBeNull();
+    expect(phaseOf({ status: "failed", activityRunStatus: "failed", delegatedFrom })).toBeNull();
   });
 });

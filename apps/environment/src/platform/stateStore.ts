@@ -23,7 +23,16 @@ export interface Entry {
   readonly birthtimeMs: number;
 }
 
-export type FsErrorCode = "ENOENT" | "EEXIST" | "ENOTDIR" | "EISDIR" | "ENOTEMPTY" | "EINVAL" | "ENOSYS" | "ELOOP";
+export type FsErrorCode =
+  | "ENOENT"
+  | "EEXIST"
+  | "ENOTDIR"
+  | "EISDIR"
+  | "ENOTEMPTY"
+  | "EINVAL"
+  | "ENOSYS"
+  | "ELOOP"
+  | "EPERM";
 
 const ERRNO: Record<FsErrorCode, number> = {
   ENOENT: -2,
@@ -34,6 +43,7 @@ const ERRNO: Record<FsErrorCode, number> = {
   EINVAL: -22,
   ENOSYS: -38,
   ELOOP: -40,
+  EPERM: -1,
 };
 
 /** A Node-style system error (`code`, `errno`, `syscall`, `path`), as t3's callers check them. */

@@ -24,6 +24,7 @@
 // SPI-1176: without such an endpoint, either is refused, saying so.
 import { RELAY_SERVERS_ENV, TOOL_HANDLE_ENV } from "@t3flare/harness-registry";
 import { type EndpointApi, type ModelEndpoint, parseEndpointSlug } from "@t3flare/models/endpoints";
+import { parseMcpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import {
   ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
   type AntigravityRelayAuthMethod,
@@ -171,8 +172,8 @@ export const CLAUDE_EXECUTABLE = "/opt/t3flare/claude/node_modules/@anthropic-ai
 
 /** t3's env keys these profiles read; everything else is dropped. */
 const READ_ENV = new Set(["T3CODE_THREAD_ID"]);
-/** Antigravity also reads `T3_MCP_URL` and `T3_MCP_BEARER_TOKEN` to materialize `$GEMINI_HOME/config/mcp_config.json`. */
-const ANTIGRAVITY_READ_ENV = new Set(["T3CODE_THREAD_ID", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN"]);
+/** Antigravity also reads `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN` and `T3_MCP_TOOL_EXPOSURE` to materialize `$GEMINI_HOME/config/mcp_config.json`. */
+const ANTIGRAVITY_READ_ENV = new Set(["T3CODE_THREAD_ID", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "T3_MCP_TOOL_EXPOSURE"]);
 const dropped = (env: LaunchInput["env"], readEnv: ReadonlySet<string> = READ_ENV): ReadonlyArray<string> =>
   Object.keys(env).filter((key) => env[key] !== undefined && !readEnv.has(key));
 
@@ -570,7 +571,7 @@ export const T3_MCP_URL_PATTERN = /^https:\/\/[^/?#]+\/mcp$/;
 
 /**
  * Process-scoped MCP environment variables handed to `t3flare-antigravity`, which writes them into ephemeral
- * `$GEMINI_HOME/config/mcp_config.json` (mode 0600) and unsets all four before execing `antigravity`. Keeping the
+ * `$GEMINI_HOME/config/mcp_config.json` (mode 0600) and unsets all five before execing `antigravity`. Keeping the
  * tokens in env rather than `launch.files` keeps them out of `processCommand` argv, and using `mcp_config.json` avoids
  * `agy` 1.5.19's 48 KB ACP eager-loading drop cutoff. Disposable spawns (`includeRelay: false`) receive no MCP vars.
  */
@@ -590,9 +591,13 @@ const antigravityMcpEnv = (
   }
   const t3Url = inputEnv.T3_MCP_URL;
   const t3Token = inputEnv.T3_MCP_BEARER_TOKEN;
+  const t3Exposure = parseMcpToolExposureMode(inputEnv.T3_MCP_TOOL_EXPOSURE);
   if (typeof t3Url === "string" && T3_MCP_URL_PATTERN.test(t3Url) && typeof t3Token === "string" && t3Token !== "") {
     out.T3_MCP_URL = t3Url;
     out.T3_MCP_BEARER_TOKEN = t3Token;
+    if (t3Exposure !== undefined) {
+      out.T3_MCP_TOOL_EXPOSURE = t3Exposure;
+    }
   }
   return out;
 };

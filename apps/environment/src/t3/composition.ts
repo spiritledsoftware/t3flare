@@ -93,9 +93,13 @@ import * as PeerThreadRelay from "t3/src/peer/PeerThreadRelay.ts";
 import * as LinkThreadHttp from "t3/src/peer/linkThreadHttp.ts";
 import * as RemoteDelegation from "t3/src/peer/RemoteDelegation.ts";
 import * as PeerLinkRequests from "t3/src/peer/PeerLinkRequests.ts";
+import * as HandoffGit from "t3/src/peer/handoff/HandoffGit.ts";
+import * as HandoffImport from "t3/src/peer/handoff/HandoffImport.ts";
+import * as ThreadHandoff from "t3/src/peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";
 import * as PeerMcpClient from "t3/src/peer/PeerMcpClient.ts";
 import * as McpSessionRegistry from "t3/src/mcp/McpSessionRegistry.ts";
+import * as AgentMcpServers from "t3/src/mcp/AgentMcpServers.ts";
 import * as PreviewAutomationBroker from "t3/src/mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "t3/src/device/DeviceService.ts";
 import * as PreviewManager from "t3/src/preview/Manager.ts";
@@ -194,6 +198,7 @@ import * as RuntimeLayer from "t3/src/orchestration-v2/runtimeLayer.ts";
 import * as ThreadViewers from "t3/src/orchestration-v2/ThreadViewers.ts";
 import * as ProjectStore from "t3/src/orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "t3/src/orchestration-v2/ThreadSearch.ts";
+import * as PendingSettleScripts from "t3/src/orchestration-v2/PendingSettleScripts.ts";
 import * as ThreadSettlementService from "t3/src/orchestration-v2/ThreadSettlementService.ts";
 import * as ThreadPullRequestService from "t3/src/orchestration-v2/ThreadPullRequestService.ts";
 import * as ThreadIssueService from "t3/src/orchestration-v2/ThreadIssueService.ts";
@@ -396,7 +401,7 @@ export const make = (options: CompositionOptions) => {
   );
 
   const layerResourceDiagnostics = Layer.mergeAll(
-    HostResources.layer,
+    HostResources.layer.pipe(Layer.provide(layerNativeTelemetry)),
     layerResourceTelemetry,
     ProcessDiagnostics.layer.pipe(Layer.provide(layerResourceTelemetry)),
     ProcessResourceMonitor.layer.pipe(Layer.provide(layerResourceTelemetry)),
@@ -526,7 +531,9 @@ export const make = (options: CompositionOptions) => {
     WorkspacePaths.layer,
     layerWorkspaceEntries,
     layerWorkspaceFileSystem,
-    WorkspaceFolders.layer.pipe(Layer.provide(Layer.merge(ProjectStore.layer, TaskFolderStore.layer))),
+    WorkspaceFolders.layer.pipe(
+      Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, GitVcsDriver.layer)),
+    ),
   );
   const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
     Layer.provide(WorkspacePaths.layer),
@@ -746,7 +753,8 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(MilestoneHub.layer),
     Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
     Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
-    Layer.provideMerge(Layer.merge(ProjectStore.layer, ThreadSearch.layer)),
+    // As t3's `server.ts` (since v0.1.14): settlement registers queued settle scripts; storage cleanup reads them.
+    Layer.provideMerge(Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer)),
     Layer.provideMerge(SecretCheck.layer),
     Layer.provideMerge(SecretResolver.layer),
     // Above the settings it writes when a theme is applied (as t3's `server.ts`).
@@ -868,6 +876,9 @@ export const make = (options: CompositionOptions) => {
       LinkThreadHttp.layer,
       Ws.layer,
     ),
+    // t3flare (ADR-0028): `McpGatewayHttp.layer` (`/mcp/up/*`) is not mounted here; every outbound MCP and OAuth
+    // request runs in the bindings-free, `global_fetch_strictly_public` MCP Worker, never from the Environment DO, and
+    // `mcpGatewayEnabled` is locked off in `managedPolicy.ts`.
     McpHttpServer.layer.pipe(
       // t3flare (SPI-1454): `delegate_task`'s check fetches a parent's commit the project's clone lacks.
       Layer.provide(layerDelegateBaseFetch),
@@ -876,10 +887,17 @@ export const make = (options: CompositionOptions) => {
       Layer.provide(ProjectionStoreV2.layer),
     ),
     Layer.effectDiscard(RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start()))),
+    // As t3's `server.ts` (since v0.1.14): runs moves that waited for a turn to end, and settles any a restart cut short.
+    Layer.effectDiscard(ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_()))),
   ).pipe(
     Layer.provide(PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer))),
     Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
     Layer.provide(PeerLinkRequests.layer),
+    Layer.provide(
+      Layer.merge(ThreadHandoff.layer.pipe(Layer.provide(ProjectionStoreV2.layer)), HandoffImport.layer).pipe(
+        Layer.provideMerge(HandoffGit.layer),
+      ),
+    ),
     Layer.provide(layerPullRequestService),
     // As t3's `server.ts`: one instance serves the MCP link calls and refreshes snapshots on thread events.
     Layer.provide(ThreadIssueService.layer),
@@ -971,6 +989,10 @@ export const make = (options: CompositionOptions) => {
       return Layer.mergeAll(layerRoutes, layerHttpListening, layerConnect).pipe(
         Layer.provide(layerRouteCloudLink),
         Layer.provideMerge(layerRuntimeServices),
+        // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` are omitted so no outbound MCP,
+        // OAuth discovery, or icon fetches ever run from the privileged Environment DO (every t3 consumer reads them
+        // via `Effect.serviceOption`; only `AgentMcpServers` is statically required by `ws.ts`).
+        Layer.provideMerge(AgentMcpServers.layer),
         Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
         Layer.provide(layerActivation),
         Layer.provideMerge(RelayTracing.layerServerRelayBroker.pipe(Layer.provide(layerManagedPolicy))),

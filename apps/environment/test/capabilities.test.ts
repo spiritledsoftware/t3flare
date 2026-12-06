@@ -99,6 +99,8 @@ describe("t3flare's managed policy", () => {
         "enablePreviewTunnel",
         "guestSharingEnabled",
         "idleCompaction",
+        "mcpGatewayEnabled",
+        "mcpServers",
         "simlockDeviceHostsEnabled",
       ]),
     );

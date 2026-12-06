@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import * as store from "../src/platform/stateStore.ts";
 import * as fs from "../src/shims/node-fs.ts";
 import * as fsp from "../src/shims/node-fs-promises.ts";
+import * as lockfile from "../src/shims/proper-lockfile.ts";
 
 declare global {
   namespace Cloudflare {
@@ -146,6 +147,53 @@ describe("node:fs shim descriptors", () => {
       watcher.on("error", (error: unknown) => events.push(error));
       expect(() => watcher.close()).not.toThrow();
       expect(events).toEqual([]);
+    });
+  });
+
+  it("answers callback lstat and exclusive linkSync on the State directory (v0.1.14)", async () => {
+    await inObject("lstat-and-link", async () => {
+      store.mkdir("/t3/l", { recursive: true });
+      fs.writeFileSync("/t3/l/src", "payload");
+      fs.symlinkSync("/t3/l/src", "/t3/l/sym");
+      const lstat = (path: string) =>
+        new Promise<{ isSymbolicLink(): boolean; isFile(): boolean }>((resolve, reject) =>
+          fs.lstat(path, (error: Error | null, stats?: { isSymbolicLink(): boolean; isFile(): boolean }) =>
+            error ? reject(error) : resolve(stats!),
+          ),
+        );
+      expect((await lstat("/t3/l/sym")).isSymbolicLink()).toBe(true);
+      expect((await lstat("/t3/l/src")).isFile()).toBe(true);
+      await expect(lstat("/t3/l/missing")).rejects.toThrow(/ENOENT/);
+
+      fs.linkSync("/t3/l/src", "/t3/l/lock");
+      expect(fs.readFileSync("/t3/l/lock", "utf8")).toBe("payload");
+      expect(() => fs.linkSync("/t3/l/src", "/t3/l/lock")).toThrow(/EEXIST/);
+      expect(() => fs.linkSync("/t3/l/missing", "/t3/l/other")).toThrow(/ENOENT/);
+      expect(() => fs.linkSync("/t3/l", "/t3/l/dirlink")).toThrow(/EPERM/);
+    });
+  });
+
+  it("provides in-isolate mutual exclusion in the proper-lockfile shim over State directory paths (v0.1.14)", async () => {
+    await inObject("proper-lockfile", async () => {
+      store.mkdir("/t3/themes", { recursive: true });
+      const lockOpts = { lockfilePath: "/t3/themes/.t3-theme-publish.lock" };
+      const release = await lockfile.lock("/t3/themes", lockOpts);
+      expect(await lockfile.check("/t3/themes", lockOpts)).toBe(true);
+      await expect(lockfile.lock("/t3/themes", lockOpts)).rejects.toMatchObject({ code: "ELOCKED" });
+      await release();
+      expect(await lockfile.check("/t3/themes", lockOpts)).toBe(false);
+      // Default key matches `${file}.lock`, and `resetLocks` clears held locks after a warm-isolate DO reset.
+      const implicit = await lockfile.lock("/t3/themes");
+      await expect(lockfile.lock("/t3/themes", { lockfilePath: "/t3/themes.lock" })).rejects.toMatchObject({
+        code: "ELOCKED",
+      });
+      lockfile.resetLocks();
+      expect(await lockfile.check("/t3/themes")).toBe(false);
+      await implicit();
+      // Missing target fails ENOENT when realpath is enabled (default), succeeds when realpath: false.
+      await expect(lockfile.lock("/t3/themes/missing")).rejects.toThrow(/ENOENT/);
+      const releaseNoRealpath = await lockfile.lock("/t3/themes/missing", { realpath: false });
+      await releaseNoRealpath();
     });
   });
 });

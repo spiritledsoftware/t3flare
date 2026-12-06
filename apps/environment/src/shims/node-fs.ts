@@ -225,6 +225,18 @@ export function copyFileSync(from: unknown, to: unknown): void {
   store.writeFile(pathOf(to), store.readFile(pathOf(from)));
 }
 
+// Exclusive file copy for State directory paths (t3's `GitVcsDriverCore` links a refreshed index onto `.lock`, failing
+// with EEXIST when the lock exists). The State store has no shared inodes; copying preserves the lock's EEXIST check.
+export function linkSync(existingPath: unknown, newPath: unknown): void {
+  const from = pathOf(existingPath);
+  const to = pathOf(newPath);
+  const entry = store.resolve(from);
+  if (entry === undefined) throw new store.FsError("ENOENT", "link", from);
+  if (entry.kind === "dir") throw new store.FsError("EPERM", "link", from);
+  if (store.get(to) !== undefined) throw new store.FsError("EEXIST", "link", to);
+  store.writeFile(to, store.readFile(from), { exclusive: true, mode: entry.mode });
+}
+
 export function realpathSync(input: unknown): string {
   const path = pathOf(input);
   if (isReal(path)) return real.realpathSync(path);
@@ -252,7 +264,7 @@ const callbackOf = <T>(optionsOrCallback: unknown, callback: Callback<T> | undef
   (typeof optionsOrCallback === "function" ? optionsOrCallback : callback) as Callback<T>;
 
 // The callback forms t3 calls on State directory paths (SPI-1301's check lists them): `realpath` in
-// `assets/MediaFile.ts`, `stat` in `usage/usageTranscriptReader.ts`.
+// `assets/MediaFile.ts`, `stat` in `usage/usageTranscriptReader.ts`, `lstat` in `provider/Drivers/antigravityUsageReader.ts`.
 export function realpath(input: unknown, optionsOrCallback: unknown, callback?: Callback<string>): void {
   toCallback(() => realpathSync(input), callbackOf(optionsOrCallback, callback));
 }
@@ -260,6 +272,10 @@ realpath.native = realpath;
 
 export function stat(input: unknown, optionsOrCallback: unknown, callback?: Callback<any>): void {
   toCallback(() => statSync(input), callbackOf(optionsOrCallback, callback));
+}
+
+export function lstat(input: unknown, optionsOrCallback: unknown, callback?: Callback<any>): void {
+  toCallback(() => lstatSync(input), callbackOf(optionsOrCallback, callback));
 }
 
 /** workerd's own: the same numbers `openSync` decodes. */
@@ -447,9 +463,11 @@ export default {
   unlinkSync,
   renameSync,
   copyFileSync,
+  linkSync,
   realpathSync,
   realpath,
   stat,
+  lstat,
   constants,
   symlinkSync,
   readlinkSync,

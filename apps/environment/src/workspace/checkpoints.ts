@@ -70,6 +70,11 @@ const ours = (stock: VcsDriver.VcsCheckpointOps): VcsDriver.VcsCheckpointOps => 
           Effect.map((value) => value === true),
         )
       : stock.hasCheckpointRef(input),
+  // Never copy a `/w` folder's checkpoint ref in the Environment: t3 falls back to `captureCheckpoint` through the
+  // Workspace DO, as for `resolveCleanHead`.
+  copyCheckpointRef: (input) => (isUnderW(input.cwd) ? Effect.succeed(false) : stock.copyCheckpointRef(input)),
+  copyCheckpointRefIfUnchanged: (input) =>
+    isUnderW(input.cwd) ? Effect.succeed(false) : stock.copyCheckpointRefIfUnchanged(input),
   restoreCheckpoint: (input) =>
     isUnderW(input.cwd)
       ? call("checkpoints.restoreCheckpoint", input.cwd, {
