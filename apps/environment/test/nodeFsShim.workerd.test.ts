@@ -182,6 +182,14 @@ describe("node:fs shim descriptors", () => {
       await expect(lockfile.lock("/t3/themes", lockOpts)).rejects.toMatchObject({ code: "ELOCKED" });
       await release();
       expect(await lockfile.check("/t3/themes", lockOpts)).toBe(false);
+      // Default key matches `${file}.lock`, and `resetLocks` clears held locks after a warm-isolate DO reset.
+      const implicit = await lockfile.lock("/t3/themes");
+      await expect(lockfile.lock("/t3/themes", { lockfilePath: "/t3/themes.lock" })).rejects.toMatchObject({
+        code: "ELOCKED",
+      });
+      lockfile.resetLocks();
+      expect(await lockfile.check("/t3/themes")).toBe(false);
+      await implicit();
       // Missing target fails ENOENT when realpath is enabled (default), succeeds when realpath: false.
       await expect(lockfile.lock("/t3/themes/missing")).rejects.toThrow(/ENOENT/);
       const releaseNoRealpath = await lockfile.lock("/t3/themes/missing", { realpath: false });

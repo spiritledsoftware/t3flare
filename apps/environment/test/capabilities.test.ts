@@ -100,6 +100,7 @@ describe("t3flare's managed policy", () => {
         "guestSharingEnabled",
         "idleCompaction",
         "mcpGatewayEnabled",
+        "mcpServers",
         "simlockDeviceHostsEnabled",
       ]),
     );

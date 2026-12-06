@@ -88,9 +88,13 @@ export const SHADOWS: Record<string, string> = {
   "apps/server/src/preview/ServerBrowserContexts.ts": path.join(here, "src/shadows/serverBrowserContexts.ts"),
 };
 
-/** Builtins and host-fs packages replaced for every importer in the Environment Worker bundle. */
+/** Node builtins workerd lacks, replaced for every importer. */
 const BUILTIN_STUBS: Record<string, string> = {
   "node:sea": shim("node-sea.ts"),
+};
+
+/** Third-party packages replaced with functional in-isolate shims for every importer. */
+const PACKAGE_SHIMS: Record<string, string> = {
   // `proper-lockfile` uses `graceful-fs` inside node_modules (bypassing `FS_ALIASES`) and fails with ENOENT on
   // workerd's empty virtual fs (e.g. `environmentTheme.ts`'s publish lock). One DO is the only process on `/t3`.
   "proper-lockfile": shim("proper-lockfile.ts"),
@@ -125,6 +129,7 @@ export interface BuildReport {
       readonly coverage: FsCoverage;
     };
     readonly builtinStubs: ReadonlyArray<string>;
+    readonly packageShims: ReadonlyArray<string>;
     readonly dependencyStubs: ReadonlyArray<string>;
     readonly defines: ReadonlyArray<string>;
     /** The Server version stamp: the manifests served with the pin's version, and how many modules import them. */
@@ -486,7 +491,7 @@ export const buildWorker = async (options: {
       moduleStateProbe(probe),
       cloudflare({ compatibilityDate: COMPATIBILITY.date, compatibilityFlags: COMPATIBILITY.flags }),
     ],
-    resolve: { alias: BUILTIN_STUBS },
+    resolve: { alias: { ...BUILTIN_STUBS, ...PACKAGE_SHIMS } },
     transform: { define: { ...DEFINES, __T3FLARE_BUILD__: JSON.stringify(identity) } },
     checks: { unresolvedImport: false, ineffectiveDynamicImport: false },
     experimental: { lazyBarrel: true },
@@ -522,6 +527,7 @@ export const buildWorker = async (options: {
         coverage,
       },
       builtinStubs: Object.keys(BUILTIN_STUBS),
+      packageShims: Object.keys(PACKAGE_SHIMS),
       dependencyStubs: Object.keys(DEPENDENCY_STUBS),
       defines: Object.keys(DEFINES),
       manifestStamps: { files: STAMPED_MANIFESTS, importers: stamp.importers },
