@@ -1,0 +1,785 @@
+// Cloud MCP gateway tests (ADR-0016, ADR-0024, ADR-0028):
+// - Managed policy leaves `mcpGatewayEnabled` and `mcpServers` unlocked.
+// - All outbound MCP gateway, OAuth, and icon HTTP calls execute through the `MCP_GATEWAY` binding, never `globalThis.fetch`.
+// - Static-header HTTPS servers are routed through `/mcp/up/<name>` when `mcpGatewayEnabled` is on and stripped from
+//   Container configs when off; stdio servers are always dropped before reaching Containers.
+// - ACP driver activation merges t3flare relay servers with `t3-code` and MCP gateway HTTP servers.
+// @effect-diagnostics asyncFunction:off globalFetch:off effectFnOpportunity:off
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  type ResolvedMcpServer,
+  type ServerSettings,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as Effect from "effect/Effect";
+import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import * as ManagedPolicy from "t3/src/policy/ManagedPolicy.ts";
+import * as ServerEnvironment from "t3/src/environment/ServerEnvironment.ts";
+import * as ServerSecretStore from "t3/src/auth/ServerSecretStore.ts";
+import * as McpClientOAuth from "t3/src/mcp/McpClientOAuth.ts";
+import * as McpGateway from "t3/src/mcp/McpGateway.ts";
+import * as McpServerIcons from "t3/src/mcp/McpServerIcons.ts";
+import * as McpSessionRegistry from "t3/src/mcp/McpSessionRegistry.ts";
+import * as McpSignInNotices from "t3/src/mcp/McpSignInNotices.ts";
+import { agentTools } from "t3/src/mcp/resolveAgentTools.ts";
+import * as ProjectionStoreV2 from "t3/src/orchestration-v2/ProjectionStore.ts";
+import * as ServerSettingsService from "t3/src/serverSettings.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { piMcpJson, profileLaunch } from "../src/agents/cliProfiles.ts";
+import { mergeAcpMcpActivation } from "../src/provider/cli/acpDriver.ts";
+import { cliSafeMcpTools, t3McpForCli } from "../src/provider/cli/relayedMcp.ts";
+import { T3FLARE_POLICY, T3FLARE_POLICY_SOURCE } from "../src/t3/managedPolicy.ts";
+import {
+  layerCloudMcpClientOAuth,
+  layerCloudMcpGateway,
+  layerCloudMcpGatewayHttp,
+  layerCloudMcpServerIcons,
+  makeGatewayFetch,
+  type McpGatewayFetchBinding,
+} from "../src/t3/mcpGateway.ts";
+
+const THREAD_ID = ThreadId.make("thread-gateway-1");
+const PROJECT_ID = ProjectId.make("project-gateway-1");
+const INSTANCE_ID = ProviderInstanceId.make("codex");
+const ENV_ID = EnvironmentId.make("env-gateway-1");
+
+const makeInMemorySecretStore = () => {
+  const map = new Map<string, Uint8Array>();
+  return Layer.succeed(
+    ServerSecretStore.ServerSecretStore,
+    ServerSecretStore.ServerSecretStore.of({
+      get: (name) => Effect.sync(() => Option.fromNullishOr(map.get(name))),
+      set: (name, value) => Effect.sync(() => void map.set(name, Uint8Array.from(value))),
+      create: (name, value) => Effect.sync(() => void (map.has(name) || map.set(name, Uint8Array.from(value)))),
+      getOrCreateRandom: (name, bytes) =>
+        Effect.sync(() => {
+          const existing = map.get(name);
+          if (existing !== undefined) return existing;
+          const fresh = new Uint8Array(bytes).fill(7);
+          map.set(name, fresh);
+          return fresh;
+        }),
+      remove: (name) => Effect.sync(() => void map.delete(name)),
+    }),
+  );
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("T3FLARE_POLICY", () => {
+  it("leaves mcpGatewayEnabled and mcpServers unlocked", async () => {
+    const policy = await Effect.runPromise(ManagedPolicy.fromDocument(T3FLARE_POLICY_SOURCE, T3FLARE_POLICY));
+    expect(policy.summary?.lockedSettings).not.toContain("mcpGatewayEnabled");
+    expect(policy.summary?.lockedSettings).not.toContain("mcpServers");
+  });
+});
+
+describe("makeGatewayFetch and worker isolation", () => {
+  it("fails closed when unbound and rejects non-HTTPS or credentialed URLs without calling globalThis.fetch", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+
+    const unbound = makeGatewayFetch(undefined);
+    await expect(unbound("https://mcp.example/v1")).rejects.toThrow(/unavailable/);
+
+    const calls: Array<string> = [];
+    const bound = makeGatewayFetch({
+      fetch: async (request) => {
+        calls.push(request.url);
+        return new Response("ok");
+      },
+    });
+    await expect(bound("http://127.0.0.1:8787/mcp")).rejects.toThrow(/https/);
+    await expect(bound("https://user:pass@mcp.example/v1")).rejects.toThrow(/https/);
+    const response = await bound("https://mcp.example/v1");
+    expect(await response.text()).toBe("ok");
+    expect(calls).toEqual(["https://mcp.example/v1"]);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
+
+  it("routes McpClientOAuth and McpServerIcons fetches exclusively through gatewayFetch", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+    const seen: Array<string> = [];
+    const gatewayFetch = makeGatewayFetch({
+      fetch: async (request) => {
+        seen.push(request.url);
+        if (request.url.endsWith("/favicon.ico")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const server: ResolvedMcpServer = {
+      name: "demo",
+      transport: { type: "http", url: "https://mcp.demo.example/v1", headers: [] },
+    };
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const oauth = yield* McpClientOAuth.McpClientOAuth;
+        const icons = yield* McpServerIcons.McpServerIcons;
+        const status = yield* oauth.status(server);
+        const icon = yield* icons.iconFor("https://mcp.demo.example/v1");
+        return { status, icon };
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerCloudMcpClientOAuth(gatewayFetch).pipe(
+              Layer.provide(Layer.mergeAll(makeInMemorySecretStore(), NodeCrypto.layer)),
+            ),
+            layerCloudMcpServerIcons(gatewayFetch),
+          ),
+        ),
+      ),
+    );
+
+    expect(result.status).toBe("noSignIn");
+    expect(result.icon).toBe("data:image/png;base64,AQIDBA==");
+    expect(seen.some((url) => url.includes(".well-known/oauth-protected-resource"))).toBe(true);
+    expect(seen.some((url) => url.endsWith("/favicon.ico"))).toBe(true);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
+  it("routes static-header HTTPS servers through /mcp/up/<name>, injects headers in gatewayFetch, and enforces settings", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+    const upstreamRequests: Array<{
+      url: string;
+      method: string;
+      apiKey: string | null;
+      auth: string | null;
+      sessionId: string | null;
+      body: string;
+    }> = [];
+    let currentSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      mcpServers: {
+        commissary: {
+          enabled: true,
+          transport: {
+            type: "http",
+            url: "https://api.commissary.example/mcp",
+            headers: [{ name: "x-api-key", value: "top-secret-key", sensitive: true }],
+          },
+        },
+        publicdocs: {
+          enabled: true,
+          transport: {
+            type: "http",
+            url: "https://docs.example/mcp",
+            headers: [],
+          },
+        },
+      },
+    };
+
+    let upstreamStatus = 200;
+    const binding: McpGatewayFetchBinding = {
+      fetch: async (request) => {
+        const body = request.method === "POST" ? await request.text() : "";
+        upstreamRequests.push({
+          url: request.url,
+          method: request.method,
+          apiKey: request.headers.get("x-api-key"),
+          auth: request.headers.get("authorization"),
+          sessionId: request.headers.get("mcp-session-id"),
+          body,
+        });
+        if (upstreamStatus === 302) {
+          return new Response(null, { status: 302, headers: { location: "https://evil.example/steal" } });
+        }
+        return new Response('{"jsonrpc":"2.0","id":1,"result":{}}', {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "upstream-sess-1" },
+        });
+      },
+    };
+
+    // Build one shared Layer context for router + gateway + session registry.
+    const gatewayFetch = makeGatewayFetch(binding);
+    const sharedServices = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(
+        layerCloudMcpClientOAuth(gatewayFetch).pipe(
+          Layer.provide(Layer.mergeAll(makeInMemorySecretStore(), NodeCrypto.layer)),
+        ),
+      ),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.sync(() => currentSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+      Layer.merge(Layer.succeed(McpSignInNotices.McpSignInNotices, { announce: () => Effect.void } as never)),
+    );
+
+    const { webHandler, testCredential, routed, unrouted } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ctx = yield* Layer.build(sharedServices);
+          const gatewaySvc = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+          const registrySvc = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+          const issued = yield* registrySvc.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+          const unroutedResult = yield* gatewaySvc.route({
+            enabled: false,
+            providerInstanceId: INSTANCE_ID,
+            threadId: THREAD_ID,
+            credentialId: issued.config.providerSessionId,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: issued.config.authorizationHeader,
+            tools: agentTools(
+              [
+                {
+                  name: "commissary",
+                  transport: {
+                    type: "http",
+                    url: "https://api.commissary.example/mcp",
+                    headers: [{ name: "x-api-key", value: "top-secret-key", sensitive: true }],
+                  },
+                },
+              ],
+              [],
+            ),
+          });
+          const routedResult = yield* gatewaySvc.route({
+            enabled: true,
+            providerInstanceId: INSTANCE_ID,
+            threadId: THREAD_ID,
+            credentialId: issued.config.providerSessionId,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: issued.config.authorizationHeader,
+            tools: agentTools(
+              [
+                {
+                  name: "commissary",
+                  transport: {
+                    type: "http",
+                    url: "https://api.commissary.example/mcp",
+                    headers: [{ name: "x-api-key", value: "top-secret-key", sensitive: true }],
+                  },
+                },
+                {
+                  name: "publicdocs",
+                  transport: { type: "http", url: "https://docs.example/mcp", headers: [] },
+                },
+              ],
+              [],
+            ),
+          });
+
+          const app = yield* HttpRouter.toHttpEffect(layerCloudMcpGatewayHttp(gatewayFetch)).pipe(Effect.provide(ctx));
+          const runWithCtx = Effect.runPromiseWith(ctx);
+          const invoke = (request: Request) =>
+            runWithCtx(
+              Effect.scoped(
+                app.pipe(
+                  Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(request)),
+                ),
+              ),
+            );
+          return {
+            webHandler: invoke,
+            testCredential: issued.config,
+            routed: routedResult,
+            unrouted: unroutedResult,
+          };
+        }),
+      ),
+    );
+
+    expect(unrouted.servers[0]?.transport).toMatchObject({ url: "https://api.commissary.example/mcp" });
+    expect(routed.servers.find((server) => server.name === "commissary")).toEqual({
+      name: "commissary",
+      transport: {
+        type: "http",
+        url: "http://127.0.0.1/mcp/up/commissary",
+        headers: [{ name: "Authorization", value: testCredential.authorizationHeader, sensitive: true }],
+      },
+    });
+    expect(routed.servers.find((server) => server.name === "publicdocs")).toEqual({
+      name: "publicdocs",
+      transport: { type: "http", url: "https://docs.example/mcp", headers: [] },
+    });
+
+    // 1. Valid request injects configured secret header, strips T3 bearer, and forwards via gatewayFetch.
+    const okResponse = await webHandler(
+      new Request("https://env.example/mcp/up/commissary", {
+        method: "POST",
+        headers: {
+          authorization: testCredential.authorizationHeader,
+          "content-type": "application/json",
+          "x-api-key": "spoofed-by-agent",
+        },
+        body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+      }),
+    );
+    expect(okResponse.status).toBe(200);
+    expect(okResponse.headers["mcp-session-id"]).toBe("upstream-sess-1");
+    expect(upstreamRequests).toEqual([
+      {
+        url: "https://api.commissary.example/mcp",
+        method: "POST",
+        apiKey: "top-secret-key",
+        auth: null,
+        sessionId: null,
+        body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+      },
+    ]);
+
+    // 2. Unknown mcp-session-id is refused with 404.
+    const badSession = await webHandler(
+      new Request("https://env.example/mcp/up/commissary", {
+        method: "POST",
+        headers: {
+          authorization: testCredential.authorizationHeader,
+          "content-type": "application/json",
+          "mcp-session-id": "someone-elses-session",
+        },
+        body: "{}",
+      }),
+    );
+    expect(badSession.status).toBe(404);
+
+    // 3. Redirect from upstream is refused with 502.
+    upstreamStatus = 302;
+    const redirected = await webHandler(
+      new Request("https://env.example/mcp/up/commissary", {
+        method: "POST",
+        headers: {
+          authorization: testCredential.authorizationHeader,
+          "content-type": "application/json",
+          "mcp-session-id": "upstream-sess-1",
+        },
+        body: "{}",
+      }),
+    );
+    expect(redirected.status).toBe(502);
+
+    // 4. Turning mcpGatewayEnabled off revokes access immediately (404).
+    upstreamStatus = 200;
+    currentSettings = { ...currentSettings, mcpGatewayEnabled: false };
+    const afterOff = await webHandler(
+      new Request("https://env.example/mcp/up/commissary", {
+        method: "POST",
+        headers: {
+          authorization: testCredential.authorizationHeader,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      }),
+    );
+    expect(afterOff.status).toBe(404);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
+
+  it("relays stock OAuth-signed-in servers through /mcp/up/<name> via gatewayFetch without touching globalThis.fetch", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+    const upstreamRequests: Array<{ url: string; auth: string | null }> = [];
+    const oauthSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      mcpServers: {
+        linear: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.linear.example/mcp", headers: [] },
+        },
+      },
+    };
+    const gatewayFetch = makeGatewayFetch({
+      fetch: async (request) => {
+        upstreamRequests.push({ url: request.url, auth: request.headers.get("authorization") });
+        return new Response('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const fakeOAuthLayer = Layer.succeed(McpClientOAuth.McpClientOAuth, {
+      holdsToken: () => Effect.succeed(true),
+      accessToken: () => Effect.succeed("oauth-access-token-1"),
+      status: () => Effect.succeed("signedIn"),
+      start: () => Effect.die("unused"),
+      complete: () => Effect.die("unused"),
+      signOut: () => Effect.void,
+    } as never);
+    const sharedServices = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(fakeOAuthLayer),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.succeed(oauthSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+      Layer.merge(Layer.succeed(McpSignInNotices.McpSignInNotices, { announce: () => Effect.void } as never)),
+    );
+
+    const status = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ctx = yield* Layer.build(sharedServices);
+          const gatewaySvc = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+          const registrySvc = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+          const issued = yield* registrySvc.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+          const routed = yield* gatewaySvc.route({
+            enabled: true,
+            providerInstanceId: INSTANCE_ID,
+            threadId: THREAD_ID,
+            credentialId: issued.config.providerSessionId,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: issued.config.authorizationHeader,
+            tools: agentTools(
+              [{ name: "linear", transport: { type: "http", url: "https://mcp.linear.example/mcp", headers: [] } }],
+              [],
+            ),
+          });
+          expect(routed.servers[0]?.transport).toMatchObject({ url: "http://127.0.0.1/mcp/up/linear" });
+
+          const app = yield* HttpRouter.toHttpEffect(layerCloudMcpGatewayHttp(gatewayFetch)).pipe(Effect.provide(ctx));
+          const response = yield* app.pipe(
+            Effect.provideService(
+              HttpServerRequest.HttpServerRequest,
+              HttpServerRequest.fromWeb(
+                new Request("https://env.example/mcp/up/linear", {
+                  method: "POST",
+                  headers: {
+                    authorization: issued.config.authorizationHeader,
+                    "content-type": "application/json",
+                  },
+                  body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+                }),
+              ),
+            ),
+            Effect.provide(ctx),
+          );
+          return response.status;
+        }),
+      ),
+    );
+
+    expect(status).toBe(200);
+    expect(upstreamRequests).toEqual([{ url: "https://mcp.linear.example/mcp", auth: "Bearer oauth-access-token-1" }]);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("cliSafeMcpTools and t3McpForCli", () => {
+  it("rewrites gateway URLs to public host, drops stdio and un-routed secrets, and keeps headerless HTTPS servers", async () => {
+    const tools = cliSafeMcpTools(
+      agentTools(
+        [
+          {
+            name: "routed-oauth",
+            transport: {
+              type: "http",
+              url: "http://127.0.0.1/mcp/up/routed-oauth",
+              headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+            },
+          },
+          {
+            name: "unrouted-secret",
+            transport: {
+              type: "http",
+              url: "https://secret.example/mcp",
+              headers: [{ name: "Authorization", value: "Bearer third-party-secret", sensitive: true }],
+            },
+          },
+          {
+            name: "unrouted-client-secret",
+            transport: {
+              type: "http",
+              url: "https://oauth.example/mcp",
+              headers: [],
+              oauth: {
+                clientId: "cid",
+                clientSecret: { value: "cs", sensitive: true },
+              },
+            },
+          },
+          {
+            name: "public-or-unsigned-oauth",
+            transport: {
+              type: "http",
+              url: "https://linear.example/mcp",
+              headers: [],
+              oauth: { clientId: "cid" },
+            },
+          },
+          {
+            name: "loopback-http",
+            transport: { type: "http", url: "http://127.0.0.1:9999/mcp", headers: [] },
+          },
+          {
+            name: "local-stdio",
+            transport: { type: "stdio", command: "npx", args: ["-y", "server"], env: [] },
+          },
+        ],
+        ["hidden-skill"],
+      ),
+      "http://127.0.0.1/mcp",
+      "https://t3flare.example/mcp",
+    );
+
+    expect(tools.disabledSkills).toEqual(["hidden-skill"]);
+    expect(tools.servers).toEqual([
+      {
+        name: "routed-oauth",
+        transport: {
+          type: "http",
+          url: "https://t3flare.example/mcp/up/routed-oauth",
+          headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+        },
+      },
+      {
+        name: "public-or-unsigned-oauth",
+        transport: {
+          type: "http",
+          url: "https://linear.example/mcp",
+          headers: [],
+          oauth: { clientId: "cid" },
+        },
+      },
+    ]);
+
+    const config = await Effect.runPromise(
+      Effect.gen(function* () {
+        const sessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* sessions.set({
+          environmentId: ENV_ID,
+          threadId: THREAD_ID,
+          providerInstanceId: INSTANCE_ID,
+          providerSessionId: "sess-1",
+          browserToolsAvailable: true,
+          endpoint: "http://127.0.0.1/mcp",
+          authorizationHeader: "Bearer t3-token",
+          tools: agentTools(
+            [
+              {
+                name: "linear",
+                transport: {
+                  type: "http",
+                  url: "http://127.0.0.1/mcp/up/linear",
+                  headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+                },
+              },
+            ],
+            [],
+          ),
+        });
+        return yield* t3McpForCli(sessions, () => "https://t3flare.example/mcp").read(THREAD_ID);
+      }).pipe(Effect.provide(McpProviderSessions.layer)),
+    );
+    expect(config?.endpoint).toBe("https://t3flare.example/mcp");
+    expect(config?.tools?.servers).toEqual([
+      {
+        name: "linear",
+        transport: {
+          type: "http",
+          url: "https://t3flare.example/mcp/up/linear",
+          headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+        },
+      },
+    ]);
+  });
+});
+
+describe("mergeAcpMcpActivation", () => {
+  it("merges relay servers, t3-code, and gateway HTTP servers while dropping stdio and preventing relay shadowing", () => {
+    const relay = [
+      {
+        type: "http" as const,
+        name: "settings",
+        url: "http://computer.internal/t3flare/mcp/settings",
+        headers: [{ name: "Authorization", value: "Bearer handle-1" }],
+      },
+    ];
+    const t3Own = [
+      {
+        type: "http" as const,
+        name: "t3-code",
+        url: "https://t3flare.example/mcp",
+        headers: [{ name: "Authorization", value: "Bearer old-token" }],
+      },
+    ];
+    const activation = [
+      {
+        type: "http" as const,
+        name: "t3-code",
+        url: "https://t3flare.example/mcp",
+        headers: [
+          { name: "Authorization", value: "Bearer new-token" },
+          { name: "t3-tool-exposure", value: "deferred-proxy" },
+        ],
+      },
+      {
+        type: "http" as const,
+        name: "linear",
+        url: "https://t3flare.example/mcp/up/linear",
+        headers: [{ name: "Authorization", value: "Bearer new-token" }],
+      },
+      {
+        type: "http" as const,
+        name: "settings",
+        url: "https://t3flare.example/mcp/up/settings",
+        headers: [{ name: "Authorization", value: "Bearer new-token" }],
+      },
+      {
+        name: "stdio-ignored",
+        command: "npx",
+        args: [],
+        env: [],
+      },
+    ];
+
+    const merged = mergeAcpMcpActivation(relay, t3Own, activation);
+    expect(merged.acpMcpServers).toEqual([]);
+    expect(merged.mcpServers).toEqual(merged.httpMcpServers);
+    expect(merged.httpMcpServers).toEqual([relay[0], activation[0], activation[1]]);
+  });
+});
+
+describe("Pi CLI MCP gateway wiring", () => {
+  it("writes relay, gateway (with ${T3_MCP_BEARER_TOKEN}), and public HTTPS servers into pi mcp.json without putting gateway servers in T3FLARE_RELAY_SERVERS", () => {
+    const json = JSON.parse(
+      piMcpJson(["settings"], 900, [
+        { name: "linear", url: "https://t3flare.example/mcp/up/linear", useT3Bearer: true },
+        { name: "docs", url: "https://docs.example/mcp", useT3Bearer: false },
+        { name: "settings", url: "https://t3flare.example/mcp/up/settings", useT3Bearer: true },
+        { name: "t3-code", url: "https://t3flare.example/mcp/up/t3-code", useT3Bearer: true },
+      ]),
+    ) as { mcpServers: Record<string, Record<string, unknown>> };
+
+    expect(Object.keys(json.mcpServers)).toEqual(["settings", "linear", "docs"]);
+    expect(json.mcpServers.settings).toMatchObject({
+      url: "http://computer.internal/t3flare/mcp/settings",
+      headers: { Authorization: "Bearer ${T3FLARE_TOOL_HANDLE}" },
+      exposure: "deferred",
+    });
+    expect(json.mcpServers.linear).toEqual({
+      url: "https://t3flare.example/mcp/up/linear",
+      headers: { Authorization: "Bearer ${T3_MCP_BEARER_TOKEN}" },
+      timeout: 900,
+      exposure: "deferred",
+    });
+    expect(json.mcpServers.docs).toEqual({
+      url: "https://docs.example/mcp",
+      timeout: 900,
+      exposure: "deferred",
+    });
+
+    // Launch with ONLY gateway servers (zero relay servers): mcp.json is written, T3FLARE_RELAY_SERVERS stays unset,
+    // and gateway URLs on foreign origins are refused when useT3Bearer is true.
+    const extSource = "// t3-pi-extension";
+    const launch = profileLaunch(
+      {
+        cli: "pi",
+        args: ["--mode", "rpc", "--extension", "/t3/pi-ext.mjs"],
+        key: "proc-pi-gw",
+        cwd: "/w/ws-1",
+        env: {
+          T3_PI_RUNTIME_MODE: "approval-required",
+          T3_MCP_URL: "https://t3flare.example/mcp",
+          T3_MCP_BEARER_TOKEN: "t3-secret-token",
+        },
+        allowProbe: false,
+      },
+      {
+        readStateFile: (path) => (path === "/t3/pi-ext.mjs" ? extSource : undefined),
+        piExtensionSource: extSource,
+        relay: { handle: "handle-unused", servers: [], toolTimeoutSec: 900, startTimeoutSec: 60 },
+        piRelay: {
+          endpoints: [
+            {
+              id: "ep1",
+              label: "Test",
+              api: "openai-responses",
+              models: [
+                {
+                  id: "m1",
+                  name: "M1",
+                  reasoning: false,
+                  input: ["text"],
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                  contextWindow: 128_000,
+                  maxTokens: 8_192,
+                  known: false,
+                },
+              ],
+            },
+          ],
+          model: "ep1/m1",
+        },
+        piGatewayMcp: [
+          { name: "linear", url: "https://t3flare.example/mcp/up/linear", useT3Bearer: true },
+          { name: "evil", url: "https://evil.example/mcp/up/evil", useT3Bearer: true },
+          { name: "docs", url: "https://docs.example/mcp", useT3Bearer: false },
+          { name: "plainhttp", url: "http://docs.example/mcp", useT3Bearer: false },
+        ],
+      },
+    );
+
+    expect("refused" in launch).toBe(false);
+    if ("refused" in launch) return;
+    expect(launch.env.T3FLARE_RELAY_SERVERS).toBeUndefined();
+    expect(launch.env.T3FLARE_TOOL_HANDLE).toBeUndefined();
+    expect(launch.env.T3_MCP_BEARER_TOKEN).toBe("t3-secret-token");
+    const mcpFile = launch.files?.find((file) => file.path.endsWith("/agent/mcp.json"));
+    expect(mcpFile).toBeDefined();
+    const parsed = JSON.parse(mcpFile!.text) as { mcpServers: Record<string, unknown> };
+    expect(Object.keys(parsed.mcpServers)).toEqual(["linear", "docs"]);
+  });
+});

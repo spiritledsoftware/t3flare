@@ -1,13 +1,52 @@
 // @effect-diagnostics effectFnOpportunity:off
-// t3's own MCP server for CLI agents, as stock t3 hands it (owner, 2026-11-12, back to stock; SPI-1039): the CLI gets
-// the thread's MCP config with t3's per-thread bearer. Only the endpoint is changed: t3 names its in-isolate address,
-// which a Container cannot reach, so the CLI is given t3's public `/mcp` (ADR-0010: public, behind t3's own bearer).
-// The relay's per-process handles stay for third-party servers (the direct ones the owner adds), whose credentials are real
-// secrets (ADR-0028).
+// t3's own MCP server and MCP gateway servers for CLI agents (SPI-1039, ADR-0016, ADR-0024, ADR-0028):
+// - Rewrites t3's in-isolate endpoint (`http://127.0.0.1/mcp`) to t3's public `/mcp`, and rewrites any gateway-routed
+//   server (`http://127.0.0.1/mcp/up/<name>`) to `https://<host>/mcp/up/<name>`, keeping t3's per-thread bearer.
+// - Drops stdio MCP servers (refused in Cloud Environments, ADR-0024) and any un-routed HTTP server that carries
+//   headers, an OAuth client secret, or a non-HTTPS / credentialed URL so third-party secrets never enter a Container
+//   (ADR-0016). Headerless public/un-signed-in HTTPS servers pass through so OAuth sign-in notices still trigger.
+import type { ResolvedMcpServer } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpSession";
 import * as Effect from "effect/Effect";
+import { agentTools } from "t3/src/mcp/resolveAgentTools.ts";
 
-/** t3's MCP sessions as a CLI adapter reads them: t3's own config, at the endpoint a Container reaches. */
+import { isHttpsWithoutCredentials } from "../../t3/mcpGateway.ts";
+
+/** Rewrites gateway URLs to the public host and drops any server unsafe for a Container. */
+export const cliSafeMcpTools = (
+  tools: McpProviderSessionTools,
+  internalEndpoint: string,
+  publicEndpoint: string,
+): McpProviderSessionTools => {
+  const internalGatewayPrefix = `${internalEndpoint}/up/`;
+  const publicGatewayPrefix = `${publicEndpoint}/up/`;
+  const servers: Array<ResolvedMcpServer> = [];
+  for (const server of tools.servers) {
+    if (server.transport.type !== "http") continue;
+    if (server.transport.url.startsWith(internalGatewayPrefix)) {
+      servers.push({
+        name: server.name,
+        transport: {
+          ...server.transport,
+          url: `${publicGatewayPrefix}${server.transport.url.slice(internalGatewayPrefix.length)}`,
+        },
+      });
+      continue;
+    }
+    if (
+      !isHttpsWithoutCredentials(server.transport.url) ||
+      server.transport.headers.length > 0 ||
+      server.transport.oauth?.clientSecret !== undefined
+    ) {
+      continue;
+    }
+    servers.push(server);
+  }
+  return agentTools(servers, tools.disabledSkills);
+};
+
+/** t3's MCP sessions as a CLI adapter reads them: public `/mcp` + `/mcp/up/*` endpoints, no Container secret leaks. */
 export const t3McpForCli = (
   real: McpProviderSessions.McpProviderSessions["Service"],
   publicUrl: () => string,
@@ -15,7 +54,15 @@ export const t3McpForCli = (
   McpProviderSessions.McpProviderSessions.of({
     ...real,
     read: (threadId) =>
-      real
-        .read(threadId)
-        .pipe(Effect.map((config) => (config === undefined ? undefined : { ...config, endpoint: publicUrl() }))),
+      real.read(threadId).pipe(
+        Effect.map((config) => {
+          if (config === undefined) return undefined;
+          const endpoint = publicUrl();
+          return {
+            ...config,
+            endpoint,
+            ...(config.tools === undefined ? {} : { tools: cliSafeMcpTools(config.tools, config.endpoint, endpoint) }),
+          };
+        }),
+      ),
   });

@@ -1,0 +1,518 @@
+// @effect-diagnostics effectFnOpportunity:off
+// Cloud MCP gateway layers (ADR-0028): mounts t3's MCP gateway (`/mcp/up/*`), `McpClientOAuth`, and `McpServerIcons`
+// in the Environment DO while keeping two cloud invariants intact:
+//
+// 1. Outbound isolation (ADR-0028): every outbound HTTP request from `McpGatewayHttp`, static-header relays,
+//    `McpClientOAuth`, and `McpServerIcons` executes through the bindings-free, `global_fetch_strictly_public`
+//    `t3flare-mcp` Worker (`MCP_GATEWAY` -> `McpGatewayFetch`), never from the Environment DO's own `fetch`.
+// 2. No third-party secret enters a Container (ADR-0016): stock `McpGateway` only routes servers with a T3-held OAuth
+//    grant; this layer also routes static-header HTTP servers through `/mcp/up/<name>` behind the thread's T3 bearer so
+//    API keys and static Bearer tokens stay in the Environment DO.
+import {
+  mcpServerVariableRecord,
+  type ProviderInstanceId,
+  type ResolvedMcpServer,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientRequest,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
+
+import { parseBearerToken } from "t3/src/auth/EnvironmentAuth.ts";
+import * as McpClientOAuth from "t3/src/mcp/McpClientOAuth.ts";
+import * as McpGateway from "t3/src/mcp/McpGateway.ts";
+import * as McpGatewayHttp from "t3/src/mcp/McpGatewayHttp.ts";
+import type { McpThreadInvocationScope } from "t3/src/mcp/McpInvocationContext.ts";
+import * as McpServerIcons from "t3/src/mcp/McpServerIcons.ts";
+import * as McpSessionRegistry from "t3/src/mcp/McpSessionRegistry.ts";
+import { gatewayStillAllows } from "t3/src/mcp/mcpGatewayPolicy.ts";
+import { agentTools } from "t3/src/mcp/resolveAgentTools.ts";
+import * as ProjectionStoreV2 from "t3/src/orchestration-v2/ProjectionStore.ts";
+import { requestUrl } from "t3/src/requestUrl.ts";
+import * as ServerSettings from "t3/src/serverSettings.ts";
+
+/** The MCP Worker's `McpGatewayFetch` entrypoint, as bound on the Environment Worker (`MCP_GATEWAY`). */
+export interface McpGatewayFetchBinding {
+  fetch(request: Request): Promise<Response>;
+}
+
+/** Matches stock `McpGatewayHttp`'s 8 MiB request body cap. */
+const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+const SESSION_HEADER = "mcp-session-id";
+
+const isForwardedRequestHeader = (name: string): boolean =>
+  name === "accept" ||
+  name === "content-type" ||
+  name === "last-event-id" ||
+  (name.startsWith("mcp-") && name !== SESSION_HEADER);
+
+const isForwardedResponseHeader = (name: string): boolean => name === "content-type" || name.startsWith("mcp-");
+
+/** HTTPS URL without embedded userinfo: the only upstream destination t3flare's MCP gateway may contact. */
+export const isHttpsWithoutCredentials = (text: string): boolean => {
+  if (!URL.canParse(text)) return false;
+  const url = new URL(text);
+  return url.protocol === "https:" && url.username === "" && url.password === "";
+};
+
+/**
+ * A `FetchHttpClient.Fetch` backed exclusively by the bindings-free `t3flare-mcp` Worker (`MCP_GATEWAY`).
+ * Fails closed when unbound or given a non-HTTPS / credentialed URL; never falls back to `globalThis.fetch`.
+ */
+export const makeGatewayFetch =
+  (binding: McpGatewayFetchBinding | undefined): typeof globalThis.fetch =>
+  async (input, init) => {
+    if (binding === undefined) {
+      throw new Error("t3flare: MCP gateway worker binding is unavailable");
+    }
+    if (init?.signal?.aborted) {
+      throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
+    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
+    if (!isHttpsWithoutCredentials(request.url)) {
+      throw new Error(`t3flare: MCP gateway requests go only to https URLs without credentials`);
+    }
+    return binding.fetch(request);
+  };
+
+/** Wraps `McpClientOAuth.layer` so every OAuth discovery, registration, token exchange, and refresh uses `gatewayFetch`. */
+export const layerCloudMcpClientOAuth = (gatewayFetch: typeof globalThis.fetch) =>
+  Layer.effect(
+    McpClientOAuth.McpClientOAuth,
+    Effect.gen(function* () {
+      const base = yield* McpClientOAuth.McpClientOAuth;
+      const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.provideService(effect, FetchHttpClient.Fetch, gatewayFetch);
+      return McpClientOAuth.McpClientOAuth.of({
+        start: (server) => run(base.start(server)),
+        complete: (server, callbackUrl) => run(base.complete(server, callbackUrl)),
+        status: (server) => run(base.status(server)),
+        accessToken: (server, refused) => run(base.accessToken(server, refused)),
+        holdsToken: (server) => run(base.holdsToken(server)),
+        signOut: (server) => run(base.signOut(server)),
+      });
+    }),
+  ).pipe(Layer.provide(McpClientOAuth.layer));
+
+/** Wraps `McpServerIcons.layer` so every advertised-icon and favicon fetch uses `gatewayFetch`. */
+export const layerCloudMcpServerIcons = (gatewayFetch: typeof globalThis.fetch) =>
+  Layer.effect(
+    McpServerIcons.McpServerIcons,
+    Effect.gen(function* () {
+      const base = yield* McpServerIcons.McpServerIcons;
+      return McpServerIcons.McpServerIcons.of({
+        iconFor: (url, headers) =>
+          Effect.provideService(base.iconFor(url, headers), FetchHttpClient.Fetch, gatewayFetch),
+      });
+    }),
+  ).pipe(Layer.provide(McpServerIcons.layer));
+
+interface StaticThreadBinding {
+  readonly credentialId: string;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly upstreams: ReadonlyMap<string, McpGateway.McpGatewayUpstream>;
+  readonly sessions: Map<string, Set<string>>;
+  readonly revoked: Deferred.Deferred<void>;
+}
+
+interface StaticHeaderRoute {
+  readonly upstream: McpGateway.McpGatewayUpstream;
+  readonly ended: Effect.Effect<void>;
+  readonly active: Effect.Effect<boolean>;
+  readonly ownsSession: (sessionId: string) => boolean;
+  readonly claimSession: (sessionId: string) => void;
+  readonly dropSession: (sessionId: string) => void;
+}
+
+/** Companion route table for static-header HTTP servers proxied through `/mcp/up/<name>` alongside OAuth servers. */
+export class StaticHeaderMcpRoutes extends Context.Service<
+  StaticHeaderMcpRoutes,
+  {
+    readonly upstream: (scope: McpThreadInvocationScope, name: string) => Effect.Effect<StaticHeaderRoute | undefined>;
+  }
+>()("@t3flare/environment/t3/mcpGateway/StaticHeaderMcpRoutes") {}
+
+const sameStaticUpstreams = (
+  binding: StaticThreadBinding,
+  upstreams: ReadonlyMap<string, McpGateway.McpGatewayUpstream>,
+): boolean => {
+  if (binding.upstreams.size !== upstreams.size) return false;
+  for (const [name, upstream] of upstreams) {
+    const known = binding.upstreams.get(name);
+    if (known === undefined || JSON.stringify(known) !== JSON.stringify(upstream)) return false;
+  }
+  return true;
+};
+
+/**
+ * Wraps stock `McpGateway.layer` so static-header HTTPS MCP servers (e.g. API key / Bearer header) are also routed
+ * through `/mcp/up/<name>` when `mcpGatewayEnabled` is on, keeping their secret headers out of Containers (ADR-0016).
+ */
+export const layerCloudMcpGateway = Layer.effectContext(
+  Effect.gen(function* () {
+    const base = yield* McpGateway.McpGateway;
+    const bindings = yield* Ref.make(new Map<ThreadId, StaticThreadBinding>());
+    const policyEpoch = yield* Ref.make(yield* Deferred.make<void>());
+    const serverEpochs = yield* Ref.make(new Map<string, Deferred.Deferred<void>>());
+
+    const serverEpoch = Effect.fnUntraced(function* (name: string) {
+      const known = (yield* Ref.get(serverEpochs)).get(name);
+      if (known !== undefined) return known;
+      const fresh = yield* Deferred.make<void>();
+      return yield* Ref.modify(serverEpochs, (current) => {
+        const raced = current.get(name);
+        return raced !== undefined ? [raced, current] : [fresh, new Map(current).set(name, fresh)];
+      });
+    });
+
+    const removeWhere = (drop: (threadId: ThreadId, binding: StaticThreadBinding) => boolean) =>
+      Ref.modify(bindings, (map) => {
+        const removed: Array<StaticThreadBinding> = [];
+        const next = new Map(map);
+        for (const [threadId, binding] of map) {
+          if (!drop(threadId, binding)) continue;
+          next.delete(threadId);
+          removed.push(binding);
+        }
+        return [removed, removed.length === 0 ? map : next] as const;
+      }).pipe(
+        Effect.flatMap((removed) =>
+          Effect.forEach(removed, (binding) => Deferred.succeed(binding.revoked, undefined), { discard: true }),
+        ),
+      );
+
+    const route = Effect.fn("CloudMcpGateway.route")(function* (input: McpGateway.McpGatewayRouteInput) {
+      const baseRouted = yield* base.route(input);
+      if (!input.enabled) {
+        yield* removeWhere((threadId) => threadId === input.threadId);
+        return baseRouted;
+      }
+      const gatewayPrefix = `${input.endpoint}/up/`;
+      const upstreams = new Map<string, McpGateway.McpGatewayUpstream>();
+      const servers: Array<ResolvedMcpServer> = [];
+      for (const server of baseRouted.servers) {
+        if (
+          server.transport.type === "http" &&
+          !server.transport.url.startsWith(gatewayPrefix) &&
+          server.transport.headers.length > 0 &&
+          isHttpsWithoutCredentials(server.transport.url)
+        ) {
+          upstreams.set(server.name, { name: server.name, transport: server.transport });
+          servers.push({
+            name: server.name,
+            transport: {
+              type: "http",
+              url: `${gatewayPrefix}${server.name}`,
+              headers: [{ name: "Authorization", value: input.authorizationHeader, sensitive: true }],
+            },
+          });
+          continue;
+        }
+        servers.push(server);
+      }
+      if (upstreams.size === 0) {
+        yield* removeWhere((threadId) => threadId === input.threadId);
+      } else {
+        const previous = (yield* Ref.get(bindings)).get(input.threadId);
+        const same =
+          previous !== undefined &&
+          previous.credentialId === input.credentialId &&
+          previous.providerInstanceId === input.providerInstanceId &&
+          sameStaticUpstreams(previous, upstreams);
+        if (!same) {
+          yield* removeWhere((threadId) => threadId === input.threadId);
+          const binding: StaticThreadBinding = {
+            credentialId: input.credentialId,
+            providerInstanceId: input.providerInstanceId,
+            upstreams,
+            sessions: new Map(),
+            revoked: yield* Deferred.make<void>(),
+          };
+          yield* Ref.update(bindings, (map) => new Map(map).set(input.threadId, binding));
+        }
+      }
+      return agentTools(servers, baseRouted.disabledSkills);
+    });
+
+    const staticUpstream = Effect.fn("StaticHeaderMcpRoutes.upstream")(function* (
+      scope: McpThreadInvocationScope,
+      name: string,
+    ) {
+      const binding = (yield* Ref.get(bindings)).get(scope.thread.threadId);
+      if (binding === undefined || binding.credentialId !== scope.thread.providerSessionId) return undefined;
+      const target = binding.upstreams.get(name);
+      if (target === undefined) return undefined;
+      const epoch = yield* Ref.get(policyEpoch);
+      const serverEnded = yield* serverEpoch(name);
+      const sessions = binding.sessions.get(name) ?? new Set<string>();
+      binding.sessions.set(name, sessions);
+      return {
+        upstream: target,
+        ended: Effect.raceAll([Deferred.await(binding.revoked), Deferred.await(epoch), Deferred.await(serverEnded)]),
+        active: Effect.all([
+          Deferred.isDone(binding.revoked),
+          Deferred.isDone(epoch),
+          Deferred.isDone(serverEnded),
+        ]).pipe(Effect.map((done) => !done.some(Boolean))),
+        ownsSession: (sessionId: string) => sessions.has(sessionId),
+        claimSession: (sessionId: string) => void sessions.add(sessionId),
+        dropSession: (sessionId: string) => void sessions.delete(sessionId),
+      } satisfies StaticHeaderRoute;
+    });
+
+    const bumpPolicyChanged = Effect.gen(function* () {
+      const fresh = yield* Deferred.make<void>();
+      const ended = yield* Ref.getAndSet(policyEpoch, fresh);
+      yield* Deferred.succeed(ended, undefined);
+      yield* base.policyChanged;
+    });
+
+    const gateway = McpGateway.McpGateway.of({
+      route,
+      signInTarget: base.signInTarget,
+      upstream: base.upstream,
+      signInRequired: base.signInRequired,
+      routes: Effect.fn("CloudMcpGateway.routes")(function* (threadId: ThreadId, name: string) {
+        if (yield* base.routes(threadId, name)) return true;
+        return (yield* Ref.get(bindings)).get(threadId)?.upstreams.has(name) === true;
+      }),
+      forgetThread: Effect.fn("CloudMcpGateway.forgetThread")(function* (threadId: ThreadId) {
+        yield* removeWhere((candidate) => candidate === threadId);
+        yield* base.forgetThread(threadId);
+      }),
+      revokeCredential: Effect.fn("CloudMcpGateway.revokeCredential")(function* (credentialId: string) {
+        yield* removeWhere((_, binding) => binding.credentialId === credentialId);
+        yield* base.revokeCredential(credentialId);
+      }),
+      policyChanged: bumpPolicyChanged,
+      serverChanged: Effect.fn("CloudMcpGateway.serverChanged")(function* (name: string) {
+        const ended = yield* Ref.modify(serverEpochs, (current) => {
+          const next = new Map(current);
+          next.delete(name);
+          return [current.get(name), next] as const;
+        });
+        if (ended !== undefined) yield* Deferred.succeed(ended, undefined);
+        yield* base.serverChanged(name);
+      }),
+      threadsOffering: Effect.fn("CloudMcpGateway.threadsOffering")(function* (name: string) {
+        const baseThreads = yield* base.threadsOffering(name);
+        const staticThreads = [...(yield* Ref.get(bindings))]
+          .filter(([, binding]) => binding.upstreams.has(name))
+          .map(([threadId]) => threadId);
+        return [...new Set([...baseThreads, ...staticThreads])];
+      }),
+    });
+
+    const staticRoutes = StaticHeaderMcpRoutes.of({ upstream: staticUpstream });
+    return Context.make(McpGateway.McpGateway, gateway).pipe(Context.add(StaticHeaderMcpRoutes, staticRoutes));
+  }),
+).pipe(Layer.provide(McpGateway.layer));
+
+class RequestTooLarge {
+  readonly _tag = "RequestTooLarge";
+}
+
+const readBounded = (request: HttpServerRequest.HttpServerRequest) =>
+  Effect.suspend(() => {
+    const chunks: Array<Uint8Array> = [];
+    let size = 0;
+    return request.stream.pipe(
+      Stream.runForEach((chunk) =>
+        Effect.suspend(() => {
+          size += chunk.byteLength;
+          if (size > MAX_REQUEST_BYTES) return Effect.fail(new RequestTooLarge());
+          chunks.push(chunk);
+          return Effect.void;
+        }),
+      ),
+      Effect.map(() => {
+        const body = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+          body.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return body;
+      }),
+    );
+  });
+
+const refuse = (status: number, error: string, message: string) =>
+  HttpServerResponse.jsonUnsafe({ error, message }, { status, headers: { "cache-control": "no-store" } });
+
+/**
+ * Mounts stock `McpGatewayHttp.layer` (`/mcp/up/*`) with two cloud additions:
+ * 1. Every outbound upstream request runs with `FetchHttpClient.Fetch = gatewayFetch` (in the `t3flare-mcp` Worker).
+ * 2. Requests targeting a static-header server tracked by `StaticHeaderMcpRoutes` are relayed directly with their
+ *    configured headers injected on the last hop.
+ */
+export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) =>
+  McpGatewayHttp.layer.pipe(
+    Layer.provide(
+      Layer.effect(
+        HttpRouter.HttpRouter,
+        Effect.gen(function* () {
+          const router = yield* HttpRouter.HttpRouter;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const registry = yield* McpSessionRegistry.McpSessionRegistry;
+          const staticRoutes = yield* StaticHeaderMcpRoutes;
+          const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
+          const client = yield* HttpClient.HttpClient;
+
+          const stillAllowed = (threadId: ThreadId, upstream: McpGateway.McpGatewayUpstream) =>
+            Effect.gen(function* () {
+              return gatewayStillAllows(
+                yield* settings.getSettings,
+                yield* projections.getThreadShell(threadId),
+                upstream,
+              );
+            }).pipe(Effect.orElseSucceed(() => false));
+
+          const handleStaticRoute = Effect.fn("CloudMcpGatewayHttp.handleStaticRoute")(function* (
+            request: HttpServerRequest.HttpServerRequest,
+            method: "GET" | "POST" | "DELETE",
+            bearer: string,
+            scope: McpThreadInvocationScope,
+            name: string,
+            route: StaticHeaderRoute,
+          ) {
+            if (!(yield* stillAllowed(scope.thread.threadId, route.upstream))) {
+              return HttpServerResponse.empty({ status: 404 });
+            }
+            const sessionId = request.headers[SESSION_HEADER];
+            if (sessionId !== undefined && !route.ownsSession(sessionId)) {
+              return HttpServerResponse.empty({ status: 404 });
+            }
+            let body: Uint8Array | undefined;
+            if (method === "POST") {
+              const declared = Number(request.headers["content-length"] ?? "0");
+              if (declared > MAX_REQUEST_BYTES) return HttpServerResponse.empty({ status: 413 });
+              const read = yield* readBounded(request).pipe(
+                Effect.asSome,
+                Effect.catchTags({ RequestTooLarge: () => Effect.succeedNone }),
+              );
+              if (Option.isNone(read)) return HttpServerResponse.empty({ status: 413 });
+              body = read.value;
+            }
+            const forwarded: Record<string, string> = {};
+            for (const [header, value] of Object.entries(request.headers)) {
+              if (value !== undefined && isForwardedRequestHeader(header)) forwarded[header] = value;
+            }
+            if (sessionId !== undefined) forwarded[SESSION_HEADER] = sessionId;
+            const configured = mcpServerVariableRecord(route.upstream.transport.headers);
+            // Configured static headers always win over client-forwarded headers (and `isForwardedRequestHeader`
+            // already restricts forwarded headers to accept/content-type/last-event-id/mcp-*).
+            const http = HttpClient.withScope(client);
+            let outgoing = HttpClientRequest.make(method)(route.upstream.transport.url).pipe(
+              HttpClientRequest.setHeaders({ ...forwarded, ...configured }),
+            );
+            if (body !== undefined) {
+              outgoing = HttpClientRequest.bodyUint8Array(
+                outgoing,
+                body,
+                request.headers["content-type"] ?? "application/json",
+              );
+            }
+            const current = yield* registry.resolve(bearer);
+            const ok =
+              current?.thread.providerSessionId === scope.thread.providerSessionId &&
+              current.thread.threadId === scope.thread.threadId &&
+              (yield* route.active) &&
+              (yield* stillAllowed(scope.thread.threadId, route.upstream));
+            if (!ok) return HttpServerResponse.empty({ status: 404 });
+
+            const sent = yield* Effect.raceFirst(
+              http.execute(outgoing).pipe(
+                Effect.provideService(FetchHttpClient.Fetch, gatewayFetch),
+                Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+                Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+                Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+                Effect.map((value) => ({ value })),
+              ),
+              route.ended.pipe(Effect.as(undefined)),
+            ).pipe(
+              Effect.orElseSucceed(() =>
+                refuse(502, "mcp_upstream_unreachable", "The MCP server couldn't be reached."),
+              ),
+            );
+            if (sent === undefined) return HttpServerResponse.empty({ status: 404 });
+            if (HttpServerResponse.isHttpServerResponse(sent)) return sent;
+            const response = sent.value;
+            if (response.status >= 300 && response.status < 400) {
+              return refuse(502, "mcp_upstream_redirect", `${name} answered with a redirect.`);
+            }
+            const issued = response.headers[SESSION_HEADER];
+            if (issued !== undefined && response.status < 300) route.claimSession(issued);
+            if (method === "DELETE" && sessionId !== undefined && response.status < 300) {
+              route.dropSession(sessionId);
+            }
+            const headers: Record<string, string> = { "cache-control": "no-store, no-transform" };
+            for (const [header, value] of Object.entries(response.headers)) {
+              if (value !== undefined && isForwardedResponseHeader(header)) headers[header] = value;
+            }
+            return HttpServerResponse.stream(response.stream.pipe(Stream.interruptWhen(route.ended)), {
+              status: response.status,
+              headers,
+              ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+            });
+          });
+
+          return {
+            ...router,
+            add: (method, path, handler, options) => {
+              const invokeStock = (request: HttpServerRequest.HttpServerRequest) => {
+                const effect =
+                  typeof handler === "function"
+                    ? handler(request)
+                    : Effect.isEffect(handler)
+                      ? handler
+                      : Effect.succeed(handler);
+                return Effect.provideService(effect, FetchHttpClient.Fetch, gatewayFetch);
+              };
+              return router.add(
+                method,
+                path,
+                Effect.gen(function* () {
+                  const request = yield* HttpServerRequest.HttpServerRequest;
+                  const url = requestUrl(request);
+                  const reqMethod = request.method;
+                  if (
+                    request.headers.origin === undefined &&
+                    Option.isSome(url) &&
+                    url.value.pathname.startsWith(McpGateway.MCP_GATEWAY_PATH_PREFIX) &&
+                    (reqMethod === "POST" || reqMethod === "GET" || reqMethod === "DELETE")
+                  ) {
+                    const name = url.value.pathname.slice(McpGateway.MCP_GATEWAY_PATH_PREFIX.length);
+                    if (name.length > 0 && !name.includes("/")) {
+                      const bearer = parseBearerToken(request) ?? "";
+                      const scope = bearer.length > 0 ? yield* registry.resolve(bearer) : undefined;
+                      if (scope !== undefined) {
+                        const route = yield* staticRoutes.upstream(scope, name);
+                        if (route !== undefined) {
+                          return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
+                        }
+                      }
+                    }
+                  }
+                  return yield* invokeStock(request);
+                }) as never,
+                options,
+              );
+            },
+          };
+        }),
+      ).pipe(Layer.provide(FetchHttpClient.layer)),
+    ),
+  );

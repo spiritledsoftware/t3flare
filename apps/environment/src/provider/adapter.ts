@@ -30,6 +30,7 @@ import {
   type SessionState,
   SILENT_TURN_MS,
   type T3McpCredential,
+  type T3McpGatewayServer,
   sessionNameOf,
   type ThinkingLevel,
 } from "@t3flare/session-protocol";
@@ -57,6 +58,7 @@ import { redactSecrets } from "@t3flare/models/redact";
 import { toWorkspace } from "@t3flare/workspace-client";
 
 import { environmentServices, turnLimitMsNow } from "../agents/bindings.ts";
+import { cliSafeMcpTools } from "./cli/relayedMcp.ts";
 import { byName, type SessionRpc } from "../agents/rpc.ts";
 import { registerSession } from "../agents/sessionSink.ts";
 import { durableModeRecord } from "./threadCaller.ts";
@@ -185,16 +187,28 @@ export const makePiDurableAdapter = (
       const scope = yield* Effect.scope;
       const sessionName = sessionNameOf(input.threadId);
       const client = (): SessionRpc => byName(environmentServices().agents.SESSIONS, sessionName, "SESSIONS");
-      /** t3's MCP credential for this thread now (step 3): t3 issues it before the session opens and on attach. */
-      const t3Mcp = Effect.map(mcpSessions.read(input.threadId), (config): T3McpCredential | undefined =>
-        config === undefined
-          ? undefined
-          : {
-              authorization: config.authorizationHeader,
-              providerSessionId: config.providerSessionId,
-              instructions: T3_CODE_ORCHESTRATION_INSTRUCTIONS,
-            },
-      );
+      /** t3's MCP credential and safe gateway servers for this thread now (step 3, ADR-0028). */
+      const t3Mcp = Effect.map(mcpSessions.read(input.threadId), (config): T3McpCredential | undefined => {
+        if (config === undefined) return undefined;
+        const gatewayPrefix = `${config.endpoint}/up/`;
+        const safe =
+          config.tools === undefined ? [] : cliSafeMcpTools(config.tools, config.endpoint, config.endpoint).servers;
+        const gatewayServers: Array<T3McpGatewayServer> = [];
+        for (const server of safe) {
+          if (server.transport.type !== "http") continue;
+          if (server.transport.url.startsWith(gatewayPrefix)) {
+            gatewayServers.push({ name: server.name, kind: "gateway" });
+          } else {
+            gatewayServers.push({ name: server.name, kind: "public", url: server.transport.url });
+          }
+        }
+        return {
+          authorization: config.authorizationHeader,
+          providerSessionId: config.providerSessionId,
+          instructions: T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+          ...(gatewayServers.length === 0 ? {} : { gatewayServers }),
+        };
+      });
       const workspaceId = workspaceOfCwd(input.runtimePolicy.cwd);
       const workspaceInnerCwd = input.runtimePolicy.cwd ? (toWorkspace(input.runtimePolicy.cwd)?.inner ?? null) : null;
       // SPI-1147: the thread's Repo skills and Prompt templates, which a message's `$name` or leading `/` expands with.

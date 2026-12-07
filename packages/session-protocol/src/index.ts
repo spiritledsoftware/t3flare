@@ -37,6 +37,18 @@ export const interactionModeOf = (mode: string | null | undefined): InteractionM
  * t3's MCP credential for the thread's provider session (step 3, plan section 4.1; ADR-0022): issued by t3, read by the
  * adapter, and kept by the Session in its DO storage only. Never in a Container, a push, a snapshot or a log.
  */
+/** One HTTP MCP server from t3's Settings → Tools offered to a Durable Session. */
+export interface T3McpGatewayServer {
+  readonly name: string;
+  /**
+   * `"gateway"` when routed through t3's `/mcp/up/<name>` (authenticates with `T3McpCredential.authorization`);
+   * `"public"` for a headerless HTTPS server reached through the bindings-free `MCP_GATEWAY` Worker.
+   */
+  readonly kind: "gateway" | "public";
+  /** Upstream HTTPS URL when `kind === "public"`. */
+  readonly url?: string;
+}
+
 export interface T3McpCredential {
   /** `Bearer <token>`, as t3 issues it (`McpProviderSessionConfig.authorizationHeader`). */
   readonly authorization: string;
@@ -44,6 +56,8 @@ export interface T3McpCredential {
   readonly providerSessionId: string;
   /** t3's orchestration instructions (`T3_CODE_ORCHESTRATION_INSTRUCTIONS`), shown while the tools are installed. */
   readonly instructions: string;
+  /** Stock t3 MCP gateway and headerless HTTPS servers enabled for this thread (ADR-0028). */
+  readonly gatewayServers?: ReadonlyArray<T3McpGatewayServer>;
 }
 
 /**
@@ -55,12 +69,19 @@ export interface LinkedWork {
   readonly access: string | null;
 }
 
-/** One `/mcp` request from a Session to the Environment DO (`EnvironmentDO.mcp`, plan section 4.2). */
+/** Which MCP endpoint `EnvironmentDO.mcp` targets: absent is t3's own `/mcp`. */
+export type McpRpcTarget =
+  | { readonly kind: "gateway"; readonly server: string }
+  | { readonly kind: "public"; readonly url: string };
+
+/** One `/mcp` (or `/mcp/up/<server>`) request from a Session to the Environment DO (`EnvironmentDO.mcp`, plan section 4.2). */
 export interface McpRpcRequest {
   readonly authorization: string;
   readonly body: string;
   readonly sessionId?: string;
   readonly protocolVersion?: string;
+  /** Absent: t3's `/mcp`. `"gateway"`: t3's `/mcp/up/<server>`. `"public"`: headerless HTTPS URL via `MCP_GATEWAY`. */
+  readonly target?: McpRpcTarget;
 }
 
 export interface McpRpcAnswer {
