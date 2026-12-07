@@ -12,8 +12,9 @@ import { repoFileSizes } from "../src/workspace/changeLog.ts";
 import { fileOps } from "../src/workspace/files.ts";
 import { keepPrimed, primeArgvs, primeReadsFor } from "../src/workspace/gitDirReads.ts";
 import { keptFor } from "../src/workspace/gitOutput.ts";
-import { readCache, readKey } from "../src/workspace/readCache.ts";
+import { readCache, readKey, type RevisionScope } from "../src/workspace/readCache.ts";
 import { mountWithFallback, skillSetMount, skillSetStore } from "../src/workspace/skillSet.ts";
+import { compactVfs, type VfsCompactOptions, type VfsCompactResult } from "../src/workspace/vfsCompact.ts";
 
 export { ContainerBudget };
 export { WorkspaceDO } from "../src/workspace/WorkspaceDO.ts";
@@ -195,6 +196,236 @@ export class VfsProbe extends DurableObject {
     if (!("ok" in wrote)) return wrote.message;
     const read = await ops.read(path);
     return "ok" in read ? new TextDecoder().decode(read.ok) : read.message;
+  }
+
+  async writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    await this.#workspace.ready();
+    await this.#workspace.fs.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+    await this.#workspace.fs.writeFile(path, bytes);
+  }
+
+  async readBytes(path: string): Promise<Uint8Array> {
+    await this.#workspace.ready();
+    const read = await fileOps(this.#workspace).read(path);
+    if (!("ok" in read)) throw new Error(read.message);
+    return read.ok;
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    await this.#workspace.ready();
+    await this.#workspace.fs.mkdir(to.slice(0, to.lastIndexOf("/")), { recursive: true });
+    await this.#workspace.fs.rename(from, to);
+  }
+
+  databaseSize(): number {
+    return this.ctx.storage.sql.databaseSize;
+  }
+
+  vfsCounts(): {
+    readonly blobs: number;
+    readonly blobBytes: number;
+    readonly manifests: number;
+    readonly changes: number;
+  } {
+    const count = (table: string) =>
+      this.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).one().n;
+    return {
+      blobs: count("vfs_blobs"),
+      blobBytes: count("vfs_blob_bytes"),
+      manifests: count("vfs_manifests"),
+      changes: count("vfs_changes"),
+    };
+  }
+
+  /** Executes `compactVfs` directly on this probe's `Workspace` SQLite. */
+  async runCompact(
+    options: Omit<VfsCompactOptions, "beforePruneChanges"> & {
+      readonly persistScopes?: boolean;
+      readonly now?: number;
+    },
+  ): Promise<VfsCompactResult> {
+    await this.#workspace.ready();
+    const cache = readCache(this.ctx.storage.sql, () => 500);
+    return compactVfs(
+      {
+        sql: this.ctx.storage.sql,
+        transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
+        ...(options.now === undefined ? {} : { now: () => options.now! }),
+      },
+      {
+        ...options,
+        ...(options.persistScopes === false
+          ? {}
+          : {
+              beforePruneChanges: () => {
+                cache.revision("repo", { persist: true });
+                cache.revision("git-dir", { persist: true });
+              },
+            }),
+      },
+    );
+  }
+
+  /** Inserts or clears a synthetic active `_vfs_sync_operations` row to test sync-active compaction guard. */
+  setSyncActive(active: boolean): void {
+    if (active) {
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO _vfs_sync_operations
+         (backend, direction, generation, status, internal_max_entries, internal_max_bytes, created_at, updated_at)
+         VALUES ('container-shell', 'pull', 'gen-1', 'pending', 100, 1048576, 1, 1)`,
+      );
+    } else {
+      this.ctx.storage.sql.exec("DELETE FROM _vfs_sync_operations");
+    }
+  }
+
+  /** Sets `container-shell` push cursor/watermark for testing `vfs_changes` pruning while Container runs. */
+  setPushRev(rev: number): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO _vfs_push_cursor (k, backend, rev, path) VALUES ('push', 'container-shell', ?, NULL)
+       ON CONFLICT(k, backend) DO UPDATE SET rev = excluded.rev, path = NULL`,
+      rev,
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT INTO _vfs_watermark (k, backend, v) VALUES ('pushRev', 'container-shell', ?)
+       ON CONFLICT(k, backend) DO UPDATE SET v = excluded.v`,
+      rev,
+    );
+  }
+
+  /** Inserts a synthetic `t3flare_git_reads` row at `rev` to test `vfs_changes` floor retention. */
+  putGitReadAt(key: string, rev: number): void {
+    const cache = readCache(this.ctx.storage.sql, () => 500);
+    cache.put(key, rev, { exitCode: 0, stdout: "ok", stderr: "" });
+  }
+
+  /** Measures `readCache.revision(scope)` with a fresh or reused instance, returning both the rev and SQLite `rowsRead`. */
+  #probeCache: ReturnType<typeof readCache> | undefined;
+
+  measureRevision(
+    scope: RevisionScope,
+    options?: { readonly fresh?: boolean; readonly persist?: boolean },
+  ): {
+    readonly rev: number;
+    readonly rowsRead: number;
+    readonly referenceRev: number;
+    readonly referenceRowsRead: number;
+  } {
+    const metered = () => {
+      let rowsRead = 0;
+      const raw = this.ctx.storage.sql;
+      const proxy = {
+        exec: (query: string, ...bindings: Array<unknown>) => {
+          const cursor = raw.exec(query, ...bindings);
+          return {
+            toArray: () => {
+              const out = cursor.toArray();
+              rowsRead += cursor.rowsRead;
+              return out;
+            },
+            one: () => {
+              const out = cursor.one();
+              rowsRead += cursor.rowsRead;
+              return out;
+            },
+          };
+        },
+        get databaseSize() {
+          return raw.databaseSize;
+        },
+      } as unknown as SqlStorage;
+      return { proxy, read: () => rowsRead };
+    };
+
+    const m = metered();
+    if (options?.fresh === true || this.#probeCache === undefined) {
+      this.#probeCache = readCache(m.proxy, () => 500);
+    }
+    const cache = options?.fresh === true ? this.#probeCache : readCache(m.proxy, () => 500);
+    // Use the persistent in-DO instance when not fresh, wired to a metered sql wrapper for this call.
+    const rev =
+      options?.fresh === true
+        ? cache.revision(scope, options?.persist === undefined ? undefined : { persist: options.persist })
+        : this.#measureOnReuse(scope, options?.persist);
+
+    // Brute-force reference query (old implementation) for exact equivalence and rowsRead comparison.
+    const ref = metered();
+    const segments = scope === "git-dir" ? ["workspace", "repo", ".git"] : ["workspace", "repo"];
+    const prefix = `/${segments.join("/")}`;
+    let inode: number | undefined = 1;
+    for (const name of segments) {
+      inode = ref.proxy
+        .exec<{ child_inode: number }>(
+          "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
+          inode,
+          name,
+        )
+        .toArray()[0]?.child_inode;
+      if (inode === undefined) break;
+    }
+    const nodes =
+      inode === undefined
+        ? 0
+        : (ref.proxy
+            .exec<{ rev: number | null }>(
+              `WITH RECURSIVE sub(inode) AS (
+                 SELECT ?
+                 UNION ALL
+                 SELECT d.child_inode FROM sub JOIN vfs_dirents d ON d.parent_inode = sub.inode
+               )
+               SELECT MAX(n.rev) AS rev FROM sub JOIN vfs_nodes n ON n.inode = sub.inode`,
+              inode,
+            )
+            .toArray()[0]?.rev ?? 0);
+    const deletions =
+      ref.proxy
+        .exec<{ rev: number | null }>(
+          "SELECT MAX(rev) AS rev FROM vfs_changes WHERE path = ? OR (path >= ? AND path < ?)",
+          prefix,
+          `${prefix}/`,
+          `${prefix}0`,
+        )
+        .toArray()[0]?.rev ?? 0;
+    const referenceRev = Math.max(nodes, deletions);
+    return {
+      rev: typeof rev === "number" ? rev : rev.rev,
+      rowsRead: typeof rev === "number" ? m.read() : rev.rowsRead,
+      referenceRev,
+      referenceRowsRead: ref.read(),
+    };
+  }
+
+  #reuseRowsRead = 0;
+  #reuseCache: ReturnType<typeof readCache> | undefined;
+
+  #measureOnReuse(scope: RevisionScope, persist?: boolean): { readonly rev: number; readonly rowsRead: number } {
+    if (this.#reuseCache === undefined) {
+      const raw = this.ctx.storage.sql;
+      const proxy = {
+        exec: (query: string, ...bindings: Array<unknown>) => {
+          const cursor = raw.exec(query, ...bindings);
+          return {
+            toArray: () => {
+              const out = cursor.toArray();
+              this.#reuseRowsRead += cursor.rowsRead;
+              return out;
+            },
+            one: () => {
+              const out = cursor.one();
+              this.#reuseRowsRead += cursor.rowsRead;
+              return out;
+            },
+          };
+        },
+        get databaseSize() {
+          return raw.databaseSize;
+        },
+      } as unknown as SqlStorage;
+      this.#reuseCache = readCache(proxy, () => 500);
+    }
+    this.#reuseRowsRead = 0;
+    const rev = this.#reuseCache.revision(scope, persist === undefined ? undefined : { persist });
+    return { rev, rowsRead: this.#reuseRowsRead };
   }
 }
 

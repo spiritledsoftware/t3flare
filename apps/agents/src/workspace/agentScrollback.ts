@@ -124,13 +124,34 @@ export const scrollbackStore = <U>(
   sql: ScrollbackSql,
   maxBytes: number = AGENT_TERMINAL_HISTORY_BYTES,
 ): ScrollbackStore<U> => {
-  for (const schema of SCHEMAS) sql.exec(schema);
+  let ready = false;
+  const ensure = () => {
+    if (ready) return;
+    for (const schema of SCHEMAS) sql.exec(schema);
+    ready = true;
+  };
+  const existingTables = () =>
+    new Set(
+      sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)",
+          LINES,
+          SCREENS,
+          FORGOTTEN,
+        )
+        .toArray()
+        .map((row) => row.name),
+    );
   return {
     clear: () => {
-      for (const table of [LINES, SCREENS, FORGOTTEN]) sql.exec(`DELETE FROM ${table}`);
+      const existing = ready ? new Set([LINES, SCREENS, FORGOTTEN]) : existingTables();
+      for (const table of [LINES, SCREENS, FORGOTTEN]) {
+        if (existing.has(table)) sql.exec(`DELETE FROM ${table}`);
+      }
     },
     forgotten: {
       add: (key, owner, unseen) => {
+        ensure();
         sql.exec(
           `INSERT OR REPLACE INTO ${FORGOTTEN} (entry, owner, unseen) VALUES (?, ?, ?)`,
           key,
@@ -144,8 +165,12 @@ export const scrollbackStore = <U>(
           AGENT_EXITED_TERMINALS_KEPT,
         );
       },
-      has: (key) => sql.exec(`SELECT 1 AS one FROM ${FORGOTTEN} WHERE entry = ?`, key).toArray().length > 0,
+      has: (key) => {
+        if (!ready && !existingTables().has(FORGOTTEN)) return false;
+        return sql.exec(`SELECT 1 AS one FROM ${FORGOTTEN} WHERE entry = ?`, key).toArray().length > 0;
+      },
       takeUnseen: (owner, take, keepKey) => {
+        if (!ready && !existingTables().has(FORGOTTEN)) return [];
         const taken = sql
           .exec<{ entry: string; unseen: string }>(
             `SELECT entry, unseen FROM ${FORGOTTEN} WHERE owner = ? AND unseen IS NOT NULL ORDER BY rowid`,
@@ -165,6 +190,7 @@ export const scrollbackStore = <U>(
       },
     },
     open: (key) => {
+      ensure();
       let pending: Array<string> = [];
       let pendingFirst = 0;
       let pendingBytes = 0;

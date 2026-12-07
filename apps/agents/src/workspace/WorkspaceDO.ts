@@ -108,7 +108,7 @@ import {
   proposedSetup,
   workspaceImage,
 } from "./builder.ts";
-import { changedBetween, currentRevision, repoFileSizes } from "./changeLog.ts";
+import { changedBetween, currentRevision, type RepoFileSizes, repoFileSizes } from "./changeLog.ts";
 import {
   type ContainerLaunch,
   launchOf,
@@ -170,7 +170,8 @@ import {
 } from "./gitDirReads.ts";
 import { leakFlag } from "./leakFlag.ts";
 import { type StaleOutcome, staleRead } from "./staleReads.ts";
-import { keepsAnswer, readCache, readKey } from "./readCache.ts";
+import { type CachedAnswer, keepsAnswer, readCache, readKey } from "./readCache.ts";
+import { compactVfs, ONLINE_BLOB_GRACE_MS, type VfsCompactResult } from "./vfsCompact.ts";
 import { authorizeModelRelay, type ModelRelayAsk, type ModelRelayGrant } from "./modelRelay.ts";
 import { RelayFailures } from "./relayFailures.ts";
 import { EndpointKeyPatterns, leakTargets } from "./endpointKeys.ts";
@@ -392,6 +393,18 @@ const TERMINAL_EXPIRE_EVERY_MS = 15_000;
 const LAST_CAPTURE_KEY = "t3flare:last-capture";
 /** While a worktree is being made: its project's submodule paths (`#containerPatterns`). */
 const SUBMODULE_HINT_KEY = "t3flare:submodule-hint";
+/** Last VFS global revision at which a full (zero-grace) compaction completed. */
+const VFS_COMPACTED_REV_KEY = "t3flare:vfs-compacted-rev";
+/** Cached `repoFileSizes` for `REPO_ROOT`, keyed by the repo revision so cold wakes skip full VFS tree walks. */
+const REPO_SIZES_KEY = "t3flare:repo-sizes";
+/** Minimum interval between online (Container-running) VFS compactions in `alarm()`: guards alarm CPU and row reads. */
+const VFS_COMPACT_INTERVAL_MS = 5 * 60_000;
+/** Minimum SQLite growth before online compaction triggers in `alarm()`: guards compaction work on quiet Containers. */
+const VFS_COMPACT_MIN_GROWTH_BYTES = 4 * 1024 * 1024;
+/** Minimum VFS revision advance before online compaction triggers in `alarm()` even if SQLite pages were reused. */
+const VFS_COMPACT_MIN_REV_DELTA = 100;
+/** Minimum SQLite size before an idle wake triggers background compaction: skips tiny or empty Workspaces. */
+const VFS_COMPACT_IDLE_MIN_BYTES = 1024 * 1024;
 
 /** t3's repository probe, answered from the Workspace's own files when it was never answered (`#emulatedRead`). */
 const VCS_DETECT = "rev-parse --is-inside-work-tree --show-toplevel --git-common-dir";
@@ -417,6 +430,16 @@ export class WorkspaceDO extends ContainerHost {
   #hostReady: Promise<void> | undefined;
   /** Commands running now: the Container is not stopped under them. */
   #running = 0;
+  /** Async/streamed VFS writes currently in flight: guards zero-grace blob compaction from deleting staged chunks. */
+  #activeFsWrites = 0;
+  /** Online compaction throttle state (in memory; persisted full-compact revision lives at `VFS_COMPACTED_REV_KEY`). */
+  #compactedAt = 0;
+  #compactedSize = 0;
+  #compactedRev = -1;
+  #idleCompactScheduled = false;
+  /** Revision-keyed caches for `repoFileSizes` and `withinGuard`, avoiding repeated full VFS tree walks. */
+  #repoSizesCache: { readonly rev: number; readonly sizes: RepoFileSizes } | undefined;
+  #withinGuardCache: { readonly rev: number; readonly within: boolean } | undefined;
   /** Whether the Container may start, and the starts under way (`containerGate.ts`). */
   /**
    * Set by `destroy` until the object restarts: this instance's in-memory computer outlived the storage it wiped, so a
@@ -1209,8 +1232,10 @@ export class WorkspaceDO extends ContainerHost {
         store: this.#skillSet,
         read: () => environment.environmentSkillSet({ workspace }),
         mount: (set) =>
-          this.ctx.blockConcurrencyWhile(() =>
-            mountWithFallback(this.#skillSet, () => this.#workspace.remount(), set, warn),
+          this.#withFsWrite(() =>
+            this.ctx.blockConcurrencyWhile(() =>
+              mountWithFallback(this.#skillSet, () => this.#workspace.remount(), set, warn),
+            ),
           ),
         report: (refused, message) => environment.skillSetRefused({ workspace, hash: refused, message }),
         awaitContainer: async (expectation) => {
@@ -1700,12 +1725,174 @@ export class WorkspaceDO extends ContainerHost {
     }
   }
 
+  /** Runs `fn` while marking a VFS write in flight so zero-grace blob compaction never sweeps staged chunks. */
+  async #withFsWrite<T>(fn: () => Promise<T>): Promise<T> {
+    this.#activeFsWrites++;
+    try {
+      return await fn();
+    } finally {
+      this.#activeFsWrites--;
+    }
+  }
+
+  /**
+   * Reclaims unreferenced `dofs` blobs, manifests, and obsolete `vfs_changes` tombstones.
+   * Logs when rows are freed so prod telemetry shows reclamation.
+   */
+  #compactVfs(options: { readonly minBlobAgeMs: number; readonly maxBatches?: number }): VfsCompactResult {
+    const size = this.ctx.storage.sql.databaseSize;
+    if (this.#isDestroyed() || this.#isBuilder() || this.#isAuthRunner()) {
+      return {
+        skipped: "no-vfs",
+        blobsDeleted: 0,
+        blobBytesFreed: 0,
+        manifestsDeleted: 0,
+        changesDeleted: 0,
+        sizeBefore: size,
+        sizeAfter: size,
+        complete: true,
+      };
+    }
+    const result = compactVfs(
+      {
+        sql: this.ctx.storage.sql,
+        transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
+      },
+      {
+        containerRunning: this.containerRunning(),
+        minBlobAgeMs: options.minBlobAgeMs,
+        ...(options.maxBatches === undefined ? {} : { maxBatches: options.maxBatches }),
+        keepRepoAfterRev: this.ctx.storage.kv.get<LastCapture>(LAST_CAPTURE_KEY)?.rev,
+        beforePruneChanges: () => {
+          this.#reads.revision("repo", { persist: true });
+          this.#reads.revision("git-dir", { persist: true });
+        },
+      },
+    );
+    if (result.skipped === undefined) {
+      const now = Date.now();
+      const rev = currentRevision(this.ctx.storage.sql);
+      this.#compactedAt = now;
+      this.#compactedSize = result.sizeAfter;
+      this.#compactedRev = rev;
+      if (options.minBlobAgeMs === 0 && result.complete) {
+        this.ctx.storage.kv.put(VFS_COMPACTED_REV_KEY, rev);
+      }
+      if (result.blobsDeleted > 0 || result.manifestsDeleted > 0 || result.changesDeleted > 0) {
+        console.log(
+          JSON.stringify({
+            t3flare: "vfs-compact",
+            workspace: this.#workspaceId() ?? null,
+            blobsDeleted: result.blobsDeleted,
+            blobBytesFreed: result.blobBytesFreed,
+            manifestsDeleted: result.manifestsDeleted,
+            changesDeleted: result.changesDeleted,
+            sizeBefore: result.sizeBefore,
+            sizeAfter: result.sizeAfter,
+            complete: result.complete,
+          }),
+        );
+      }
+    }
+    return result;
+  }
+
+  /** Online compaction during `alarm()` while the Container runs: throttled by time and growth/revision delta. */
+  #maybeCompactOnline(): void {
+    const now = Date.now();
+    if (now - this.#compactedAt < VFS_COMPACT_INTERVAL_MS) return;
+    const size = this.ctx.storage.sql.databaseSize;
+    let rev = 0;
+    try {
+      rev = currentRevision(this.ctx.storage.sql);
+    } catch {
+      return;
+    }
+    const baselineRev =
+      this.#compactedRev >= 0 ? this.#compactedRev : (this.ctx.storage.kv.get<number>(VFS_COMPACTED_REV_KEY) ?? 0);
+    if (size - this.#compactedSize < VFS_COMPACT_MIN_GROWTH_BYTES && rev - baselineRev < VFS_COMPACT_MIN_REV_DELTA) {
+      return;
+    }
+    this.#compactVfs({ minBlobAgeMs: ONLINE_BLOB_GRACE_MS });
+  }
+
+  /**
+   * Non-blocking idle compaction scheduled once per wake for already-bloated stopped Workspaces whose VFS has
+   * uncompacted revisions, so existing prod objects reclaim dead blobs without waiting for a Container start/stop.
+   */
+  #maybeCompactIdle(): void {
+    if (
+      this.#idleCompactScheduled ||
+      this.#isDestroyed() ||
+      this.#isBuilder() ||
+      this.#isAuthRunner() ||
+      this.containerRunning() ||
+      this.#activeFsWrites > 0
+    ) {
+      return;
+    }
+    if (this.ctx.storage.sql.databaseSize < VFS_COMPACT_IDLE_MIN_BYTES) return;
+    let rev = 0;
+    try {
+      rev = currentRevision(this.ctx.storage.sql);
+    } catch {
+      return;
+    }
+    if (this.ctx.storage.kv.get<number>(VFS_COMPACTED_REV_KEY) === rev) {
+      this.#idleCompactScheduled = true;
+      return;
+    }
+    this.#idleCompactScheduled = true;
+    this.ctx.waitUntil(
+      Promise.resolve().then(() => {
+        if (this.#isDestroyed() || this.containerRunning() || this.#activeFsWrites > 0) {
+          this.#idleCompactScheduled = false;
+          return;
+        }
+        const result = this.#compactVfs({ minBlobAgeMs: 0 });
+        if (result.skipped === "sync-active" || !result.complete) {
+          this.#idleCompactScheduled = false;
+        }
+      }),
+    );
+  }
+
+  /** Removes expired entries under `${HARNESS_ROOT}/tmp` older than `TEMP_FILES_HOURS` (also for CLI-only Workspaces). */
+  async #sweepTempFiles(): Promise<void> {
+    if (this.#isDestroyed() || this.#isBuilder() || this.#isAuthRunner()) return;
+    const staleMs = TEMP_FILES_HOURS * 3_600_000;
+    const tempDir = `${HARNESS_ROOT}/tmp`;
+    const entries = await this.#workspace.fs.readdir(tempDir).catch(() => []);
+    const now = Date.now();
+    for (const entry of entries) {
+      const path = `${tempDir}/${entry.name}`;
+      const stat = await this.#workspace.fs.lstat(path).catch(() => undefined);
+      if (stat !== undefined && now - stat.mtime > staleMs) {
+        await this.#workspace.fs.rm(path, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Runs VFS compaction now (reclaiming unreferenced blobs, manifests, and obsolete tombstones). */
+  async compact(): Promise<VfsCompactResult> {
+    this.#alive();
+    if (this.#isBuilder() || this.#isAuthRunner()) {
+      throw new Error("t3flare: compact is only for Workspaces");
+    }
+    await this.#ready();
+    return this.#compactVfs({
+      minBlobAgeMs: !this.containerRunning() && this.#activeFsWrites === 0 ? 0 : ONLINE_BLOB_GRACE_MS,
+    });
+  }
+
   /** Writes a text file into the Workspace's own files, as the agent's file tools do. */
   async writeText(path: string, text: string): Promise<void> {
     this.#alive();
     await this.#ready();
-    await this.#workspace.fs.mkdir(path.slice(0, path.lastIndexOf("/")) || "/", { recursive: true });
-    await this.#workspace.fs.writeFile(path, text);
+    await this.#withFsWrite(async () => {
+      await this.#workspace.fs.mkdir(path.slice(0, path.lastIndexOf("/")) || "/", { recursive: true });
+      await this.#workspace.fs.writeFile(path, text);
+    });
   }
 
   /** Patch 0011: t3's secret file `name`, where the Container's commands read it (`secretFiles.ts`). */
@@ -1763,6 +1950,7 @@ export class WorkspaceDO extends ContainerHost {
   async fs(op: FsOp): Promise<FsAnswer<unknown>> {
     this.#alive();
     await this.#ready();
+    this.#maybeCompactIdle();
     const ops = fileOps(this.#workspace);
     switch (op.op) {
       case "stat":
@@ -1770,15 +1958,15 @@ export class WorkspaceDO extends ContainerHost {
       case "read":
         return ops.read(op.path, op.range);
       case "write":
-        return ops.write(op.path, op.data, op.options);
+        return this.#withFsWrite(() => ops.write(op.path, op.data, op.options));
       case "readdir":
         return ops.readdir(op.path);
       case "mkdir":
         return ops.mkdir(op.path, op.recursive ?? false);
       case "remove":
-        return ops.remove(op.path, op.options ?? {});
+        return this.#withFsWrite(() => ops.remove(op.path, op.options ?? {}));
       case "rename":
-        return ops.rename(op.path, op.to);
+        return this.#withFsWrite(() => ops.rename(op.path, op.to));
       case "realPath":
         return ops.realPath(op.path);
       case "find":
@@ -1815,6 +2003,7 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   async #git(run: GitRun): Promise<GitAnswer> {
+    this.#maybeCompactIdle();
     const passive = !run.startContainer;
     // Step 2b (root's ruling, ADR-0009 refinement): the allow-listed `.git` reads are keyed without env and own
     // `--git-dir`, so the answers primed while the Container was up match t3's later reads.
@@ -1826,18 +2015,21 @@ export class WorkspaceDO extends ContainerHost {
     let startedBy: string | undefined;
     if (key !== null) {
       // SPI-1375: a kept answer serves this read only if it holds the head t3's cap asks for (`keptFor`).
-      const kept = this.#reads.get(key, rev);
-      const hit = kept === undefined ? undefined : keptFor(kept, run.maxOutputBytes);
-      const last = this.#reads.last(key);
+      // Single lookup avoids reading and parsing `t3flare_git_reads` twice (or three times in `#stale`).
+      const stored = this.#reads.lookup(key, rev);
+      const hit = stored?.hit ? keptFor(stored.answer, run.maxOutputBytes) : undefined;
+      if (hit !== undefined) {
+        this.#reads.touch(key);
+        return { ran: true, ...gitAnswerOf(hit), ms: 0, cached: true };
+      }
       const decision = passiveDecision({
-        cachedNow: hit !== undefined,
+        cachedNow: false,
         running: this.containerRunning(),
-        hasLastAnswer: last !== undefined && keptFor(last.answer, run.maxOutputBytes) !== undefined,
+        hasLastAnswer: stored !== undefined && keptFor(stored.answer, run.maxOutputBytes) !== undefined,
         allowed: allowed !== undefined,
         emulated: allowed?.name === "remotes",
       });
-      if (hit !== undefined) return { ran: true, ...gitAnswerOf(hit), ms: 0, cached: true };
-      if (decision === "stale") return this.#stale(run, key);
+      if (decision === "stale") return this.#stale(run, key, stored);
       if (decision === "run-starting-container") {
         startedBy = allowed!.name;
         console.log(
@@ -1976,7 +2168,11 @@ export class WorkspaceDO extends ContainerHost {
    * A passive read while the Container is stopped: its last real answer (or its sibling status shape's), patched with
    * the paths written since where the DO can afford it (`staleRead`).
    */
-  async #stale(run: GitRun, key: string): Promise<GitAnswer> {
+  async #stale(
+    run: GitRun,
+    key: string,
+    prefetched?: { readonly rev: number; readonly answer: CachedAnswer },
+  ): Promise<GitAnswer> {
     const global = currentRevision(this.ctx.storage.sql);
     const memoKey = `${key} ${gitOutputCut(run.maxOutputBytes)}`;
     const memo = this.#staleMemo.get(memoKey);
@@ -1984,7 +2180,7 @@ export class WorkspaceDO extends ContainerHost {
     const started = Date.now();
     // SPI-1375: a last answer the Container cut is only a head, which a patch would change in length and not in truth;
     // it is answered as it is, its cut flagged, so the router gives t3 its head past t3's cap.
-    const own = this.#reads.last(key);
+    const own = prefetched ?? this.#reads.last(key);
     const ownAnswer = own === undefined ? undefined : keptFor(own.answer, run.maxOutputBytes);
     let outcome: StaleOutcome;
     if (ownAnswer !== undefined && gitAnswerOf(ownAnswer).cut !== undefined)
@@ -1999,7 +2195,7 @@ export class WorkspaceDO extends ContainerHost {
             return answer === undefined ? undefined : { rev: last!.rev, answer };
           },
           journalSince: (rev) => this.#journalSince(rev, global),
-          withinGuard: async () => withinGuard(await this.#repo()),
+          withinGuard: async () => this.#withinGuard(await this.#repo()),
           facts: async (base) => repoFacts(await this.#repo(), base),
         });
       } catch (error) {
@@ -2048,6 +2244,40 @@ export class WorkspaceDO extends ContainerHost {
 
   #gitFs: GitFs | undefined;
 
+  /**
+   * `repoFileSizes(sql, REPO_ROOT)` cached by `revision("repo")` in memory and KV so repeated checkpoint/stale-read
+   * checks and cold wakes never re-walk the entire repo VFS tree when nothing under `/workspace/repo` changed.
+   */
+  #repoFileSizes(): RepoFileSizes {
+    const rev = this.#reads.revision("repo");
+    if (rev >= 0) {
+      if (this.#repoSizesCache !== undefined && this.#repoSizesCache.rev === rev) return this.#repoSizesCache.sizes;
+      const saved = this.ctx.storage.kv.get<{ readonly rev: number; readonly sizes: RepoFileSizes }>(REPO_SIZES_KEY);
+      if (saved !== undefined && saved.rev === rev) {
+        this.#repoSizesCache = saved;
+        return saved.sizes;
+      }
+    }
+    const sizes = repoFileSizes(this.ctx.storage.sql, REPO_ROOT);
+    if (rev >= 0) {
+      const entry = { rev, sizes };
+      this.#repoSizesCache = entry;
+      this.ctx.storage.kv.put(REPO_SIZES_KEY, entry);
+    }
+    return sizes;
+  }
+
+  /** `withinGuard(repo)` cached in memory per repo revision so consecutive checkpoint/stale calls skip repeated checks. */
+  async #withinGuard(repo: Repo): Promise<boolean> {
+    const rev = this.#reads.revision("repo");
+    if (rev >= 0 && this.#withinGuardCache !== undefined && this.#withinGuardCache.rev === rev) {
+      return this.#withinGuardCache.within;
+    }
+    const within = await withinGuard(repo);
+    if (rev >= 0) this.#withinGuardCache = { rev, within };
+    return within;
+  }
+
   /** The repo, for isomorphic-git (a fresh parse cache per operation). */
   async #repo(): Promise<Repo> {
     await this.#ready();
@@ -2056,7 +2286,7 @@ export class WorkspaceDO extends ContainerHost {
       fs: this.#gitFs,
       dir: REPO_ROOT,
       cache: {},
-      fileSizes: () => repoFileSizes(this.ctx.storage.sql, REPO_ROOT),
+      fileSizes: () => this.#repoFileSizes(),
     };
   }
 
@@ -2078,7 +2308,11 @@ export class WorkspaceDO extends ContainerHost {
       const repo = await this.#repo();
       switch (op.op) {
         case "has":
-          return { ok: true, value: (await resolverFor(repo, await withinGuard(repo))(op.ref)) !== null, by: "do" };
+          return {
+            ok: true,
+            value: (await resolverFor(repo, await this.#withinGuard(repo))(op.ref)) !== null,
+            by: "do",
+          };
         case "delete":
           for (const ref of op.refs) await deleteRef(repo, ref);
           return { ok: true, value: null, by: "do" };
@@ -2126,7 +2360,7 @@ export class WorkspaceDO extends ContainerHost {
   async #diff(repo: Repo, op: Extract<CheckpointOp, { op: "diff" }>, timed: TimedBy): Promise<CheckpointAnswer> {
     if (op.filePaths?.length === 0) return { ok: true, value: "", by: "do" };
     // Above the guard the DO reads no object (SPI-1050 review): the Container's git answers, started if need be.
-    const within = await withinGuard(repo);
+    const within = await this.#withinGuard(repo);
     const resolve = resolverFor(repo, within);
     let from = await resolve(op.from);
     if (from === null && op.fallbackFromToHead) from = await resolve("HEAD");
@@ -2173,7 +2407,7 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   async #authored(repo: Repo, fromRef: string, toRef: string, timed: TimedBy): Promise<CheckpointAnswer> {
-    const within = await withinGuard(repo);
+    const within = await this.#withinGuard(repo);
     const resolve = resolverFor(repo, within);
     const from = await resolve(fromRef);
     const to = await resolve(toRef);
@@ -2213,7 +2447,7 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   async #restore(repo: Repo, ref: string, fallbackToHead: boolean, timed: TimedBy): Promise<CheckpointAnswer> {
-    const resolve = resolverFor(repo, await withinGuard(repo));
+    const resolve = resolverFor(repo, await this.#withinGuard(repo));
     let commit = await resolve(ref);
     if (commit === null && fallbackToHead) commit = await resolve("HEAD");
     if (commit === null) return { ok: true, value: false, by: "do" };
@@ -2367,12 +2601,14 @@ export class WorkspaceDO extends ContainerHost {
    * write, so the file is never held whole in memory nor re-read per chunk; the error, if any.
    */
   async #copyFrom(from: string, path: string, to: string): Promise<string | undefined> {
-    const ops = fileOps(this.#workspace);
-    await ops.remove(to, { force: true });
-    // A sanity bound (ADR-0048), not the constraint: each chunk is one DO RPC answer, which holds at most 32 MiB, and
-    // 4 MiB stays well under it while keeping a copy to a few round trips.
-    const CHUNK = 4 * 1024 * 1024;
-    return ops.copyIn(to, CHUNK, (offset, length) => this.#peer(from).readChunk(path, offset, length));
+    return this.#withFsWrite(async () => {
+      const ops = fileOps(this.#workspace);
+      await ops.remove(to, { force: true });
+      // A sanity bound (ADR-0048), not the constraint: each chunk is one DO RPC answer, which holds at most 32 MiB, and
+      // 4 MiB stays well under it while keeping a copy to a few round trips.
+      const CHUNK = 4 * 1024 * 1024;
+      return ops.copyIn(to, CHUNK, (offset, length) => this.#peer(from).readChunk(path, offset, length));
+    });
   }
 
   /**
@@ -2403,6 +2639,14 @@ export class WorkspaceDO extends ContainerHost {
       if (head !== input.commit) return { ok: false, error: `HEAD is ${head}, not ${input.commit}` };
       // In the background, as after a clone.
       this.ctx.waitUntil(this.#prime().catch(() => undefined));
+      // Remove the seed bundle from the parent project's VFS now that the worktree has fetched it.
+      if (input.bundle !== null) {
+        this.ctx.waitUntil(
+          this.#peer(input.parent)
+            .fs({ op: "remove", path: input.bundle, options: { force: true } })
+            .catch(() => undefined),
+        );
+      }
       // The checkout's own `.gitmodules` now says which paths are submodules.
       this.ctx.storage.kv.delete(SUBMODULE_HINT_KEY);
       return { ok: true, head };
@@ -2495,6 +2739,9 @@ export class WorkspaceDO extends ContainerHost {
   #revive(): void {
     if (this.#restarting) throw new Error(RESTARTED_AFTER_DESTROY);
     this.ctx.storage.kv.delete(DESTROYED_KEY);
+    this.#repoSizesCache = undefined;
+    this.#withinGuardCache = undefined;
+    this.#idleCompactScheduled = false;
     this.#gate.reopen();
   }
 
@@ -2616,6 +2863,12 @@ export class WorkspaceDO extends ContainerHost {
     });
     const lines = result.stdout.split("\n").filter((line) => /^(CREATED|FASTFORWARD|KEPT) /.test(line));
     if (result.exitCode !== 0) return { ok: false, lines, error: result.stderr };
+    // Remove the carry bundle from the source worktree (relevant if the worktree is tombstoned rather than purged).
+    this.ctx.waitUntil(
+      this.#peer(input.worktree)
+        .fs({ op: "remove", path: input.bundle, options: { force: true } })
+        .catch(() => undefined),
+    );
     return { ok: true, lines };
   }
 
@@ -2632,6 +2885,7 @@ export class WorkspaceDO extends ContainerHost {
         destroyed: true,
       };
     await this.#ready();
+    this.#maybeCompactIdle();
     const ops = fileOps(this.#workspace);
     const repo = "ok" in (await ops.stat(REPO_ROOT));
     const git = "ok" in (await ops.stat(`${REPO_ROOT}/.git`));
@@ -2697,6 +2951,7 @@ export class WorkspaceDO extends ContainerHost {
     readonly pushes: number;
     readonly sync: Readonly<Record<string, number>>;
   } {
+    this.#maybeCompactIdle();
     return {
       epoch: this.#epoch,
       keys: this.#terminals.keys(),
@@ -2914,6 +3169,7 @@ export class WorkspaceDO extends ContainerHost {
     readonly startedFrom?: "base" | "image";
   }> {
     if (this.#isDestroyed()) return { bytes: 0, containerRunning: false };
+    this.#maybeCompactIdle();
     if (!this.containerRunning()) return { bytes: this.ctx.storage.sql.databaseSize, containerRunning: false };
     // What the running Container started from (SPI-1333): the Base snapshot or the Workspace image.
     const from = this.ctx.storage.kv.get<ContainerLaunch>(LAUNCH_KEY)?.from;
@@ -3047,6 +3303,8 @@ export class WorkspaceDO extends ContainerHost {
     this.#ownerPreviewInput.containerStopped();
     this.#sandbox = undefined;
     await this.#release();
+    await this.#sweepTempFiles().catch(() => undefined);
+    this.#compactVfs({ minBlobAgeMs: this.#activeFsWrites === 0 ? 0 : ONLINE_BLOB_GRACE_MS });
   }
 
   async #release(): Promise<void> {
@@ -3097,6 +3355,7 @@ export class WorkspaceDO extends ContainerHost {
     const environment = environmentStub(this.env.ENVIRONMENT);
     await dropOrphanedRuns(this.#runCancels, () => environment.environmentEpoch());
     await this.#sweepSecretFiles();
+    this.#maybeCompactOnline();
     const lastUse = (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? 0;
     const held = idleStopHeld(this.#holdSources(), this.#terminalHold());
     if (this.#running === 0 && !held && Date.now() - lastUse >= this.#idleMs()) {
