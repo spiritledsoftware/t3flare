@@ -85,7 +85,7 @@ jobs:
       T3FLARE_T3_TRACK: ${{ vars.T3FLARE_T3_TRACK }}
       NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
     steps:
-      # The submodule is fetched by hand, not by the action (see bump.yml).
+      # The submodule is fetched by checkout-t3code, not actions/checkout (see bump.yml).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.checked_sha || github.sha }}
@@ -104,7 +104,7 @@ jobs:
       # Shallow single-commit fetch plus exact-SHA tags so serverVersion.ts resolves the pinned release tag.
       - uses: ./.github/actions/checkout-t3code
         with:
-          tags: "true"
+          mode: tags
 
       # Node, pnpm and Vite+ at package.json's versions, then a frozen install (ADR-0030). The store cache on prod only.
       - uses: ./.github/actions/setup

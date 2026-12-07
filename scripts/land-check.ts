@@ -115,9 +115,21 @@ if (pin.kind === "cli") {
   // `refuse` exits: the worktree goes on exit, whatever the outcome.
   process.on("exit", () => void git(["worktree", "remove", "--force", tree]));
   {
-    // t3code at the gitlink, as data: no script of it runs.
-    const submodule = git(["submodule", "update", "--init", "t3code"], tree);
-    if (!submodule.ok) refuse(`git submodule update: ${submodule.err}`);
+    // t3code at the gitlink, as data: shallow single-commit fetch, no script of it runs.
+    const pinSha = gitlink ?? refuse("t3code gitlink is missing");
+    if (!submoduleUrl.startsWith("https://")) refuse(`unexpected t3code submodule URL: ${submoduleUrl}`);
+    const t3Tree = path.join(tree, "t3code");
+    for (const [args, cwd] of [
+      [["submodule", "init", "t3code"], tree],
+      [["init", "--quiet", "t3code"], tree],
+      [["remote", "add", "origin", "--", submoduleUrl], t3Tree],
+      [["fetch", "--quiet", "--depth", "1", "--no-tags", "origin", pinSha], t3Tree],
+      [["checkout", "--quiet", "FETCH_HEAD"], t3Tree],
+      [["submodule", "absorbgitdirs", "t3code"], tree],
+    ] as const) {
+      const step = git(args, cwd);
+      if (!step.ok) refuse(`t3code shallow checkout (${args[0]}): ${step.err}`);
+    }
     fs.mkdirSync(path.join(tree, "node_modules"), { recursive: true });
     fs.symlinkSync(fs.realpathSync(yaml), path.join(tree, "node_modules/yaml"));
     for (const script of ["scripts/gen-workspace.ts", "scripts/verify-lock.ts"]) {

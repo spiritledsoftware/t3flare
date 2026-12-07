@@ -3,27 +3,29 @@ description: >-
   Check out the pinned t3code submodule without walking its nested gitlinks (see bump.yml) and without cloning full
   blob history on every CI run.
 inputs:
-  tags:
+  mode:
     description: >-
-      Attach upstream tags pointing at the pinned commit so `git -C t3code tag --points-at HEAD` (serverVersion.ts)
-      resolves release tags without fetching history. Ignored when history is true.
+      Checkout depth/metadata mode:
+      - shallow: single pinned commit (`--depth 1 --no-tags`), for ci.yml and cli-bump.yml.
+      - tags: single pinned commit plus upstream tags pointing at it, for deploy-prod.yml (`serverVersion.ts`).
+      - history: blobless partial clone (`--filter=blob:none`) with full commit/tag ancestry, for bump.yml.
     required: false
-    default: "false"
-  history:
-    description: >-
-      Fetch full commit and tag history via a blobless partial clone (`--filter=blob:none`) for `git merge-base`
-      ancestry checks in bump.yml. When false, fetches only the single pinned commit (`--depth 1 --no-tags`).
-    required: false
-    default: "false"
+    default: shallow
 runs:
   using: composite
   steps:
     - shell: bash
       env:
-        FETCH_TAGS: ${{ inputs.tags }}
-        FETCH_HISTORY: ${{ inputs.history }}
+        CHECKOUT_MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
+        case "$CHECKOUT_MODE" in
+          shallow|tags|history) ;;
+          *)
+            echo "unknown checkout-t3code mode: $CHECKOUT_MODE (expected shallow, tags, or history)" >&2
+            exit 1
+            ;;
+        esac
         git submodule init t3code
         sha=$(git rev-parse HEAD:t3code)
         url=$(git config --file .gitmodules --get submodule.t3code.url)
@@ -31,33 +33,39 @@ runs:
           echo "unexpected t3code gitlink SHA: $sha" >&2
           exit 1
         fi
+        if ! [[ "$url" =~ ^https:// ]]; then
+          echo "unexpected t3code submodule URL (expected https://): $url" >&2
+          exit 1
+        fi
         git_dir=$(git rev-parse --git-dir)
-        module_dir="$git_dir/modules/t3code"
-        rm -rf t3code "$module_dir"
-        mkdir -p "$git_dir/modules"
-        if [ "$FETCH_HISTORY" = "true" ]; then
-          git clone --quiet --filter=blob:none --no-checkout --separate-git-dir="$module_dir" "$url" t3code
+        rm -rf t3code "$git_dir/modules/t3code"
+        if [ "$CHECKOUT_MODE" = "history" ]; then
+          git clone --quiet --filter=blob:none --no-checkout -- "$url" t3code
+          if ! git -C t3code cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            git -C t3code fetch --quiet --filter=blob:none origin "$sha"
+          fi
           git -C t3code checkout --quiet "$sha"
         else
-          git init --quiet --separate-git-dir="$module_dir" t3code
-          git -C t3code remote add origin "$url"
+          git init --quiet t3code
+          git -C t3code remote add origin -- "$url"
           git -C t3code fetch --quiet --depth 1 --no-tags origin "$sha"
           git -C t3code checkout --quiet FETCH_HEAD
-          if [ "$FETCH_TAGS" = "true" ]; then
+          if [ "$CHECKOUT_MODE" = "tags" ]; then
+            remote_tags=$(git ls-remote --tags -- "$url")
+            matching_tags=$(printf '%s\n' "$remote_tags" | awk -v sha="$sha" '
+              $1 == sha && $2 ~ /^refs\/tags\// {
+                ref = $2
+                sub(/\^\{\}$/, "", ref)
+                sub(/^refs\/tags\//, "", ref)
+                seen[ref] = 1
+              }
+              END { for (t in seen) print t }
+            ')
             while IFS= read -r tag; do
               if [ -n "$tag" ]; then
                 git -C t3code tag -- "$tag" HEAD
               fi
-            done < <(
-              git ls-remote --tags "$url" | awk -v sha="$sha" '
-                $1 == sha && $2 ~ /^refs\/tags\// {
-                  ref = $2
-                  sub(/\^\{\}$/, "", ref)
-                  sub(/^refs\/tags\//, "", ref)
-                  seen[ref] = 1
-                }
-                END { for (t in seen) print t }
-              '
-            )
+            done <<< "$matching_tags"
           fi
         fi
+        git submodule absorbgitdirs t3code

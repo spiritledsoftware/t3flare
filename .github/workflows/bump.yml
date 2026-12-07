@@ -112,8 +112,9 @@ jobs:
     env:
       NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
     steps:
-      # The tip of main, whatever commit the dispatch named. The submodule is fetched by hand, not by the action: the
-      # action walks t3code's nested gitlinks recursively, and one of them has no URL, which fails the checkout.
+      # The tip of main, whatever commit the dispatch named. The submodule is fetched by checkout-t3code, not
+      # actions/checkout: actions/checkout walks t3code's nested gitlinks recursively, and one of them has no URL, which
+      # fails the checkout.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
@@ -126,7 +127,7 @@ jobs:
       # Blobless partial clone keeps commit/tag ancestry for scripts/bump.ts (`merge-base --is-ancestor`) without historical blobs.
       - uses: ./.github/actions/checkout-t3code
         with:
-          history: "true"
+          mode: history
 
       # Node, pnpm and Vite+ at package.json's versions, then a frozen install (ADR-0030). No cache: a store this job
       # saved would be restored by deploy-prod (review B4).
