@@ -170,6 +170,8 @@ import * as CodexManagedTokenBroker from "t3/src/provider/CodexManagedTokenBroke
 import * as WebhookRoute from "t3/src/scheduledTasks/webhookRoute.ts";
 import * as RelayDeliveryProof from "t3/src/scheduledTasks/RelayDeliveryProof.ts";
 import * as HeldHooksWaker from "t3/src/relay/HeldHooksWaker.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpSignInNotices from "t3/src/mcp/McpSignInNotices.ts";
 import * as McpOAuth from "t3/src/auth/McpOAuth.ts";
 import * as McpOAuthHttp from "t3/src/auth/mcpOAuthHttp.ts";
 import { ScheduledTaskWebhookOrigin } from "t3/src/scheduledTasks/ScheduledTaskService.ts";
@@ -227,6 +229,14 @@ import { layerFlareTheme } from "./flareTheme.ts";
 import { cloudCapabilities } from "./capabilities.ts";
 import * as CloudSelfUpdate from "../updates/selfUpdate.ts";
 import { layerManagedPolicy } from "./managedPolicy.ts";
+import {
+  layerCloudMcpClientOAuth,
+  layerCloudMcpGateway,
+  layerCloudMcpGatewayHttp,
+  layerCloudMcpServerIcons,
+  makeGatewayFetch,
+  type McpGatewayFetchBinding,
+} from "./mcpGateway.ts";
 import { layerPeerLinksWithoutCause } from "./peerLinks.ts";
 import * as ConnectService from "../connect/service.ts";
 import { CONNECT_PUBLISH_LOG_KEPT, TRACE_BATCH_WINDOW_MS, TRACE_FILES, TRACE_KIB } from "@t3flare/harness-registry";
@@ -255,6 +265,8 @@ export interface CompositionOptions {
   readonly host: string;
   /** Step 3+: the publish-only T3 Connect link's policy (ADR-0025). */
   readonly connect: ConnectService.ConnectPolicy;
+  /** ADR-0028: bindings-free `t3flare-mcp` Worker entrypoint for t3's MCP gateway, OAuth client, and icon lookups. */
+  readonly mcpGatewayFetch?: McpGatewayFetchBinding | undefined;
 }
 
 /** Where the publish recorder keeps its last events (step 3+). */
@@ -272,6 +284,7 @@ const HTTP_ROUTER_CONFIG = { maxParamLength: 16 * 1024 } as const;
 
 export const make = (options: CompositionOptions) => {
   const httpServer = DoHttpServer.make(options.sockets);
+  const gatewayFetch = makeGatewayFetch(options.mcpGatewayFetch);
   // t3flare: the outcome of each T3 Connect publish, read from t3's own log events (step 3+, plan section 4.4).
   const publishRecorder = makePublishRecorder(
     {
@@ -903,9 +916,18 @@ export const make = (options: CompositionOptions) => {
       LinkThreadHttp.layer,
       Ws.layer,
     ),
-    // t3flare (ADR-0028): `McpGatewayHttp.layer` (`/mcp/up/*`) is not mounted here; every outbound MCP and OAuth
-    // request runs in the bindings-free, `global_fetch_strictly_public` MCP Worker, never from the Environment DO, and
-    // `mcpGatewayEnabled` is locked off in `managedPolicy.ts`.
+    // t3flare (ADR-0028): t3's `/mcp/up/*` gateway plus static-header relay, with every outbound request executed in
+    // the bindings-free, `global_fetch_strictly_public` `t3flare-mcp` Worker (`gatewayFetch`).
+    layerCloudMcpGatewayHttp(gatewayFetch).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ProjectionStoreV2.layer,
+          McpSignInNotices.layer.pipe(
+            Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink, IdAllocator.layer)),
+          ),
+        ),
+      ),
+    ),
     McpHttpServer.layer.pipe(
       // t3flare (SPI-1454): `delegate_task`'s check fetches a parent's commit the project's clone lacks.
       Layer.provide(layerDelegateBaseFetch),
@@ -1016,10 +1038,15 @@ export const make = (options: CompositionOptions) => {
       return Layer.mergeAll(layerRoutes, layerHttpListening, layerConnect).pipe(
         Layer.provide(layerRouteCloudLink),
         Layer.provideMerge(layerRuntimeServices),
-        // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` are omitted so no outbound MCP,
-        // OAuth discovery, or icon fetches ever run from the privileged Environment DO (every t3 consumer reads them
-        // via `Effect.serviceOption`; only `AgentMcpServers` is statically required by `ws.ts`).
+        // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` run with `gatewayFetch` so every
+        // outbound MCP, OAuth discovery/token, and icon fetch executes inside the bindings-free `t3flare-mcp` Worker.
+        Layer.provideMerge(
+          layerCloudMcpGateway.pipe(
+            Layer.provideMerge(layerCloudMcpClientOAuth(gatewayFetch).pipe(Layer.provide(layerSecretStore))),
+          ),
+        ),
         Layer.provideMerge(AgentMcpServers.layer),
+        Layer.provideMerge(layerCloudMcpServerIcons(gatewayFetch)),
         Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
         Layer.provide(layerActivation),
         Layer.provideMerge(RelayTracing.layerServerRelayBroker.pipe(Layer.provide(layerManagedPolicy))),

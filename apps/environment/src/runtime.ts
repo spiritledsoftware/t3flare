@@ -12,6 +12,7 @@ import * as Scope from "effect/Scope";
 import * as ServerRuntimeStartup from "t3/src/serverRuntimeStartup.ts";
 
 import { resetSessions } from "./agents/sessionSink.ts";
+import { resetPiGatewayServers } from "./provider/cli/piDriver.ts";
 import * as Composition from "./t3/composition.ts";
 
 export interface Runtime {
@@ -29,6 +30,7 @@ export interface Runtime {
 export const boot = async (options: Composition.CompositionOptions): Promise<Runtime> => {
   // Session registrations belong to one runtime (a warm isolate keeps module state across a reset, ADR-0003).
   resetSessions();
+  resetPiGatewayServers();
   const { layer, http } = Composition.make(options);
   const scope = Scope.makeUnsafe();
   // Build the whole layer graph; HttpRouter.serve registers t3's routes on our server.

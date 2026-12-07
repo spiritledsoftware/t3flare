@@ -6,15 +6,20 @@
 import { isSignIn, type ModelEndpoint, parseEndpointSlug, SETUP_HINT, SIGN_IN_COMPAT } from "@t3flare/models/endpoints";
 import { endpointProviderId, MODEL_HANDLE_ENV, modelRelayUrl, type RelayedEndpoint } from "@t3flare/models/relay";
 import {
+  cliToolTimeoutSec,
+  DEFAULT_MCP_CALL_MS,
+  DEFAULT_PARK_AFTER_MS,
   DEFAULT_PI_SESSION_RETENTION_DAYS,
   MCP_RELAY_PREFIX,
   RELAY_SERVERS_ENV,
+  RESERVED_SERVER_NAMES,
   TOOL_HANDLE_ENV,
 } from "@t3flare/harness-registry";
 import { CLI_ROOTS, directoriesUp, SKILLS_MOUNT } from "@t3flare/skills";
 import { HARNESS_ROOT, normalize, REPO_ROOT, toWorkspace } from "@t3flare/workspace-client";
 
 import { codexModelRoute, type CodexRouteEndpoint } from "../provider/cli/codexGuard.ts";
+import { isHttpsWithoutCredentials } from "../t3/mcpGateway.ts";
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import type { ProcessCheck, ProcessFile, ProcessLink, ProcessSeed } from "@t3flare/sandbox-image/process";
 
@@ -58,6 +63,14 @@ export interface LaunchInput {
   readonly allowProbe: boolean;
 }
 
+/** An HTTP MCP server from t3's Settings → Tools (`McpGateway` or headerless public HTTPS) for pi's `mcp.json`. */
+export interface PiGatewayMcpServer {
+  readonly name: string;
+  readonly url: string;
+  /** True when routed through `/mcp/up/<name>` (authenticates with `${T3_MCP_BEARER_TOKEN}`); false for headerless public HTTPS. */
+  readonly useT3Bearer: boolean;
+}
+
 export interface ProfileContext {
   /** pi's extension as t3 wrote it, by its State-directory path; undefined when there is no such file. */
   readonly readStateFile: (path: string) => string | undefined;
@@ -94,6 +107,8 @@ export interface ProfileContext {
   readonly opencodeRelay?: OpenCodeRelay;
   /** SPI-1170: pi on the endpoints through the model relay (`piRelayOf`). Absent: refused. */
   readonly piRelay?: PiRelay;
+  /** Stock t3 MCP gateway / headerless HTTPS servers for pi's `mcp.json` (ADR-0028). */
+  readonly piGatewayMcp?: ReadonlyArray<PiGatewayMcpServer>;
   /** SPI-1463: Antigravity provider-instance launch configuration (`AntigravitySpawn`). Absent: refused. */
   readonly antigravity?: AntigravityLaunchConfig;
   /**
@@ -482,31 +497,40 @@ export const piRelayModelsJson = (relay: PiRelay): string =>
   )}\n`;
 
 /**
- * pi's MCP relay entries (ADR-0028, SPI-1076, settings-mcp plan D4): its user-level `mcp.json` in the agent directory
- * (`PI_CODING_AGENT_DIR`), one streamable-HTTP server per relayed source. The handle is named, never written: pi
- * expands `${T3FLARE_TOOL_HANDLE}` in a header from the process's environment (M0 P16). The timeout `toolTimeoutSec` is
- * above the relay's cards plus a call (review M11, `cliToolTimeoutSec`); the tools are deferred, found through pi's
- * `tool_search`. A repository's `.pi/mcp.json` cannot replace an entry: it is read only under project trust, which the
- * profile never grants.
+ * pi's MCP entries (ADR-0028, SPI-1076, settings-mcp plan D4): its user-level `mcp.json` in the agent directory
+ * (`PI_CODING_AGENT_DIR`), one streamable-HTTP server per relayed source plus any stock t3 MCP gateway or headerless
+ * HTTPS servers. Tokens are named as env references (`${T3FLARE_TOOL_HANDLE}` / `${T3_MCP_BEARER_TOKEN}`), never
+ * written literally into `mcp.json`. A repository's `.pi/mcp.json` cannot replace an entry: project trust stays off.
  */
-export const piMcpJson = (servers: ReadonlyArray<string>, toolTimeoutSec: number): string =>
-  `${JSON.stringify(
+export const piMcpJson = (
+  servers: ReadonlyArray<string>,
+  toolTimeoutSec: number,
+  gatewayServers: ReadonlyArray<PiGatewayMcpServer> = [],
+): string => {
+  const blocked = new Set([...RESERVED_SERVER_NAMES, ...servers]);
+  const entries: Array<[string, Record<string, unknown>]> = servers.map((server) => [
+    server,
     {
-      mcpServers: Object.fromEntries(
-        servers.map((server) => [
-          server,
-          {
-            url: relayUrl(server),
-            headers: { Authorization: `Bearer \${${TOOL_HANDLE_ENV}}` },
-            timeout: toolTimeoutSec,
-            exposure: "deferred",
-          },
-        ]),
-      ),
+      url: relayUrl(server),
+      headers: { Authorization: `Bearer \${${TOOL_HANDLE_ENV}}` },
+      timeout: toolTimeoutSec,
+      exposure: "deferred",
     },
-    null,
-    1,
-  )}\n`;
+  ]);
+  for (const server of gatewayServers) {
+    if (blocked.has(server.name)) continue;
+    entries.push([
+      server.name,
+      {
+        url: server.url,
+        ...(server.useT3Bearer ? { headers: { Authorization: "Bearer ${T3_MCP_BEARER_TOKEN}" } } : {}),
+        timeout: toolTimeoutSec,
+        exposure: "deferred",
+      },
+    ]);
+  }
+  return `${JSON.stringify({ mcpServers: Object.fromEntries(entries) }, null, 1)}\n`;
+};
 
 /**
  * pi's agent settings on the model relay (SPI-1170): no project is trusted (review F2), and the model pi starts on (its
@@ -614,27 +638,40 @@ const piLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => 
     // A missing or unknown mode is the extension's full access: here it is always set, and never above what t3 asked.
     const mode = input.env.T3_PI_RUNTIME_MODE;
     env.T3_PI_RUNTIME_MODE = mode !== undefined && RUNTIME_MODES.has(mode) ? mode : "approval-required";
-    // SPI-1076 (plan D4): the relay's servers through pi's built-in MCP, which the fork's `--no-extensions` turns off
-    // (M0 P16), so only this launch gets them. The handle is in this process's environment alone (review H2); pi's
-    // commands can read it there, the residual ADR-0028 accepts (it is judged as this thread).
-    const relay = context.relay;
-    if (relay !== undefined && relay.servers.length > 0) {
-      files.push({ path: `${home}/agent/mcp.json`, text: piMcpJson(relay.servers, relay.toolTimeoutSec) });
-      env[TOOL_HANDLE_ENV] = relay.handle;
-      // Patch 0007: t3's extension lets a built-in MCP tool through unasked only when its server is one of these.
-      env[RELAY_SERVERS_ENV] = relay.servers.join(",");
-    }
     // SPI-1039: t3's MCP server as stock t3 hands it, t3's public `/mcp` with t3's per-thread bearer (relayedMcp.ts;
     // owner, 2026-11-12, back to stock). Only an https `/mcp` URL passes.
     const t3Url = input.env.T3_MCP_URL;
-    if (
+    const hasT3Bearer =
       t3Url !== undefined &&
       /^https:\/\/[^/?#]+\/mcp$/.test(t3Url) &&
       input.env.T3_MCP_BEARER_TOKEN !== undefined &&
-      input.env.T3_MCP_BEARER_TOKEN !== ""
-    ) {
+      input.env.T3_MCP_BEARER_TOKEN !== "";
+    if (hasT3Bearer) {
       env.T3_MCP_URL = t3Url;
-      env.T3_MCP_BEARER_TOKEN = input.env.T3_MCP_BEARER_TOKEN;
+      env.T3_MCP_BEARER_TOKEN = input.env.T3_MCP_BEARER_TOKEN!;
+    }
+    // SPI-1076 (plan D4): the relay's servers and stock t3 MCP gateway servers through pi's built-in MCP, which the
+    // fork's `--no-extensions` turns off (M0 P16), so only this launch gets them. The handle is in this process's
+    // environment alone (review H2); relay servers go in `T3FLARE_RELAY_SERVERS` (Patch 0007), while gateway servers do
+    // not so pi's permission hook enforces t3's runtime mode on them.
+    const relay = context.relay;
+    const relayServers = relay?.servers ?? [];
+    const gatewayServers = (context.piGatewayMcp ?? []).filter(
+      (server) =>
+        isHttpsWithoutCredentials(server.url) &&
+        (!server.useT3Bearer || (hasT3Bearer && server.url.startsWith(`${t3Url}/up/`))),
+    );
+    if (relayServers.length > 0 || gatewayServers.length > 0) {
+      const toolTimeoutSec = relay?.toolTimeoutSec ?? cliToolTimeoutSec(DEFAULT_PARK_AFTER_MS, DEFAULT_MCP_CALL_MS);
+      files.push({
+        path: `${home}/agent/mcp.json`,
+        text: piMcpJson(relayServers, toolTimeoutSec, gatewayServers),
+      });
+      if (relay !== undefined && relayServers.length > 0) {
+        env[TOOL_HANDLE_ENV] = relay.handle;
+        // Patch 0007: t3's extension lets a built-in MCP tool through unasked only when its server is one of these.
+        env[RELAY_SERVERS_ENV] = relayServers.join(",");
+      }
     }
   }
   const thread = input.env.T3CODE_THREAD_ID;

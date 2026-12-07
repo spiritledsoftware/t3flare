@@ -115,6 +115,7 @@ import {
   extractAntigravityUsageUpdateNotification,
   normalizeAntigravityUsageModel,
 } from "./antigravityUsage.ts";
+import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
 import { t3McpForCli } from "./relayedMcp.ts";
 import { CliSpawn, type CliSessions, wrapCliAdapter } from "./wrapper.ts";
 
@@ -299,7 +300,7 @@ export const mergeAntigravityMcpActivation = (
   spawnT3Own: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> | null,
   directRelayServerNames: ReadonlyArray<string> = [],
 ): AcpSessionRuntime.AcpSessionActivationOptions => {
-  const relaySet = new Set(directRelayServerNames);
+  const relaySet = new Set([...RESERVED_SERVER_NAMES, ...directRelayServerNames]);
   const overrides = (activation?.httpMcpServers ?? []).filter((server) => {
     if (!isHttpMcpServer(server)) return false;
     if (server.name !== "t3-code" && relaySet.has(server.name)) return false;
@@ -1327,7 +1328,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
   const snapshot = yield* withCliVersionAdvisory(provider.snapshot, maintenance, host);
 
   const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
-  const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
+  const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl(), relayServers);
 
   // Layer over stock `makeAntigravityAcpAdapterFlavor` (omitting `profileDirectory` so no host `node:sqlite` runs),
   // adding only auto-allow for relayed Direct MCP servers so the MCP relay owns their approval cards.

@@ -6,6 +6,7 @@
 // `engine/` runs `@t3flare/mcp`; stdio targets fail there, since this Worker has no Container bridge (stdio servers are
 // refused, OD-T12).
 export { McpEngine } from "./engine/engine.ts";
+export { McpGatewayFetch } from "./gateway.ts";
 export { McpOAuth } from "./oauth.ts";
 
 /** Reached over RPC only. */

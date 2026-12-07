@@ -30,6 +30,7 @@ import { CLAUDE_SIGN_IN_DRIVER } from "../provider/cli/claudeAuth.ts";
 import { CLAUDE_CLI_DRIVER } from "../provider/cli/claudeDriver.ts";
 import { opencodeRelayOf } from "../provider/cli/opencodeEndpoints.ts";
 import { lineMapper, piLineFromPi, piLineToPi, piRelayOf } from "../provider/cli/piEndpoints.ts";
+import { piGatewayServersFor } from "../provider/cli/piDriver.ts";
 import { currentTextGenerationModel } from "./seedSettings.ts";
 import { PI_T3_MCP_EXTENSION_SOURCE } from "../../../../t3code/packages/provider-pi/src/server/mcpExtensionSource.ts";
 import * as StateStore from "../platform/stateStore.ts";
@@ -200,6 +201,14 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
       name === "opencode" ? opencodeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel()) : undefined;
     // SPI-1170: pi on every endpoint that lists a model.
     const piRelay = name === "pi" ? piRelayOf(services.modelEndpoints?.()) : undefined;
+    const piGatewayMcp =
+      name === "pi"
+        ? piGatewayServersFor(
+            typeof command.options.env?.T3CODE_THREAD_ID === "string"
+              ? command.options.env.T3CODE_THREAD_ID
+              : session?.thread,
+          )
+        : [];
     // SPI-1463, SPI-1464: Antigravity provider-instance launch configuration from `AntigravityCliDriver`.
     // For `oauth-personal` / `oauth-business`, load the sealed opaque auth bundle under `cli-sign-in/antigravity/<instanceId>`.
     const antigravityBase = name === "antigravity" ? yield* AntigravitySpawn : undefined;
@@ -255,6 +264,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
         ...(claudeDirect === undefined ? {} : { claudeDirect }),
         ...(opencodeRelay === undefined ? {} : { opencodeRelay }),
         ...(piRelay === undefined ? {} : { piRelay }),
+        ...(piGatewayMcp.length === 0 ? {} : { piGatewayMcp }),
         ...(antigravity === undefined ? {} : { antigravity }),
         // SPI-1331 (ADR-0047 §9): the Owner's own config for the CLI first, as the Environment says now.
         dotfiles: services.agentsReadDotfiles?.() ?? true,

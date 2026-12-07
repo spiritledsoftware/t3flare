@@ -203,3 +203,35 @@ is cancelled with `PARKED_REASON`, and its held call too is answered with that p
 server makes of the cancel (`McpQuestionAnswer.parked`); the Settings server answers its own parked change. The CLI tool timeout is made from Park after at the spawn (ADR-0032's SPI-1389 refinement). A call the
 Owner allowed on its parked question runs once without a card when it is repeated with the same arguments (the relay's
 `allowance`, by tool and the SHA-256 of the arguments' canonical JSON).
+
+## Refinement (2026-12-07): stock t3code MCP gateway alongside the MCP host
+
+t3code v0.1.14 added an HTTP MCP gateway (**Settings → Labs → MCP gateway**, `/mcp/up/<name>`) and **Settings → Tools**
+(`mcpServers`), which were initially locked off in `managedPolicy.ts`. The Owner chose to unlock them and wire every
+agent kind in t3flare to stock `McpGateway` alongside t3flare's existing MCP host (which keeps serving the built-in
+`settings` server and any Direct servers configured on `/_t3flare/settings`).
+
+1. **Outbound isolation stays in `t3flare-mcp`.** A third entrypoint on the bindings-free, `global_fetch_strictly_public`
+   MCP Worker, `McpGatewayFetch` (bound as `MCP_GATEWAY`), handles every outbound HTTP request made by stock
+   `McpGatewayHttp`, static-header gateway relays, `McpClientOAuth`, `McpServerIcons`, and Durable Sessions' headerless
+   public HTTPS calls. It allows only `https:` URLs without embedded credentials and enforces `redirect: "manual"`. The
+   Environment DO never calls its own `fetch` for third-party MCP, OAuth, or icon traffic (`t3/mcpGateway.ts`).
+2. **Static-header HTTP servers are proxied too (ADR-0016).** Stock `McpGateway` only routes servers with a T3-held OAuth
+   grant. `layerCloudMcpGateway` + `layerCloudMcpGatewayHttp` also route static-header HTTPS servers (API keys, static
+   Bearer headers) through `/mcp/up/<name>` when `mcpGatewayEnabled` is on, injecting their configured headers on the
+   last hop (yielding to stock OAuth routing if an OAuth grant becomes active). When `mcpGatewayEnabled` is off,
+   `cliSafeMcpTools` drops any un-routed HTTP server carrying headers or `oauth.clientSecret`, and always drops `stdio`
+   servers (ADR-0024 remains intact) and non-HTTPS/credentialed URLs.
+3. **Headerless public / un-signed-in HTTPS servers.** Headerless HTTPS servers carry no secret, so CLI agents may reach
+   them directly (allowing un-signed-in OAuth servers to answer 401 and surface t3's sign-in card) while Durable Sessions
+   reach them through `EnvironmentDO.mcp` → `MCP_GATEWAY`.
+4. **All agent kinds and reserved names.** `settings`, `t3`, `t3-code`, and all enabled t3flare relay server names are
+   reserved so `Settings → Tools` entries never shadow built-in or relayed servers in any agent: Codex and Antigravity
+   via `t3McpForCli`, Claude Code and OpenCode via `acpDriver.ts` (`mcpOverHttp: true`), Pi CLI via per-process
+   `mcp.json` (`${T3_MCP_BEARER_TOKEN}`, kept out of `T3FLARE_RELAY_SERVERS` so Pi's permission extension applies), and
+   Pi Durable via `EnvironmentDO.mcp` (`target: gateway | public`) + `GatewayMcpClient` merged into `McpView` (deferred +
+   codemode + `readOnlyHint`/`decideCall`).
+5. **Verbatim byte relay.** Stock `/mcp/up/<name>` is a verbatim byte proxy: unlike t3flare's `McpHost` (SPI-1079), it
+   does not intercept Pausing-server `resume` shapes or server-initiated elicitations (Durable's `GatewayMcpClient`
+   declares `capabilities: {}`, matching `t3McpClient.ts`). Servers needing SPI-1079 elicitation or per-tool class /
+   exposure overrides stay on `/_t3flare/settings`.

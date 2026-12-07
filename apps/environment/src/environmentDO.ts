@@ -89,6 +89,7 @@ import { githubReader, readAccessFor } from "./skills/contents.ts";
 import { type SkillStore, skillStore } from "./skills/store.ts";
 import { HarnessOAuth, type McpOAuthBinding, OAUTH_CALLBACK_PATH, OAUTH_CLIENT_PATH } from "./harness/oauth.ts";
 import { type McpCallAnswer, McpHost, type McpEngineBinding, type McpHostDeps, type McpView } from "./mcp/host.ts";
+import { makeGatewayFetch, type McpGatewayFetchBinding } from "./t3/mcpGateway.ts";
 import { DURABLE_AGENT } from "./provider/threadCaller.ts";
 import { currentTerminals, resetTerminals } from "./terminal/current.ts";
 import { runRuntimeCleanups } from "./host/memoryCleanup.ts";
@@ -141,6 +142,8 @@ export interface EnvironmentEnv extends AgentsBindings {
   readonly MCP_ENGINE?: McpEngineBinding;
   /** The MCP Worker's OAuth entrypoint (review M4, M5): every sign-in and refresh request is made there. */
   readonly MCP_OAUTH?: McpOAuthBinding;
+  /** The MCP Worker's gateway fetch entrypoint (ADR-0028): every outbound MCP gateway, OAuth, and icon request runs there. */
+  readonly MCP_GATEWAY?: McpGatewayFetchBinding;
   /** G11 (ADR-0031): Browser Run, t3's server browser and HTML renders. */
   readonly BROWSER?: BrowserRunBinding;
   /**
@@ -461,14 +464,124 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   /**
-   * A Session's call of t3's `/mcp` (step 3, plan section 4.2; ADR-0022), RPC from the agents Worker: t3's own HTTP app
-   * answers it as it answers the public route, so t3's auth and tool access run unchanged, but nothing crosses the public
-   * host. Boots t3 as a push does (review C7: the host is the one stored, never a made-up request's), waits for its
-   * startup recovery, and counts as a request for the idle check while it is held (a long `t3_thread_wait`).
+   * A Session's call of t3's `/mcp` or an MCP gateway upstream (`/mcp/up/<server>` or headerless public HTTPS via
+   * `MCP_GATEWAY`, step 3 / ADR-0022 / ADR-0028), RPC from the agents Worker. Boots t3 as a push does, waits for its
+   * startup recovery, and counts as a request for the idle check while it is held.
    */
   async mcp(input: McpRpcRequest): Promise<McpRpcAnswer> {
     Idle.requestStarted();
     try {
+      const readBoundedBody = async (response: Response, maxBytes: number): Promise<string | undefined> => {
+        if (response.body === null) return "";
+        const reader = response.body.getReader();
+        const chunks: Array<Uint8Array> = [];
+        let size = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > maxBytes) {
+              await reader.cancel();
+              return undefined;
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        const merged = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return new TextDecoder().decode(merged);
+      };
+
+      const boundedRpcAnswer = async (response: Response): Promise<McpRpcAnswer> => {
+        const body = await readBoundedBody(response, MCP_RESULT_KIB * 1024);
+        if (body === undefined) {
+          return {
+            status: 502,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: "mcp_result_too_large",
+              message: `The MCP server's response exceeded t3flare's fixed ${MCP_RESULT_KIB} KiB limit (MCP_RESULT_KIB).`,
+            }),
+          };
+        }
+        const sessionId = response.headers.get("mcp-session-id") ?? undefined;
+        return {
+          status: response.status,
+          contentType: response.headers.get("content-type") ?? "",
+          ...(sessionId === undefined ? {} : { sessionId }),
+          body,
+        };
+      };
+
+      if (input.target?.kind === "public") {
+        // Headerless public HTTPS MCP server: executed exclusively through the bindings-free `MCP_GATEWAY` Worker.
+        const gatewayFetch = makeGatewayFetch(this.env.MCP_GATEWAY);
+        try {
+          const response = await gatewayFetch(input.target.url, {
+            method: "POST",
+            headers: {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+              ...(input.sessionId === undefined ? {} : { "mcp-session-id": input.sessionId }),
+              ...(input.protocolVersion === undefined ? {} : { "mcp-protocol-version": input.protocolVersion }),
+            },
+            body: input.body,
+            redirect: "manual",
+          });
+          if (response.status >= 300 && response.status < 400) {
+            return {
+              status: 502,
+              contentType: "application/json",
+              body: JSON.stringify({
+                error: "mcp_upstream_redirect",
+                message: "The MCP server answered with a redirect.",
+              }),
+            };
+          }
+          return await boundedRpcAnswer(response);
+        } catch {
+          return {
+            status: 502,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "mcp_upstream_unreachable", message: "The MCP server couldn't be reached." }),
+          };
+        }
+      }
+
+      if (input.target?.kind === "gateway") {
+        if (
+          input.target.server.length === 0 ||
+          input.target.server.includes("/") ||
+          input.target.server.includes("..")
+        ) {
+          return { status: 404, contentType: "application/json", body: "" };
+        }
+        const runtime = await this.boot("mcp");
+        await runtime.commandReady();
+        const host = await this.#publicHost();
+        const response = await runtime.fetch(
+          new Request(`https://${host}/mcp/up/${input.target.server}`, {
+            method: "POST",
+            headers: {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+              authorization: input.authorization,
+              ...(input.sessionId === undefined ? {} : { "mcp-session-id": input.sessionId }),
+              ...(input.protocolVersion === undefined ? {} : { "mcp-protocol-version": input.protocolVersion }),
+            },
+            body: input.body,
+          }),
+        );
+        return await boundedRpcAnswer(response);
+      }
+
       // SPI-1079: an MCP server's question is the owner's; an agent's `t3_pending_request` on its card never reaches t3.
       const [{ refuseOwnerOnly }, { ownerOnlyLookupsOf }] = await Promise.all([
         import("./mcp/ownerOnly.ts"),
@@ -1457,6 +1570,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
           // Read at each request to T3 Connect (SPI-1366).
           requestMs: () => this.#outsideRequestMs(),
         },
+        mcpGatewayFetch: this.env.MCP_GATEWAY,
       });
       await BootState.bootSucceeded(kv, new Date());
       // If `stopRuntime()` superseded this boot while it was starting, return immediately so

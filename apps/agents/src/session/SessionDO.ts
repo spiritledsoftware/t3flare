@@ -117,7 +117,9 @@ import {
   t3RegisteredExposure,
   t3ToolName,
 } from "../extensions/t3-mcp.ts";
+import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
 import { historyImages } from "./historyImages.ts";
+import { GatewayMcpClient, gatewayServersVersion } from "./gatewayMcpClient.ts";
 import { T3McpClient } from "./t3McpClient.ts";
 import { NO_KEY, sessionModels } from "./models.ts";
 import { credentialFailure } from "./credentialFailure.ts";
@@ -256,6 +258,8 @@ export class SessionDO extends DurableObject<SessionEnv> {
   readonly #execs: RunningExecs;
   /** t3's `/mcp`, through the Environment DO (step 3). */
   readonly #t3: T3McpClient;
+  /** Stock t3code MCP gateway servers (`/mcp/up/<name>` and public HTTPS), through `EnvironmentDO.mcp` (ADR-0028). */
+  readonly #gatewayMcp: GatewayMcpClient;
   readonly #registryWriter: ReturnType<typeof createRegistry>;
   /** The Advisor (SPI-1059), while the harness settings turn it on; one per object, so a Review under way survives a settings read. */
   #advisor: AdvisorObserver | undefined;
@@ -312,6 +316,10 @@ export class SessionDO extends DurableObject<SessionEnv> {
       (request) => environmentStub(env.ENVIRONMENT).mcp(request),
       () => ctx.storage.kv.get<T3McpCredential>(T3_MCP_KEY),
       () => this.#turnPerImageBase64(),
+    );
+    this.#gatewayMcp = new GatewayMcpClient(
+      (request) => environmentStub(env.ENVIRONMENT).mcp(request),
+      () => ctx.storage.kv.get<T3McpCredential>(T3_MCP_KEY),
     );
     // SPI-1376: a history image past the turn's model's limit on one image, left out of that request with a note.
     registry.install(historyImages(() => this.#turnPerImageBase64()));
@@ -673,18 +681,35 @@ export class SessionDO extends DurableObject<SessionEnv> {
   // MCP tools (ADR-0028)
 
   #mcpExtension(view: McpView) {
+    const gatewayNames = new Set(
+      view.servers.filter((server) => server.kind === "gateway").map((server) => server.name),
+    );
     return mcpExtension(view, {
       store: this.#approvals,
       mode: () => runtimeModeOf(this.#meta()?.runtimeMode),
       interaction: () => interactionModeOf(this.#meta()?.interactionMode),
       turn: () => this.#turns.liveTurn(),
       // The thread it was opened with (plan D3): the Environment derives everything else about the caller itself.
-      call: ({ callId, ...input }) =>
-        environmentStub(this.env.ENVIRONMENT).mcpCall({
+      call: ({ callId, ...input }) => {
+        if (gatewayNames.has(input.server)) {
+          const target = this.ctx.storage.kv
+            .get<T3McpCredential>(T3_MCP_KEY)
+            ?.gatewayServers?.find((server) => server.name === input.server);
+          if (target === undefined) {
+            return Promise.resolve({
+              kind: "unavailable" as const,
+              message: `MCP server "${input.server}" is no longer enabled for this thread.`,
+              mayHaveRun: false,
+            });
+          }
+          return this.#gatewayMcp.callTool(target, input.tool, input.args);
+        }
+        return environmentStub(this.env.ENVIRONMENT).mcpCall({
           ...input,
           thread: this.#meta()?.threadId ?? "",
           ...(callId === undefined ? {} : { stopId: this.#mcpStopId(callId) }),
-        }),
+        });
+      },
       // A Stop of a Settings server call (plan D9): the Environment withdraws the Open change the call holds.
       stop: (callId) =>
         void environmentStub(this.env.ENVIRONMENT)
@@ -720,8 +745,49 @@ export class SessionDO extends DurableObject<SessionEnv> {
    */
   async #takeMcp(readMs: number): Promise<void> {
     try {
-      const view = await readWithin(environmentStub(this.env.ENVIRONMENT).mcpView(), readMs);
-      if (view === undefined) return console.warn(JSON.stringify({ t3flare: "mcp-view-timeout" }));
+      const hostView = await readWithin(environmentStub(this.env.ENVIRONMENT).mcpView(), readMs);
+      const gatewayConfigured = this.ctx.storage.kv.get<T3McpCredential>(T3_MCP_KEY)?.gatewayServers ?? [];
+      if (hostView === undefined && gatewayConfigured.length === 0) {
+        return console.warn(JSON.stringify({ t3flare: "mcp-view-timeout" }));
+      }
+      const previous = this.#mcpBuild();
+      // Preserve previously installed host servers (`settings` and direct relay servers) when `mcpView()` times out so
+      // a transient timeout never drops them or allows a same-named gateway server to shadow them.
+      const hostServers = hostView?.servers ?? (previous?.servers ?? []).filter((server) => server.kind !== "gateway");
+      const hostVersion = hostView?.version ?? previous?.version.split("|gw:")[0] ?? "none";
+      const blockedNames = new Set([...RESERVED_SERVER_NAMES, ...hostServers.map((server) => server.name)]);
+      const previousGatewayByName = new Map(
+        (previous?.servers ?? []).filter((server) => server.kind === "gateway").map((server) => [server.name, server]),
+      );
+      const pendingGateway = gatewayConfigured.filter((server) => !blockedNames.has(server.name));
+      const gatewayViews: Array<McpView["servers"][number]> =
+        pendingGateway.length === 0
+          ? []
+          : await Promise.all(
+              pendingGateway.map(async (server): Promise<McpView["servers"][number]> => {
+                const listed = await readWithin(
+                  this.#gatewayMcp.listServer(server).catch(() => undefined),
+                  readMs,
+                );
+                if (listed !== undefined) return listed;
+                const prior = previousGatewayByName.get(server.name);
+                if (prior !== undefined && prior.tools.length > 0) return { ...prior, state: "stale" };
+                return {
+                  name: server.name,
+                  kind: "gateway",
+                  state: "unavailable",
+                  listedAt: null,
+                  exposure: "deferred",
+                  tools: [],
+                };
+              }),
+            );
+      const version =
+        gatewayViews.length === 0 ? hostVersion : `${hostVersion}|gw:${await gatewayServersVersion(gatewayViews)}`;
+      const view: McpView = {
+        version,
+        servers: [...hostServers, ...gatewayViews],
+      };
       const kv = this.ctx.storage.kv;
       if (kv.get<{ version: string }>(MCP_BUILD_KEY)?.version === view.version) return;
       const text = JSON.stringify(view);

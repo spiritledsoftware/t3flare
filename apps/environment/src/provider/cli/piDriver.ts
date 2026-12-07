@@ -38,6 +38,7 @@ import { noEndpointFor } from "../../agents/cliProfiles.ts";
 import { cliSnapshotForCwdOf } from "../skills.ts";
 import { CLI_BUILT_IN_COMMANDS } from "./builtInCommands.ts";
 import { piModelsOf } from "./piEndpoints.ts";
+import type { PiGatewayMcpServer } from "../../agents/cliProfiles.ts";
 import { t3McpForCli } from "./relayedMcp.ts";
 import { type CliSessions, wrapCliAdapter } from "./wrapper.ts";
 
@@ -108,6 +109,18 @@ export const piSnapshot = (
     return snapshot;
   });
 
+/** Latest safe HTTP MCP servers per thread read by `PiCliDriver`, consumed by `cliProcess.ts` when spawning `pi`. */
+const piGatewayServers = new Map<string, ReadonlyArray<PiGatewayMcpServer>>();
+
+/** Returns the thread's stock t3 MCP gateway / headerless HTTPS servers recorded at `PiAdapterV2`'s MCP session read. */
+export const piGatewayServersFor = (threadId: string | undefined): ReadonlyArray<PiGatewayMcpServer> =>
+  threadId === undefined ? [] : (piGatewayServers.get(threadId) ?? []);
+
+/** Clears module-level Pi gateway server entries when a warm isolate reboots t3's runtime. */
+export const resetPiGatewayServers = (): void => {
+  piGatewayServers.clear();
+};
+
 export const PiCliDriver: ProviderDriver<PiSettings, PiCliDriverEnv> = {
   driverKind: PI_CLI_DRIVER,
   metadata: { displayName: "Pi", supportsMultipleInstances: false, hasDefaultInstance: true },
@@ -126,9 +139,42 @@ export const PiCliDriver: ProviderDriver<PiSettings, PiCliDriverEnv> = {
     const snapshot = yield* piSnapshot({ ...config, enabled }, stamp);
     const realMcpSessions = yield* McpProviderSessions.McpProviderSessions;
     const sessions: CliSessions = new Map();
-    // t3's own tools with t3's per-thread bearer, as stock t3 hands them, at t3's public `/mcp` (owner, 2026-11-12, back
-    // to stock; relayedMcp.ts).
-    const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
+    // t3's own tools and MCP gateway servers at t3's public `/mcp` (owner, 2026-11-12, back to stock; relayedMcp.ts).
+    // Pi's upstream adapter ignores `tools.servers`, so we also record the thread's safe HTTP servers for `cliProcess.ts`
+    // to write into pi's per-process `mcp.json`.
+    const baseRelayed = t3McpForCli(
+      realMcpSessions,
+      () => environmentServices().t3McpUrl(),
+      () => environmentServices().relayServers(),
+    );
+    const relayed = McpProviderSessions.McpProviderSessions.of({
+      ...baseRelayed,
+      read: (threadId) =>
+        baseRelayed.read(threadId).pipe(
+          Effect.tap((config) =>
+            Effect.sync(() => {
+              if (config === undefined) {
+                piGatewayServers.delete(threadId);
+                return;
+              }
+              const gatewayPrefix = `${config.endpoint}/up/`;
+              const servers: Array<PiGatewayMcpServer> = [];
+              for (const server of config.tools?.servers ?? []) {
+                if (server.transport.type !== "http") continue;
+                servers.push({
+                  name: server.name,
+                  url: server.transport.url,
+                  useT3Bearer: server.transport.url.startsWith(gatewayPrefix),
+                });
+              }
+              if (servers.length === 0) piGatewayServers.delete(threadId);
+              else piGatewayServers.set(threadId, servers);
+            }),
+          ),
+        ),
+      clear: (threadId) =>
+        baseRelayed.clear(threadId).pipe(Effect.tap(() => Effect.sync(() => void piGatewayServers.delete(threadId)))),
+    });
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     // binaryPath and launchArgs are not used: the profile decides the binary and the flags (plan §3).
     const adapter = yield* makePiAdapterV2({
