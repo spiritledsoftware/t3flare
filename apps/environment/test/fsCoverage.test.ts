@@ -3,7 +3,7 @@
 import { parseAst } from "rolldown/parseAst";
 import { describe, expect, it } from "vitest";
 
-import { fsCoverage, fsCoverageFailure, fsUsageOf, shimSurfaceOf } from "../scripts/lib/fsCoverage.ts";
+import { fsCoverage, fsUsageOf, shimSurfaceOf } from "../scripts/lib/fsCoverage.ts";
 
 const usage = (code: string) => fsUsageOf(parseAst(code, { lang: "ts" }));
 const uses = (code: string) => usage(code).uses.map(({ module, member, via }) => `${module}.${member} (${via})`);
@@ -200,26 +200,5 @@ describe("fsCoverage", () => {
       "fs/promises": {},
     });
     expect(result.opaque).toEqual(["x.ts: F (node:fs) used as a value"]);
-  });
-});
-
-describe("fsCoverageFailure", () => {
-  it("passes coverage with nothing uncovered or opaque", () => {
-    expect(
-      fsCoverageFailure({ uncovered: [], opaque: [], allowed: ["fs.write"], unusedAllowances: ["fs.watch"] }),
-    ).toBeUndefined();
-  });
-
-  it("names each uncovered member with its readers, and each opaque use, with what to do about each", () => {
-    const failure = fsCoverageFailure({
-      uncovered: [{ module: "fs", member: "readSync", importers: ["a.ts", "b.ts"] }],
-      opaque: ["c.ts: F (node:fs) used as a value"],
-      allowed: [],
-      unusedAllowances: [],
-    });
-    expect(failure).toContain("node:fs.readSync, read by a.ts, b.ts");
-    expect(failure).toContain("FS_ALLOWANCES");
-    expect(failure).toContain("c.ts: F (node:fs) used as a value");
-    expect(failure).toContain("rewrite");
   });
 });

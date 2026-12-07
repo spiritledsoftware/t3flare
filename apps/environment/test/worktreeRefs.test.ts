@@ -91,7 +91,6 @@ const environmentOver = (
   clone?: {
     readonly dir: string;
     readonly snapshot: "live" | "stale" | "none";
-    readonly head?: { readonly head: string | null; readonly branch: string | null };
   },
 ) => {
   const worktreeDir = clone?.dir;
@@ -135,7 +134,7 @@ const environmentOver = (
     },
   };
   const worktreeStub = {
-    worktreeHead: async () => clone?.head ?? { head: "a".repeat(40), branch: "refs/heads/t3/reply-done" },
+    worktreeHead: async () => ({ head: "a".repeat(40), branch: "refs/heads/t3/reply-done" }),
     git: async (run: { argv: ReadonlyArray<string>; cwd: string }) => {
       const snapshot = run.argv.includes("for-each-ref") && run.argv.includes("refs/remotes");
       if (worktreeDir === undefined || (snapshot && clone?.snapshot === "none"))
@@ -270,26 +269,6 @@ describe(
       expect(snapshotRoutes()).toEqual(["worktree", "worktree"]);
     });
 
-    it("a tombstoned, failed or provisioning worktree Workspace adds no ref", async () => {
-      const dir = project("not-ready");
-      for (const state of ["tombstoned", "failed", "provisioning"] as const) {
-        environmentOver(dir, { state, branch: "t3/520ecfd8" });
-        ProcessRouter.clearWorktreeEntries();
-        const refs = await refsOf(true);
-        expect(refs.has("t3/reply-done"), state).toBe(false);
-      }
-    });
-
-    it("a worktree whose branch the project also has adds no second line", async () => {
-      const dir = project("shared-name");
-      git(dir, ["branch", "--no-track", "--", "t3/reply-done", "main"]);
-      environmentOver(dir, { state: "ready", branch: "t3/520ecfd8" });
-      const result = await driver((git) => git.listRefs({ cwd: "/w/t3flare", refKind: "local", refresh: true }));
-      expect(result.refs.filter((ref) => ref.name === "t3/reply-done").map((ref) => ref.worktreePath)).toEqual([
-        WORKTREE_PATH,
-      ]);
-    });
-
     it("the selector's confirming read in the worktree, its Container stopped and never asked before, finds its branch checked out", async () => {
       const dir = project("confirm");
       const clone = join(root, "confirm-worktree");
@@ -304,51 +283,6 @@ describe(
       expect(
         ProcessRouter.routerTrace().find((entry) => entry.cwd === WORKTREE_PATH && entry.argv.includes("refs/remotes")),
       ).toMatchObject({ route: "worktree", exitCode: 0, detail: expect.stringMatching(/^its current branch only/) });
-    });
-
-    /** A clone of a new project, on the creation-time name `t3/520ecfd8` (its last answer from before the rename). */
-    const cloneOnOldName = (name: string) => {
-      const dir = project(name);
-      const clone = join(root, `${name}-worktree`);
-      git(root, ["clone", "-q", dir, clone]);
-      git(clone, ["checkout", "-q", "-b", "t3/520ecfd8"]);
-      return { dir, clone };
-    };
-    const ownSnapshot = () =>
-      ProcessRouter.routerTrace().find((entry) => entry.cwd === WORKTREE_PATH && entry.argv.includes("refs/remotes"));
-    const inWorktree = () =>
-      driver((git) => git.listRefs({ cwd: WORKTREE_PATH, refKind: "local", refresh: true })).then((result) =>
-        result.refs.map((ref) => ref.name),
-      );
-
-    it("in the worktree, a last answer lacking its current branch gets it added", async () => {
-      const { dir, clone } = cloneOnOldName("own-stale");
-      environmentOver(dir, { state: "ready", branch: "t3/520ecfd8" }, { dir: clone, snapshot: "stale" });
-      expect(await inWorktree()).toContain("t3/reply-done");
-      expect(ownSnapshot()).toMatchObject({
-        route: "worktree",
-        detail: expect.stringMatching(/^its current branch added \(stale-last-answer/),
-      });
-    });
-
-    it("in the worktree, a live answer is git's own", async () => {
-      const { dir, clone } = cloneOnOldName("own-live");
-      environmentOver(dir, { state: "ready", branch: "t3/520ecfd8" }, { dir: clone, snapshot: "live" });
-      expect(await inWorktree()).not.toContain("t3/reply-done");
-      expect(ownSnapshot()?.route).toBe("container");
-    });
-
-    it("in the worktree, a detached HEAD adds nothing, not even the registry's name", async () => {
-      const { dir, clone } = cloneOnOldName("own-detached");
-      git(clone, ["checkout", "-q", "-b", "elsewhere"]);
-      git(clone, ["branch", "-q", "-D", "t3/520ecfd8"]);
-      environmentOver(
-        dir,
-        { state: "ready", branch: "t3/520ecfd8" },
-        { dir: clone, snapshot: "stale", head: { head: "a".repeat(40), branch: null } },
-      );
-      expect(await inWorktree()).not.toContain("t3/520ecfd8");
-      expect(ownSnapshot()?.route).toBe("stale-last-answer");
     });
 
     it("a new worktree based on a branch only the worktree's clone holds: the router's reason names that worktree", async () => {

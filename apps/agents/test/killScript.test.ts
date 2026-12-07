@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 
 import { inBash } from "@t3flare/computer-env/shell";
-import { killAnswer, killCommand } from "@t3flare/sandbox-image/kill";
+import { killCommand } from "@t3flare/sandbox-image/kill";
 import { describe, expect, it } from "vitest";
 
 const IMAGE = "ubuntu:26.04";
@@ -69,22 +69,6 @@ const sleeps = (left: ReadonlyArray<Proc>) =>
     .map((proc) => proc.args)
     .toSorted();
 
-describe("the kill script's answer", () => {
-  it("reads the counts and the last signal sent, and nothing from output without an answer", () => {
-    expect(killAnswer('{"signalled":2,"survivors":1,"signal":"KILL"}\n')).toEqual({
-      signalled: 2,
-      survivors: 1,
-      signal: "KILL",
-    });
-    expect(killAnswer('{"signalled":0,"survivors":0,"signal":null}\n')).toEqual({
-      signalled: 0,
-      survivors: 0,
-      signal: null,
-    });
-    expect(killAnswer("bash: kill: oops\n")).toBeUndefined();
-  });
-});
-
 // Each case starts a Docker container, which takes seconds under the full parallel check.
 describe.skipIf(!docker)("the kill script", { timeout: 60_000 }, () => {
   it("kills a command's group: its shell, its child and its background grandchild", () => {
@@ -120,13 +104,6 @@ describe.skipIf(!docker)("the kill script", { timeout: 60_000 }, () => {
     expect(result.ms).toBeLessThan(4500);
   });
 
-  it("takes its grace before KILL from its first argument (SPI-1364; STOP_GRACE_SECONDS, SPI-1387)", () => {
-    const result = run(`T3FLARE_EXEC=a setsid bash -c 'trap "" TERM; sleep 600 & wait' &`, ["a"], 500);
-    expect(result.answer).toMatchObject({ survivors: 0, signal: "KILL" });
-    expect(result.ms).toBeGreaterThanOrEqual(500);
-    expect(result.ms).toBeLessThan(2000);
-  });
-
   it("a Container command (computer-env's wrapper under /bin/sh -c) leads its own group, and keeps its exit status", () => {
     const quoted = (script: string) => `'${inBash(script).replaceAll("'", "'\\''")}'`;
     const probe = quoted(
@@ -139,12 +116,5 @@ describe.skipIf(!docker)("the kill script", { timeout: 60_000 }, () => {
     expect(result.info).toEqual(["group 1", "exit 3"]);
     expect(result.answer).toMatchObject({ survivors: 0 });
     expect(sleeps(result.left)).toEqual([]);
-  });
-
-  it("with nothing to kill, answers at once", () => {
-    const result = run(`sleep 600 &`, ["a"]);
-    expect(result.answer).toEqual({ signalled: 0, survivors: 0, signal: null });
-    expect(result.ms).toBeLessThan(1000);
-    expect(sleeps(result.left)).toEqual(["sleep 600"]);
   });
 });

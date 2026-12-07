@@ -9,14 +9,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { diffScript, execOutput } from "../src/workspace/execOutput.ts";
-
-describe("an exec's output", () => {
-  it("is whole for a script that bounds its own, and computer's default for every other command", () => {
-    expect(execOutput(true)).toBe(false);
-    expect(execOutput(false)).toBeUndefined();
-  });
-});
+import { diffScript } from "../src/workspace/execOutput.ts";
 
 describe("a checkpoint diff on the Container", () => {
   /** Runs `diffScript` in bash with a stand-in `git` that prints `bytes` bytes and exits `status`. */

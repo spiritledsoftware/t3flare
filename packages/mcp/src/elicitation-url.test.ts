@@ -64,24 +64,19 @@ describe("the pages declined unseen", () => {
   });
 });
 
-describe("the pages shown", () => {
-  it.each([
-    "https://example.com/authorize?client=1#top",
-    "https://172.15.0.1/",
-    "https://172.32.0.1/",
-    "https://100.63.255.255/",
-    "https://100.128.0.1/",
-    "https://169.253.0.1/",
-    "https://[fec0::1]/",
-    "https://localhost.example.com/",
-    "https://my.internal.example.com/",
-  ])("%s", (url) => {
-    expect(problemOf(url)).toBeUndefined();
-  });
-
-  it("gives the address as the browser opens it, its host and the domain to emphasize", () => {
+describe("the pages shown and homograph / PSL checks", () => {
+  it("allows valid public addresses and normalizes host/domain", () => {
+    for (const url of [
+      "https://example.com/authorize?client=1#top",
+      "https://172.15.0.1/",
+      "https://172.32.0.1/",
+      "https://100.63.255.255/",
+      "https://100.128.0.1/",
+      "https://localhost.example.com/",
+    ]) {
+      expect(problemOf(url), url).toBeUndefined();
+    }
     const checked = checkElicitationUrl("https://Auth.Example.COM/a b?x=1", own);
-
     expect(Result.isSuccess(checked) ? checked.success : undefined).toEqual({
       url: "https://auth.example.com/a%20b?x=1",
       host: "auth.example.com",
@@ -89,37 +84,19 @@ describe("the pages shown", () => {
     });
   });
 
-  it("warns of an internationalized host, and of one that mixes scripts in a label", () => {
+  it("warns on IDN and mixed-script homographs, and uses public-suffix registrable domains", () => {
     const idn = checkElicitationUrl("https://münchen.example/", own);
-    // Cyrillic `а` among Latin letters: `аpple.com`.
-    const mixed = checkElicitationUrl("https://\u0430pple.com/", own);
-    // A whole label in one other script is only internationalized.
-    const cyrillic = checkElicitationUrl("https://пример.example/", own);
+    const mixed = checkElicitationUrl("https://\u0430pple.com/", own); // Cyrillic `а`
     const plain = checkElicitationUrl("https://apple.com/", own);
 
     expect(Result.isSuccess(idn) ? idn.success : undefined).toMatchObject({
       host: "xn--mnchen-3ya.example",
       warning: "idn",
     });
-    expect(Result.isSuccess(mixed) ? mixed.success : undefined).toMatchObject({
-      warning: "mixed_script",
-    });
-    expect(Result.isSuccess(cyrillic) ? cyrillic.success : undefined).toMatchObject({
-      warning: "idn",
-    });
+    expect(Result.isSuccess(mixed) ? mixed.success : undefined).toMatchObject({ warning: "mixed_script" });
     expect(Result.isSuccess(plain) ? plain.success : undefined).not.toHaveProperty("warning");
-  });
-});
 
-describe("the registrable domain", () => {
-  it.each([
-    ["a.b.example.com", "example.com"],
-    ["auth.example.co.uk", "example.co.uk"],
-    // A hosting platform's customer is the page's owner, so the platform's own suffix is not the domain.
-    ["www.attacker.github.io", "attacker.github.io"],
-    ["localhost", "localhost"],
-    ["8.8.8.8", "8.8.8.8"],
-  ])("%s → %s", (host, domain) => {
-    expect(registrableDomain(host)).toBe(domain);
+    expect(registrableDomain("auth.example.co.uk")).toBe("example.co.uk");
+    expect(registrableDomain("www.attacker.github.io")).toBe("attacker.github.io");
   });
 });

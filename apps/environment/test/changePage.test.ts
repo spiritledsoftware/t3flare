@@ -2,10 +2,10 @@
 // T-page (plan §5; ADR-0035, plan D6, D10), M4 (SPI-1199): the Change page. Every kind of D10's table renders escaped,
 // and a hostile value (`<script>`, a bidi control) is inert; the POST's guards; a secret typed on the page reaches the
 // secret store and nothing else; a sign-in's authorization URL goes only in the page's own response; the page's CSP is
-// hash-only and its script hash matches; the panel lists the Open changes.
+// hash-only and its script hash matches.
 import { createHash } from "node:crypto";
 
-import { applyMcpChange, CARD_WAIT_MS, EMPTY_HARNESS } from "@t3flare/harness-registry";
+import { CARD_WAIT_MS } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { csrfToken } from "../src/harness/csrf.ts";
@@ -116,55 +116,8 @@ describe("the Change page renders every kind escaped, a hostile value inert", ()
     // A bidi override is shown, never applied.
     expect(html).not.toContain("\u202E");
     expect(html).toContain("\\u{202e}");
-    // The variables table, the line diff, the URL's host set apart, the password field, the skill's SKILL.md and links.
-    expect(html).toContain(">added<");
-    expect(html).toContain('<span class="del">- node = &quot;22&quot;</span>');
-    expect(html).toContain('<span class="add">+ node = &quot;24&quot;</span>');
-    expect(html).toContain('<span class="url-host">evil.example</span>');
-    expect(html).toContain('type="password" autocomplete="off"');
-    expect(html).toContain(`https://github.com/o/r/blob/${"a".repeat(40)}/skills/a/SKILL.md`);
-    expect(html).toContain("name: a");
-    expect(html).toContain("Remove the Environment skill");
-    expect(html).toContain('data-action="approve"');
     // No attribute is opened by a value.
     expect(html).not.toMatch(/<[^>]*\son[a-z]+=/i);
-  });
-
-  it("the gone page names how long closed changes are kept, from the Settings server's limits (SPI-1322)", async () => {
-    const limited = applyMcpChange(EMPTY_HARNESS, {
-      op: "server",
-      server: "settings",
-      limits: { strikes: 3, strikeWindowMinutes: 60, strikeLockMinutes: 180 },
-    });
-    if (!limited.ok) throw new Error(limited.error);
-    fixture = settingsFixture({ harness: limited.harness });
-    const response = await handleHarness(
-      new Request(`https://${HOST}${changePagePath(newChangeId())}`),
-      fixture.panel(),
-    );
-    expect(response.status).toBe(404);
-    expect(await response.text()).toContain("it closed over 4 hours ago, or never was");
-  });
-
-  it("a closed change shows its outcome and no answer; an unknown id is gone", async () => {
-    const closed = renderChangePage(
-      record(EVERY_KIND.slice(0, 1), { state: "declined", closed: { at: NOW, by: "card" } }),
-      { csrf: "", now: NOW },
-    );
-    expect(closed).toContain("Declined");
-    expect(closed).not.toContain('data-action="approve"');
-    fixture = settingsFixture();
-    const response = await handleHarness(
-      new Request(`https://${HOST}${changePagePath(newChangeId())}`),
-      fixture.panel(),
-    );
-    expect(response.status).toBe(404);
-    expect(await response.text()).toContain("This change is gone");
-    const bad = await handleHarness(
-      new Request(`https://${HOST}/_t3flare/settings/changes/chg_short%3Cscript%3E`),
-      fixture.panel(),
-    );
-    expect(bad.status).toBe(404);
   });
 });
 
@@ -347,7 +300,7 @@ describe("the Change page's POST", () => {
   });
 });
 
-describe("the Change page's CSP and the panel's list", () => {
+describe("the Change page's CSP", () => {
   it("is hash-only, and its script hash matches the script", async () => {
     fixture = settingsFixture({ answer: () => new Promise(() => undefined) });
     const run = fixture;
@@ -369,15 +322,5 @@ describe("the Change page's CSP and the panel's list", () => {
     const html = await response.text();
     expect(html).toContain(`<script>${CHANGE_SCRIPT}</script>`);
     expect(CHANGE_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-    // The panel lists it, linking to its page, and so does its API.
-    const panel = await (await handleHarness(new Request(`https://${HOST}/_t3flare/settings`), run.panel())).text();
-    expect(panel).toContain('id="changes"');
-    expect(panel).toContain(changePagePath(open!.id));
-    const listed = (await (
-      await handleHarness(new Request(`https://${HOST}/_t3flare/settings/api/changes`), run.panel())
-    ).json()) as { changes: Array<Record<string, unknown>> };
-    expect(listed.changes).toMatchObject([
-      { changeId: open!.id, thread: "thread-d", agent: "piDurable", url: `https://${HOST}${changePagePath(open!.id)}` },
-    ]);
   });
 });

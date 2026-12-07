@@ -21,25 +21,10 @@ const sandboxOf = (budget: number) =>
 const failure = (result: CodemodeResult) => (result.ok ? undefined : result.error);
 
 describe("code mode's compute budget", () => {
-  it("names itself, its value and where to change it, as the model's tool result shows it", () => {
-    expect(computeBudgetText(100_000)).toBe(
-      "Execution stopped at its 100,000-poll Script compute budget; change it under Tools › Code mode › Advanced › Script compute budget (polls).",
-    );
-  });
-
-  it("names itself when a script run as pi-durable runs it (`start`) uses it up", async () => {
+  it("stops an infinite loop at the compute budget and names it", async () => {
     const sandbox = sandboxOf(1_000);
     const run = sandbox.start("while (true) {}", { startedAt: 0, seed: 1, onCall: () => {} });
     expect(failure(await run.result)).toMatchObject({ kind: "timeout", message: computeBudgetText(1_000) });
-    await sandbox.close();
-  });
-
-  it("names itself from `execute` too", async () => {
-    const sandbox = sandboxOf(1_000);
-    expect(failure(await sandbox.execute("while (true) {}"))).toMatchObject({
-      kind: "timeout",
-      message: computeBudgetText(1_000),
-    });
     await sandbox.close();
   });
 

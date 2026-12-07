@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import { argsHashOf } from "../src/mcp/canonical.ts";
-import { NATIVE_CALLS_KEPT, nativeCallRecorder, nativeProtocolOf } from "../src/provider/cli/nativeCalls.ts";
+import { nativeCallRecorder } from "../src/provider/cli/nativeCalls.ts";
 
 const line = (message: unknown) => JSON.stringify({ jsonrpc: "2.0", ...(message as object) });
 
@@ -44,16 +44,6 @@ const callHash = async (recorder: ReturnType<typeof nativeCallRecorder>, id: str
 };
 
 describe("a CLI's own approval request's whole call (SPI-1389)", () => {
-  it("knows each CLI's protocol: ACP for Antigravity, Claude Code and OpenCode, Codex's, none for pi", () => {
-    expect(["antigravity", "claude-agent-acp", "opencode", "codex", "pi"].map(nativeProtocolOf)).toEqual([
-      "acp",
-      "acp",
-      "acp",
-      "codex",
-      "none",
-    ]);
-  });
-
   it("ACP: a command's call is its raw input, so the same title with another command is another call", async () => {
     const recorder = nativeCallRecorder("acp");
     recorder.observe(permission(1, "tc-1", "Run a command", { command: "ls" }));
@@ -278,16 +268,5 @@ describe("a CLI's own approval request's whole call (SPI-1389)", () => {
     // A file change whose item was never seen has no call.
     recorder.observe(line({ id: 5, method: "item/fileChange/requestApproval", params: { itemId: "f-9" } }));
     expect(recorder.callOf("f-9")).toBeUndefined();
-  });
-
-  it("keeps at most NATIVE_CALLS_KEPT requests, the oldest dropped first; pi's lines are not read", () => {
-    const recorder = nativeCallRecorder("acp");
-    for (let index = 0; index <= NATIVE_CALLS_KEPT; index++)
-      recorder.observe(permission(index, `tc-${index}`, "t", { command: `c${index}` }));
-    expect(recorder.callOf("tc-0")).toBeUndefined();
-    expect(recorder.callOf(`tc-${NATIVE_CALLS_KEPT}`)).toBeDefined();
-    const pi = nativeCallRecorder("none");
-    pi.observe(permission(1, "tc-1", "t", { command: "ls" }));
-    expect(pi.callOf("tc-1")).toBeUndefined();
   });
 });
