@@ -347,7 +347,8 @@ judged exactly as a direct one.
 _Avoid_: scripting, eval
 
 **MCP server**:
-An MCP endpoint whose tools t3flare's agents may call: a Direct server, or the Settings server.
+An MCP endpoint whose tools t3flare's agents may call: a Direct server, the Settings server, or an HTTP server
+configured in stock t3's **Settings → Tools** and reached through the MCP gateway.
 
 **Direct server**:
 A remote MCP server added to the MCP server set by the Owner on the Settings page, or at an agent's asking, with its
@@ -361,7 +362,13 @@ overrides.
 **MCP host**:
 The Environment DO's part that holds the MCP server set, its inventory and credentials, and makes every MCP call through
 the MCP engine.
-_Avoid_: MCP proxy, gateway
+_Avoid_: MCP proxy
+
+**MCP gateway**:
+Stock t3's `/mcp/up/<name>` verbatim HTTP relay (turned on in **Settings → Labs → MCP gateway**), mounted in the
+Environment DO with every outbound MCP, OAuth, and icon request routed through `t3flare-mcp`'s `McpGatewayFetch`
+entrypoint (`MCP_GATEWAY`). Proxies both OAuth-signed-in and static-header HTTPS servers behind the thread's T3 bearer
+so third-party credentials never enter a Container (ADR-0028's 2026-12-07 refinement).
 
 **MCP relay**:
 The `computer.internal/t3flare/mcp/<server>` routes through which CLI agents call Direct servers' tools, with a

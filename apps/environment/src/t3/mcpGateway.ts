@@ -291,10 +291,9 @@ export const layerCloudMcpGateway = Layer.effectContext(
       signInTarget: base.signInTarget,
       upstream: base.upstream,
       signInRequired: base.signInRequired,
-      routes: Effect.fn("CloudMcpGateway.routes")(function* (threadId: ThreadId, name: string) {
-        if (yield* base.routes(threadId, name)) return true;
-        return (yield* Ref.get(bindings)).get(threadId)?.upstreams.has(name) === true;
-      }),
+      // Delegate `routes` strictly to stock OAuth routing so `McpSignIn.connectSignedIn` reopens and re-runs `route()`
+      // after a mid-session OAuth sign-in rather than keeping a static-header server pinned to static headers.
+      routes: base.routes,
       forgetThread: Effect.fn("CloudMcpGateway.forgetThread")(function* (threadId: ThreadId) {
         yield* removeWhere((candidate) => candidate === threadId);
         yield* base.forgetThread(threadId);
@@ -375,6 +374,7 @@ export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) 
           const settings = yield* ServerSettings.ServerSettingsService;
           const registry = yield* McpSessionRegistry.McpSessionRegistry;
           const gateway = yield* McpGateway.McpGateway;
+          const oauth = yield* McpClientOAuth.McpClientOAuth;
           const staticRoutes = yield* StaticHeaderMcpRoutes;
           const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
           const client = yield* HttpClient.HttpClient;
@@ -507,12 +507,12 @@ export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) 
                       const bearer = parseBearerToken(request) ?? "";
                       const scope = bearer.length > 0 ? yield* registry.resolve(bearer) : undefined;
                       if (scope !== undefined) {
-                        // Prefer stock OAuth routing when active so a server that gained an OAuth grant mid-session
-                        // switches cleanly to OAuth rather than staying pinned to static headers.
+                        // Prefer stock OAuth routing whenever an OAuth route or token is active so a server that gained
+                        // an OAuth grant mid-session never stays pinned to static headers.
                         const oauthRoute = yield* gateway.upstream(scope, name);
                         if (oauthRoute === undefined) {
                           const route = yield* staticRoutes.upstream(scope, name);
-                          if (route !== undefined) {
+                          if (route !== undefined && !(yield* oauth.holdsToken(route.upstream))) {
                             return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
                           }
                         }

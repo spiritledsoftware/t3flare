@@ -115,7 +115,8 @@ import {
   extractAntigravityUsageUpdateNotification,
   normalizeAntigravityUsageModel,
 } from "./antigravityUsage.ts";
-import { RESERVED_MCP_SERVER_NAMES, t3McpForCli } from "./relayedMcp.ts";
+import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
+import { t3McpForCli } from "./relayedMcp.ts";
 import { CliSpawn, type CliSessions, wrapCliAdapter } from "./wrapper.ts";
 
 export const ANTIGRAVITY_CLI_DRIVER = ProviderDriverKind.make("antigravity");
@@ -299,7 +300,7 @@ export const mergeAntigravityMcpActivation = (
   spawnT3Own: Extract<EffectAcpSchema.McpServer, { readonly type: "http" }> | null,
   directRelayServerNames: ReadonlyArray<string> = [],
 ): AcpSessionRuntime.AcpSessionActivationOptions => {
-  const relaySet = new Set([...RESERVED_MCP_SERVER_NAMES, ...directRelayServerNames]);
+  const relaySet = new Set([...RESERVED_SERVER_NAMES, ...directRelayServerNames]);
   const overrides = (activation?.httpMcpServers ?? []).filter((server) => {
     if (!isHttpMcpServer(server)) return false;
     if (server.name !== "t3-code" && relaySet.has(server.name)) return false;

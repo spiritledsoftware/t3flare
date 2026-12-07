@@ -117,6 +117,7 @@ import {
   t3RegisteredExposure,
   t3ToolName,
 } from "../extensions/t3-mcp.ts";
+import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
 import { historyImages } from "./historyImages.ts";
 import { GatewayMcpClient, gatewayServersVersion } from "./gatewayMcpClient.ts";
 import { T3McpClient } from "./t3McpClient.ts";
@@ -754,7 +755,7 @@ export class SessionDO extends DurableObject<SessionEnv> {
       // a transient timeout never drops them or allows a same-named gateway server to shadow them.
       const hostServers = hostView?.servers ?? (previous?.servers ?? []).filter((server) => server.kind !== "gateway");
       const hostVersion = hostView?.version ?? previous?.version.split("|gw:")[0] ?? "none";
-      const blockedNames = new Set(["settings", "t3", "t3-code", ...hostServers.map((server) => server.name)]);
+      const blockedNames = new Set([...RESERVED_SERVER_NAMES, ...hostServers.map((server) => server.name)]);
       const previousGatewayByName = new Map(
         (previous?.servers ?? []).filter((server) => server.kind === "gateway").map((server) => [server.name, server]),
       );

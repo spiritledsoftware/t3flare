@@ -12,13 +12,13 @@ import {
   DEFAULT_PI_SESSION_RETENTION_DAYS,
   MCP_RELAY_PREFIX,
   RELAY_SERVERS_ENV,
+  RESERVED_SERVER_NAMES,
   TOOL_HANDLE_ENV,
 } from "@t3flare/harness-registry";
 import { CLI_ROOTS, directoriesUp, SKILLS_MOUNT } from "@t3flare/skills";
 import { HARNESS_ROOT, normalize, REPO_ROOT, toWorkspace } from "@t3flare/workspace-client";
 
 import { codexModelRoute, type CodexRouteEndpoint } from "../provider/cli/codexGuard.ts";
-import { RESERVED_MCP_SERVER_NAMES } from "../provider/cli/relayedMcp.ts";
 import { isHttpsWithoutCredentials } from "../t3/mcpGateway.ts";
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import type { ProcessCheck, ProcessFile, ProcessLink, ProcessSeed } from "@t3flare/sandbox-image/process";
@@ -507,7 +507,7 @@ export const piMcpJson = (
   toolTimeoutSec: number,
   gatewayServers: ReadonlyArray<PiGatewayMcpServer> = [],
 ): string => {
-  const blocked = new Set([...RESERVED_MCP_SERVER_NAMES, ...servers]);
+  const blocked = new Set([...RESERVED_SERVER_NAMES, ...servers]);
   const entries: Array<[string, Record<string, unknown>]> = servers.map((server) => [
     server,
     {

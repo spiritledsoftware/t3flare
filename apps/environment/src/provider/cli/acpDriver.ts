@@ -65,7 +65,8 @@ import {
   guardSlots,
   PINNED_MODE,
 } from "./acpFlavor.ts";
-import { RESERVED_MCP_SERVER_NAMES, t3McpForCli } from "./relayedMcp.ts";
+import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
+import { t3McpForCli } from "./relayedMcp.ts";
 import { claudeEndpoints, claudeModelId, claudeModelsOf, isClaudeRelayModel } from "./claudeEndpoints.ts";
 import { CLAUDE_SIGN_IN_DRIVER, makeClaudeCliAuth } from "./claudeAuth.ts";
 import { opencodeModelId, opencodeModelsOf } from "./opencodeEndpoints.ts";
@@ -121,7 +122,7 @@ export const mergeAcpMcpActivation = (
   t3Own: ReadonlyArray<EffectAcpSchema.McpServer>,
   activationHttpMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
 ): AcpSessionRuntime.AcpSessionActivationOptions => {
-  const blockedNames = new Set([...RESERVED_MCP_SERVER_NAMES, ...relayServers.map((server) => server.name)]);
+  const blockedNames = new Set([...RESERVED_SERVER_NAMES, ...relayServers.map((server) => server.name)]);
   const httpServers = (activationHttpMcpServers ?? []).filter(isHttpMcpServer);
   const t3FromActivation = httpServers.find((server) => server.name === "t3-code");
   const gatewayHttpServers = httpServers.filter((server) => !blockedNames.has(server.name));

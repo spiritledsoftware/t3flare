@@ -310,6 +310,7 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
           });
 
           const app = yield* HttpRouter.toHttpEffect(layerCloudMcpGatewayHttp(gatewayFetch)).pipe(Effect.provide(ctx));
+          expect(yield* gatewaySvc.routes(THREAD_ID, "commissary")).toBe(false);
           const runWithCtx = Effect.runPromiseWith(ctx);
           const invoke = (request: Request) =>
             runWithCtx(

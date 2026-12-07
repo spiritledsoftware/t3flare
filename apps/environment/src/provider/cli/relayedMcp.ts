@@ -7,6 +7,7 @@
 // - Drops stdio MCP servers (refused in Cloud Environments, ADR-0024) and any un-routed HTTP server that carries
 //   headers, an OAuth client secret, or a non-HTTPS / credentialed URL so third-party secrets never enter a Container
 //   (ADR-0016). Headerless public/un-signed-in HTTPS servers pass through so OAuth sign-in notices still trigger.
+import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
 import type { ResolvedMcpServer } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpSession";
@@ -14,9 +15,6 @@ import * as Effect from "effect/Effect";
 import { agentTools } from "t3/src/mcp/resolveAgentTools.ts";
 
 import { isHttpsWithoutCredentials } from "../../t3/mcpGateway.ts";
-
-/** Built-in MCP server names that Settings → Tools entries may never shadow, even when disabled. */
-export const RESERVED_MCP_SERVER_NAMES: ReadonlySet<string> = new Set(["settings", "t3", "t3-code"]);
 
 /**
  * Rewrites verified gateway URLs to the public host and drops any server that is reserved, shadows an enabled relay
@@ -31,7 +29,7 @@ export const cliSafeMcpTools = (
 ): McpProviderSessionTools => {
   const internalGatewayPrefix = `${internalEndpoint}/up/`;
   const publicGatewayPrefix = `${publicEndpoint}/up/`;
-  const excluded = new Set([...RESERVED_MCP_SERVER_NAMES, ...relayServers]);
+  const excluded = new Set([...RESERVED_SERVER_NAMES, ...relayServers]);
   const servers: Array<ResolvedMcpServer> = [];
   for (const server of tools.servers) {
     if (excluded.has(server.name)) continue;

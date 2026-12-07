@@ -79,6 +79,8 @@ describe("GatewayMcpClient", () => {
               id: parsed.id,
               result: {
                 tools: [{ name: "create_issue", description: "Create issue", inputSchema: { type: "object" } }],
+                // Repeat cursor to prove cycle guard terminates without looping or needing an invented page limit.
+                nextCursor: "page-2",
               },
             }),
           };

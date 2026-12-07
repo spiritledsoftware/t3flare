@@ -14,12 +14,6 @@ import type {
 import type { McpCallAnswer, McpView } from "../extensions/mcp.ts";
 import { MCP_PROTOCOL_VERSION, messageOf } from "./t3McpClient.ts";
 
-/**
- * Guards `tools/list` pagination against an upstream MCP server that cycles or never clears `nextCursor` (ADR-0049:
- * named generous constant for t3flare's own machinery; surfaces itself in the server's instructions if hit).
- */
-export const MAX_LIST_PAGES = 100;
-
 interface GatewayToolDef {
   readonly name: string;
   readonly description?: string;
@@ -169,8 +163,8 @@ export class GatewayMcpClient {
     const rawTools: Array<GatewayToolDef> = [];
     let cursor: string | undefined;
     let instructions: string | undefined;
-    let truncatedByPageLimit = false;
-    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+    const seenCursors = new Set<string>();
+    for (;;) {
       const response = await this.#request(server, "tools/list", cursor === undefined ? {} : { cursor });
       if (response === undefined || response.answer.status !== 200) return undefined;
       if (instructions === undefined) instructions = response.instructions;
@@ -180,16 +174,9 @@ export class GatewayMcpClient {
       if (parsed?.error !== undefined || !Array.isArray(parsed?.result?.tools)) return undefined;
       rawTools.push(...parsed.result.tools);
       const next = parsed.result.nextCursor;
-      if (typeof next !== "string" || next === "") break;
-      if (page === MAX_LIST_PAGES - 1) {
-        truncatedByPageLimit = true;
-        break;
-      }
+      if (typeof next !== "string" || next === "" || seenCursors.has(next)) break;
+      seenCursors.add(next);
       cursor = next;
-    }
-    if (truncatedByPageLimit) {
-      const limitNote = `Tool listing stopped after t3flare's fixed MAX_LIST_PAGES limit (${MAX_LIST_PAGES} pages); later pages were omitted.`;
-      instructions = instructions === undefined ? limitNote : `${instructions}\n\n${limitNote}`;
     }
 
     const { names } = toolNamesOf(
