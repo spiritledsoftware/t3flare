@@ -64,7 +64,7 @@ jobs:
       - id: base
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - run: git submodule update --init t3code
+      - uses: ./.github/actions/checkout-t3code
 
       # No cache: a store this job saved would be restored by deploy-prod (review B4).
       - uses: ./.github/actions/setup

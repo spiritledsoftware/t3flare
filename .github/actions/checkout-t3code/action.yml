@@ -1,0 +1,63 @@
+name: Check out t3code submodule
+description: >-
+  Check out the pinned t3code submodule without walking its nested gitlinks (see bump.yml) and without cloning full
+  blob history on every CI run.
+inputs:
+  tags:
+    description: >-
+      Attach upstream tags pointing at the pinned commit so `git -C t3code tag --points-at HEAD` (serverVersion.ts)
+      resolves release tags without fetching history. Ignored when history is true.
+    required: false
+    default: "false"
+  history:
+    description: >-
+      Fetch full commit and tag history via a blobless partial clone (`--filter=blob:none`) for `git merge-base`
+      ancestry checks in bump.yml. When false, fetches only the single pinned commit (`--depth 1 --no-tags`).
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FETCH_TAGS: ${{ inputs.tags }}
+        FETCH_HISTORY: ${{ inputs.history }}
+      run: |
+        set -euo pipefail
+        git submodule init t3code
+        sha=$(git rev-parse HEAD:t3code)
+        url=$(git config --file .gitmodules --get submodule.t3code.url)
+        if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "unexpected t3code gitlink SHA: $sha" >&2
+          exit 1
+        fi
+        git_dir=$(git rev-parse --git-dir)
+        module_dir="$git_dir/modules/t3code"
+        rm -rf t3code "$module_dir"
+        mkdir -p "$git_dir/modules"
+        if [ "$FETCH_HISTORY" = "true" ]; then
+          git clone --quiet --filter=blob:none --no-checkout --separate-git-dir="$module_dir" "$url" t3code
+          git -C t3code checkout --quiet "$sha"
+        else
+          git init --quiet --separate-git-dir="$module_dir" t3code
+          git -C t3code remote add origin "$url"
+          git -C t3code fetch --quiet --depth 1 --no-tags origin "$sha"
+          git -C t3code checkout --quiet FETCH_HEAD
+          if [ "$FETCH_TAGS" = "true" ]; then
+            while IFS= read -r tag; do
+              if [ -n "$tag" ]; then
+                git -C t3code tag -- "$tag" HEAD
+              fi
+            done < <(
+              git ls-remote --tags "$url" | awk -v sha="$sha" '
+                $1 == sha && $2 ~ /^refs\/tags\// {
+                  ref = $2
+                  sub(/\^\{\}$/, "", ref)
+                  sub(/^refs\/tags\//, "", ref)
+                  seen[ref] = 1
+                }
+                END { for (t in seen) print t }
+              '
+            )
+          fi
+        fi

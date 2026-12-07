@@ -123,7 +123,10 @@ jobs:
       - id: base
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - run: git submodule update --init t3code
+      # Blobless partial clone keeps commit/tag ancestry for scripts/bump.ts (`merge-base --is-ancestor`) without historical blobs.
+      - uses: ./.github/actions/checkout-t3code
+        with:
+          history: "true"
 
       # Node, pnpm and Vite+ at package.json's versions, then a frozen install (ADR-0030). No cache: a store this job
       # saved would be restored by deploy-prod (review B4).

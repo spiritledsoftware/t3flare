@@ -101,7 +101,10 @@ jobs:
         env:
           CHECKED_SHA: ${{ inputs.checked_sha }}
 
-      - run: git submodule update --init t3code
+      # Shallow single-commit fetch plus exact-SHA tags so serverVersion.ts resolves the pinned release tag.
+      - uses: ./.github/actions/checkout-t3code
+        with:
+          tags: "true"
 
       # Node, pnpm and Vite+ at package.json's versions, then a frozen install (ADR-0030). The store cache on prod only.
       - uses: ./.github/actions/setup
