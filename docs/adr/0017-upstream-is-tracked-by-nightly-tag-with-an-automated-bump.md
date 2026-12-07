@@ -60,3 +60,7 @@ t3flare as a whole ([ADR-0038](0038-a-deployment-is-configured-outside-the-sourc
 - **A bump that lands makes the fork diverge.** Its pin commits are its own, so its `main` stops fast-forwarding from
   the Canonical repository's. An Owner who follows the Canonical repository's `main` leaves the bump off, pulls `main`
   and deploys (`docs/deploy.md`, Updating).
+
+## Refinement (#324, 2026-12-07): live `bump`-stage deploy, acceptance retry, and verify runs removed
+
+Superseded by [ADR-0037's #324 refinement](0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md#refinement-324-2026-12-07-bump-workflows-drop-live-bump-stage-deploys-acceptance-tests-and-post-land-verify-runs): `bump.yml` and `scripts/bump.ts` now check a candidate tag through relock, lock verification, `pnpm run check`, capability classification, and the upstream fingerprint — with no `test:docker`, live `bump`-stage deploy, acceptance test (or retry), stock npm `peer-laptop` check, or post-land verify run.

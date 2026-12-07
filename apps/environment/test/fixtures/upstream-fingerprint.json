@@ -445,6 +445,24 @@
       "literal": "snapshot: { ...managed, getSnapshot },",
       "ourFile": "apps/environment/src/updates/cliUpdate.ts",
       "entry": "U89"
+    },
+    {
+      "file": "apps/server/src/orchestration-v2/messageSearchIndex.ts",
+      "literal": "CASE WHEN ${text} GLOB '*[${INDEX_DROPPED_ACCENTS}]*' THEN ${stripped} ELSE ${text} END",
+      "ourFile": "apps/environment/src/platform/sqlAdapter.ts",
+      "entry": "U8"
+    },
+    {
+      "file": "apps/server/src/orchestration-v2/ThreadSearch.ts",
+      "literal": "AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')",
+      "ourFile": "apps/environment/src/platform/sqlAdapter.ts",
+      "entry": "U8"
+    },
+    {
+      "file": "apps/server/src/orchestration-v2/ThreadSearch.ts",
+      "literal": "`[${letter}${letter.toUpperCase()}${accentedForms.get(letter)?.join(\"\") ?? \"\"}]`",
+      "ourFile": "apps/environment/src/platform/sqlAdapter.ts",
+      "entry": "U8"
     }
   ],
   "files": {
@@ -453,6 +471,8 @@
     "apps/server/src/environmentTheme.ts": "73c5e9deb0deb4709578f74fac2290bdc69742f5",
     "apps/server/src/mcp/OrchestratorMcpService.ts": "3fd47ef487595a595708583955d57f5b35953de9",
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": "10d9ffe89112228259a061e60c1d3e96cd11e2b1",
+    "apps/server/src/orchestration-v2/ThreadSearch.ts": "fa359eb299e535a9818afbdd939bd2c751796467",
+    "apps/server/src/orchestration-v2/messageSearchIndex.ts": "f8b6c4c961a22b8cdcae72b4ac0892e246bf50c0",
     "apps/server/src/peer/PeerLinks.ts": "770bb2ed80799315ff113040124f863aa21a010e",
     "apps/server/src/provider/AntigravityAuth.ts": "6663bfddd9e42ac2a3c70ba68fec14ce15ecf00c",
     "apps/server/src/provider/AntigravityProvider.ts": "76df1f2215c06a805cc2494394f9a1a90dff11b7",

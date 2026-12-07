@@ -21,3 +21,10 @@ DO SQLite refuses some of what t3's queries do, so the client goes through an ad
 ## Considered Options
 
 - **Shadowing `nodeSqliteClient`**: the first design, unnecessary once the spike showed the import is harmless.
+
+## Refinement (#324, 2026-12-07): 50-byte `GLOB` patterns in `ThreadSearch` scan mode
+
+DO SQLite's 50-byte `SQLITE_MAX_LIKE_PATTERN_LENGTH` ceiling applies to `GLOB` as well as `LIKE`, and DO SQLite lacks t3's FTS5 trigram options (`069_ThreadMessageSearch`), so `ThreadSearch.messageHitsQuery` falls back to scan mode and hits two >50-byte `GLOB` patterns:
+
+- **`unaccentedMessageSearchText`** (`messageSearchIndex.ts`): emits a 54-byte `GLOB '*[${INDEX_DROPPED_ACCENTS}]*'` to strip combining accents before substring checks. `splitLongCharClassGlobs` splits any literal positive character-class `GLOB '*[...]*'` over 50 UTF-8 bytes into an equivalent `OR` chain of `<= 50`-byte `GLOB`s.
+- **`accentInsensitive` `GLOB`** (`ThreadSearch.ts`): expands ASCII letters into Latin accent character classes (>100 UTF-8 bytes even for a single letter). `rewriteLongAccentGlobs` guards `GLOB json_extract(..., '$.accentInsensitive')` with `length(CAST(... AS BLOB)) > 50 OR ...` and folds accented query tokens in the bound `substrings` JSON to their ASCII base from the pattern so non-matching ASCII rows are still rejected in SQL (preserving `LIMIT 2000` headroom) while accented candidates pass through to `ThreadSearch`'s JS `messageMatcher`.

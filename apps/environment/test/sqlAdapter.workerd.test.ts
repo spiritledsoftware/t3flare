@@ -5,6 +5,14 @@ import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 import { adaptSqlStorage, materializeCtes, sqlStats } from "../src/platform/sqlAdapter.ts";
+import {
+  FOD_NON_NFD_ACCENTED_GLOB,
+  PELICAN_LONG_GLOB,
+  RESUME_ACCENTED_GLOB,
+  SHORT_GLOB,
+  THREAD_SEARCH_SCAN_QUERY,
+  THREAD_SEARCH_SEED_SQL,
+} from "./threadSearchGlobFixture.ts";
 
 const union = (n: number) => Array.from({ length: n }, (_, i) => `SELECT ${i} AS v`).join(" UNION ALL ");
 
@@ -88,6 +96,45 @@ describe("DO SQLite adapter", () => {
         // consumed row by row, as t3's client may
       }
       expect(sqlStats.rowsWritten - before).toBe(3);
+    });
+  });
+
+  it("DO SQLite refuses ThreadSearch's 54-byte unaccentedMessageSearchText GLOB and >50-byte accentInsensitive GLOB; the adapter handles both", async () => {
+    await runInDurableObject(env.TEST_OBJECTS.getByName("accent-glob"), async (_instance, state) => {
+      for (const stmt of THREAD_SEARCH_SEED_SQL) state.storage.sql.exec(stmt);
+
+      // Raw DO SQLite refuses both the 54-byte combining-mark GLOB (even on short ASCII queries) and long accentInsensitive GLOBs.
+      expect(() => state.storage.sql.exec(THREAD_SEARCH_SCAN_QUERY, SHORT_GLOB).toArray()).toThrow(
+        /LIKE or GLOB pattern too complex/,
+      );
+      expect(() => state.storage.sql.exec(THREAD_SEARCH_SCAN_QUERY, PELICAN_LONG_GLOB).toArray()).toThrow(
+        /LIKE or GLOB pattern too complex/,
+      );
+
+      const sql = adaptSqlStorage(state.storage.sql);
+      const errorsBefore = sqlStats.errors.length;
+      expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, PELICAN_LONG_GLOB).toArray()).toEqual([
+        { id: 1 },
+        { id: 2 },
+        { id: 3 },
+      ]);
+      // Accented query (`résumé`) finds unaccented (4) and chunk-1/chunk-2 combining-mark (5, 8) rows while still filtering ASCII misses (1, 6, 7).
+      expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, RESUME_ACCENTED_GLOB).toArray()).toEqual([
+        { id: 2 },
+        { id: 3 },
+        { id: 4 },
+        { id: 5 },
+        { id: 8 },
+      ]);
+      // Non-NFD accented query (`fød`) folds `ø` → `o` so ASCII `fod` (7) matches while `hello` (6) is filtered out.
+      expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, FOD_NON_NFD_ACCENTED_GLOB).toArray()).toEqual([
+        { id: 2 },
+        { id: 3 },
+        { id: 7 },
+      ]);
+      // Patterns <= 50 UTF-8 bytes still run GLOB directly in DO SQLite once the 54-byte combining-mark GLOB is split.
+      expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, SHORT_GLOB).toArray()).toEqual([{ id: 1 }, { id: 2 }]);
+      expect(sqlStats.errors.length).toBe(errorsBefore);
     });
   });
 });

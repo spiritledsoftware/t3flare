@@ -6,15 +6,14 @@
 // or a workflow input is validated against `apps/environment/src/updates/pins.ts`'s patterns before it is used. Outputs
 // go to $GITHUB_OUTPUT as `name=value` lines. A pin travels as one string (`t3:<tag>`, `cli:<cli>:<version>`).
 //
-//   plan-t3 --event <e> [--tag <t>] [--land true] [--verify <what>]   bump.yml: skip, bump or land (mode, tag, pin, sha)
+//   plan-t3 --event <e> [--tag <t>] [--land true]                     bump.yml: skip, bump or land (mode, tag, pin, sha)
 //   check-proposal --kind t3|cli --dir <artifact dir> (--gate <g> [--tag <t>] | --cli <c> [--running <v>])
 //                       no token: the report read and the bundled commit checked (changed, pin, sha, gate, call_land;
-//                       and for the PR's body: unclassified, retried, t3_type_errors, fingerprint)
+//                       and for the PR's body: unclassified, t3_type_errors, fingerprint)
 //   publish-proposal --pin <pin> --sha <sha> --gate <g>      token: push `bump/*`, mark the commit proven
 //   land-plan --pin <pin> [--sha <sha>]   land.yml: land (the branch's tip is `sha`, proven) or deploy-only
-//                                         (mode, branch, sha, verify)
+//                                         (mode, branch, sha)
 //   landed-branches --pin <pin>           the `bump/*` branches a land deletes, one a line
-//   issue-body --verify <what> [--file <report>]                       a failed verify run's issue body (A3)
 //   install-yaml                          `yaml` at main's locked version, checked against the lock's integrity
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -54,7 +53,6 @@ import {
   recentBumpReports,
   setProven,
   t3TagsOf,
-  thisRunUrl,
 } from "./lib/updatesGit.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -149,7 +147,6 @@ switch (command) {
       event: event as "schedule" | "workflow_dispatch",
       tag: tagInput,
       land: option("land") === "true",
-      verify: (option("verify") ?? "") !== "",
       newest,
       mainTag,
       branch,
@@ -200,11 +197,8 @@ switch (command) {
       );
       if (checked.status !== 0) fail("the land check refused the proposed pin");
     }
-    // For the pull request's body only (U4, U18): validated names and a boolean, never part of a decision.
-    const notes =
-      kind === "t3"
-        ? bumpReportNotes(text)
-        : { unclassified: [], acceptanceRetried: false, t3TypeErrors: 0, fingerprint: [] };
+    // For the pull request's body only (U4, U10, T2): validated names and a count, never part of a decision.
+    const notes = kind === "t3" ? bumpReportNotes(text) : { unclassified: [], t3TypeErrors: 0, fingerprint: [] };
     output({
       changed: String(report.changed),
       pin: pinText(pin as Pin),
@@ -212,7 +206,6 @@ switch (command) {
       gate: report.gate,
       call_land: String(report.callLand),
       unclassified: notes.unclassified.join(", "),
-      retried: String(notes.acceptanceRetried),
       t3_type_errors: String(notes.t3TypeErrors),
       fingerprint: notes.fingerprint.join("; "),
     });
@@ -251,10 +244,8 @@ switch (command) {
       });
     }
     const branch = branchOf(pin);
-    // What the verify run is named after (D18).
-    const verify = pin.kind === "t3" ? `t3code ${pin.tag}` : `${pin.cli} ${pin.version}`;
     if (mode === "deploy-only") {
-      output({ mode, branch, sha: git(["rev-parse", "origin/main"], root).out, verify });
+      output({ mode, branch, sha: git(["rev-parse", "origin/main"], root).out });
       break;
     }
     // Review B1: land exactly the commit a trusted job proved, and only while the branch still points at it.
@@ -270,37 +261,11 @@ switch (command) {
     if (refusal !== undefined) fail(refusal);
     if (!git(["fetch", "--quiet", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], root).ok)
       fail(`could not fetch ${branch}`);
-    output({ mode, branch, sha: sha!, verify });
+    output({ mode, branch, sha: sha! });
     break;
   }
   case "landed-branches": {
     for (const branch of landedBranches(pinArg(), bumpBranches())) console.log(branch);
-    break;
-  }
-  case "issue-body": {
-    const verify = (option("verify") ?? "").replace(/[^\w .:@/+-]/g, "").slice(0, 120) || "an Update";
-    let step = "setup, before the report";
-    const file = option("file");
-    if (file !== undefined && fs.existsSync(file)) {
-      try {
-        const report = JSON.parse(fs.readFileSync(file, "utf8")) as { steps?: Array<{ name?: unknown; ok?: unknown }> };
-        const failed = report.steps?.find((candidate) => candidate.ok === false)?.name;
-        // Untrusted text: only plain characters, short, and shown as code.
-        if (typeof failed === "string") step = failed.replace(/[^\w .,:()/'-]/g, "").slice(0, 160) || step;
-      } catch {
-        step = "unreadable report";
-      }
-    }
-    console.log(
-      [
-        `The Full gate did not pass on main after **${verify}** landed through an in-app Update (ADR-0037).`,
-        "",
-        `- Failed step: \`${step}\``,
-        `- Run: ${thisRunUrl()}`,
-        "",
-        "Prod runs it. Recovery: Safe mode, then a revert by the owner (in-app updates plan D15).",
-      ].join("\n"),
-    );
     break;
   }
   case "install-yaml": {

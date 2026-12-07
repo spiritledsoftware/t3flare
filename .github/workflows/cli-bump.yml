@@ -1,25 +1,21 @@
 name: CLI bump
 
-# ADR-0037 (in-app updates plan D22; SPI-1465): move one CLI agent's pin in the Workspace image (the pi CLI, Codex,
-# Claude Code or Antigravity) to its newest version, prove it on the `bump` stage, and land it. t3's provider-update
-# button dispatches it through the Environment DO (`t3flare-cli-update <cli>`, D21), which finds the run by its name,
-# `CLI update <update_id>`.
+# ADR-0037 (SPI-1465): move one CLI agent's pin in the Workspace image (the pi CLI, Codex, Claude Code or Antigravity)
+# to its newest version, check it against t3code's compatibility manifest and CLI manifest test, and land it. t3's
+# provider-update button dispatches it through the Environment DO (`t3flare-cli-update <cli>`), which finds the run by
+# its name, `CLI update <update_id>`.
 # `pnpm run cli-bump` (scripts/cli-bump.ts) does the work: a version equal to the pin ends the run as unchanged, and a
-# failure leaves the pin as it was. The gate is `pnpm run check`, a `bump` stage deploy with the new image, and the
-# acceptance test's core plus that CLI's sub-test; the full test:docker and every CLI's sub-test run in the verify run
-# after the land (bump.yml, D18). Shares the `bump` concurrency group with bump.yml (`queue: max`, nothing cancelled).
+# failure leaves the pin as it was. No live stage deploy or live CLI acceptance test runs here; `deploy-prod.yml` runs
+# `pnpm run check` and its read-only smoke check after `land.yml` fast-forwards `main`. Shares the `bump` concurrency
+# group with bump.yml (`queue: max`, nothing cancelled).
 #
 # Trust (review F1, B1, B4), as bump.yml: only the `bump` job runs upstream and dependency code, with a token that reads
-# contents and nothing else and no dependency cache; it hands the proven commit to the trusted `publish` job as an
+# contents and nothing else, no secrets, and no dependency cache; it hands the commit to the trusted `publish` job as an
 # artifact (a git bundle and its report). `publish` checks the commit with main's own `scripts/land-check.ts` (the pin
 # made again from main's files and compared byte for byte) in a step with no token, then pushes
 # `bump/cli-<cli>-<version>`, marks it proven, and calls land.yml with that exact commit. `running` is the version prod
 # runs (the Environment DO sends it): when main already holds the newest pin and prod does not run it, the run only
 # deploys main (review F2). `dry_run` runs the path through the check and pushes, marks and lands nothing (review B3).
-#
-# Needs the Deployment settings and the `bump` environment's secrets and variables, as bump.yml (see there), in the bump
-# job's CLI bump step only; prod's never reach it
-# (land.yml's job enters only the `land` environment, whose one secret is its deploy key).
 
 run-name: ${{ inputs.update_id && format('CLI update {0}', inputs.update_id) || format('CLI bump {0}', inputs.cli) }}
 
@@ -34,7 +30,7 @@ on:
         description: "The in-app Update's id, which names the run"
         required: false
       dry_run:
-        description: "Prove the newest version on the bump stage; commit, push and land nothing"
+        description: "Check the newest version; commit, push and land nothing"
         type: boolean
         default: false
       running:
@@ -49,12 +45,10 @@ concurrency:
   queue: max
 
 jobs:
-  # Untrusted: runs upstream and dependency code; its token reads contents only.
+  # Untrusted: runs upstream and dependency code; its token reads contents only and it holds no secrets.
   bump:
     runs-on: ubuntu-latest
-    # An Update's run fails within 20 minutes (ADR-0037, D7).
-    timeout-minutes: ${{ inputs.update_id && 20 || 45 }}
-    environment: bump
+    timeout-minutes: 10
     permissions:
       contents: read
     env:
@@ -77,12 +71,6 @@ jobs:
         with:
           cache: "false"
 
-      - name: Mask the Model endpoint
-        run: node apps/environment/scripts/mask-endpoint.ts
-        env:
-          T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
-          T3FLARE_ANTIGRAVITY_API_KEY: ${{ secrets.T3FLARE_ANTIGRAVITY_API_KEY }}
-
       - name: CLI bump
         run: |
           # Committed here (locally) even on a dry run, so the trusted job can check it; nothing pushes it.
@@ -92,17 +80,6 @@ jobs:
           pnpm run cli-bump "${args[@]}"
         env:
           CLI: ${{ inputs.cli }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
-          T3FLARE_ANTIGRAVITY_API_KEY: ${{ secrets.T3FLARE_ANTIGRAVITY_API_KEY }}
-          T3FLARE_GITHUB_APP_ID: ${{ secrets.T3FLARE_GITHUB_APP_ID }}
-          T3FLARE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.T3FLARE_GITHUB_APP_PRIVATE_KEY }}
-          T3FLARE_ACCESS_TEAM_DOMAIN: ${{ vars.T3FLARE_ACCESS_TEAM_DOMAIN }}
-          T3FLARE_WORKERS_DEV_SUBDOMAIN: ${{ vars.T3FLARE_WORKERS_DEV_SUBDOMAIN }}
-          T3FLARE_OWNER_EMAIL: ${{ secrets.T3FLARE_OWNER_EMAIL }}
-          T3FLARE_FIXTURE_REPO: ${{ vars.T3FLARE_FIXTURE_REPO }}
-          T3FLARE_T3_TRACK: ${{ vars.T3FLARE_T3_TRACK }}
 
       - name: Report
         if: always()
@@ -111,7 +88,7 @@ jobs:
             {
               echo "## CLI bump"
               echo '```json'
-              jq '{ok, cli, gate, from, to, changed, pins, note, steps: [.steps[] | {name, ok, seconds}], acceptance: (.acceptance | if . then {ok, failures} else null end)}' cli-bump-report.json
+              jq '{ok, cli, gate, from, to, changed, pins, note, steps: [.steps[] | {name, ok, seconds}]}' cli-bump-report.json
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
