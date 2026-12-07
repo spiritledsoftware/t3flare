@@ -227,6 +227,8 @@ export interface WorkspaceRpc {
     readonly timeoutMs?: number;
   }): Promise<{ readonly ok: boolean; readonly head?: string; readonly error?: string }>;
   destroy(): Promise<{ readonly destroyed: true }>;
+  /** Reclaims unreferenced `dofs` SQLite blobs, manifests, and obsolete tombstones on stopped/tombstoned Workspaces. */
+  compact?(options?: { readonly force?: boolean }): Promise<unknown>;
   /** SPI-1324: `timeoutMs`, the checkpoint time limit (`checkpointMinutes`) in ms; absent, the Workspace DO's default. */
   refTips(input?: {
     readonly timeoutMs?: number;

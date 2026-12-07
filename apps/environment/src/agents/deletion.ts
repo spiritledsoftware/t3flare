@@ -655,6 +655,24 @@ export const sweep = async (
   }
   // Read whole above (the Sweep stops before here on a failed read): a thread t3 no longer holds is never met again.
   if (!dry) sweptSessions?.keepOnly(references.threadIds);
+  // Compact remaining tombstoned Workspaces (kept tombstones and those still in grace) so pre-existing bloated
+  // `.wt/...` DOs reclaim dead VFS blobs and stale temp files without waiting for a Container start/stop.
+  if (!dry && !cut) {
+    for (const row of services.workspaces.list()) {
+      if (row.state !== "tombstoned") continue;
+      const rpc = workspaceRpc(row.id);
+      if (typeof rpc.compact !== "function") continue;
+      try {
+        await rpc.compact();
+      } catch (error) {
+        if (isSubrequestLimit(error)) {
+          endAtSubrequestLimit();
+          break;
+        }
+        console.warn(JSON.stringify({ t3flare: "sweep-compact-failed", id: row.id, error: String(error) }));
+      }
+    }
+  }
   // The cost guard runs with purging off too (ADR-0043 §4): a Container no Workspace holds is stopped, no files go. Past
   // the subrequest limit it waits for the next pass.
   const costGuard = cut ? [] : await guardCost(dry);
