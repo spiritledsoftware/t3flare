@@ -9,10 +9,20 @@ import {
   materializeCtes,
   rewriteCompoundSelects,
   rewriteLongAccentGlobs,
+  splitLongCharClassGlobs,
   splitWith,
   sqlLiteral,
 } from "../src/platform/sqlAdapter.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
+import {
+  FOD_NON_NFD_ACCENTED_GLOB,
+  PELICAN_LONG_GLOB,
+  RESUME_ACCENTED_GLOB,
+  SHORT_GLOB,
+  THREAD_SEARCH_SCAN_QUERY,
+  THREAD_SEARCH_SEED_SQL,
+  UNACCENTED_MESSAGE_SQL,
+} from "./threadSearchGlobFixture.ts";
 
 const rows = (sql: ReturnType<typeof nodeSqlStorage>, query: string, ...params: Array<unknown>) =>
   Array.from(sql.exec(query, ...params).raw());
@@ -114,41 +124,51 @@ describe("splitWith and materializeCtes", () => {
   });
 });
 
-describe("rewriteLongAccentGlobs", () => {
-  it("guards ThreadSearch's accentInsensitive GLOB over 50 UTF-8 bytes and leaves unrelated queries alone", () => {
-    expect(rewriteLongAccentGlobs("SELECT * FROM items WHERE label GLOB '*foo*'")).toBe(
-      "SELECT * FROM items WHERE label GLOB '*foo*'",
-    );
-    const notGlob = "SELECT 1 WHERE message.text NOT GLOB json_extract(substring.value, '$.accentInsensitive')";
-    expect(rewriteLongAccentGlobs(notGlob)).toBe(notGlob);
+describe("splitLongCharClassGlobs and rewriteLongAccentGlobs", () => {
+  it("splits >50-byte literal character-class GLOBs (unaccentedMessageSearchText) into <=50-byte OR chunks with equal results", () => {
+    const query = `SELECT id, ${UNACCENTED_MESSAGE_SQL} AS text FROM messages ORDER BY id`;
+    const rewritten = splitLongCharClassGlobs(query);
+    expect(rewritten).not.toBe(query);
+    for (const match of rewritten.matchAll(/GLOB '([^']*)'/g)) {
+      expect(Buffer.byteLength(match[1]!, "utf8")).toBeLessThanOrEqual(50);
+    }
+    const sql = nodeSqlStorage();
+    for (const stmt of THREAD_SEARCH_SEED_SQL) sql.exec(stmt);
+    expect(rows(sql, rewritten)).toEqual(rows(sql, query));
+    // Decomposed `re\u0301sume\u0301` (row 5) strips combining marks to `resume`.
+    expect(rows(sql, rewritten)[4]).toEqual([5, "resume"]);
+  });
 
-    const query = `SELECT id FROM msgs WHERE NOT EXISTS (
-      SELECT 1 FROM (SELECT text) AS message, json_each(?) AS substring
-      WHERE instr(lower(message.text), json_extract(substring.value, '$.token')) = 0
-        AND NOT (
-          (json_extract(substring.value, '$.accented') OR instr(CAST(message.text AS BLOB), x'c3') > 0)
-          AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')
-        )
-    ) ORDER BY id`;
-    const rewritten = rewriteLongAccentGlobs(query);
-    expect(rewritten).toContain(
-      "(length(CAST(json_extract(substring.value, '$.accentInsensitive') AS BLOB)) > 50 OR message.text GLOB json_extract(substring.value, '$.accentInsensitive'))",
-    );
+  it("guards accentInsensitive GLOBs over 50 bytes, folds accented query tokens for ASCII filtering, and leaves unrelated SQL alone", () => {
+    expect(rewriteLongAccentGlobs("SELECT * FROM items WHERE label GLOB '*foo*'")).toEqual({
+      query: "SELECT * FROM items WHERE label GLOB '*foo*'",
+      params: [],
+    });
+    const notGlob = "SELECT 1 WHERE message.text NOT GLOB json_extract(substring.value, '$.accentInsensitive')";
+    expect(rewriteLongAccentGlobs(notGlob)).toEqual({ query: notGlob, params: [] });
 
     const sql = nodeSqlStorage();
-    sql.exec("CREATE TABLE msgs (id INTEGER PRIMARY KEY, text TEXT)");
-    sql.exec("INSERT INTO msgs VALUES (1, 'pelican'), (2, 'pélican'), (3, 'résumé'), (4, 'hello')");
-    const shortGlob = JSON.stringify([{ token: "fx", accentInsensitive: "*[fF][xX]*", accented: false }]);
-    expect(rows(sql, rewritten, shortGlob)).toEqual(rows(sql, query, shortGlob));
+    for (const stmt of THREAD_SEARCH_SEED_SQL) sql.exec(stmt);
 
-    const longGlob = JSON.stringify([
-      {
-        token: "pelican",
-        accentInsensitive: "*[pP][eEèéêëēĕėęěȅȇẹẻẽếềểễệ][lL][iIìíîïĩīĭįı][cC][aAàáâãäåāăą][nN]*",
-        accented: false,
-      },
+    // Short GLOB (<= 50 bytes): identical to original SQL.
+    expect(Array.from(adaptedExec(sql, THREAD_SEARCH_SCAN_QUERY, [SHORT_GLOB]).raw())).toEqual(
+      rows(sql, THREAD_SEARCH_SCAN_QUERY, SHORT_GLOB),
+    );
+    // ASCII query: keeps ASCII hit (1) and accented candidates (2, 3), rejects ASCII misses (4, 5, 6, 7).
+    expect(Array.from(adaptedExec(sql, THREAD_SEARCH_SCAN_QUERY, [PELICAN_LONG_GLOB]).raw())).toEqual([[1], [2], [3]]);
+    // Accented query (`résumé`): keeps accented candidates (2, 3) plus unaccented (4) and combining-mark (5) hits,
+    // while still filtering non-matching ASCII rows (1, 6, 7) in SQL so LIMIT 2000 is not flooded.
+    expect(Array.from(adaptedExec(sql, THREAD_SEARCH_SCAN_QUERY, [RESUME_ACCENTED_GLOB]).raw())).toEqual([
+      [2],
+      [3],
+      [4],
+      [5],
     ]);
-    // Keeps matching ASCII row (1) and passes accented candidates (2, 3) to JS messageMatcher, while filtering ASCII miss (4).
-    expect(rows(sql, rewritten, longGlob)).toEqual([[1], [2], [3]]);
+    // Non-NFD accented query (`fød`): folds `ø` → `o` from the pattern so ASCII `fod` (7) passes and `hello` (6) is rejected.
+    expect(Array.from(adaptedExec(sql, THREAD_SEARCH_SCAN_QUERY, [FOD_NON_NFD_ACCENTED_GLOB]).raw())).toEqual([
+      [2],
+      [3],
+      [7],
+    ]);
   });
 });

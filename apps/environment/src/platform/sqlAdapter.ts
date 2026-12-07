@@ -6,7 +6,7 @@
 // | 100 bound parameters                                       | inline escaped literals above 100              |
 // | 5 terms per compound SELECT                                | regroup UNION chains into nested subqueries    |
 // | ~100 view/subquery expansions per statement (production)   | run each CTE alone, pass rows on via json_each |
-// | 50-byte LIKE / GLOB patterns (ThreadSearch accent GLOBs)   | guard accentInsensitive GLOB > 50 bytes to JS  |
+// | 50-byte LIKE / GLOB patterns (ThreadSearch scan GLOBs)     | split char-class GLOBs; guard accentInsensitive|
 // | storage PRAGMAs t3 reads every minute are not authorized   | answered here with 0 (cost audit F8)          |
 //
 // Everything here is pure text work over `SqlStorage.exec`, so it is tested on Node against real SQLite
@@ -427,32 +427,267 @@ const counted = (cursor: Rows): Rows => {
  */
 const STORAGE_PRAGMA_READ = /^\s*PRAGMA\s+(auto_vacuum|page_count|freelist_count)\s*;?\s*$/i;
 
+const UTF8 = new TextEncoder();
+const utf8Bytes = (text: string): number => UTF8.encode(text).byteLength;
+
+/** Words that terminate a left-hand SQL expression when walking backward from `GLOB`. */
+const EXPR_BOUNDARY_KEYWORDS = new Set([
+  "WHEN",
+  "WHERE",
+  "AND",
+  "OR",
+  "NOT",
+  "THEN",
+  "ELSE",
+  "ON",
+  "CASE",
+  "SELECT",
+  "HAVING",
+  "FROM",
+  "SET",
+  "VALUES",
+  "RETURN",
+]);
+
+/** Walks backward from `end` (just before `GLOB`) to find the start index of the LHS SQL expression, or -1. */
+const exprStartBefore = (text: string, end: number): number => {
+  let i = end - 1;
+  while (i >= 0 && /\s/.test(text[i]!)) i--;
+  if (i < 0) return -1;
+  let depth = 0;
+  let start = i;
+  for (; i >= 0; i--) {
+    const ch = text[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      // Walk backward across a quoted string (including doubled quote escapes like `''`).
+      const quote = ch;
+      i--;
+      while (i >= 0) {
+        if (text[i] === quote) {
+          if (i > 0 && text[i - 1] === quote) {
+            i -= 2;
+            continue;
+          }
+          break;
+        }
+        i--;
+      }
+      if (i < 0) return -1;
+      start = i;
+      continue;
+    }
+    if (ch === ")") {
+      depth++;
+      start = i;
+      continue;
+    }
+    if (ch === "(") {
+      if (depth === 0) break;
+      depth--;
+      start = i;
+      continue;
+    }
+    if (depth > 0) {
+      start = i;
+      continue;
+    }
+    if (ch === "," || ch === ";") break;
+    if (/\s/.test(ch)) {
+      // Peek at the word immediately before this whitespace: stop if it is a boundary keyword.
+      let j = i - 1;
+      while (j >= 0 && /\s/.test(text[j]!)) j--;
+      if (j < 0) break;
+      const wordEnd = j + 1;
+      while (j >= 0 && /[\w$]/.test(text[j]!)) j--;
+      const prevWord = text.slice(j + 1, wordEnd).toUpperCase();
+      if (prevWord === "" || EXPR_BOUNDARY_KEYWORDS.has(prevWord)) break;
+      // Only continue past whitespace for compound expressions that do not start a new clause.
+      break;
+    }
+    start = i;
+  }
+  const expr = text.slice(start, end).trim();
+  if (expr === "" || EXPR_BOUNDARY_KEYWORDS.has(expr.toUpperCase())) return -1;
+  return start;
+};
+
+/** Splits `chars` into UTF-8 chunks so `*[chunk]*` stays at or under `MAX_LIKE_PATTERN_BYTES`. */
+const splitGlobChars = (chars: string): Array<string> => {
+  const limit = MAX_LIKE_PATTERN_BYTES - 4; // `*[` + `]*`
+  const chunks: Array<string> = [];
+  let current = "";
+  let bytes = 0;
+  for (const ch of chars) {
+    const len = utf8Bytes(ch);
+    if (bytes + len > limit && current !== "") {
+      chunks.push(current);
+      current = ch;
+      bytes = len;
+    } else {
+      current += ch;
+      bytes += len;
+    }
+  }
+  if (current !== "") chunks.push(current);
+  return chunks;
+};
+
+/**
+ * Splits any literal single-class `GLOB '*[<chars>]*'` whose UTF-8 pattern exceeds DO SQLite's 50-byte limit
+ * (notably `t3code`'s `unaccentedMessageSearchText` 54-byte `GLOB '*[${INDEX_DROPPED_ACCENTS}]*'`) into an
+ * equivalent disjunction `(<expr> GLOB '*[<chunk1>]*' OR <expr> GLOB '*[<chunk2>]*')`.
+ */
+export const splitLongCharClassGlobs = (query: string): string => {
+  if (!/\bGLOB\s+'\*\[/i.test(query)) return query;
+  let out = "";
+  let copied = 0;
+  for (let i = 0; i < query.length; i++) {
+    const skip = skipQuotedOrComment(query, i);
+    if (skip !== -1) {
+      i = skip;
+      continue;
+    }
+    const globMatch = /^GLOB(\s+)'/i.exec(wordAt(query, i));
+    if (globMatch === null) continue;
+    const quoteStart = i + 4 + globMatch[1]!.length;
+    let quoteEnd = quoteStart + 1;
+    let literal = "";
+    while (quoteEnd < query.length) {
+      if (query[quoteEnd] === "'") {
+        if (query[quoteEnd + 1] === "'") {
+          literal += "'";
+          quoteEnd += 2;
+          continue;
+        }
+        break;
+      }
+      literal += query[quoteEnd]!;
+      quoteEnd++;
+    }
+    if (quoteEnd >= query.length) continue;
+    if (!literal.startsWith("*[") || !literal.endsWith("]*") || utf8Bytes(literal) <= MAX_LIKE_PATTERN_BYTES) {
+      i = quoteEnd;
+      continue;
+    }
+    const chars = literal.slice(2, -2);
+    // Only split pure positive character lists (no ranges, negations, nested brackets, or quotes).
+    if (chars === "" || /[\]^'-]/.test(chars)) {
+      i = quoteEnd;
+      continue;
+    }
+    const exprStart = exprStartBefore(query, i);
+    if (exprStart < copied) {
+      i = quoteEnd;
+      continue;
+    }
+    const expr = query.slice(exprStart, i).trim();
+    const chunks = splitGlobChars(chars);
+    if (chunks.length <= 1) {
+      i = quoteEnd;
+      continue;
+    }
+    out += query.slice(copied, exprStart);
+    out += `(${chunks.map((chunk) => `${expr} GLOB '*[${chunk}]*'`).join(" OR ")})`;
+    copied = quoteEnd + 1;
+    i = quoteEnd;
+  }
+  return copied === 0 ? query : out + query.slice(copied);
+};
+
+/**
+ * Extracts the lowercase ASCII-folded token from `ThreadSearch.accentInsensitiveGlob`'s `*[aA...][bB...]*` pattern,
+ * or null if the pattern does not have that exact shape.
+ */
+const foldedTokenFromAccentGlob = (pattern: string): string | null => {
+  if (!pattern.startsWith("*") || !pattern.endsWith("*")) return null;
+  const inner = pattern.slice(1, -1);
+  let folded = "";
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === "[") {
+      const close = inner.indexOf("]", i + 1);
+      if (close === -1) return null;
+      const body = inner.slice(i + 1, close);
+      if (body.length === 1) {
+        folded += body;
+      } else if (/^[a-z][A-Z]/.test(body) && body[0]!.toUpperCase() === body[1]) {
+        folded += body[0]!;
+      } else {
+        return null;
+      }
+      i = close;
+    } else {
+      folded += inner[i]!;
+    }
+  }
+  return folded;
+};
+
+/**
+ * Rewrites bound `ThreadSearch.messageHitsQuery` `substrings` JSON arrays so accented tokens whose `accentInsensitive`
+ * `GLOB` exceeds 50 bytes filter ASCII messages via their ASCII-folded token (`instr(lower(message.text), folded)`)
+ * while accented messages still pass through via `MESSAGE_HOLDS_ACCENTED_LATIN` to JS `messageMatcher`.
+ */
+const foldAccentedSubstringsParam = (param: unknown): unknown => {
+  if (typeof param !== "string" || !param.includes('"accentInsensitive"')) return param;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(param);
+  } catch {
+    return param;
+  }
+  if (!Array.isArray(parsed)) return param;
+  let changed = false;
+  const next = parsed.map((entry: unknown) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+    const record = entry as Record<string, unknown>;
+    if (
+      record.accented !== true ||
+      typeof record.accentInsensitive !== "string" ||
+      utf8Bytes(record.accentInsensitive) <= MAX_LIKE_PATTERN_BYTES
+    )
+      return entry;
+    const folded = foldedTokenFromAccentGlob(record.accentInsensitive);
+    if (folded === null || folded === "") return entry;
+    changed = true;
+    return { ...record, token: folded, accented: false };
+  });
+  return changed ? JSON.stringify(next) : param;
+};
+
 /**
  * t3's `ThreadSearch.messageHitsQuery` pre-filters scan-mode candidates with
  * `message.text GLOB json_extract(substring.value, '$.accentInsensitive')`, where `accentInsensitive` expands each
  * ASCII letter into its Latin accent character class (often >100 UTF-8 bytes even for a single letter). DO SQLite
  * enforces `SQLITE_MAX_LIKE_PATTERN_LENGTH = 50` bytes on both `LIKE` and `GLOB` and refuses longer patterns with
- * `LIKE or GLOB pattern too complex`. Guarding the `GLOB` with a 50-byte UTF-8 length check passes accented candidates
- * through to `ThreadSearch`'s JS `messageMatcher` (which performs the exact accent-insensitive match) while keeping
- * SQL `instr(lower(...))` filtering intact for ASCII messages and evaluating `GLOB` normally when <= 50 bytes.
+ * `LIKE or GLOB pattern too complex`. Guarding the `GLOB` with a 50-byte UTF-8 length check (and folding accented
+ * query tokens to ASCII for SQL pre-filtering) passes accented candidates through to `ThreadSearch`'s JS
+ * `messageMatcher` while keeping SQL `instr(lower(...))` filtering intact for ASCII messages and evaluating `GLOB`
+ * normally when <= 50 bytes.
  */
 const ACCENT_GLOB = /\b([A-Za-z_][\w.]*)\s+GLOB\s+(json_extract\([^)]+,\s*'\$\.accentInsensitive'\))/gi;
 
-export const rewriteLongAccentGlobs = (query: string): string =>
-  !query.includes("accentInsensitive")
-    ? query
-    : query.replace(ACCENT_GLOB, (match, lhs: string, patternExpr: string) =>
-        lhs.toUpperCase() === "NOT"
-          ? match
-          : `(length(CAST(${patternExpr} AS BLOB)) > ${MAX_LIKE_PATTERN_BYTES} OR ${match})`,
-      );
+export const rewriteLongAccentGlobs = (
+  query: string,
+  params: ReadonlyArray<unknown> = [],
+): { readonly query: string; readonly params: ReadonlyArray<unknown> } => {
+  if (!query.includes("accentInsensitive")) return { query, params };
+  let rewritten = false;
+  const nextQuery = query.replace(ACCENT_GLOB, (match, lhs: string, patternExpr: string) => {
+    if (lhs.toUpperCase() === "NOT") return match;
+    rewritten = true;
+    return `(length(CAST(${patternExpr} AS BLOB)) > ${MAX_LIKE_PATTERN_BYTES} OR ${match})`;
+  });
+  if (!rewritten) return { query, params };
+  return { query: nextQuery, params: params.map(foldAccentedSubstringsParam) };
+};
 
 /** `exec` with the adapter's rewrites: what t3's SQL client calls through `storageForClient`. */
 export const adaptedExec = (target: SqlStorage, raw: string, params: ReadonlyArray<unknown>): Rows => {
   const pragma = STORAGE_PRAGMA_READ.exec(raw)?.[1];
   if (pragma !== undefined) return rowsCursor([pragma.toLowerCase()], [[0]]);
-  let query = rewriteLongAccentGlobs(rewriteCompoundSelects(raw));
-  let bound = params;
+  const accentRewritten = rewriteLongAccentGlobs(splitLongCharClassGlobs(rewriteCompoundSelects(raw)), params);
+  let query = accentRewritten.query;
+  let bound = accentRewritten.params;
   if (params.length > MAX_BOUND_PARAMETERS) {
     sqlStats.statementsInlined++;
     sqlStats.maxParameters = Math.max(sqlStats.maxParameters, params.length);

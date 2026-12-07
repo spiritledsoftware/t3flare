@@ -139,30 +139,27 @@ describe("a bump job's report, read by a trusted job", () => {
     expect(readBumpReport("[]", { kind: "t3", gate: "full" })).toMatch(/not a JSON object/);
   });
 
-  it("tells the pull request only flag-shaped names, whether the acceptance test was retried, and a count (U4, U10, U18)", () => {
+  it("tells the pull request only flag-shaped names and a count (U4, U10)", () => {
     expect(
       bumpReportNotes(
         JSON.stringify({
           unclassifiedCapabilities: ["newFlag", "x\n## injected", 3, "$(rm -rf)"],
-          acceptanceRetry: { firstFailures: [] },
           t3TypeErrors: 2,
         }),
       ),
     ).toEqual({
       unclassified: ["newFlag"],
-      acceptanceRetried: true,
       t3TypeErrors: 2,
       fingerprint: [],
     });
-    expect(
-      bumpReportNotes(
-        JSON.stringify({ unclassifiedCapabilities: null, acceptanceRetry: null, t3TypeErrors: "2\n::x" }),
-      ),
-    ).toEqual({ unclassified: [], acceptanceRetried: false, t3TypeErrors: 0, fingerprint: [] });
+    expect(bumpReportNotes(JSON.stringify({ unclassifiedCapabilities: null, t3TypeErrors: "2\n::x" }))).toEqual({
+      unclassified: [],
+      t3TypeErrors: 0,
+      fingerprint: [],
+    });
     expect(bumpReportNotes(JSON.stringify({ t3TypeErrors: 1.5 }))).toMatchObject({ t3TypeErrors: 0 });
     expect(bumpReportNotes("nope")).toEqual({
       unclassified: [],
-      acceptanceRetried: false,
       t3TypeErrors: 0,
       fingerprint: [],
     });
@@ -255,7 +252,7 @@ describe("what a bump.yml run does", () => {
     commits,
   });
 
-  it("hourly: skips a pinned nightly or any proven branch, and bumps an unproven branch (A1)", () => {
+  it("hourly: skips a pinned nightly or one proposed through the Full gate, and bumps one only the Update gate proved (A1)", () => {
     expect(planT3({ track: "nightly", event: "schedule", land: false, newest: NEXT, mainTag: NEXT })).toMatchObject({
       mode: "skip",
     });
@@ -278,7 +275,7 @@ describe("what a bump.yml run does", () => {
         mainTag: TAG,
         branch: branch("update"),
       }),
-    ).toMatchObject({ mode: "skip" });
+    ).toMatchObject({ mode: "bump", tag: NEXT });
     // A forged branch (no proof) does not hide a nightly.
     expect(
       planT3({

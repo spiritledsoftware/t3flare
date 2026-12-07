@@ -575,7 +575,7 @@ The t3 pin without its `v`: the version the Cloud Environment and its web client
 _Avoid_: app version, t3 version
 
 **t3 bump**:
-Moving the t3 pin forward to a newer tag on the t3 track and proving it on the `bump` stage.
+Moving the t3 pin forward to a newer tag on the t3 track and checking it with `pnpm run check` (relock, lock check, patches, typecheck, lint, tests, and upstream fingerprint).
 _Avoid_: upgrade, sync
 
 **Upstream fingerprint**:
@@ -587,19 +587,19 @@ A CLI agent's version in the Workspace image.
 _Avoid_: CLI version
 
 **CLI bump**:
-The job that moves one CLI pin to its newest version, proves it and lands it.
+The job that moves one CLI pin to its newest version, checks its hashes, compatibility manifest, and `test/cliManifest.test.ts`, and lands it.
 _Avoid_: CLI upgrade
 
 **Proposed pin**:
-A pin that passed a gate but is not on `main`, recorded with the gate it passed.
+A pin that passed its bump check and trusted `land-check.ts` verification but is not on `main`, recorded with its gate label.
 _Avoid_: candidate, pending bump
 
 **Update gate**:
-The short proof an Update waits on: the checks, a deploy to the `bump` Stage, and the core acceptance test with one agent turn (for a CLI bump, that CLI's turn).
+The gate label recorded on an in-app Update's bump (since #324, both gates run the same static/unit checks with no live `bump`-stage deploy; `deploy-prod.yml` runs `pnpm run check` and its smoke check after landing).
 _Avoid_: fast gate, smoke
 
 **Full gate**:
-The scheduled t3 bump's whole proof, every CLI agent's turn included; a landed Update gets it afterwards.
+The gate label recorded on a scheduled t3 bump that proposes a pull request (since #324, runs the same `pnpm run check` as the Update gate with no live `bump`-stage deploy or post-land verify run).
 _Avoid_: full test, slow gate
 
 **Land**:

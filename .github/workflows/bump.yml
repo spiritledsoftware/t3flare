@@ -53,7 +53,7 @@ on:
         type: boolean
         default: false
       gate:
-        description: "Gate label kept for compatibility with deployed clients (full or update)"
+        description: "Gate label kept for compatibility with deployed Environment DOs (full or update)"
         type: choice
         options: [full, update]
         default: full

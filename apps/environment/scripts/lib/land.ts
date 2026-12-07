@@ -424,10 +424,10 @@ const atOrAbove = (tag: string | undefined, target: string) =>
 /**
  * What a `bump.yml` run does, decided by a trusted job before any upstream code runs (review F1, F2, A1):
  * - hourly: skip when main's pin is at or above the newest tag on the Deployment's t3 track (a Deployment that switched
- *   to stable waits for the first stable past its nightly pin), or that tag is already proposed with a trusted proof;
- *   else bump it.
+ *   to stable waits for the first stable past its nightly pin), or that tag is already proposed (`gate === "full"`);
+ *   else bump it (an in-app Update with `gate === "update"` does not open a PR, so hourly still proposes it if held).
  * - an Update (`land`): land when main already pins it (land.yml then only deploys) or a branch the trusted publish job
- *   proved sits one commit on main; else bump it first.
+ *   proved (either gate) sits one commit on main; else bump it first.
  * - anything else (by hand): bump.
  */
 export const planT3 = (input: T3PlanInput): T3Plan | string => {
@@ -443,7 +443,7 @@ export const planT3 = (input: T3PlanInput): T3Plan | string => {
             ? `${newest} is already pinned`
             : `main pins ${input.mainTag}, at or above ${newest}`,
       };
-    if (input.branch?.gate !== undefined) return { mode: "skip", tag: newest, reason: `${newest} is already proposed` };
+    if (input.branch?.gate === "full") return { mode: "skip", tag: newest, reason: `${newest} is already proposed` };
     // The same tag on the same main failed the same way: another hour changes nothing. A commit on main, a newer
     // tag or a run by hand tries again.
     const recent = (input.attempts ?? []).slice(0, DETERMINISTIC_FAILURES_TO_STOP);
@@ -461,7 +461,10 @@ export const planT3 = (input: T3PlanInput): T3Plan | string => {
     return {
       mode: "bump",
       tag: newest,
-      reason: `${newest} is new`,
+      reason:
+        input.branch?.gate === "update"
+          ? `${newest} was bumped by an Update; proposing it as a PR`
+          : `${newest} is new`,
     };
   }
   if (!input.land) return { mode: "bump", tag: input.tag ?? "", reason: "a bump by hand" };
@@ -535,17 +538,16 @@ export const readBumpReport = (
 const CAPABILITY_KEY = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
 
 /**
- * What a t3 bump's pull request tells its reader beyond the pass (fragility U4, U18), from the untrusted report: the
- * capability flags stripped until classified (only names shaped as flags; anything else is dropped), whether the
- * acceptance test passed only on its second attempt, how many type errors in t3's own files the typecheck passed
- * over (U10; a whole number, else 0), and the upstream fingerprint's findings (T2; path-, symbol- and entry-shaped only,
- * a literal's text never). Never part of a decision to publish or land: the land check compares the files itself.
+ * What a t3 bump's pull request tells its reader beyond the pass (fragility U4, U10, T2), from the untrusted report:
+ * the capability flags stripped until classified (only names shaped as flags; anything else is dropped), how many type
+ * errors in t3's own files the typecheck passed over (U10; a whole number, else 0), and the upstream fingerprint's
+ * findings (T2; path-, symbol- and entry-shaped only, a literal's text never). Never part of a decision to publish or
+ * land: the land check compares the files itself.
  */
 export const bumpReportNotes = (
   text: string,
 ): {
   readonly unclassified: ReadonlyArray<string>;
-  readonly acceptanceRetried: boolean;
   readonly t3TypeErrors: number;
   readonly fingerprint: ReadonlyArray<string>;
 } => {
@@ -567,7 +569,6 @@ export const bumpReportNotes = (
     : [];
   return {
     unclassified,
-    acceptanceRetried: report.acceptanceRetry !== undefined && report.acceptanceRetry !== null,
     t3TypeErrors,
     fingerprint,
   };

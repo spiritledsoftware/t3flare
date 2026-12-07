@@ -4,14 +4,14 @@ Our composition provides t3's `SqlClient` as the stock `@effect/sql-sqlite-do`, 
 
 DO SQLite refuses some of what t3's queries do, so the client goes through an adapter in our SQL Layer:
 
-| DO SQLite limit                                                           | t3's need                                                           | Adapter                                                                                                                                              |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 100 bound parameters                                                      | 16 remaining `sql.in(...)` call sites                               | inline escaped literals above 100                                                                                                                    |
-| 5 terms per compound `SELECT`                                             | 12 in the thread window                                             | regroup `UNION` chains into nested subqueries of at most 5                                                                                           |
-| About 100 view and subquery expansions per statement, **production only** | the thread window's inlined CTE                                     | on that error, run each CTE as its own statement and pass its rows on as a `json_each` parameter, with no DDL                                        |
-| 50-byte `LIKE` and `GLOB` patterns                                        | our own prefix matches; `ThreadSearch`'s `accentInsensitive` `GLOB` | key ranges for our prefixes; guard `accentInsensitive` `GLOB` > 50 bytes so accented candidates fall through to `ThreadSearch`'s JS `messageMatcher` |
-| PRAGMAs refused                                                           | `Sqlite.layerSetup`                                                 | run only t3's migrations                                                                                                                             |
-| `PRAGMA auto_vacuum`, `page_count` and `freelist_count` refused           | `DatabaseStorage`'s reads every minute                              | answer their read form with 0 (no automatic vacuum), so its reclaim does nothing; its history compaction still runs                                  |
+| DO SQLite limit                                                           | t3's need                              | Adapter                                                                                                             |
+| ------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 100 bound parameters                                                      | 16 remaining `sql.in(...)` call sites  | inline escaped literals above 100                                                                                   |
+| 5 terms per compound `SELECT`                                             | 12 in the thread window                | regroup `UNION` chains into nested subqueries of at most 5                                                          |
+| About 100 view and subquery expansions per statement, **production only** | the thread window's inlined CTE        | on that error, run each CTE as its own statement and pass its rows on as a `json_each` parameter, with no DDL       |
+| 50-byte `LIKE` patterns                                                   | our own prefix matches                 | key ranges instead                                                                                                  |
+| PRAGMAs refused                                                           | `Sqlite.layerSetup`                    | run only t3's migrations                                                                                            |
+| `PRAGMA auto_vacuum`, `page_count` and `freelist_count` refused           | `DatabaseStorage`'s reads every minute | answer their read form with 0 (no automatic vacuum), so its reclaim does nothing; its history compaction still runs |
 
 ## Consequences
 
@@ -21,3 +21,10 @@ DO SQLite refuses some of what t3's queries do, so the client goes through an ad
 ## Considered Options
 
 - **Shadowing `nodeSqliteClient`**: the first design, unnecessary once the spike showed the import is harmless.
+
+## Refinement (#324, 2026-12-07): 50-byte `GLOB` patterns in `ThreadSearch` scan mode
+
+DO SQLite's 50-byte `SQLITE_MAX_LIKE_PATTERN_LENGTH` ceiling applies to `GLOB` as well as `LIKE`, and DO SQLite lacks t3's FTS5 trigram options (`069_ThreadMessageSearch`), so `ThreadSearch.messageHitsQuery` falls back to scan mode and hits two >50-byte `GLOB` patterns:
+
+- **`unaccentedMessageSearchText`** (`messageSearchIndex.ts`): emits a 54-byte `GLOB '*[${INDEX_DROPPED_ACCENTS}]*'` to strip combining accents before substring checks. `splitLongCharClassGlobs` splits any literal positive character-class `GLOB '*[...]*'` over 50 UTF-8 bytes into an equivalent `OR` chain of `<= 50`-byte `GLOB`s.
+- **`accentInsensitive` `GLOB`** (`ThreadSearch.ts`): expands ASCII letters into Latin accent character classes (>100 UTF-8 bytes even for a single letter). `rewriteLongAccentGlobs` guards `GLOB json_extract(..., '$.accentInsensitive')` with `length(CAST(... AS BLOB)) > 50 OR ...` and folds accented query tokens in the bound `substrings` JSON to their ASCII base from the pattern so non-matching ASCII rows are still rejected in SQL (preserving `LIMIT 2000` headroom) while accented candidates pass through to `ThreadSearch`'s JS `messageMatcher`.
