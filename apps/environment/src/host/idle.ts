@@ -21,14 +21,17 @@ export const IDLE_CHECK_EVERY_MS = 10_000;
 
 /** What keeps the Environment awake, counted by the host. Module state: the DO is the only one in its isolate. */
 export const activity = {
+  /** Non-hibernatable active sockets (e.g. preview browser streams) that unconditionally hold the DO awake. */
   sockets: 0,
+  /** Live `/ws` RPC sockets attached to t3's runtime; idle ones park for hibernation instead of pinning the DO awake. */
+  rpcSockets: 0,
   inFlight: 0,
   /**
    * Admin calls (`/_t3flare/*`) in flight (SPI-1145): they hold the Environment up, but are not activity, so ending
    * one does not restart the idle delay (an admin poll, such as the health route, must not keep it awake for good).
    */
   adminInFlight: 0,
-  /** When the last socket closed or the last request ended (ms since epoch). */
+  /** When the last real client activity occurred, last active socket closed, or last request ended (ms since epoch). */
   idleSince: Date.now(),
 };
 
@@ -73,6 +76,26 @@ export const socketOpened = () => {
 export const socketClosed = () => {
   activity.sockets = Math.max(0, activity.sockets - 1);
   if (activity.sockets === 0 && activity.inFlight === 0) activity.idleSince = Date.now();
+};
+
+export const rpcSocketOpened = () => {
+  activity.rpcSockets++;
+  activity.idleSince = Date.now();
+};
+
+export const rpcSocketClosed = () => {
+  activity.rpcSockets = Math.max(0, activity.rpcSockets - 1);
+  if (activity.sockets === 0 && activity.inFlight === 0) activity.idleSince = Date.now();
+};
+
+/** Drops an RPC socket count when detaching for hibernation without moving `idleSince`. */
+export const rpcSocketDetached = () => {
+  activity.rpcSockets = Math.max(0, activity.rpcSockets - 1);
+};
+
+/** Marks real client activity on an open RPC socket (non-ping, non-idle-heartbeat traffic). */
+export const activityTouched = () => {
+  activity.idleSince = Date.now();
 };
 
 export const requestStarted = () => {

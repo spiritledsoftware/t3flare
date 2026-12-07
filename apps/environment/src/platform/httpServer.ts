@@ -18,6 +18,7 @@ import * as Socket from "effect/socket/Socket";
 import type { WebSocketPair as WebSocketPairType } from "@cloudflare/workers-types/index.ts";
 
 import * as Idle from "../host/idle.ts";
+import type { HibernatingSocketHub } from "./hibernatingSockets.ts";
 
 declare const WebSocketPair: typeof WebSocketPairType;
 
@@ -30,6 +31,8 @@ export interface DurableObjectHttp {
   /** Resolves once `HttpRouter.serve` has registered the app. */
   readonly ready: Promise<void>;
   readonly handle: (request: Request) => Promise<Response>;
+  /** Aborts any open streaming HTTP responses (SSE / chunked bodies) so the DO can hibernate cleanly. */
+  readonly abortStreams: () => void;
 }
 
 /**
@@ -77,12 +80,15 @@ export const nodeSocketShim = (
   }) as Request & { readonly socket: typeof socket };
 };
 
-export const make = () => {
+export const make = (sockets?: HibernatingSocketHub) => {
   let handler: Handler | undefined;
   let markReady!: () => void;
   const ready = new Promise<void>((resolve) => {
     markReady = resolve;
   });
+  // Aborted when the runtime disposes for hibernation so detached `HttpServerResponse.toWeb`
+  // `ReadableStream`s (SSE / event streams) and their heartbeat ticks terminate immediately.
+  const shutdownController = new AbortController();
 
   const server = HttpServer.make({
     address: NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 443),
@@ -98,6 +104,7 @@ export const make = () => {
                 HttpServerResponse.toWeb(response, {
                   withoutBody: request.method === "HEAD",
                   context,
+                  signal: shutdownController.signal,
                 }),
               );
             }),
@@ -123,21 +130,29 @@ export const make = () => {
       if (isUpgrade) {
         const pair = new WebSocketPair();
         const [client, socket] = [pair[0], pair[1]];
+        const preview = isPreviewStream(request);
         const upgrade = Effect.suspend(() => {
-          socket.accept();
-          // A client socket keeps the Environment awake (ADR-0003).
-          Idle.socketOpened();
-          let closed = false;
-          const onClose = () => {
-            if (closed) return;
-            closed = true;
-            Idle.socketClosed();
-          };
-          socket.addEventListener("close", onClose);
-          socket.addEventListener("error", onClose);
+          let bridged: globalThis.WebSocket;
+          if (sockets !== undefined) {
+            // Hibernatable WebSocket (`ctx.acceptWebSocket`): RPC sockets can hibernate when idle
+            // with edge auto-pong; preview sockets stay counted as active until closed.
+            bridged = sockets.accept(socket, preview ? "preview" : "rpc");
+          } else {
+            socket.accept();
+            Idle.socketOpened();
+            let closed = false;
+            const onClose = () => {
+              if (closed) return;
+              closed = true;
+              Idle.socketClosed();
+            };
+            socket.addEventListener("close", onClose);
+            socket.addEventListener("error", onClose);
+            bridged = socket as unknown as globalThis.WebSocket;
+          }
           // The 101 must reach the client before t3 starts writing frames.
           settle(new Response(null, { status: 101, webSocket: client } as ResponseInit));
-          return Socket.fromWebSocket(Effect.succeed(socket as unknown as globalThis.WebSocket));
+          return Socket.fromWebSocket(Effect.succeed(bridged));
         });
         serverRequest = Object.create(serverRequest, {
           upgrade: { value: upgrade },
@@ -147,9 +162,7 @@ export const make = () => {
           // and `destroy()` for a slow viewer. Here that socket is the WebSocketPair: workerd has no buffered-bytes figure
           // (no `bufferedAmount`, M0), so `writableLength` reads 0 and the 8 MiB slow-viewer guard never fires (R7); one
           // frame in flight, acked by the viewer, still bounds what waits.
-          ...(isPreviewStream(request)
-            ? { source: { value: nodeSocketShim(request, () => socket.close(1011, "slow viewer")) } }
-            : {}),
+          ...(preview ? { source: { value: nodeSocketShim(request, () => socket.close(1011, "slow viewer")) } } : {}),
         });
       }
       settlers.set(serverRequest, settle);
@@ -162,7 +175,11 @@ export const make = () => {
     });
   };
 
-  return { server, http: { ready, handle } satisfies DurableObjectHttp };
+  const abortStreams = () => {
+    if (!shutdownController.signal.aborted) shutdownController.abort();
+  };
+
+  return { server, http: { ready, handle, abortStreams } satisfies DurableObjectHttp };
 };
 
 export const layer = (made: ReturnType<typeof make>) => Layer.succeed(HttpServer.HttpServer, made.server);

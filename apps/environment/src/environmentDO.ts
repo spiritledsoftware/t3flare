@@ -5,7 +5,7 @@
 // pairing is armed (ADR-0010), resets itself when idle and wakes on one alarm (ADR-0003), and answers the
 // admin routes the Worker has already verified (admin.ts).
 import { DurableObject } from "cloudflare:workers";
-import type { DurableObjectState } from "@cloudflare/workers-types/index.ts";
+import type { DurableObjectState, WebSocket as CfWebSocket } from "@cloudflare/workers-types/index.ts";
 
 import type { McpAsker, McpRpcAnswer, McpRpcRequest, SessionPush, SessionPushAnswer } from "@t3flare/session-protocol";
 import type { TerminalPush, TerminalPushAnswer } from "@t3flare/workspace-client";
@@ -59,6 +59,7 @@ import * as ModuleState from "./host/moduleState.ts";
 import * as Pairing from "./host/pairing.ts";
 import { isRefusedRelayRoute } from "./host/relayRoutes.ts";
 import { bindStateStorage, readFile as readStateFile } from "./platform/stateStore.ts";
+import { HibernatingSocketHub } from "./platform/hibernatingSockets.ts";
 import { resetLocks } from "./shims/proper-lockfile.ts";
 import { readSecretText } from "./platform/secretStore.ts";
 import type { AccessCaller } from "./access.ts";
@@ -188,9 +189,13 @@ const PURGING_SINCE_KEY = "t3flare:purging-since";
 
 /** Step 4a (review F6): this object's boot counter, the process channel's Environment epoch. */
 const BOOT_COUNT_KEY = "t3flare:boot-count";
+/** True while t3's runtime is active (or before first clean hibernate); false after clean idle hibernation. */
+const RUNTIME_ACTIVE_KEY = "t3flare:runtime-active";
 
 export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #runtime: Promise<Runtime> | undefined;
+  #disposing: Promise<void> = Promise.resolve();
+  #hibernating = false;
   #host: string | undefined;
   #idleTimer: ReturnType<typeof setInterval> | undefined;
   #lastBoot: BootReport | undefined;
@@ -205,6 +210,8 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #reraised: Promise<unknown> = Promise.resolve();
   /** Step 4a: this instance's CLI processes in the Workspaces' Containers. */
   readonly #processes: ProcessChannel;
+  /** Hibernatable WebSocket hub: bridges `/ws` and preview sockets and answers idle polls without waking t3. */
+  readonly #sockets: HibernatingSocketHub;
   /** The Owner clients' table (settings/clients.ts), one per instance so its DDL runs once, not per request. */
   #ownerClients: OwnerClients | undefined;
   /** SPI-1389: CLI agents' parked cards, in this object's SQLite. */
@@ -218,17 +225,30 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     if (isolate.startedAt === 0) isolate.startedAt = Date.now();
     // Sockets and requests of a reset object are gone even if the isolate is not.
     Idle.activity.sockets = 0;
+    Idle.activity.rpcSockets = 0;
     Idle.activity.inFlight = 0;
     Idle.activity.adminInFlight = 0;
     Idle.activity.idleSince = Date.now();
     // The sign-in's poll and the publishes the holds stood for went with the reset (step 3+).
     Idle.holds.clear();
+    currentTerminals()?.dispose();
     resetTerminals();
     resetLocks();
+    this.#sockets = new HibernatingSocketHub(ctx, {
+      onRpcOpened: () => Idle.rpcSocketOpened(),
+      onRpcClosed: () => Idle.rpcSocketClosed(),
+      onRpcDetached: () => Idle.rpcSocketDetached(),
+      onRpcActivity: () => Idle.activityTouched(),
+      onPreviewOpened: () => Idle.socketOpened(),
+      onPreviewClosed: () => Idle.socketClosed(),
+    });
+    this.#sockets.installAutoResponse();
     // Before any t3 code runs: the `node:fs` shim and FileSystem Layer read this.
     bindStateStorage({ sql: ctx.storage.sql, transactionSync: (closure) => ctx.storage.transactionSync(closure) });
-    const boot = (ctx.storage.kv.get<number>(BOOT_COUNT_KEY) ?? 0) + 1;
-    ctx.storage.kv.put(BOOT_COUNT_KEY, boot);
+    const wokeFromCleanHibernate = ctx.storage.kv.get<boolean>(RUNTIME_ACTIVE_KEY) === false;
+    const prevBoot = ctx.storage.kv.get<number>(BOOT_COUNT_KEY) ?? 0;
+    const boot = wokeFromCleanHibernate && prevBoot > 0 ? prevBoot : prevBoot + 1;
+    if (boot !== prevBoot) ctx.storage.kv.put(BOOT_COUNT_KEY, boot);
     this.#processes = new ProcessChannel({
       environmentEpoch: boot,
       place: (cwd) => {
@@ -258,10 +278,12 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     // answer turn's process, which ended with the old instance: none outlives a boot.
     const parked = parkedCards(ctx.storage.sql, (run) => ctx.storage.transactionSync(run));
     this.#parked = parked;
-    try {
-      parked.dropAllAllowances();
-    } catch (error) {
-      console.warn(JSON.stringify({ t3flare: "park-allowances-undropped", error: String(error) }));
+    if (!wokeFromCleanHibernate) {
+      try {
+        parked.dropAllAllowances();
+      } catch (error) {
+        console.warn(JSON.stringify({ t3flare: "park-allowances-undropped", error: String(error) }));
+      }
     }
     bindEnvironmentServices({
       agents: env,
@@ -339,7 +361,26 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     });
     // G11 (review M5): the browsers an earlier instance of this object acquired went with its sockets; Browser Run would
     // keep them until their keep-alive. Closed now, from this object's own list (never Browser Run's account-wide one).
-    if (env.BROWSER !== undefined) ctx.waitUntil(closeLeftoverSessions(env.BROWSER, previewStore(ctx.storage.sql)));
+    if (!wokeFromCleanHibernate && env.BROWSER !== undefined)
+      ctx.waitUntil(closeLeftoverSessions(env.BROWSER, previewStore(ctx.storage.sql)));
+  }
+
+  /** Hibernatable WebSocket handlers (ADR-0002): active sockets route to Effect, hibernating sockets handle idle polls. */
+  override webSocketMessage(ws: CfWebSocket, message: string | ArrayBuffer): void {
+    this.#sockets.onMessage(ws, message);
+  }
+
+  override webSocketClose(ws: CfWebSocket, code: number, reason: string, wasClean: boolean): void {
+    this.#sockets.onClose(ws, code, reason, wasClean);
+  }
+
+  override webSocketError(ws: CfWebSocket, error: unknown): void {
+    this.#sockets.onError(ws, error);
+  }
+
+  /** Number of WebSockets currently parked in hibernation (reported by `/_t3flare/health`). */
+  get hibernatingSockets(): number {
+    return this.#sockets.hibernatingCount();
   }
 
   get ctxStorage(): DurableObjectState["storage"] {
@@ -1335,6 +1376,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   async #startRuntime(trigger: string, request?: Request): Promise<Runtime> {
+    await this.#disposing;
     const kv = this.ctx.storage;
     const decision = await BootState.beginBoot(kv, new Date(), SAFE_MODE_AFTER_FAILURES);
     if (!decision.start) {
@@ -1345,11 +1387,13 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     try {
       if (await BootState.takeInjectedFailure(kv))
         throw new Error("t3flare: injected boot failure (admin fault route)");
+      this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, true);
       const host = await this.#publicHost(request);
       const armed = await this.isArmed();
       const { boot } = await import("./runtime.ts");
       const runtime = await boot({
         storage: this.ctx.storage,
+        sockets: this.#sockets,
         bootstrapToken: armed ? this.env.T3_BOOTSTRAP_TOKEN : undefined,
         host,
         connect: {
@@ -1369,6 +1413,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         isolateBoot: isolate.boots,
       };
       console.log(JSON.stringify({ t3flare: "booted", ...this.#lastBoot, constructions: isolate.constructions }));
+      // Any client socket still parked from an earlier hibernation has torn-down RPC subscriptions:
+      // close it with 1012 so it immediately reconnects and re-subscribes to this freshly booted runtime.
+      this.#sockets.closeHibernatedSockets("Environment woke");
       // A boot follows a deploy, which may bring a new Workspace image: the Builder checks its key (ADR-0047 §5).
       this.#pokeBuilder("the Environment booted");
       this.#startIdleChecks();
@@ -1410,12 +1457,20 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     const runtime = this.#runtime;
     this.#runtime = undefined;
     this.#stopIdleChecks();
+    this.#relayAccepted.clear();
     if (runtime === undefined) return;
-    try {
-      await (await runtime).dispose();
-    } catch {
-      // A runtime that failed to boot has nothing to dispose.
-    }
+    const finish = (async () => {
+      try {
+        await (await runtime).dispose();
+      } catch {
+        // A runtime that failed to boot has nothing to dispose.
+      } finally {
+        currentTerminals()?.dispose();
+        resetTerminals();
+      }
+    })();
+    this.#disposing = this.#disposing.then(() => finish);
+    await finish;
   }
 
   /** Restarts t3 in place, so a change to what boot seeds (arming pairing) takes effect. */
@@ -1621,11 +1676,14 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #unreadableLogged: string | undefined;
 
   /**
-   * ADR-0003: when idle, set one alarm for t3's next due work and reset the object. Returns what it found
-   * (for the admin route) and resets only when `reset` is true.
+   * ADR-0003 + Hibernation: when idle, set one alarm for t3's next due work. If hibernatable
+   * WebSockets are connected, detach them and dispose t3 in place so Cloudflare hibernates the DO
+   * with edge auto-pong; with no sockets connected, reset via `ctx.abort()` as before.
    */
   async checkIdle(options: { readonly force?: boolean } = {}): Promise<Idle.IdleVerdict & { alarm?: string | null }> {
     if (this.#runtime === undefined) return { reset: false, why: "t3 is not running" };
+    if (this.#hibernating) return { reset: false, why: "idle transition already in progress" };
+    if (this.#processes.size > 0) return { reset: false, why: `${this.#processes.size} active CLI processes` };
     void this.#sweepIfDue().catch(() => undefined);
     const now = new Date();
     const settings = this.#environmentNow();
@@ -1644,47 +1702,82 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       this.#unreadableLogged = verdict.unreadable;
       return verdict;
     }
-    // A pending arm window needs no alarm: the next boot reads it, and seeds the grant only if still armed.
-    // The sweep's due time joins t3's (step 2b), and so does the retry of Remote tasks whose machine does not answer
-    // (SPI-1061 D7), kept in storage across the reset.
-    const planned = Idle.planReset(
-      verdict.work,
-      {
-        t3Due: verdict.due.at?.getTime() ?? null,
-        sweep: this.#nextSweep(now.getTime()),
-        retry: this.ctx.storage.kv.get<Idle.RemoteRetry>(Idle.REMOTE_RETRY_KEY),
-      },
-      now.getTime(),
-      REMOTE_RETRY_MINUTES * 60_000,
-    );
-    if (planned.retry === undefined) this.ctx.storage.kv.delete(Idle.REMOTE_RETRY_KEY);
-    else this.ctx.storage.kv.put(Idle.REMOTE_RETRY_KEY, planned.retry);
-    // Parity G12: the PR watch's wake, for the alarm to read with t3 down.
-    const prWatch = verdict.due.sources.pullRequestWatch;
-    if (prWatch === null || prWatch === undefined) this.ctx.storage.kv.delete(Idle.PR_WATCH_WAKE_KEY);
-    else this.ctx.storage.kv.put(Idle.PR_WATCH_WAKE_KEY, Date.parse(prWatch));
-    await this.ctx.storage.setAlarm(planned.alarm);
-    // G11 (review M5): the reset ends t3's preview browsers with their tabs (ADR-0031); their Browser Run sessions are
-    // closed now, not left to Browser Run's 10-minute keep-alive.
-    if (this.env.BROWSER !== undefined)
-      await closeLeftoverSessions(this.env.BROWSER, previewStore(this.ctx.storage.sql)).catch(() => 0);
-    // `ctx.abort()` discards writes not yet durable: on production the alarm was lost without this.
-    await this.ctx.storage.sync();
-    const stored = await this.ctx.storage.getAlarm();
-    const alarm = stored === null ? null : new Date(stored).toISOString();
-    console.log(
-      JSON.stringify({
-        t3flare: "idle-reset",
-        alarm,
-        work: verdict.work,
-        sources: verdict.due.sources,
-        remoteRetry: planned.retry ?? null,
-      }),
-    );
-    this.#stopIdleChecks();
-    // Reset outside this call, so the caller's I/O completes first.
-    setTimeout(() => this.ctx.abort("t3flare: idle reset"), 0);
-    return { ...verdict, alarm };
+    this.#hibernating = true;
+    try {
+      // A pending arm window needs no alarm: the next boot reads it, and seeds the grant only if still armed.
+      // The sweep's due time joins t3's (step 2b), and so does the retry of Remote tasks whose machine does not answer
+      // (SPI-1061 D7), kept in storage across the reset.
+      const planned = Idle.planReset(
+        verdict.work,
+        {
+          t3Due: verdict.due.at?.getTime() ?? null,
+          sweep: this.#nextSweep(now.getTime()),
+          retry: this.ctx.storage.kv.get<Idle.RemoteRetry>(Idle.REMOTE_RETRY_KEY),
+        },
+        now.getTime(),
+        REMOTE_RETRY_MINUTES * 60_000,
+      );
+      if (planned.retry === undefined) this.ctx.storage.kv.delete(Idle.REMOTE_RETRY_KEY);
+      else this.ctx.storage.kv.put(Idle.REMOTE_RETRY_KEY, planned.retry);
+      // Parity G12: the PR watch's wake, for the alarm to read with t3 down.
+      const prWatch = verdict.due.sources.pullRequestWatch;
+      if (prWatch === null || prWatch === undefined) this.ctx.storage.kv.delete(Idle.PR_WATCH_WAKE_KEY);
+      else this.ctx.storage.kv.put(Idle.PR_WATCH_WAKE_KEY, Date.parse(prWatch));
+      await this.ctx.storage.setAlarm(planned.alarm);
+      // G11 (review M5): the reset ends t3's preview browsers with their tabs (ADR-0031); their Browser Run sessions are
+      // closed now, not left to Browser Run's 10-minute keep-alive.
+      if (this.env.BROWSER !== undefined)
+        await closeLeftoverSessions(this.env.BROWSER, previewStore(this.ctx.storage.sql)).catch(() => 0);
+      this.#stopIdleChecks();
+      this.#sweepWake.cancelQuiet();
+
+      if (this.#sockets.connectedCount() > 0) {
+        // Hibernate in place: detach RPC sockets before disposing t3 so Cloudflare keeps the WebSockets
+        // open with edge auto-pong while evicting the DO's JS runtime and memory.
+        try {
+          this.#parked.dropAllAllowances();
+        } catch {
+          // Best-effort cleanup before hibernation.
+        }
+        this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
+        await this.ctx.storage.sync();
+        const stored = await this.ctx.storage.getAlarm();
+        const alarm = stored === null ? null : new Date(stored).toISOString();
+        const detached = this.#sockets.detachRpcSocketsForHibernation();
+        await this.stopRuntime();
+        console.log(
+          JSON.stringify({
+            t3flare: "idle-hibernate",
+            detached,
+            hibernatingSockets: this.#sockets.hibernatingCount(),
+            alarm,
+            work: verdict.work,
+            sources: verdict.due.sources,
+            remoteRetry: planned.retry ?? null,
+          }),
+        );
+        return { ...verdict, alarm };
+      }
+
+      // `ctx.abort()` discards writes not yet durable: on production the alarm was lost without this.
+      await this.ctx.storage.sync();
+      const stored = await this.ctx.storage.getAlarm();
+      const alarm = stored === null ? null : new Date(stored).toISOString();
+      console.log(
+        JSON.stringify({
+          t3flare: "idle-reset",
+          alarm,
+          work: verdict.work,
+          sources: verdict.due.sources,
+          remoteRetry: planned.retry ?? null,
+        }),
+      );
+      // Reset outside this call, so the caller's I/O completes first.
+      setTimeout(() => this.ctx.abort("t3flare: idle reset"), 0);
+      return { ...verdict, alarm };
+    } finally {
+      this.#hibernating = false;
+    }
   }
 
   /**

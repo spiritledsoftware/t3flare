@@ -86,6 +86,11 @@ export const SHADOWS: Record<string, string> = {
   "apps/server/src/htmlRender/publicProxy.ts": path.join(here, "src/shadows/publicProxy.ts"),
   // G11 (ADR-0031): t3's server browser is Browser Run, one browser per Workspace with its Container preview routes.
   "apps/server/src/preview/ServerBrowserContexts.ts": path.join(here, "src/shadows/serverBrowserContexts.ts"),
+  // DO hibernation & idle SQLite hygiene: no external process replaces `/t3` symlinks, Cloudflare WebSockets use edge
+  // auto-pong instead of a 20 s server-side Pong fiber, and workerd lacks `node:v8` heap statistics.
+  "apps/server/src/watchDirectoryReplacements.ts": path.join(here, "src/shadows/watchDirectoryReplacements.ts"),
+  "apps/server/src/socketHeartbeat.ts": path.join(here, "src/shadows/socketHeartbeat.ts"),
+  "apps/server/src/observability/HeapAttribution.ts": path.join(here, "src/shadows/heapAttribution.ts"),
 };
 
 /** Node builtins workerd lacks, replaced for every importer. */

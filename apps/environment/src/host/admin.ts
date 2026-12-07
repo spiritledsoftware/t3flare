@@ -141,7 +141,11 @@ const health = async (environment: EnvironmentDO) => {
     },
     isolate: { ...isolate, startedAt: new Date(isolate.startedAt).toISOString() },
     object: { constructedAt: new Date(environment.constructedAt).toISOString() },
-    activity: { ...Idle.activity, idleSince: new Date(Idle.activity.idleSince).toISOString() },
+    activity: {
+      ...Idle.activity,
+      hibernatingSockets: environment.hibernatingSockets,
+      idleSince: new Date(Idle.activity.idleSince).toISOString(),
+    },
     holds: Object.fromEntries(
       [...Idle.holds].map(([name, { until, capped }]) => [name, { until: new Date(until).toISOString(), capped }]),
     ),
