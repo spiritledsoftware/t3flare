@@ -157,11 +157,11 @@ const session = Effect.fn("session")(function* (
   const PATH = yield* Config.String("PATH").pipe(Config.withDefault(""));
   const spawn = Effect.fn("spawn")(function* (input: AcpAdapterV2RuntimeInput) {
     const {
-      processEnvironment: _e,
-      runtimePolicy: _p,
-      mcpServers: _m,
-      acpMcpServers: _a,
-      httpMcpServers: _h,
+      processEnvironment: _env,
+      runtimePolicy: _policy,
+      mcpServers: _mcp,
+      acpMcpServers: _acp,
+      httpMcpServers: _http,
       ...options
     } = input;
     const context = yield* Layer.build(

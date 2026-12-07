@@ -166,8 +166,8 @@ describe("GitHub Copilot sign-in security & classification", () => {
     };
     const limited = { copilotStatus: 403, copilotBody: { message: "You have exceeded a secondary rate limit" } };
 
-    const ra = await attempt({ ...limited, copilotHeaders: { "retry-after": "120" } });
-    expect(ra.answer).toMatchObject({ ok: false, refused: false, retryAt: ra.context.now() + 120_000 });
+    const retryAfter = await attempt({ ...limited, copilotHeaders: { "retry-after": "120" } });
+    expect(retryAfter.answer).toMatchObject({ ok: false, refused: false, retryAt: retryAfter.context.now() + 120_000 });
 
     const reset = await attempt({
       copilotStatus: 403,

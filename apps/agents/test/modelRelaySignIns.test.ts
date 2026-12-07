@@ -16,6 +16,14 @@ const target = (auth: SignIn, token: string): RelayTarget => ({
   headers: { authorization: `Bearer ${token}` },
 });
 
+const granted = (auth: SignIn, token: string): ModelRelayGrant => ({
+  kind: "granted",
+  handleId: "proc-7",
+  cli: "opencode",
+  workspace: "ws-1",
+  target: target(auth, token),
+});
+
 const harness = (grant: ModelRelayGrant, upstream?: (request: Request) => Response) => {
   const sent: Array<Request> = [];
   const outcomes: Array<EndpointFailureRecord | null> = [];
@@ -43,13 +51,7 @@ const post = (path: string, body: string) =>
 
 describe("sign-in security on the model relay", () => {
   it("refuses non-inference paths and non-POST methods without forwarding anything", async () => {
-    const chatgpt = harness({
-      kind: "granted",
-      handleId: "proc-7",
-      cli: "opencode",
-      workspace: "ws-1",
-      target: target("chatgpt", "oai-access-1"),
-    });
+    const chatgpt = harness(granted("chatgpt", "oai-access-1"));
     for (const path of ["chatgpt/models", "chatgpt/files", "chatgpt/chat/completions", "chatgpt/responses/compact"])
       expect((await handleModelRelay(post(path, "{}"), chatgpt.deps)).status, path).toBe(404);
     for (const method of ["GET", "HEAD", "PUT", "DELETE", "PATCH"]) {
@@ -60,13 +62,7 @@ describe("sign-in security on the model relay", () => {
       });
       expect((await handleModelRelay(request, chatgpt.deps)).status, method).toBe(404);
     }
-    const copilot = harness({
-      kind: "granted",
-      handleId: "proc-7",
-      cli: "opencode",
-      workspace: "ws-1",
-      target: target("copilot", "tid=copilot-1"),
-    });
+    const copilot = harness(granted("copilot", "tid=copilot-1"));
     for (const path of ["copilot/chat/completions", "copilot/models", "copilot/v1/messages", "copilot/Responses"])
       expect((await handleModelRelay(post(path, "{}"), copilot.deps)).status, path).toBe(404);
     expect([...chatgpt.sent, ...copilot.sent]).toEqual([]);
@@ -74,19 +70,11 @@ describe("sign-in security on the model relay", () => {
 
   it("redacts echoed sign-in tokens of arbitrary shape from error responses", async () => {
     const plainToken = "Zq7xYw3Rk9Lm2Np5Tv8Bc4Df6Gh1Jk0";
-    const h = harness(
-      {
-        kind: "granted",
-        handleId: "proc-7",
-        cli: "opencode",
-        workspace: "ws-1",
-        target: target("chatgpt", plainToken),
-      },
-      () =>
-        Response.json(
-          { error: { type: "invalid_request_error", code: "invalid_api_key", message: `bad token ${plainToken}` } },
-          { status: 401 },
-        ),
+    const h = harness(granted("chatgpt", plainToken), () =>
+      Response.json(
+        { error: { type: "invalid_request_error", code: "invalid_api_key", message: `bad token ${plainToken}` } },
+        { status: 401 },
+      ),
     );
     const response = await handleModelRelay(post("chatgpt/responses", '{"model":"m","input":"hi"}'), h.deps);
     expect(response.status).toBe(401);
