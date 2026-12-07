@@ -208,6 +208,7 @@ const sqlCheck = async (environment: EnvironmentDO, request: Request) => {
 };
 
 export const handleAdmin = async (request: Request, environment: EnvironmentDO): Promise<Response> => {
+  environment.ensureInitialized?.();
   const url = new URL(request.url);
   const storage = environment.ctxStorage;
   const route = `${request.method} ${url.pathname}`;

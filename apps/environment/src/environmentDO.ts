@@ -257,6 +257,11 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     this.#sockets.installAutoResponse();
   }
 
+  /** Ensures storage bindings and services are initialized (called lazily by non-hibernated entry points and admin routes). */
+  ensureInitialized(): void {
+    this.#ensureInitialized();
+  }
+
   /**
    * Initializes storage bindings, SQLite tables, and service handles on the first non-hibernated wake.
    * Keeping this out of the constructor ensures hibernated `webSocketMessage` idle-poll wakes execute
