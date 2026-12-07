@@ -53,10 +53,16 @@ const VOID = new Set([
   "wbr",
 ]);
 
-const markup = (html: string) =>
-  html
-    .replace(/<style>[\s\S]*?<\/style>/, "<style></style>")
-    .replace(/<script>[\s\S]*?<\/script>/, "<script></script>");
+const stripElementBody = (html: string, tag: "style" | "script"): string => {
+  const open = `<${tag}>`;
+  const close = `</${tag}>`;
+  const start = html.indexOf(open);
+  if (start === -1) return html;
+  const end = html.indexOf(close, start + open.length);
+  return end === -1 ? html : `${html.slice(0, start + open.length)}${html.slice(end)}`;
+};
+
+const markup = (html: string) => stripElementBody(stripElementBody(html, "style"), "script");
 
 const tagsOf = (html: string): Array<Tag> => {
   const tags: Array<Tag> = [];
