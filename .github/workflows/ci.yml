@@ -30,8 +30,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The submodule is fetched by hand, not by the action (see bump.yml).
-      - run: git submodule update --init t3code
+      # Shallow single-commit fetch of t3code (no history or tags needed for `pnpm run check`; avoids a ~60s full clone).
+      - uses: ./.github/actions/checkout-t3code
 
       # The Docker-backed tests run only when their image is already local (apps/agents/test/*Script.test.ts,
       # processWrapper, terminalWrapper), so pull them here, by digest, under the tags the tests name. ubuntu:26.04 is

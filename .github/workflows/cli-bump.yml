@@ -54,7 +54,8 @@ jobs:
     env:
       NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
     steps:
-      # The tip of main, whatever commit the dispatch named. The submodule by hand (see bump.yml).
+      # The tip of main, whatever commit the dispatch named. The submodule is fetched by checkout-t3code, not
+      # actions/checkout (see bump.yml).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
@@ -64,7 +65,8 @@ jobs:
       - id: base
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - run: git submodule update --init t3code
+      # Shallow single-commit fetch of t3code (no history or tags needed for cli-bump).
+      - uses: ./.github/actions/checkout-t3code
 
       # No cache: a store this job saved would be restored by deploy-prod (review B4).
       - uses: ./.github/actions/setup
