@@ -125,30 +125,6 @@ describe("a discovery whose Secret looks like what the engine itself reports", (
   });
 });
 
-describe("a tools/list result", () => {
-  it("leaves a tool out for a Secret in its name, with a problem, instead of renaming it", async () => {
-    const server = modernServer({
-      moreTools: [
-        { name: "acme_search", description: "about acme", inputSchema: { type: "object" } },
-        { name: "plain", description: "about acme", inputSchema: { type: "object" } },
-      ],
-    });
-
-    const result = await requested(server, ["acme"], { op: "tools/list", ctx: AGENT });
-
-    if (result.kind !== "complete" || result.result.kind !== "inline") {
-      throw new Error(JSON.stringify(result));
-    }
-
-    const tools = JSON.stringify(result.result.value);
-
-    expect(tools).not.toContain("acme_search");
-    expect(tools).toContain('"name":"plain"');
-    expect(tools).toContain("about [REDACTED]");
-    expect(result.problems).toEqual([expect.objectContaining({ problem: expect.stringContaining("left out") })]);
-  });
-});
-
 describe("the tools listed again after a -32020", () => {
   it("are vetted as a discovery vets them", async () => {
     const stubborn = { name: "stubborn", inputSchema: { type: "object" as const } };

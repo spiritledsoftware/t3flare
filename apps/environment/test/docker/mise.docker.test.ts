@@ -1,24 +1,7 @@
-// @effect-diagnostics globalConsole:off globalDate:off nodeBuiltinImport:off
-// `pnpm run test:docker` (SPI-1150 M0): the Global mise config on the Workspace image's own pinned mise
-// (apps/sandbox-image/image/Dockerfile, built here for linux/amd64), before the design is built. Not part of
-// `pnpm run check`: it needs Docker and the network (mise-versions, nodejs.org, github.com).
-//
-// The four questions of the ticket's M0, each answered in a file when T3FLARE_MISE_M0_OUT names a directory:
-//
-// - m0-version.json: the image's mise, and the layering re-checked on it.
-// - m0-layering.json: the image's base mise.toml as mise's system config and the owner's as its global; git and gh
-//   under a typical owner file; what in an owner's file could still remove them, without and with the design's guards
-//   (two variables, and the start's check that git and gh still run); an empty or absent global file against today.
-// - m0-requests.json: the hosts mise asks, and how often api.github.com, installing an exact `node` and one
-//   GitHub-backed tool, through a logging TLS proxy.
-// - m0-token.json: with gh's hosts.yml present and the image's own git credential helper answering, no request carries
-//   a token; the variables that turn those sources off, and that they beat the owner's and a repo's file.
-//
-// Container runs that only fill those files (the config hierarchy, the owner's `[env]`, each remover without and with the
-// guards, the versions-host-off requests, two more token controls) happen only when T3FLARE_MISE_M0_OUT is set; every
-// run an assertion reads happens always.
-//
-//   pnpm --filter @t3flare/environment exec vitest run --config vitest.docker.config.ts test/docker/mise.docker.test.ts
+// @effect-diagnostics nodeBuiltinImport:off
+// `pnpm run test:docker`: the Global mise config on the Workspace image's own pinned mise
+// (apps/sandbox-image/image/Dockerfile, built here for linux/amd64). Not part of `pnpm run check`:
+// it needs Docker and the network (mise-versions, nodejs.org, github.com).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -36,9 +19,6 @@ const imageContext = path.resolve(here, "../../../sandbox-image/image");
 const IMAGE = "t3flare-mise-test";
 const NET = "t3flare-mise-test-net";
 const PROXY = "t3flare-mise-test-proxy";
-const out = process.env.T3FLARE_MISE_M0_OUT;
-/** A container run that only fills the report files, asserted by nothing: it runs when a report directory is named. */
-const forReport = <T>(measure: () => T): T | undefined => (out === undefined ? undefined : measure());
 /** The logging proxy, pinned (this test gates the t3 bump). */
 const MITMPROXY = "mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4";
 
@@ -47,7 +27,7 @@ const BASE = BASE_MISE_CONFIG;
 /** Where the lay-down puts the owner's text: the Container's own disk, outside /workspace. */
 const GLOBAL = GLOBAL_MISE_CONFIG;
 
-/** What every command's environment carries today (`COMMAND_ENV` at 660f922, BASH_ENV aside). */
+/** What every command's environment carried before layering (BASH_ENV aside). */
 const TODAY_ENV: Readonly<Record<string, string>> = {
   MISE_GLOBAL_CONFIG_FILE: BASE,
   MISE_TRUSTED_CONFIG_PATHS: `${IMAGE_SHARE}:/workspace`,
@@ -62,13 +42,6 @@ const LAYERED_ENV: Readonly<Record<string, string>> = {
   MISE_TRUSTED_CONFIG_PATHS: `${IMAGE_SHARE}:/workspace`,
   MISE_YES: "1",
   GIT_TERMINAL_PROMPT: "0",
-};
-
-/** The token sources turned off (an environment variable beats every config file's setting). */
-const TOKEN_GUARDS: Readonly<Record<string, string>> = {
-  MISE_GITHUB_GH_CLI_TOKENS: "false",
-  MISE_GITHUB_USE_GIT_CREDENTIALS: "false",
-  MISE_GITHUB_CREDENTIAL_COMMAND: "",
 };
 
 /** The command environment every Container command gets (`COMMAND_ENV`), without the memory guard's `BASH_ENV`. */
@@ -87,7 +60,7 @@ const docker = (args: ReadonlyArray<string>, options: { input?: string; quiet?: 
   return result;
 };
 
-/** Token-shaped text shortened (the fakes are fakes, but the files keep none whole). */
+/** Token-shaped text shortened (the fakes are fakes, but the output keeps none whole). */
 const redact = (text: string) => text.replaceAll(/\b(gh[a-z]_[A-Za-z0-9]{4})[A-Za-z0-9]+/g, "$1…");
 
 interface Run {
@@ -97,7 +70,7 @@ interface Run {
 }
 
 it(
-  "M0: the owner's mise config over the image's base, git and gh kept, no GitHub token sent",
+  "the owner's mise config layers over the image's base, git and gh survive hostile configs, and no GitHub token leaks",
   () => {
     const work = fs.mkdtempSync(path.join(here, ".work-mise-"));
     fs.chmodSync(work, 0o777);
@@ -112,17 +85,13 @@ it(
       return ok;
     };
     try {
-      console.log("building the Workspace image (linux/amd64)…");
       docker(["build", "-q", "--platform", "linux/amd64", "-t", IMAGE, imageContext]);
       docker(["network", "create", NET]);
-      // The logging proxy: mitmdump with an addon that records each request's method, host, path and whether it carried
-      // an Authorization header (and the header's first characters, which name the token's kind).
       fs.writeFileSync(
         path.join(work, "log.py"),
         `import json
 def request(flow):
     h = flow.request.headers
-    # A failed log line must never fail the request: the probe would then measure the log, not mise.
     try:
       with open("/m0proxy/requests.jsonl", "a") as f:
         f.write(json.dumps({"method": flow.request.method, "host": flow.request.pretty_host, "path": flow.request.path.split("?")[0], "authorization": h.get("authorization", "")[:13]}) + "\\n")
@@ -130,9 +99,6 @@ def request(flow):
       print("m0 log failed:", e)
 `,
       );
-      // As the host's user, past the image's entrypoint: that one runs `usermod` to the mounted directory's owner, which
-      // fails (and ends the container) on a Linux host whose group the image does not have; Docker Desktop hides it. The
-      // proxy's files are then the host user's, which it can read and remove.
       const owner = `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`;
       docker([
         "run",
@@ -172,7 +138,6 @@ def request(flow):
         },
       );
 
-      /** One fresh Container: `script` in bash under `env`, offline unless `proxied` (then through the logging proxy). */
       const run = (
         env: Readonly<Record<string, string>>,
         script: string,
@@ -180,21 +145,17 @@ def request(flow):
       ): Run => {
         const prelude = [
           "set -u",
-          // The image's Python by its path, never a shim: the probes must run whatever an owner's file did to mise.
           "PY=/usr/local/share/mise/installs/python/3.14.10/bin/python3",
           "mkdir -p /workspace/repo",
           options.proxied === true
             ? "cp /m0/mitmproxy-ca-cert.pem /usr/local/share/ca-certificates/m0.crt && update-ca-certificates > /dev/null 2>&1"
             : "",
-          // gh's own file, as an agent's `gh auth login` would leave it.
           options.hostsYml === true
             ? "mkdir -p /root/.config/gh && printf 'github.com:\\n    oauth_token: ghp_m0hostsyml00000000000000000000000000\\n    user: m0\\n    git_protocol: https\\n' > /root/.config/gh/hosts.yml"
             : "",
-          // The image's own git credential helper (/etc/gitconfig) answering: a stand-in computer.internal on 127.0.0.1.
           options.gitHelper === true
             ? `mkdir -p /tmp/cred/t3flare && printf ghs_m0gitcredential000000000000000000000 > /tmp/cred/t3flare/git-credential && (cd /tmp/cred && $PY -m http.server 80 --bind 127.0.0.1 > /dev/null 2>&1 &) && for i in $(seq 50); do curl -fs http://computer.internal/t3flare/git-credential > /dev/null && break; sleep 0.2; done`
             : "",
-          // A git outside mise's shims: mise runs \`git credential fill\` with the shims taken off PATH, and the image has none.
           options.plainGit === true
             ? "ln -sf /usr/local/share/mise/installs/conda-git/2.56.0/bin/git /usr/local/bin/git"
             : "",
@@ -244,8 +205,6 @@ def request(flow):
         script: string,
         options: { hostsYml?: boolean; gitHelper?: boolean; plainGit?: boolean } = {},
       ) => {
-        // Emptied by removing it: the proxy creates it as its own user, which on a Linux host is not the host's user
-        // and could not append to a file the host made (Docker Desktop hides this).
         fs.rmSync(requestsFile, { force: true });
         const result = run(env, script, { ...options, proxied: true });
         const requests = (fs.existsSync(requestsFile) ? fs.readFileSync(requestsFile, "utf8") : "")
@@ -264,7 +223,6 @@ def request(flow):
           return { unparsed: text.slice(-600) };
         }
       };
-      /** git, gh and node in the repo, and mise's resolved tools, as one JSON line. */
       const PROBE = `
 probe() {
   git=$(git --version 2>&1); git_rc=$?; git=\${git%%$'\n'*}
@@ -282,20 +240,14 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
       const writeRepo = (text: string) =>
         `printf %s '${Buffer.from(text).toString("base64")}' | base64 -d > /workspace/repo/mise.toml`;
 
-      // --- m0-version -----------------------------------------------------------------------------------------------
+      // --- version --------------------------------------------------------------------------------------------------
       const dockerfile = fs.readFileSync(path.join(imageContext, "Dockerfile"), "utf8");
       const pinned = /ARG MISE_VERSION=v(\S+)/.exec(dockerfile)?.[1];
       const versionRun = run(DESIGN_ENV, "mise --version 2>/dev/null | head -1");
       const version = versionRun.stdout.trim().split(" ")[0];
       check("version: the image runs the pinned mise", version === pinned, { pinned, ran: versionRun.stdout });
-      const hierarchy = forReport(() =>
-        run(
-          DESIGN_ENV,
-          `${writeGlobal('[tools]\nnode = "24.11.1"\n')}\n${writeRepo('[tools]\npython = "3.13.1"\n')}\nmise config ls --no-header 2>&1`,
-        ),
-      );
 
-      // --- m0-layering ----------------------------------------------------------------------------------------------
+      // --- layering -------------------------------------------------------------------------------------------------
       const TYPICAL =
         '[settings]\nexperimental = true\njobs = 8\n\n[tools]\nnode = "24.11.1"\npython = "3.13.1"\ngo = "1.25.4"\n"github:junegunn/fzf" = "0.56.3"\n\n[env]\nOWNER_VAR = "from the global config"\n';
       const probeWith = (env: Readonly<Record<string, string>>, globalText: string | undefined, repoText?: string) => {
@@ -353,17 +305,8 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
           override.tools?.["github:junegunn/fzf"]?.source === GLOBAL,
         override.tools,
       );
-      const envVar = forReport(() =>
-        lastJson(
-          run(
-            DESIGN_ENV,
-            `${writeGlobal(TYPICAL)}\nprintf '{"OWNER_VAR":"%s"}\\n' "$(mise env --json 2>/dev/null | $PY -c 'import json,sys; print(json.load(sys.stdin).get("OWNER_VAR",""))')"`,
-          ).stdout,
-        ),
-      );
 
-      // What an owner's file could do to git and gh: each case without guards, with the design's variables, and through
-      // the design's lay-down (which keeps the file only when git and gh still run under it).
+      // Hostile owner configs that could break git or gh: lay-down must keep git and gh alive.
       const removers: ReadonlyArray<{ readonly name: string; readonly text: string }> = [
         { name: "disable_tools", text: '[settings]\ndisable_tools = ["gh", "conda:git"]\n' },
         { name: "disable_backends", text: '[settings]\ndisable_backends = ["conda", "aqua"]\n' },
@@ -373,30 +316,20 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         { name: "git named by a key mise does not know", text: '[tools]\ngit = "2.40.0"\n' },
         { name: "[env] PATH replaced", text: '[env]\nPATH = "/nowhere"\n' },
       ];
-      const removerResults = removers.map(({ name, text }) => {
-        const bare = forReport(() => probeWith(LAYERED_ENV, text));
-        const guarded = forReport(() => probeWith(DESIGN_ENV, text));
+      for (const { name, text } of removers) {
         const lines = run(DESIGN_ENV, `${PROBE}\n${layDown(text)}\nprobe`)
           .stdout.split("\n")
           .filter((line) => line.startsWith("{"));
         const laid = lastJson(lines[0] ?? "");
         const after = lastJson(lines[1] ?? "");
-        return {
-          name,
-          text,
-          withoutGuards: bare && { git: bare.gitOk, gh: bare.ghOk },
-          withGuardVariables: guarded && { git: guarded.gitOk, gh: guarded.ghOk },
-          layDown: { laid: laid.laid, install: laid.install, gitAfter: after.gitOk, ghAfter: after.ghOk },
-        };
-      });
-      for (const result of removerResults)
         check(
-          `layering: git and gh survive "${result.name}" through the design`,
-          result.layDown.gitAfter === true && result.layDown.ghAfter === true,
-          result,
+          `layering: git and gh survive "${name}" through the design`,
+          after.gitOk === true && after.ghOk === true,
+          { name, laid: laid.laid, install: laid.install, gitAfter: after.gitOk, ghAfter: after.ghOk },
         );
+      }
 
-      // --- m0-requests ----------------------------------------------------------------------------------------------
+      // --- requests -------------------------------------------------------------------------------------------------
       const INSTALL = '[tools]\nnode = "24.11.1"\n"github:junegunn/fzf" = "0.56.3"\n';
       const install = proxiedRun(DESIGN_ENV, `${layDown(INSTALL)}\nnode --version; fzf --version`);
       const installAnswer = lastJson(
@@ -426,16 +359,11 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         install.requests.every((request) => request.authorization === ""),
         install.requests,
       );
-      const direct = forReport(() =>
-        proxiedRun({ ...DESIGN_ENV, MISE_USE_VERSIONS_HOST: "false" }, `${layDown(INSTALL)}`),
-      );
 
-      // --- m0-token -------------------------------------------------------------------------------------------------
+      // --- token exfiltration controls & guards ---------------------------------------------------------------------
       const FZF = '[tools]\n"github:junegunn/fzf" = "0.56.3"\n';
       const SOURCES_ON =
         '[settings]\ngithub.gh_cli_tokens = true\ngithub.use_git_credentials = true\ngithub.credential_command = "echo ghp_m0credentialcommand000000000000000000"\n';
-      // MISE_USE_VERSIONS_HOST=false sends mise to api.github.com, where a token would go; the default path asks
-      // mise-versions instead, to which mise sends none.
       const toApi = { MISE_USE_VERSIONS_HOST: "false" };
       const tokenCase = (
         name: string,
@@ -452,14 +380,9 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         const authorized = result.requests.filter((request) => request.authorization !== "");
         return {
           name,
-          sources,
-          guards: Object.keys(env).filter((key) => key in TOKEN_GUARDS),
           miseToken: /^token: (github\.com: .*)$/m.exec(result.stdout)?.[1] ?? null,
-          miseWarnings: [...result.stdout.matchAll(/^token: (.*WARN.*)$/gm)].map((match) => match[1]),
-          fzf: /fzf: (.*)/.exec(result.stdout)?.[1] ?? null,
           apiGithubRequests: api(result.requests),
           withAuthorization: authorized.length,
-          authorizationKinds: [...new Set(authorized.map((request) => request.authorization))],
         };
       };
       const all = { hostsYml: true, gitHelper: true, plainGit: true };
@@ -473,24 +396,6 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         `[settings]\ngithub.use_git_credentials = true\n${FZF}`,
         undefined,
         { gitHelper: true, plainGit: true },
-      );
-      const helperImagePath = forReport(() =>
-        tokenCase(
-          "control: the image's git helper, owner turns git credentials on, no guard, the image's PATH",
-          LAYERED_ENV,
-          `[settings]\ngithub.use_git_credentials = true\n${FZF}`,
-          undefined,
-          { gitHelper: true },
-        ),
-      );
-      const repoHelperControl = forReport(() =>
-        tokenCase(
-          "control: the image's git helper (git outside the shims), a repo's file turns git credentials on, no guard",
-          LAYERED_ENV,
-          FZF,
-          `[settings]\ngithub.use_git_credentials = true\n`,
-          { gitHelper: true, plainGit: true },
-        ),
       );
       const commandControl = tokenCase(
         "control: owner's credential_command, no guard",
@@ -510,14 +415,6 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         ),
         tokenCase("design: every source present, a repo's file turns each on", DESIGN_ENV, FZF, SOURCES_ON, all),
       ];
-      const tokenCases = [
-        hostsControl,
-        helperControl,
-        helperImagePath,
-        repoHelperControl,
-        commandControl,
-        ...designCases,
-      ];
       check(
         "token: the hosts.yml control sends its token (the proxy sees one)",
         hostsControl.withAuthorization > 0,
@@ -535,75 +432,6 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
           design.withAuthorization === 0 && design.apiGithubRequests > 0 && String(design.miseToken).includes("(none)"),
           design,
         );
-
-      const at = new Date().toISOString();
-      // The commit the test ran at (its tree clean), and the image it built, so each file names what it ran against.
-      const git = (args: ReadonlyArray<string>) =>
-        spawnSync("git", args, { cwd: here, encoding: "utf8" }).stdout.trim();
-      const commit = `${git(["rev-parse", "--short", "HEAD"])}${git(["status", "--porcelain", "--", imageContext, here]) === "" ? "" : " (with uncommitted changes)"}`;
-      const image = docker(["image", "inspect", "-f", "{{.Id}}", IMAGE]).stdout.trim();
-      // The report's files, with the research-only runs above: built only when a directory is named for them.
-      const files: Record<string, unknown> =
-        out === undefined
-          ? {}
-          : {
-              "m0-version.json": {
-                at,
-                pinned: `v${pinned}`,
-                ran: versionRun.stdout.trim(),
-                layeringOnIt: {
-                  configFiles: redact(hierarchy!.stdout.trim()).split("\n"),
-                  note: "mise config ls in /workspace/repo with the design's variables, an owner's global and a repo's mise.toml: system, then global, then the repo (lowest first)",
-                },
-                researchedOn:
-                  "2026.11.7 (local) and 2026.11.8 (source); the image pins 2026.11.2: every finding below is from the image's own binary",
-              },
-              "m0-layering.json": {
-                at,
-                variables: { today: TODAY_ENV, design: DESIGN_ENV },
-                today,
-                absentGlobal: absent,
-                emptyGlobal: empty,
-                typicalOwnerFile: { text: TYPICAL, probe: typical, ownerEnv: envVar },
-                repoOverride: { repo: '[tools]\nnode = "22.12.0"\n', probe: override },
-                removers: removerResults,
-              },
-              "m0-requests.json": {
-                at,
-                config: INSTALL,
-                default: {
-                  layDown: installAnswer,
-                  byHost: byHost(install.requests),
-                  apiGithub: api(install.requests),
-                  withAuthorization: install.requests.filter((request) => request.authorization !== "").length,
-                  requests: install.requests,
-                },
-                versionsHostOff: {
-                  note: "MISE_USE_VERSIONS_HOST=false, for comparison",
-                  byHost: byHost(direct!.requests),
-                  apiGithub: api(direct!.requests),
-                  requests: direct!.requests,
-                },
-              },
-              "m0-token.json": {
-                at,
-                variables: TOKEN_GUARDS,
-                precedence:
-                  "MISE_GITHUB_TOKEN > GITHUB_API_TOKEN > GITHUB_TOKEN > github.credential_command > OAuth > github_tokens.toml > gh hosts.yml (github.gh_cli_tokens) > git credential fill (github.use_git_credentials)",
-                cases: tokenCases.filter((entry) => entry !== undefined),
-                imagePath: helperImagePath,
-                repoTurnsGitCredentialsOn: repoHelperControl,
-              },
-            };
-      if (out !== undefined) {
-        fs.mkdirSync(out, { recursive: true });
-        for (const [name, content] of Object.entries(files))
-          fs.writeFileSync(
-            path.join(out, name),
-            `${JSON.stringify({ ok: failures.length === 0, commit, image, ...(content as object) }, null, 1)}\n`,
-          );
-      }
-      console.log(JSON.stringify({ failures, ...files }, null, 1).slice(0, 20_000));
     } finally {
       cleanup();
       removeMounted(work, IMAGE);

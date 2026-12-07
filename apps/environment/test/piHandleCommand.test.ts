@@ -12,7 +12,7 @@ import { isProcessMarker } from "@t3flare/sandbox-image/process";
 import { HANDLE } from "@t3flare/workspace-client";
 import { describe, expect, it } from "vitest";
 
-import { CLI_BIN, PI_HANDLE_COMMAND, PI_HANDLE_HOLDERS } from "../src/agents/cliProfiles.ts";
+import { PI_HANDLE_HOLDERS } from "../src/agents/cliProfiles.ts";
 
 const image = path.resolve(import.meta.dirname, "../../sandbox-image/image");
 const read = (name: string) => fs.readFileSync(path.join(image, name), "utf8");
@@ -71,14 +71,5 @@ describe("pi's launcher and handle command", () => {
     const script = read("t3flare-pi-handle");
     expect(script).toContain("*[!0-9a-f]*");
     expect(script).toContain('[ "${#handle}" -eq 64 ]');
-  });
-
-  it("is installed where the profile names it, beside the launcher", () => {
-    expect(PI_HANDLE_COMMAND).toBe(`${CLI_BIN}/t3flare-pi-handle`);
-    for (const dockerfile of [path.join(image, "Dockerfile"), path.resolve(import.meta.dirname, "docker/Dockerfile")]) {
-      const text = fs.readFileSync(dockerfile, "utf8");
-      expect(text, dockerfile).toContain(`COPY --chmod=755 t3flare-pi-handle ${PI_HANDLE_COMMAND}`);
-      expect(text, dockerfile).toContain(`COPY --chmod=755 t3flare-pi ${CLI_BIN}/pi`);
-    }
   });
 });

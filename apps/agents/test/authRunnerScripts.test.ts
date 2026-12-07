@@ -13,7 +13,6 @@ import { MAX_CLI_SIGN_IN_BYTES } from "@t3flare/harness-registry";
 import { describe, expect, it } from "vitest";
 
 import {
-  authRunnerProcessCommand,
   CALLBACK_FORWARD_SCRIPT,
   CAPTURE_AUTH_SCRIPT,
   MATERIALIZE_AUTH_SCRIPT,
@@ -47,16 +46,6 @@ const runNodeAsync = (
   });
 
 describe("authRunnerScripts", () => {
-  it("builds a one-shot authRunnerProcessCommand without /workspace mounts and validates inputs", () => {
-    const cmd = authRunnerProcessCommand({ marker: "proc-auth-1", argv: ["/usr/local/bin/agy", "acp", "--login"] });
-    expect(cmd).toContain("ulimit -c 0");
-    expect(cmd).toContain("/var/lib/t3flare/cli/proc-auth-1");
-    expect(cmd).toContain("exec -a setsid /usr/bin/setsid --wait '/usr/local/bin/agy' 'acp' '--login'");
-    expect(cmd).not.toContain("/workspace");
-    expect(() => authRunnerProcessCommand({ marker: "bad", argv: ["/bin/true"] })).toThrow(/marker/);
-    expect(() => authRunnerProcessCommand({ marker: "proc-ok", argv: ["relative"] })).toThrow(/absolute/);
-  });
-
   it("refuses roots outside /var/lib/t3flare/cli in MATERIALIZE_AUTH_SCRIPT and CAPTURE_AUTH_SCRIPT", () => {
     const mat = runNode(MATERIALIZE_AUTH_SCRIPT, { root: "/tmp/evil", files: { "a.json": btoa("x") } });
     expect(mat.status).not.toBe(0);

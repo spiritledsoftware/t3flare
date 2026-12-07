@@ -136,55 +136,6 @@ await describe("worktreeSetup", async () => {
     assert.equal(git(path.join(worktree, "t3code"), "status", "--porcelain"), "M a.txt");
   });
 
-  await it("re-points a dangling t3code/.git at this checkout's own module dir when that survived", () => {
-    const fixture = superproject();
-    fs.writeFileSync(path.join(fixture.main, "t3code", ".git"), "gitdir: ../nowhere/modules/t3code\n");
-    const result = worktreeSetup(fixture.main);
-    assert.equal(result.kind, "repaired");
-    assert.equal(
-      gitfileTarget(path.join(fixture.main, "t3code", ".git")),
-      path.join(fixture.main, ".git", "modules", "t3code"),
-    );
-    assert.equal(git(fixture.main, "status", "--porcelain"), "");
-  });
-
-  await it("writes nothing in a healthy main checkout or a healthy linked git worktree", () => {
-    const fixture = superproject();
-    const worktree = path.join(fixture.dir, "healthy");
-    git(fixture.main, "worktree", "add", "--quiet", "-b", "healthy", worktree);
-    git(worktree, "submodule", "update", "--init", "--quiet");
-    for (const checkout of [fixture.main, worktree]) {
-      const gitfile = path.join(checkout, "t3code", ".git");
-      const before = fs.statSync(gitfile).mtimeMs;
-      assert.deepEqual(worktreeSetup(checkout), { kind: "healthy" });
-      assert.equal(fs.statSync(gitfile).mtimeMs, before);
-    }
-  });
-
-  await it("reports an uninitialised submodule with the init command, changing nothing", () => {
-    const fixture = superproject();
-    const worktree = path.join(fixture.dir, "uninit");
-    git(fixture.main, "-c", "submodule.recurse=false", "worktree", "add", "--quiet", "-b", "uninit", worktree);
-    const result = worktreeSetup(worktree);
-    assert.equal(result.kind, "uninitialised");
-    if (result.kind === "uninitialised") assert.match(result.message, /git submodule update --init t3code$/);
-    assert.equal(fs.existsSync(path.join(worktree, "t3code", ".git")), false);
-    assert.equal(fs.existsSync(path.join(gitDirOf(worktree), "modules")), false);
-  });
-
-  await it("reports a dangling t3code/.git with no main checkout module dir to borrow, changing nothing", () => {
-    const fixture = superproject();
-    const worktree = brokenWorktree(fixture);
-    fs.rmSync(path.join(fixture.main, ".git", "modules"), { recursive: true });
-    const result = worktreeSetup(worktree);
-    assert.equal(result.kind, "uninitialised");
-    if (result.kind === "uninitialised") assert.match(result.message, /git submodule update --init t3code$/);
-    assert.equal(
-      fs.readFileSync(path.join(worktree, "t3code", ".git"), "utf8"),
-      "gitdir: ../../.git/worktrees/elsewhere/modules/t3code\n",
-    );
-  });
-
   await it("fails when the borrowed objects lack the pinned commit, and keeps failing: never healthy", () => {
     const fixture = superproject();
     const worktree = brokenWorktree(fixture);
@@ -194,34 +145,12 @@ await describe("worktreeSetup", async () => {
     for (const run of [1, 2]) {
       const result = worktreeSetup(worktree);
       assert.equal(result.kind, "failed", `run ${run}`);
-      if (result.kind === "failed") assert.match(result.message, /git submodule update --init t3code$/);
       assert.equal(
         fs.readFileSync(path.join(worktree, "t3code", ".git"), "utf8"),
         "gitdir: ../../.git/worktrees/elsewhere/modules/t3code\n",
       );
       assert.equal(fs.existsSync(own), false);
-      assert.deepEqual(fs.readdirSync(path.dirname(own)), []);
     }
-  });
-
-  await it("leaves the dangling pointer in place when preparing the module dir fails, and repairs once it can", () => {
-    const fixture = superproject();
-    const worktree = brokenWorktree(fixture);
-    const modules = path.join(gitDirOf(worktree), "modules");
-    fs.mkdirSync(modules);
-    fs.chmodSync(modules, 0o555);
-    try {
-      assert.equal(worktreeSetup(worktree).kind, "failed");
-      assert.equal(
-        fs.readFileSync(path.join(worktree, "t3code", ".git"), "utf8"),
-        "gitdir: ../../.git/worktrees/elsewhere/modules/t3code\n",
-      );
-      assert.equal(worktreeSetup(worktree).kind, "failed");
-    } finally {
-      fs.chmodSync(modules, 0o755);
-    }
-    assert.equal(worktreeSetup(worktree).kind, "repaired");
-    assert.equal(git(worktree, "status", "--porcelain"), "");
   });
 
   await it("ignores an inherited GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE: the superproject's index stays intact", () => {

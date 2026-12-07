@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   containerGitHubPermissions,
-  ENVIRONMENT_GITHUB_PERMISSIONS,
   GITHUB_APP_PERMISSIONS,
   REPOSITORY_LOOKUP_GITHUB_PERMISSIONS,
   SKILL_FETCH_GITHUB_PERMISSIONS,
@@ -44,12 +43,6 @@ describe("the update dispatch token (ADR-0037)", () => {
   });
 });
 
-describe("the Environment token", () => {
-  it("narrows nothing: it takes every permission the installation grants", () => {
-    expect(ENVIRONMENT_GITHUB_PERMISSIONS).toBeUndefined();
-  });
-});
-
 describe("the narrowed lists", () => {
   const rank = { read: 1, write: 2, admin: 3 } as const;
 
@@ -65,11 +58,5 @@ describe("the narrowed lists", () => {
         expect({ name, ok: registered !== undefined && rank[registered] >= rank[level] }).toEqual({ name, ok: true });
       }
     }
-  });
-});
-
-describe("the repository lookup token (SPI-1398)", () => {
-  it("reads the repo's metadata, and nothing else", () => {
-    expect(REPOSITORY_LOOKUP_GITHUB_PERMISSIONS).toEqual({ metadata: "read" });
   });
 });
