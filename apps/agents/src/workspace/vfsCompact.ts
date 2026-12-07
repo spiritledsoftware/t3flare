@@ -457,13 +457,20 @@ export class VfsCompactor {
     }
   }
 
+  #hasActiveWork(): boolean {
+    return this.#deps.commandsRunning() > 0 || this.#activeSyncs > 0 || this.#activeFsWrites > 0;
+  }
+
+  #stubLeaseActive(now: number): boolean {
+    return this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS;
+  }
+
   #isBusy(now: number): boolean {
-    return (
-      this.#deps.commandsRunning() > 0 ||
-      this.#activeSyncs > 0 ||
-      this.#activeFsWrites > 0 ||
-      (this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS)
-    );
+    return this.#hasActiveWork() || this.#stubLeaseActive(now);
+  }
+
+  #canIdleRun(): boolean {
+    return this.#deps.eligible() && !this.#deps.containerRunning() && !this.#hasActiveWork();
   }
 
   #canZeroGrace(now: number): boolean {
@@ -521,8 +528,10 @@ export class VfsCompactor {
 
   /** Runs after `stopContainer()` destroys the Container: sweeps expired temp files, then compacts dead blobs. */
   async onContainerStopped(): Promise<void> {
-    if (!this.#deps.eligible()) return;
+    if (!this.#canIdleRun()) return;
     await this.#deps.sweepTempFiles().catch(() => undefined);
+    // Re-check after `await`: a concurrent command may have restarted the Container or started a sync/write.
+    if (!this.#canIdleRun()) return;
     const now = this.#now();
     this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);
   }
@@ -541,10 +550,11 @@ export class VfsCompactor {
     const full = this.#readFullBaseline();
     if (full !== undefined && rev === full.rev) return;
     const online = this.#onlineBaseline;
-    if (online !== undefined && online.rev === rev) {
-      if (online.drained) return;
-      // One follow-up pass after `ONLINE_BLOB_GRACE_MS` elapsed since the earlier online pass at this same `rev`:
-      // every unreferenced blob created at or before `rev` is now past the grace window and can be drained.
+    if (online !== undefined && !online.drained) {
+      // Follow-up pass once `VFS_COMPACT_INTERVAL_MS` (= `ONLINE_BLOB_GRACE_MS`) elapsed after a grace-filtered pass:
+      // drains blobs that were too young on the prior run even if a small write bumped `rev` in the meantime.
+    } else if (online !== undefined && online.rev === rev) {
+      return;
     } else {
       const anchor = online ?? full;
       const size = this.#deps.sql.databaseSize;
@@ -564,15 +574,7 @@ export class VfsCompactor {
    */
   maybeCompactIdle(): void {
     const now = this.#now();
-    if (
-      this.#idleScheduled ||
-      now < this.#idleRetryAfter ||
-      !this.#deps.eligible() ||
-      this.#deps.containerRunning() ||
-      this.#deps.commandsRunning() > 0 ||
-      this.#activeSyncs > 0 ||
-      this.#activeFsWrites > 0
-    ) {
+    if (this.#idleScheduled || now < this.#idleRetryAfter || !this.#canIdleRun()) {
       return;
     }
     if (this.#deps.sql.databaseSize < VFS_COMPACT_IDLE_MIN_BYTES) return;
@@ -586,25 +588,30 @@ export class VfsCompactor {
     this.#idleScheduled = true;
     this.#deps.waitUntil(
       (async () => {
-        if (!this.#deps.eligible() || this.#deps.containerRunning()) {
+        try {
+          if (!this.#canIdleRun()) {
+            this.#idleScheduled = false;
+            return;
+          }
+          await this.#deps.sweepTempFiles().catch(() => undefined);
+          if (!this.#canIdleRun()) {
+            this.#idleScheduled = false;
+            return;
+          }
+          const runNow = this.#now();
+          const minAge = this.#canZeroGrace(runNow) ? 0 : ONLINE_BLOB_GRACE_MS;
+          const result = this.#run(minAge);
+          if (result.skipped === "sync-active" || !result.complete) {
+            this.#idleScheduled = false;
+            this.#idleRetryAfter = 0;
+          } else if (minAge > 0) {
+            this.#idleScheduled = false;
+            this.#idleRetryAfter = this.#stubLeaseActive(runNow)
+              ? this.#lastStubAt + ONLINE_BLOB_GRACE_MS
+              : runNow + ONLINE_BLOB_GRACE_MS;
+          }
+        } catch {
           this.#idleScheduled = false;
-          return;
-        }
-        await this.#deps.sweepTempFiles().catch(() => undefined);
-        if (!this.#deps.eligible() || this.#deps.containerRunning()) {
-          this.#idleScheduled = false;
-          return;
-        }
-        const runNow = this.#now();
-        const minAge = this.#canZeroGrace(runNow) ? 0 : ONLINE_BLOB_GRACE_MS;
-        const result = this.#run(minAge);
-        if (result.skipped === "sync-active" || !result.complete) {
-          this.#idleScheduled = false;
-          this.#idleRetryAfter = 0;
-        } else if (minAge > 0) {
-          this.#idleScheduled = false;
-          this.#idleRetryAfter =
-            this.#lastStubAt > 0 ? this.#lastStubAt + ONLINE_BLOB_GRACE_MS : runNow + ONLINE_BLOB_GRACE_MS;
         }
       })(),
     );
@@ -613,18 +620,21 @@ export class VfsCompactor {
   /** Explicit compaction (called by Sweep on tombstones and tests); skips already-compacted idle Workspaces unless `force`. */
   async compactNow(options?: { readonly force?: boolean }): Promise<VfsCompactResult> {
     if (!this.#deps.eligible()) return skippedCompactResult("no-vfs", this.#deps.sql.databaseSize);
+    if (this.#hasActiveWork() || (this.#deps.containerRunning() && this.#stubLeaseActive(this.#now()))) {
+      return skippedCompactResult("sync-active", this.#deps.sql.databaseSize);
+    }
     if (!this.#deps.containerRunning()) {
       await this.#deps.sweepTempFiles().catch(() => undefined);
+    }
+    const now = this.#now();
+    if (this.#hasActiveWork() || (this.#deps.containerRunning() && this.#stubLeaseActive(now))) {
+      return skippedCompactResult("sync-active", this.#deps.sql.databaseSize);
     }
     const rev = this.#tryCurrentRevision();
     if (rev === undefined) return skippedCompactResult("no-vfs", this.#deps.sql.databaseSize);
     const full = this.#readFullBaseline();
     if (options?.force !== true && !this.#deps.containerRunning() && full !== undefined && full.rev === rev) {
       return skippedCompactResult("already-compacted", this.#deps.sql.databaseSize);
-    }
-    const now = this.#now();
-    if ((this.#deps.containerRunning() && this.#isBusy(now)) || this.#activeSyncs > 0) {
-      return skippedCompactResult("sync-active", this.#deps.sql.databaseSize);
     }
     return this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);
   }

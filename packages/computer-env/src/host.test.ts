@@ -67,3 +67,30 @@ describe("grep answers by bytes per line (SPI-1394)", () => {
     expect(value.items[0]?.text).toMatch(/ … \[line cut short at the Workspace's fixed 4 MiB answer limit\]$/);
   });
 });
+
+describe("WorkspaceEnvHost.sweepStale", () => {
+  it("ignores missing directories without calling mkdir and propagates non-ENOENT errors", async () => {
+    const mkdirs: string[] = [];
+    const enoent = Object.assign(new Error("missing"), { code: "ENOENT" });
+    // SAFETY: `sweepStale` uses only `fs.readdir`, `fs.lstat`, and `fs.rm`.
+    const missingWs = {
+      fs: {
+        mkdir: async (path: string) => void mkdirs.push(path),
+        readdir: async () => Promise.reject(enoent),
+        lstat: async () => Promise.reject(enoent),
+        rm: async () => undefined,
+      },
+    } as unknown as Workspace;
+    await new WorkspaceEnvHost(missingWs).sweepStale(1_000_000);
+    expect(mkdirs).toEqual([]);
+
+    const eio = Object.assign(new Error("storage unavailable"), { code: "EIO" });
+    // SAFETY: `sweepStale` calls `fs.readdir` first; `EIO` must propagate rather than be swallowed.
+    const failingWs = {
+      fs: {
+        readdir: async () => Promise.reject(eio),
+      },
+    } as unknown as Workspace;
+    await expect(new WorkspaceEnvHost(failingWs).sweepStale(1_000_000)).rejects.toThrow("storage unavailable");
+  });
+});

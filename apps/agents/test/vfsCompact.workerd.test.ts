@@ -133,6 +133,16 @@ describe("compactVfs", () => {
     expect(afterFull.skipped).toBe("already-compacted");
   });
 
+  it("aborts onContainerStopped if Container restarts across await and skips compactNow during active fs writes", async () => {
+    const p = probe();
+    const file = `${HARNESS_ROOT}/antigravity/conversations/race.db`;
+    await p.writeBytes(file, payload(128 * 1024, 1));
+    await p.writeBytes(file, payload(128 * 1024, 2));
+    const { stoppedWhileRestartingBlobs, duringFsWrite } = await p.testLifecycleGuards();
+    expect(stoppedWhileRestartingBlobs).toBe(0);
+    expect(duringFsWrite.skipped).toBe("sync-active");
+  });
+
   it("prunes non-repo and duplicate tombstones while keeping repo tombstones past floor and monotonic revisions", async () => {
     const p = probe();
     await p.writeBytes(`${REPO_ROOT}/a.txt`, new TextEncoder().encode("a"));
@@ -302,8 +312,7 @@ describe("WorkspaceDO.compact", () => {
     const noop = await ws().compact();
     expect(noop.skipped).toBe("already-compacted");
 
-    // Writing more overwrites after the first wake's idle compact has already run, then calling `compact()` directly,
-    // deterministically exercises explicit compaction.
+    // Additional overwrites advance the revision past `#fullBaseline`, so a subsequent `compact()` reclaims them.
     for (let i = 7; i <= 11; i++) {
       latest = payload(256 * 1024, i);
       expect(await ws().fs({ op: "write", path, data: latest })).toEqual({ ok: null });

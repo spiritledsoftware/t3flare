@@ -1896,8 +1896,8 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   async #git(run: GitRun): Promise<GitAnswer> {
-    this.#compactor.maybeCompactIdle();
     const passive = !run.startContainer;
+    if (passive) this.#compactor.maybeCompactIdle();
     // Step 2b (root's ruling, ADR-0009 refinement): the allow-listed `.git` reads are keyed without env and own
     // `--git-dir`, so the answers primed while the Container was up match t3's later reads.
     const allowed = passive ? allowedRead(run.argv, REPO_ROOT) : undefined;

@@ -278,29 +278,37 @@ export class VfsProbe extends DurableObject {
     }
   }
 
+  #makeCompactor(options: {
+    readonly sql?: SqlStorage;
+    readonly containerRunning?: () => boolean;
+    readonly now?: () => number;
+    readonly sweepTempFiles?: () => Promise<void>;
+  }): VfsCompactor {
+    return new VfsCompactor({
+      sql: options.sql ?? this.ctx.storage.sql,
+      kv: this.ctx.storage.kv,
+      transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+      workspaceId: () => "probe",
+      eligible: () => true,
+      containerRunning: options.containerRunning ?? (() => false),
+      commandsRunning: () => 0,
+      lastCaptureRev: () => undefined,
+      persistScopeRevisions: () => undefined,
+      sweepTempFiles: options.sweepTempFiles ?? (() => Promise.resolve()),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  }
+
   /** Exercises `VfsCompactor.maybeCompactOnline()` after a simulated cold wake to verify unchanged rev skips scanning. */
   async testColdWakeOnlineSkip(): Promise<{ readonly rowsRead: number; readonly touchedBlobs: boolean }> {
     await this.#workspace.ready();
-    const makeCompactor = (sql: SqlStorage, containerRunning: boolean) =>
-      new VfsCompactor({
-        sql,
-        kv: this.ctx.storage.kv,
-        transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
-        waitUntil: (promise) => this.ctx.waitUntil(promise),
-        workspaceId: () => "probe",
-        eligible: () => true,
-        containerRunning: () => containerRunning,
-        commandsRunning: () => 0,
-        lastCaptureRev: () => undefined,
-        persistScopeRevisions: () => undefined,
-        sweepTempFiles: () => Promise.resolve(),
-      });
     // 1. Complete a zero-grace compaction so KV baseline `{ rev, size }` is persisted.
-    await makeCompactor(this.ctx.storage.sql, false).compactNow({ force: true });
+    await this.#makeCompactor({ containerRunning: () => false }).compactNow({ force: true });
 
     // 2. Simulate cold wake: brand-new VfsCompactor instance while Container is running, no writes since.
     const metered = this.#meterSql();
-    makeCompactor(metered.proxy, true).maybeCompactOnline();
+    this.#makeCompactor({ sql: metered.proxy, containerRunning: () => true }).maybeCompactOnline();
     return {
       rowsRead: metered.read(),
       touchedBlobs: metered.queries().some((q) => q.includes("vfs_blobs") || q.includes("vfs_manifests")),
@@ -314,20 +322,7 @@ export class VfsProbe extends DurableObject {
   }> {
     await this.#workspace.ready();
     let clock = startMs;
-    const compactor = new VfsCompactor({
-      sql: this.ctx.storage.sql,
-      kv: this.ctx.storage.kv,
-      transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
-      waitUntil: (promise) => this.ctx.waitUntil(promise),
-      workspaceId: () => "probe",
-      eligible: () => true,
-      containerRunning: () => false,
-      commandsRunning: () => 0,
-      lastCaptureRev: () => undefined,
-      persistScopeRevisions: () => undefined,
-      sweepTempFiles: () => Promise.resolve(),
-      now: () => clock,
-    });
+    const compactor = this.#makeCompactor({ now: () => clock });
     // Simulate a stub lease right before container stop: onContainerStopped runs with ONLINE_BLOB_GRACE_MS.
     compactor.noteStubIssued();
     await compactor.onContainerStopped();
@@ -336,6 +331,31 @@ export class VfsProbe extends DurableObject {
     const afterGrace = await compactor.compactNow();
     const afterFull = await compactor.compactNow();
     return { afterGrace, afterFull };
+  }
+
+  /**
+   * Verifies `onContainerStopped()` aborts if the Container restarts during `sweepTempFiles()` and `compactNow()`
+   * skips with `"sync-active"` while an async fs write is in flight even when the Container is stopped.
+   */
+  async testLifecycleGuards(): Promise<{
+    readonly stoppedWhileRestartingBlobs: number;
+    readonly duringFsWrite: VfsCompactResult;
+  }> {
+    await this.#workspace.ready();
+    let running = false;
+    const compactor = this.#makeCompactor({
+      containerRunning: () => running,
+      sweepTempFiles: async () => {
+        running = true;
+      },
+    });
+    const before = this.vfsCounts().blobs;
+    await compactor.onContainerStopped();
+    const stoppedWhileRestartingBlobs = before - this.vfsCounts().blobs;
+
+    running = false;
+    const duringFsWrite = await compactor.trackFsWrite(() => compactor.compactNow());
+    return { stoppedWhileRestartingBlobs, duringFsWrite };
   }
 
   /** Sets `container-shell` push cursor/watermark for testing `vfs_changes` pruning while Container runs. */

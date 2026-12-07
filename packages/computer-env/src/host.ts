@@ -433,8 +433,13 @@ export class WorkspaceEnvHost {
   async sweepStale(now: number): Promise<void> {
     const staleTempMs = this.#staleTempMs();
     const fs = this.#workspace.fs;
+    const ifPresent = <T>(call: Promise<T>): Promise<T | undefined> =>
+      call.catch((cause: unknown) => {
+        if (missing(cause)) return undefined;
+        throw cause;
+      });
 
-    const readers = await fs.readdir(READERS_DIR).catch(() => undefined);
+    const readers = await ifPresent(fs.readdir(READERS_DIR));
     if (readers !== undefined) {
       for (const entry of readers) {
         const openedAt = Number.parseInt(entry.name, 10);
@@ -445,11 +450,11 @@ export class WorkspaceEnvHost {
       }
     }
 
-    const temps = await fs.readdir(TEMP_DIR).catch(() => undefined);
+    const temps = await ifPresent(fs.readdir(TEMP_DIR));
     if (temps !== undefined) {
       for (const entry of temps) {
         const path = `${TEMP_DIR}/${entry.name}`;
-        const stat = await fs.lstat(path).catch(() => undefined);
+        const stat = await ifPresent(fs.lstat(path));
 
         if (stat !== undefined && now - stat.mtime > staleTempMs) {
           await fs.rm(path, { recursive: true, force: true });
