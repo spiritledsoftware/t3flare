@@ -430,85 +430,69 @@ const STORAGE_PRAGMA_READ = /^\s*PRAGMA\s+(auto_vacuum|page_count|freelist_count
 const UTF8 = new TextEncoder();
 const utf8Bytes = (text: string): number => UTF8.encode(text).byteLength;
 
-/** Words that terminate a left-hand SQL expression when walking backward from `GLOB`. */
-const EXPR_BOUNDARY_KEYWORDS = new Set([
-  "WHEN",
-  "WHERE",
-  "AND",
-  "OR",
-  "NOT",
-  "THEN",
-  "ELSE",
-  "ON",
-  "CASE",
-  "SELECT",
-  "HAVING",
-  "FROM",
-  "SET",
-  "VALUES",
-  "RETURN",
-]);
+/** Clause keywords that may safely precede a standalone LHS expression before `GLOB`. */
+const SAFE_LHS_PREDECESSORS = new Set(["WHEN", "WHERE", "AND", "OR", "THEN", "ELSE", "ON", "CASE", "SELECT", "HAVING"]);
 
-/** Walks backward from `end` (just before `GLOB`) to find the start index of the LHS SQL expression, or -1. */
+/**
+ * Finds the start index of a single standalone SQL expression (a function call `fn(...)`, parenthesized `(...)`, or
+ * identifier/dotted column) immediately preceding `GLOB` at `end`, or -1 if the LHS is a compound expression,
+ * preceded by a comment/operator/`NOT`, or otherwise unsafe to duplicate in an `OR` split.
+ */
 const exprStartBefore = (text: string, end: number): number => {
   let i = end - 1;
   while (i >= 0 && /\s/.test(text[i]!)) i--;
   if (i < 0) return -1;
-  let depth = 0;
-  let start = i;
-  for (; i >= 0; i--) {
-    const ch = text[i]!;
-    if (ch === "'" || ch === '"' || ch === "`") {
-      // Walk backward across a quoted string (including doubled quote escapes like `''`).
-      const quote = ch;
-      i--;
-      while (i >= 0) {
-        if (text[i] === quote) {
-          if (i > 0 && text[i - 1] === quote) {
-            i -= 2;
-            continue;
-          }
-          break;
-        }
+
+  // Match a trailing balanced `(...)` group (optionally preceded by a function name), or a plain column/identifier.
+  if (text[i] === ")") {
+    let depth = 0;
+    for (; i >= 0; i--) {
+      const ch = text[i]!;
+      if (ch === "'" || ch === '"' || ch === "`") {
+        const quote = ch;
         i--;
+        while (i >= 0) {
+          if (text[i] === quote) {
+            if (i > 0 && text[i - 1] === quote) {
+              i -= 2;
+              continue;
+            }
+            break;
+          }
+          i--;
+        }
+        if (i < 0) return -1;
+        continue;
       }
-      if (i < 0) return -1;
-      start = i;
-      continue;
+      if (ch === ")") depth++;
+      else if (ch === "(" && --depth === 0) break;
     }
-    if (ch === ")") {
-      depth++;
-      start = i;
-      continue;
-    }
-    if (ch === "(") {
-      if (depth === 0) break;
-      depth--;
-      start = i;
-      continue;
-    }
-    if (depth > 0) {
-      start = i;
-      continue;
-    }
-    if (ch === "," || ch === ";") break;
-    if (/\s/.test(ch)) {
-      // Peek at the word immediately before this whitespace: stop if it is a boundary keyword.
-      let j = i - 1;
-      while (j >= 0 && /\s/.test(text[j]!)) j--;
-      if (j < 0) break;
-      const wordEnd = j + 1;
-      while (j >= 0 && /[\w$]/.test(text[j]!)) j--;
-      const prevWord = text.slice(j + 1, wordEnd).toUpperCase();
-      if (prevWord === "" || EXPR_BOUNDARY_KEYWORDS.has(prevWord)) break;
-      // Only continue past whitespace for compound expressions that do not start a new clause.
-      break;
-    }
-    start = i;
+    if (i < 0 || depth !== 0) return -1;
+    // Include an immediately preceding function identifier (e.g. `replace(...)`), if any.
+    let fnStart = i;
+    while (fnStart > 0 && /[\w$.]/.test(text[fnStart - 1]!)) fnStart--;
+    i = fnStart;
+  } else if (/[\w$]/.test(text[i]!)) {
+    while (i > 0 && /[\w$.]/.test(text[i - 1]!)) i--;
+  } else {
+    return -1;
   }
-  const expr = text.slice(start, end).trim();
-  if (expr === "" || EXPR_BOUNDARY_KEYWORDS.has(expr.toUpperCase())) return -1;
-  return start;
+
+  const expr = text.slice(i, end).trim();
+  if (expr === "" || SAFE_LHS_PREDECESSORS.has(expr.toUpperCase()) || expr.toUpperCase() === "NOT") return -1;
+
+  // Confirm the token before the expression is a safe clause boundary (not an operator like `||`, `=`, `NOT`, `COLLATE`, or `*/`).
+  let before = i - 1;
+  while (before >= 0 && /\s/.test(text[before]!)) before--;
+  if (before < 0) return i;
+  const prevChar = text[before]!;
+  if (prevChar === "(" || prevChar === "," || prevChar === ";") return i;
+  if (/[\w$]/.test(prevChar)) {
+    let wordStart = before;
+    while (wordStart > 0 && /[\w$]/.test(text[wordStart - 1]!)) wordStart--;
+    return SAFE_LHS_PREDECESSORS.has(text.slice(wordStart, before + 1).toUpperCase()) ? i : -1;
+  }
+  return -1;
 };
 
 /** Splits `chars` into UTF-8 chunks so `*[chunk]*` stays at or under `MAX_LIKE_PATTERN_BYTES`. */
@@ -664,21 +648,34 @@ const foldAccentedSubstringsParam = (param: unknown): unknown => {
  * `messageMatcher` while keeping SQL `instr(lower(...))` filtering intact for ASCII messages and evaluating `GLOB`
  * normally when <= 50 bytes.
  */
-const ACCENT_GLOB = /\b([A-Za-z_][\w.]*)\s+GLOB\s+(json_extract\([^)]+,\s*'\$\.accentInsensitive'\))/gi;
+const ACCENT_GLOB_AT = /^([A-Za-z_][\w.]*)\s+GLOB\s+(json_extract\([^)]+,\s*'\$\.accentInsensitive'\))/i;
 
 export const rewriteLongAccentGlobs = (
   query: string,
   params: ReadonlyArray<unknown> = [],
 ): { readonly query: string; readonly params: ReadonlyArray<unknown> } => {
   if (!query.includes("accentInsensitive")) return { query, params };
+  let out = "";
+  let copied = 0;
   let rewritten = false;
-  const nextQuery = query.replace(ACCENT_GLOB, (match, lhs: string, patternExpr: string) => {
-    if (lhs.toUpperCase() === "NOT") return match;
+  for (let i = 0; i < query.length; i++) {
+    const skip = skipQuotedOrComment(query, i);
+    if (skip !== -1) {
+      i = skip;
+      continue;
+    }
+    const match = ACCENT_GLOB_AT.exec(wordAt(query, i));
+    if (match === null || match[1]!.toUpperCase() === "NOT") continue;
+    const full = match[0];
+    const patternExpr = match[2]!;
+    out += query.slice(copied, i);
+    out += `(length(CAST(${patternExpr} AS BLOB)) > ${MAX_LIKE_PATTERN_BYTES} OR ${full})`;
+    copied = i + full.length;
+    i = copied - 1;
     rewritten = true;
-    return `(length(CAST(${patternExpr} AS BLOB)) > ${MAX_LIKE_PATTERN_BYTES} OR ${match})`;
-  });
+  }
   if (!rewritten) return { query, params };
-  return { query: nextQuery, params: params.map(foldAccentedSubstringsParam) };
+  return { query: out + query.slice(copied), params: params.map(foldAccentedSubstringsParam) };
 };
 
 /** `exec` with the adapter's rewrites: what t3's SQL client calls through `storageForClient`. */
@@ -688,10 +685,10 @@ export const adaptedExec = (target: SqlStorage, raw: string, params: ReadonlyArr
   const accentRewritten = rewriteLongAccentGlobs(splitLongCharClassGlobs(rewriteCompoundSelects(raw)), params);
   let query = accentRewritten.query;
   let bound = accentRewritten.params;
-  if (params.length > MAX_BOUND_PARAMETERS) {
+  if (bound.length > MAX_BOUND_PARAMETERS) {
     sqlStats.statementsInlined++;
-    sqlStats.maxParameters = Math.max(sqlStats.maxParameters, params.length);
-    query = inlineParameters(query, params);
+    sqlStats.maxParameters = Math.max(sqlStats.maxParameters, bound.length);
+    query = inlineParameters(query, bound);
     bound = [];
   }
   try {

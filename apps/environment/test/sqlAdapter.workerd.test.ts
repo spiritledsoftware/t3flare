@@ -118,12 +118,13 @@ describe("DO SQLite adapter", () => {
         { id: 2 },
         { id: 3 },
       ]);
-      // Accented query (`résumé`) finds unaccented (4) and combining-mark (5) rows while still filtering ASCII misses (1, 6, 7).
+      // Accented query (`résumé`) finds unaccented (4) and chunk-1/chunk-2 combining-mark (5, 8) rows while still filtering ASCII misses (1, 6, 7).
       expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, RESUME_ACCENTED_GLOB).toArray()).toEqual([
         { id: 2 },
         { id: 3 },
         { id: 4 },
         { id: 5 },
+        { id: 8 },
       ]);
       // Non-NFD accented query (`fød`) folds `ø` → `o` so ASCII `fod` (7) matches while `hello` (6) is filtered out.
       expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, FOD_NON_NFD_ACCENTED_GLOB).toArray()).toEqual([

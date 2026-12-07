@@ -82,7 +82,6 @@ const sh = (command: string, commandArgs: Array<string>, cwd: string, options: {
 const step = async (
   name: string,
   run: () => { ok: boolean; detail?: string } | Promise<{ ok: boolean; detail?: string }>,
-  detailChars = DETAIL_CHARS,
 ): Promise<boolean> => {
   const started = performance.now();
   console.log(`\n== ${name}`);
@@ -99,7 +98,7 @@ const step = async (
     name,
     ok: result.ok,
     seconds,
-    ...(result.detail === undefined ? {} : { detail: result.detail.slice(-detailChars) }),
+    ...(result.detail === undefined ? {} : { detail: result.detail.slice(-DETAIL_CHARS) }),
   });
   console.log(`== ${name}: ${result.ok ? "ok" : "FAILED"} (${seconds} s)`);
   return result.ok;

@@ -20,7 +20,7 @@ _Avoid_: config, owner constants
 
 **Stage**:
 One named copy of t3flare's Workers within a Deployment, running exactly one Cloud Environment: `prod` (the one the
-Owner works in), `bump` (CI's proving stage), or a throwaway one.
+Owner works in), or a throwaway one (such as `bump` for manual testing).
 _Avoid_: environment (that is t3's), instance, deployment
 
 **Maintainer**:

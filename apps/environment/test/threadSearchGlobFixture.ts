@@ -13,7 +13,7 @@ const STRIPPED_TEXT = Array.from(INDEX_DROPPED_ACCENTS).reduce(
 /** Mirrors `messageSearchIndex.unaccentedMessageSearchText(sql)` verbatim (54-byte GLOB). */
 export const UNACCENTED_MESSAGE_SQL = `CASE WHEN ${FOLDED_TEXT} GLOB '*[${INDEX_DROPPED_ACCENTS}]*' THEN ${STRIPPED_TEXT} ELSE ${FOLDED_TEXT} END`;
 
-/** Mirrors `ThreadSearch.messageHitsQuery`'s scan-mode substring filter using `UNACCENTED_MESSAGE_SQL`. */
+/** Mirrors `ThreadSearch.messageHitsQuery`'s two scan-mode `NOT EXISTS` subqueries using `UNACCENTED_MESSAGE_SQL`. */
 export const THREAD_SEARCH_SCAN_QUERY = `SELECT messages.id FROM messages WHERE NOT EXISTS (
   SELECT 1 FROM (SELECT ${UNACCENTED_MESSAGE_SQL} AS text) AS message, json_each(?) AS substring
   WHERE instr(lower(message.text), json_extract(substring.value, '$.token')) = 0
@@ -21,6 +21,9 @@ export const THREAD_SEARCH_SCAN_QUERY = `SELECT messages.id FROM messages WHERE 
       (json_extract(substring.value, '$.accented') OR instr(CAST(message.text AS BLOB), x'c3') > 0)
       AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')
     )
+) AND NOT EXISTS (
+  SELECT 1 FROM (SELECT ${UNACCENTED_MESSAGE_SQL} AS text) AS message, json_each('[]') AS token
+  WHERE NOT EXISTS (SELECT 1 FROM json_each(token.value) AS spelling WHERE instr(message.text, spelling.value) > 0)
 ) ORDER BY messages.id`;
 
 export const THREAD_SEARCH_SEED_SQL = [
@@ -32,7 +35,8 @@ export const THREAD_SEARCH_SEED_SQL = [
     (4, NULL, '{"text":"resume"}'),
     (5, NULL, '{"text":"re\u0301sume\u0301"}'),
     (6, NULL, '{"text":"hello"}'),
-    (7, NULL, '{"text":"fod"}')`,
+    (7, NULL, '{"text":"fod"}'),
+    (8, NULL, '{"text":"re\u0331sume"}')`,
 ] as const;
 
 export const PELICAN_LONG_GLOB = JSON.stringify([
