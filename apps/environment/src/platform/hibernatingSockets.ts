@@ -1,4 +1,3 @@
-// @effect-diagnostics globalConsole:off
 // Hibernatable WebSocket bridge for the Environment DO (ADR-0002, ADR-0003).
 //
 // Cloudflare Durable Objects can only hibernate when every WebSocket is accepted through
@@ -101,6 +100,7 @@ const safeClose = (ws: CfWebSocket, code?: number, reason?: string): void => {
 };
 
 type ListenerEntry = {
+  readonly raw: unknown;
   readonly fn: (event: unknown) => void;
   readonly once: boolean;
 };
@@ -149,14 +149,14 @@ class HibernatingSocketBridge {
       set = new Set();
       this.#listeners.set(type, set);
     }
-    set.add({ fn, once });
+    set.add({ raw: listener, fn, once });
   }
 
   removeEventListener(type: string, listener: unknown): void {
     const set = this.#listeners.get(type);
     if (set === undefined) return;
     for (const entry of set) {
-      if (entry.fn === listener) set.delete(entry);
+      if (entry.raw === listener || entry.fn === listener) set.delete(entry);
     }
   }
 
@@ -175,6 +175,8 @@ class HibernatingSocketBridge {
     if (!this.#detached) {
       this.#onClose();
       safeClose(this.ws, code, reason);
+      this.#emit("close", { code: code ?? 1000, reason: reason ?? "", wasClean: true });
+      this.#listeners.clear();
     }
   }
 

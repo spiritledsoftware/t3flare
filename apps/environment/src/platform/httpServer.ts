@@ -57,9 +57,11 @@ const settlerOf = (request: object): ((response: Response) => void) | undefined 
 const PREVIEW_STREAM_PREFIX = "/api/preview-stream/";
 const isPreviewStream = (request: Request) => new URL(request.url).pathname.startsWith(PREVIEW_STREAM_PREFIX);
 
+const sseDecoder = new TextDecoder();
+
 /** True when an SSE chunk contains only comments (`: ping`) and blank lines, carrying no real event. */
 const isSseCommentOnly = (chunk: Uint8Array): boolean => {
-  const text = new TextDecoder().decode(chunk);
+  const text = sseDecoder.decode(chunk);
   return text.split(/\r?\n/).every((line) => line.length === 0 || line.startsWith(":"));
 };
 
@@ -217,11 +219,11 @@ export const make = (sockets: HibernatingSocketHub) => {
         resolve(response);
       };
       let serverRequest = HttpServerRequest.fromWeb(request);
+      let bridged: globalThis.WebSocket | undefined;
       if (isUpgrade) {
         const pair = new WebSocketPair();
         const [client, socket] = [pair[0], pair[1]];
         const preview = isPreviewStream(request);
-        let bridged: globalThis.WebSocket | undefined;
         const upgrade = Effect.suspend(() => {
           // Hibernatable WebSocket (`ctx.acceptWebSocket`): RPC sockets can hibernate when idle
           // with edge auto-pong; preview sockets stay counted as active until closed.
@@ -255,6 +257,9 @@ export const make = (sockets: HibernatingSocketHub) => {
       activeFibers.add(fiber);
       fiber.addObserver((exit) => {
         activeFibers.delete(fiber);
+        // Close the Hibernation API socket if the handler exited without closing it (e.g. revoked
+        // client session or ended preview stream); no-op if already closed or detached for hibernation.
+        bridged?.close(1000);
         if (!settled) {
           settle(new Response(exit._tag === "Success" ? null : "Internal error", { status: 500 }));
         }

@@ -245,6 +245,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       onPreviewOpened: () => Idle.socketOpened(),
       onPreviewClosed: () => Idle.socketClosed(),
       onWake: () => {
+        Idle.activityTouched();
         const boot = this.boot("ws-wake").catch((error: unknown) => {
           if (!(error instanceof SafeModeError)) {
             console.error(JSON.stringify({ t3flare: "ws-wake-boot-failed", error: String(error) }));
@@ -1410,14 +1411,22 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   /** Boots t3 if it is not running. Throws SafeModeError in safe mode. */
   boot(trigger: string, request?: Request): Promise<Runtime> {
     this.#ensureInitialized();
-    this.#runtime ??= this.#startRuntime(trigger, request).catch((error) => {
-      this.#runtime = undefined;
-      throw error;
-    });
+    if (this.#runtime === undefined) {
+      const starting: Promise<Runtime> = this.#startRuntime(
+        trigger,
+        request,
+        (): boolean => this.#runtime === starting,
+      ).catch((error) => {
+        if (this.#runtime === starting) this.#runtime = undefined;
+        throw error;
+      });
+      this.#runtime = starting;
+      return starting;
+    }
     return this.#runtime;
   }
 
-  async #startRuntime(trigger: string, request?: Request): Promise<Runtime> {
+  async #startRuntime(trigger: string, request: Request | undefined, isCurrent: () => boolean): Promise<Runtime> {
     await this.#disposing;
     const kv = this.ctx.storage;
     const decision = await BootState.beginBoot(kv, new Date(), SAFE_MODE_AFTER_FAILURES);
@@ -1445,6 +1454,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         },
       });
       await BootState.bootSucceeded(kv, new Date());
+      // If `stopRuntime()` superseded this boot while it was starting, return immediately so
+      // `stopRuntime()` can dispose `runtime` without starting idle timers or post-boot tasks.
+      if (!isCurrent()) return runtime;
       isolate.boots++;
       Idle.activity.idleSince = Date.now();
       this.#lastBoot = {
@@ -1512,6 +1524,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       } catch {
         // A runtime that failed to boot has nothing to dispose.
       } finally {
+        if (this.#runtime === undefined) this.#stopIdleChecks();
         currentTerminals()?.dispose();
         resetTerminals();
         runRuntimeCleanups();
@@ -1733,8 +1746,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     const processes = this.#processChannel().size;
     if (processes > 0) return `${processes} active CLI processes`;
     if (Idle.activity.idleSince !== checkedIdleSince) return "activity resumed during idle check";
-    const holds = Idle.activeHolds(Date.now());
+    const now = new Date();
+    const holds = Idle.activeHolds(now.getTime());
     if (holds.length > 0) return `held by ${holds.join(", ")}`;
+    try {
+      const work = Idle.openWork(this.ctx.storage.sql, now);
+      if (Idle.hasOpenWork(work)) return `open work ${JSON.stringify(work)}`;
+    } catch (error) {
+      if (!(error instanceof Idle.UnreadableTables)) throw error;
+      return "t3's tables are unreadable";
+    }
     return undefined;
   }
 
@@ -1795,18 +1816,15 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       if (this.env.BROWSER !== undefined)
         await closeLeftoverSessions(this.env.BROWSER, previewStore(this.ctx.storage.sql)).catch(() => 0);
 
-      const hibernating = this.#sockets.connectedCount() > 0;
-      if (hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
       // `ctx.abort()` discards writes not yet durable: on production the alarm was lost without this.
       await this.ctx.storage.sync();
       const stored = await this.ctx.storage.getAlarm();
       const alarm = stored === null ? null : new Date(stored).toISOString();
 
-      // Re-check activity after the async storage/browser awaits so a request, RPC frame, preview
-      // socket, or CLI process that arrived mid-transition aborts hibernation cleanly.
+      // Re-check activity and open work after the async storage/browser awaits so a request, RPC
+      // frame, preview socket, CLI process, or new run that arrived mid-transition aborts idling cleanly.
       const resumedReason = this.#activityResumedSince(checkedIdleSince);
       if (resumedReason !== undefined) {
-        if (hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, true);
         return { reset: false, why: resumedReason };
       }
 
@@ -1814,14 +1832,15 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       this.#sweepWake.cancelQuiet();
 
       if (this.#sockets.connectedCount() > 0) {
-        if (!hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
         try {
           this.#parkedCards().dropAllAllowances();
         } catch {
           // Best-effort cleanup before hibernation.
         }
+        this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
         const detached = this.#sockets.detachRpcSocketsForHibernation();
         await this.stopRuntime({ preserveSockets: true });
+        await this.ctx.storage.sync();
         console.log(
           JSON.stringify({
             t3flare: "idle-hibernate",
@@ -1836,7 +1855,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         return { ...verdict, alarm };
       }
 
-      if (hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, true);
       console.log(
         JSON.stringify({
           t3flare: "idle-reset",

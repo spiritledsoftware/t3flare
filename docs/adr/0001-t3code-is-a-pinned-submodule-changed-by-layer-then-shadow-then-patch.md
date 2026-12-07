@@ -96,8 +96,8 @@ Shadows 4 (unchanged), Patches 11.
 
 Shadows 7, Patches 11 (unchanged). Three small leaf-module Shadows eliminate per-second background loops inside workerd, where `node:fs.watch` and `node:v8` heap statistics are unavailable and Cloudflare's WebSocket Hibernation API owns socket liveness:
 
-- Shadow `apps/server/src/watchDirectoryReplacements.ts` (`apps/environment/src/shadows/watchDirectoryReplacements.ts`): replaces the 1 s `Stream.tick` `fs.stat` fallback loop with a quiet stream (`Stream.never`), since the State directory in DO SQLite is never replaced externally; see [U118](../upstream-fragility.md#u118-environment-do-hibernation-shadows-hostresources-layer-and-hibernatable-ws-frame-classification).
+- Shadow `apps/server/src/watchDirectoryReplacements.ts` (`apps/environment/src/shadows/watchDirectoryReplacements.ts`): replaces the 1 s `Stream.tick` `fs.stat` fallback loop with `Stream.empty`, since the State directory in DO SQLite is never replaced externally; see [U118](../upstream-fragility.md#u118-environment-do-hibernation-shadows-hostresources-layer-and-hibernatable-ws-frame-classification).
 - Shadow `apps/server/src/socketHeartbeat.ts` (`apps/environment/src/shadows/socketHeartbeat.ts`): makes `withSocketHeartbeat` a pass-through; Cloudflare's edge auto-pong handles Effect RPC `Ping`/`Pong` without a 20 s server write loop (ADR-0002).
-- Shadow `apps/server/src/observability/HeapAttribution.ts` (`apps/environment/src/shadows/heapAttribution.ts`): replaces the 1 s `node:v8` heap sampler and open-span tracking map with a pass-through tracer and quiet fiber, since workerd has no `node:v8` heap statistics.
+- Shadow `apps/server/src/observability/HeapAttribution.ts` (`apps/environment/src/shadows/heapAttribution.ts`): replaces the 1 s `node:v8` heap sampler and open-span tracking map with a pass-through tracer and `Effect.void` runner (forking no fiber), since workerd has no `node:v8` heap statistics.
 
 `HostResources.layer` is replaced by a Layer (`apps/environment/src/t3/composition.ts`) reporting calm host pressure with `Stream.never` instead of polling `/proc` and `/sys` every 5 s.

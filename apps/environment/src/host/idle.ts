@@ -1,8 +1,10 @@
 // @effect-diagnostics globalDate:off extendsNativeError:off
-// Idle reset (ADR-0003). t3 keeps timers running, so left alone the Environment DO would never be evicted.
-// When there is no client socket, no request in flight, no open run or provider session and no claimable
-// outbox effect for IDLE_AFTER_MS, the host reads the next due time from t3's tables, sets one alarm for
-// it and calls `ctx.abort()`. The alarm (or the next request) boots t3 again.
+// Idle hibernation and reset (ADR-0002, ADR-0003). t3 keeps timers running, so left alone the Environment DO
+// would never hibernate or be evicted. When there is no non-hibernatable preview socket, no request in flight,
+// no open run or provider session and no claimable outbox effect for IDLE_AFTER_MS (idle `/ws` RPC sockets do
+// not hold it awake), the host reads the next due time from t3's tables, sets one alarm for it, and either
+// detaches RPC sockets to hibernate in place or calls `ctx.abort()` when no sockets are connected. The alarm,
+// a real WebSocket wake, or the next request boots t3 again.
 // An open Remote task (SPI-1061 D7) is work while its machine answers; while it does not, the Environment may reset,
 // and the one alarm also carries the task's retry (5, 15, then every `REMOTE_RETRY_MINUTES`; its state in DO storage).
 // The reads of t3's private tables fail safe (fragility U2): a read that fails means "don't know", never

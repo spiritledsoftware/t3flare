@@ -5,12 +5,15 @@ import type { DurableObjectState, WebSocket as CfWebSocket } from "@cloudflare/w
 import { WS_METHODS } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Rpc from "effect/rpc/Rpc";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -167,6 +170,11 @@ describe("classifyRpcClientFrame", () => {
     const wire = voidRpcSuccessExit("42");
     const decoded = RpcSerialization.json.makeUnsafe().decode(wire);
     expect(decoded).toEqual([{ _tag: "Exit", requestId: "42", exit: { _tag: "Success", value: null } }]);
+    const activityRpc = Rpc.make(CLIENT_ACTIVITY_RPC_TAG, { payload: Schema.Unknown, success: Schema.Void });
+    const parsedExit = Schema.decodeUnknownSync(Schema.toCodecJson(Rpc.exitSchema(activityRpc)))(
+      (decoded[0] as { readonly exit: unknown }).exit,
+    );
+    expect(Exit.isSuccess(parsedExit)).toBe(true);
   });
 });
 
@@ -282,6 +290,39 @@ describe("HibernatingSocketHub", () => {
     expect(preview.closed).toEqual({ code: WS_WAKE_CLOSE_CODE, reason: "Environment restarting" });
     // Idempotent second call closes zero sockets.
     expect(hub.closeAllLiveSockets("Environment restarting")).toBe(0);
+  });
+
+  it("emits close to Effect listeners on server-initiated bridge.close() and supports EventListenerObject removal", () => {
+    const { ctx } = fakeCtx();
+    const events: Array<string> = [];
+    const hub = new HibernatingSocketHub(ctx, {
+      onRpcOpened: () => events.push("rpc-open"),
+      onRpcClosed: () => events.push("rpc-close"),
+      onRpcDetached: () => events.push("rpc-detach"),
+      onRpcActivity: () => events.push("rpc-activity"),
+      onPreviewOpened: () => events.push("preview-open"),
+      onPreviewClosed: () => events.push("preview-close"),
+    });
+
+    const rpc = fakeSocket();
+    const bridged = hub.accept(rpc.ws, "rpc");
+    const seenMessages: Array<unknown> = [];
+    const listenerObj = { handleEvent: (e: Event) => seenMessages.push((e as MessageEvent).data) };
+    bridged.addEventListener("message", listenerObj);
+    bridged.removeEventListener("message", listenerObj);
+    hub.onMessage(rpc.ws, WS_PING_FRAME);
+    expect(seenMessages).toEqual([]);
+
+    const closeEvents: Array<{ code: number; reason: string }> = [];
+    bridged.addEventListener("close", (e: Event) => {
+      const ce = e as CloseEvent;
+      closeEvents.push({ code: ce.code, reason: ce.reason });
+    });
+
+    bridged.close(1009, "buffer full");
+    expect(events).toEqual(["rpc-open", "rpc-close"]);
+    expect(rpc.closed).toEqual({ code: 1009, reason: "buffer full" });
+    expect(closeEvents).toEqual([{ code: 1009, reason: "buffer full" }]);
   });
 
   it("closes hibernated sockets on wake without touching newly connected live sockets or preview sockets", () => {
@@ -480,7 +521,7 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
         const source = (req as unknown as { source?: { socket?: { destroy: () => void } } }).source;
         destroyFn = () => source?.socket?.destroy();
         yield* req.upgrade;
-        return HttpServerResponse.empty();
+        return yield* Effect.never;
       }),
     );
     const scope = Scope.makeUnsafe();
@@ -502,6 +543,72 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
       destroyFn!();
       expect(Idle.activity.sockets).toBe(socketsBefore);
       expect(server.closed).toEqual({ code: 1011, reason: "slow viewer" });
+    } finally {
+      vi.unstubAllGlobals();
+      if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;
+      else (globalThis as Record<string, unknown>).WebSocketPair = originalPair;
+      await made.http.shutdown();
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+    }
+  });
+
+  it("closes the Hibernation API socket and releases Idle.activity when a WebSocket route handler exits (e.g. session revoked)", async () => {
+    const rpcSocketsBefore = Idle.activity.rpcSockets;
+    const client = fakeSocket();
+    const server = fakeSocket();
+    const originalPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const NativeResponse = globalThis.Response;
+    (globalThis as Record<string, unknown>).WebSocketPair = class {
+      0 = client.ws;
+      1 = server.ws;
+    };
+    vi.stubGlobal(
+      "Response",
+      class extends NativeResponse {
+        constructor(body?: BodyInit | null, init?: ResponseInit) {
+          if (init?.status === 101) {
+            super(null, { status: 200 });
+            Object.defineProperty(this, "status", { value: 101 });
+            return;
+          }
+          super(body, init);
+        }
+      },
+    );
+    const revoke = await Effect.runPromise(Deferred.make<void>());
+    const made = DoHttpServer.make(makeHub());
+    const route = HttpRouter.add(
+      "GET",
+      "/ws",
+      Effect.gen(function* () {
+        const req = yield* HttpServerRequest.HttpServerRequest;
+        yield* req.upgrade;
+        yield* Deferred.await(revoke);
+        return HttpServerResponse.empty();
+      }),
+    );
+    const scope = Scope.makeUnsafe();
+    try {
+      await Effect.runPromise(
+        Layer.buildWithScope(
+          HttpRouter.serve(route, { disableLogger: true, disableListenLog: true }).pipe(
+            Layer.provide(DoHttpServer.layer(made)),
+          ),
+          scope,
+        ),
+      );
+      const response = await made.http.handle(
+        new Request("https://env.example/ws", { headers: { upgrade: "websocket" } }),
+      );
+      expect(response.status).toBe(101);
+      expect(Idle.activity.rpcSockets).toBe(rpcSocketsBefore + 1);
+      expect(server.closed).toBeNull();
+
+      // Simulate session invalidation ending the route fiber without explicitly closing the socket.
+      await Effect.runPromise(Deferred.succeed(revoke, undefined));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(server.closed).toEqual({ code: 1000 });
+      expect(Idle.activity.rpcSockets).toBe(rpcSocketsBefore);
     } finally {
       vi.unstubAllGlobals();
       if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;

@@ -30,7 +30,6 @@ describe("HibernatingSocketHub in workerd", () => {
     const client = response.webSocket!;
     client.accept();
 
-    const received: Array<string> = [];
     const nextMessage = () =>
       new Promise<string>((resolve) => {
         const handler = (event: MessageEvent) => {
@@ -41,9 +40,6 @@ describe("HibernatingSocketHub in workerd", () => {
         };
         client.addEventListener("message", handler);
       });
-    client.addEventListener("message", (event) => {
-      if (typeof event.data === "string") received.push(event.data);
-    });
     const closedPromise = new Promise<{ code: number; reason: string }>((resolve) => {
       client.addEventListener("close", (event) => {
         resolve({ code: event.code, reason: event.reason });
