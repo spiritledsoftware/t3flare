@@ -255,16 +255,15 @@ describe("what a bump.yml run does", () => {
     commits,
   });
 
-  it("hourly: skips a pinned nightly or one proposed through the Full gate, and bumps one only the Update gate proved (A1)", () => {
-    expect(
-      planT3({ track: "nightly", event: "schedule", land: false, verify: false, newest: NEXT, mainTag: NEXT }),
-    ).toMatchObject({ mode: "skip" });
+  it("hourly: skips a pinned nightly or any proven branch, and bumps an unproven branch (A1)", () => {
+    expect(planT3({ track: "nightly", event: "schedule", land: false, newest: NEXT, mainTag: NEXT })).toMatchObject({
+      mode: "skip",
+    });
     expect(
       planT3({
         track: "nightly",
         event: "schedule",
         land: false,
-        verify: false,
         newest: NEXT,
         mainTag: TAG,
         branch: branch("full"),
@@ -275,19 +274,17 @@ describe("what a bump.yml run does", () => {
         track: "nightly",
         event: "schedule",
         land: false,
-        verify: false,
         newest: NEXT,
         mainTag: TAG,
         branch: branch("update"),
       }),
-    ).toMatchObject({ mode: "bump", tag: NEXT });
+    ).toMatchObject({ mode: "skip" });
     // A forged branch (no proof) does not hide a nightly.
     expect(
       planT3({
         track: "nightly",
         event: "schedule",
         land: false,
-        verify: false,
         newest: NEXT,
         mainTag: TAG,
         branch: branch(undefined),
@@ -297,10 +294,10 @@ describe("what a bump.yml run does", () => {
 
   it("an Update: lands when main pins the tag (a retry after a failed deploy) or a proven branch sits on main; else bumps", () => {
     expect(
-      planT3({ track: "nightly", event: "workflow_dispatch", land: true, verify: false, tag: NEXT, mainTag: NEXT }),
+      planT3({ track: "nightly", event: "workflow_dispatch", land: true, tag: NEXT, mainTag: NEXT }),
     ).toMatchObject({ mode: "land" });
     expect(
-      planT3({ track: "nightly", event: "workflow_dispatch", land: true, verify: false, tag: NEXT, mainTag: NEXT }),
+      planT3({ track: "nightly", event: "workflow_dispatch", land: true, tag: NEXT, mainTag: NEXT }),
     ).not.toHaveProperty("proven");
     // Only a proven branch's tip is handed to land.yml (review B1).
     expect(
@@ -308,7 +305,6 @@ describe("what a bump.yml run does", () => {
         track: "nightly",
         event: "workflow_dispatch",
         land: true,
-        verify: false,
         tag: NEXT,
         mainTag: TAG,
         branch: branch("update"),
@@ -319,7 +315,6 @@ describe("what a bump.yml run does", () => {
         track: "nightly",
         event: "workflow_dispatch",
         land: true,
-        verify: false,
         tag: NEXT,
         mainTag: TAG,
         branch: branch(undefined),
@@ -330,24 +325,23 @@ describe("what a bump.yml run does", () => {
         track: "nightly",
         event: "workflow_dispatch",
         land: true,
-        verify: false,
         tag: NEXT,
         mainTag: TAG,
         branch: branch("full", false),
       }),
     ).toMatchObject({ mode: "bump" });
-    expect(
-      planT3({ track: "nightly", event: "workflow_dispatch", land: true, verify: false, tag: NEXT, mainTag: TAG }),
-    ).toMatchObject({ mode: "bump", tag: NEXT });
-    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: true, verify: false, tag: "main" })).toMatch(
+    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: true, tag: NEXT, mainTag: TAG })).toMatchObject(
+      { mode: "bump", tag: NEXT },
+    );
+    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: true, tag: "main" })).toMatch(
       /tag on the nightly track/,
     );
   });
 
   it("refuses an Update to a tag older than what main already pins, saying why (D6, A11)", () => {
-    expect(
-      planT3({ track: "nightly", event: "workflow_dispatch", land: true, verify: false, tag: TAG, mainTag: NEXT }),
-    ).toMatch(/prod is moving to v0\.1\.11-nightly\.20261117\.4851, newer than/);
+    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: true, tag: TAG, mainTag: NEXT })).toMatch(
+      /prod is moving to v0\.1\.11-nightly\.20261117\.4851, newer than/,
+    );
   });
 
   it("hourly: stops retrying a tag that failed a deterministic step twice on this main, until main, the nightly or a hand moves", () => {
@@ -358,7 +352,6 @@ describe("what a bump.yml run does", () => {
         track: "nightly",
         event: "schedule",
         land: false,
-        verify: false,
         newest: NEXT,
         mainTag: TAG,
         mainSha,
@@ -386,7 +379,6 @@ describe("what a bump.yml run does", () => {
         track: "nightly",
         event: "workflow_dispatch",
         land: false,
-        verify: false,
         tag: NEXT,
         mainSha: MAIN,
         attempts: [failed(check), failed(check)],
@@ -420,17 +412,17 @@ describe("what a bump.yml run does", () => {
 
   it("on the stable track: bumps to a newer stable, waits on a nightly pin until a stable passes it, refuses an Update to a nightly (ADR-0041)", () => {
     const stable = (input: Omit<Parameters<typeof planT3>[0], "track">) => planT3({ track: "stable", ...input });
-    expect(
-      stable({ event: "schedule", land: false, verify: false, newest: "v0.1.12", mainTag: "v0.1.11" }),
-    ).toMatchObject({ mode: "bump", tag: "v0.1.12" });
-    expect(
-      stable({ event: "schedule", land: false, verify: false, newest: "v0.1.11", mainTag: "v0.1.11" }),
-    ).toMatchObject({ mode: "skip" });
+    expect(stable({ event: "schedule", land: false, newest: "v0.1.12", mainTag: "v0.1.11" })).toMatchObject({
+      mode: "bump",
+      tag: "v0.1.12",
+    });
+    expect(stable({ event: "schedule", land: false, newest: "v0.1.11", mainTag: "v0.1.11" })).toMatchObject({
+      mode: "skip",
+    });
     expect(
       stable({
         event: "schedule",
         land: false,
-        verify: false,
         newest: "v0.1.11",
         mainTag: "v0.1.12-nightly.20261120.4994",
       }),
@@ -442,12 +434,11 @@ describe("what a bump.yml run does", () => {
       stable({
         event: "schedule",
         land: false,
-        verify: false,
         newest: "v0.1.12",
         mainTag: "v0.1.12-nightly.20261120.4994",
       }),
     ).toMatchObject({ mode: "bump", tag: "v0.1.12" });
-    expect(stable({ event: "schedule", land: false, verify: false })).toMatchObject({
+    expect(stable({ event: "schedule", land: false })).toMatchObject({
       mode: "skip",
       reason: "no tag on the stable track",
     });
@@ -457,7 +448,6 @@ describe("what a bump.yml run does", () => {
       stable({
         event: "schedule",
         land: false,
-        verify: false,
         newest: "v0.1.12",
         mainTag: "v0.1.12-nightly.20261120.4994",
         mainSha: "a".repeat(40),
@@ -467,31 +457,28 @@ describe("what a bump.yml run does", () => {
       mode: "skip",
       reason: expect.stringMatching(/failed its move step/),
     });
-    expect(
-      stable({ event: "workflow_dispatch", land: true, verify: false, tag: "v0.1.12", mainTag: "v0.1.11" }),
-    ).toMatchObject({ mode: "bump", tag: "v0.1.12" });
+    expect(stable({ event: "workflow_dispatch", land: true, tag: "v0.1.12", mainTag: "v0.1.11" })).toMatchObject({
+      mode: "bump",
+      tag: "v0.1.12",
+    });
     expect(
       stable({
         event: "workflow_dispatch",
         land: true,
-        verify: false,
         tag: "v0.1.12-nightly.20261120.4994",
         mainTag: "v0.1.11",
       }),
     ).toMatch(/tag on the stable track/);
-    expect(
-      planT3({ track: "nightly", event: "workflow_dispatch", land: true, verify: false, tag: "v0.1.12", mainTag: TAG }),
-    ).toMatch(/tag on the nightly track/);
+    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: true, tag: "v0.1.12", mainTag: TAG })).toMatch(
+      /tag on the nightly track/,
+    );
   });
 
-  it("verify and by-hand runs bump", () => {
-    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: false, verify: true })).toMatchObject({
+  it("by-hand runs bump", () => {
+    expect(planT3({ track: "nightly", event: "workflow_dispatch", land: false, tag: NEXT })).toMatchObject({
       mode: "bump",
-      tag: "",
+      tag: NEXT,
     });
-    expect(
-      planT3({ track: "nightly", event: "workflow_dispatch", land: false, verify: false, tag: NEXT }),
-    ).toMatchObject({ mode: "bump", tag: NEXT });
   });
 });
 

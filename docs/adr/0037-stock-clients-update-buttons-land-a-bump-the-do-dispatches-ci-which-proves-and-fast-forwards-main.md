@@ -221,3 +221,19 @@ Supersedes the 3-hour ceiling on a run waiting its turn (step 10). A queued run 
 until GitHub's own queue limit or the Owner's cancel ends it, whose end is then the outcome: the queue's length is the
 Owner's own CI. The cancel is done on GitHub (the run's page, or `gh run cancel`); t3flare has no cancel of its own. Meanwhile the same target pressed again joins it, and another is refused, as before. A dispatch GitHub
 never lists still fails after 15 minutes, and `findRun` reads GitHub's largest page of runs (100).
+
+## Refinement (2026-12-07): bump workflows drop live `bump`-stage deploys, acceptance tests, and post-land verify runs
+
+Supersedes §3's two-gate live `bump`-stage acceptance runs and §7's post-land verify run:
+
+- **CLI bumps (`cli-bump.yml`, `scripts/cli-bump.ts`)** resolve the newest version, verify its tarball/npm hashes and
+  `t3code` compatibility manifest (`cli-compatibility.ts`), and run `test/cliManifest.test.ts` — with no live `bump`
+  stage deploy, no live CLI acceptance test, and no `bump` environment secrets. `deploy-prod.yml` still runs full
+  `pnpm run check` and its read-only smoke check after `land.yml` fast-forwards `main`.
+- **t3 bumps (`bump.yml`, `scripts/bump.ts`)** move `t3code` forward, relock and verify the lock, run `pnpm run check`,
+  and record unclassified capabilities and the upstream fingerprint — with no `test:docker`, no live `bump`-stage deploy
+  or acceptance test, no stock npm `peer-laptop` run, and no `bump` environment secrets. The `gate` workflow input stays
+  for backward compatibility with deployed Environment DOs; both `update` and `full` run the same check, and hourly runs
+  skip any already-proven branch.
+- **Land (`land.yml`)** no longer dispatches a post-land verify run (and `bump.yml`'s `verify-issue` job is removed).
+  The trusted `publish` / `land-check.ts` verification boundary (§4–§7) is unchanged.

@@ -325,10 +325,9 @@ export interface ProposedBranch {
 
 export interface T3PlanInput {
   readonly event: "schedule" | "workflow_dispatch";
-  /** The dispatch's `tag`, `land` and `verify` inputs. */
+  /** The dispatch's `tag` and `land` inputs. */
   readonly tag?: string | undefined;
   readonly land: boolean;
-  readonly verify: boolean;
   /** The Deployment's t3 track (ADR-0041): what an Update may move to. */
   readonly track: T3Track;
   /** The newest tag on the track on t3code's origin, and the tag that names main's gitlink (`pinTagOf`). */
@@ -425,14 +424,13 @@ const atOrAbove = (tag: string | undefined, target: string) =>
 /**
  * What a `bump.yml` run does, decided by a trusted job before any upstream code runs (review F1, F2, A1):
  * - hourly: skip when main's pin is at or above the newest tag on the Deployment's t3 track (a Deployment that switched
- *   to stable waits for the first stable past its nightly pin), or that tag is already proposed through the Full gate;
+ *   to stable waits for the first stable past its nightly pin), or that tag is already proposed with a trusted proof;
  *   else bump it.
  * - an Update (`land`): land when main already pins it (land.yml then only deploys) or a branch the trusted publish job
- *   proved (either gate) sits one commit on main; else bump it through the Update gate first.
- * - anything else (by hand, verify): bump.
+ *   proved sits one commit on main; else bump it first.
+ * - anything else (by hand): bump.
  */
 export const planT3 = (input: T3PlanInput): T3Plan | string => {
-  if (input.verify) return { mode: "bump", tag: "", reason: "verify main's own pin through the Full gate" };
   if (input.event === "schedule") {
     const newest = input.newest;
     if (newest === undefined) return { mode: "skip", tag: "", reason: `no tag on the ${input.track} track` };
@@ -445,8 +443,7 @@ export const planT3 = (input: T3PlanInput): T3Plan | string => {
             ? `${newest} is already pinned`
             : `main pins ${input.mainTag}, at or above ${newest}`,
       };
-    if (input.branch?.gate === "full")
-      return { mode: "skip", tag: newest, reason: `${newest} is already proposed through the Full gate` };
+    if (input.branch?.gate !== undefined) return { mode: "skip", tag: newest, reason: `${newest} is already proposed` };
     // The same tag on the same main failed the same way: another hour changes nothing. A commit on main, a newer
     // tag or a run by hand tries again.
     const recent = (input.attempts ?? []).slice(0, DETERMINISTIC_FAILURES_TO_STOP);
@@ -464,10 +461,7 @@ export const planT3 = (input: T3PlanInput): T3Plan | string => {
     return {
       mode: "bump",
       tag: newest,
-      reason:
-        input.branch?.gate === "update"
-          ? `${newest} was proven by the Update gate only; the Full gate proposes it`
-          : `${newest} is new`,
+      reason: `${newest} is new`,
     };
   }
   if (!input.land) return { mode: "bump", tag: input.tag ?? "", reason: "a bump by hand" };

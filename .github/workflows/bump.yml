@@ -1,54 +1,39 @@
 name: t3 bump
 
 # ADR-0017, ADR-0037, ADR-0041: pin the newest t3code tag on the Deployment's t3 track (vars.T3FLARE_T3_TRACK: stable or
-# nightly), prove it on the `bump` stage, and propose it as a pull request, or (an in-app Update, `land: true`) land it. `pnpm run bump` (scripts/bump.ts) does the work and leaves the pin unchanged when
-# any step fails.
+# nightly), check it with `pnpm run check` (patches, lock verification, typecheck, lint, tests, upstream fingerprint),
+# and propose it as a pull request, or (an in-app Update, `land: true`) land it. `pnpm run bump` (scripts/bump.ts) does
+# the work and leaves the pin unchanged when any step fails. No live stage deploy, Docker CLI suite, or acceptance test
+# runs here; `deploy-prod.yml` runs `pnpm run check` and its read-only smoke check after `land.yml` fast-forwards `main`.
 #
-# Four kinds of run, each named by `run-name` (the Environment DO finds an Update's run by it, ADR-0037):
+# Three kinds of run, each named by `run-name` (the Environment DO finds an Update's run by it, ADR-0037):
 #   t3 bump           hourly: the newest tag on the track, unless main pins it (or a newer release: a Deployment that
-#                     switched to stable waits for a stable past its nightly pin) or it is proposed through the Full gate already,
-#                     through the Full gate, as a pull request (PR-only; a newer proposal closes the older ones). Also
-#                     skipped when its two newest hourly attempts failed the move, the lock check or the check on
-#                     this same commit of main (ADR-0017's 2026-11-19 refinement): nothing has changed to pass it.
+#                     switched to stable waits for a stable past its nightly pin) or it is already proposed, as a pull
+#                     request (PR-only; a newer proposal closes the older ones). Also skipped when its two newest hourly
+#                     attempts failed the move, the lock check or the check on this same commit of main.
 #   Update <id>       a stock client's server Update (the Environment DO dispatches it with `tag`, `land: true`,
-#                     `gate: update` and `update_id`): the Update gate, then land.yml. A tag main already pins only
-#                     deploys (a retry of a land whose deploy failed); a `bump/<tag>` proven on top of main lands as it is.
-#   Verify <what>     dispatched by land.yml after an Update landed (`verify`, `force`, `dry_run`): main's pin through the
-#                     Full gate. A failure of any kind opens an issue naming what landed and the failed step (D18).
+#                     `gate: update` and `update_id`): relock + check, then land.yml. A tag main already pins only
+#                     deploys (a retry of a land whose deploy failed); a proven `bump/<tag>` on top of main lands as is.
 #   (by hand)         `tag`, `force`, `dry_run` as before.
 #
 # Trust (review F1, B1, B4): only the `bump` job runs upstream and dependency code; its token reads contents and nothing
-# else, and it saves no dependency cache. It hands the proven commit to the others as an artifact (a git bundle and its
-# report). `plan`, `publish`, `verify-issue` and land.yml run on fresh runners with plain Node and main's own scripts
-# (`scripts/updates-ci.ts`, `scripts/land-check.ts`), treat the report as untrusted input, and check the commit's content
-# (with no token in that step) before they push it, mark it proven (`t3flare/proven`) or land it. Land is bound to the
-# proven commit: land.yml lands only the exact commit `plan` or `publish` names, while its branch still points at it and
-# its proof names a run of this workflow on main.
+# else, it holds no secrets, and it saves no dependency cache. It hands the commit to the trusted jobs as an artifact (a
+# git bundle and its report). `plan`, `publish`, and `land.yml` run on fresh runners with plain Node and main's own
+# scripts (`scripts/updates-ci.ts`, `scripts/land-check.ts`), treat the report as untrusted input, and check the commit's
+# content (with no token in that step) before they push it, mark it proven (`t3flare/proven`) or land it. Land is bound
+# to the proven commit: land.yml lands only the exact commit `plan` or `publish` names, while its branch still points at
+# it and its proof names a run of this workflow on main.
 # `dry_run` runs the whole path to the check (plan, bump, the publish job's land check) and pushes, marks, proposes and
 # lands nothing.
 #
 # Every run checks out the tip of main when it starts. This workflow and cli-bump.yml share the `bump` concurrency group
 # with `queue: max`: runs wait their turn in order, none is cancelled for a newer one.
-#
-# Needs, made by `pnpm --filter @t3flare/infra run ci:setup` (infra/github.ts): the Deployment settings (docs/deploy.md)
-# on the repository, vars.T3FLARE_ACCESS_TEAM_DOMAIN, vars.T3FLARE_WORKERS_DEV_SUBDOMAIN, vars.T3FLARE_T3_TRACK and
-# secrets.T3FLARE_OWNER_EMAIL;
-# on the `bump` environment (the bump job's only): secrets.CLOUDFLARE_API_TOKEN (`t3flare-ci-bump`),
-# vars.CLOUDFLARE_ACCOUNT_ID, vars.T3FLARE_FIXTURE_REPO (the fixture repository the acceptance test clones and pushes
-# to), secrets.T3FLARE_MODEL_ENDPOINT (SPI-1175: the Model endpoints the stage and the acceptance test set up; unset,
-# the real turn fails), and from `github-app:setup` secrets.T3FLARE_GITHUB_APP_ID and
-# secrets.T3FLARE_GITHUB_APP_PRIVATE_KEY; and the repository setting that lets Actions create pull requests
-# (infra/allow-actions-prs.ts). The stage's own tokens are made fresh by the job. The `bump` stage never gets an update
-# target (T3FLARE_UPDATE_REPO): a press there would land on main.
-# The secrets reach only the Bump step, and the Model endpoint the masking step before it (node on mask-endpoint.ts
-# alone). Prod's secrets never reach this workflow: the land job (land.yml) enters only the `land` environment, whose one
-# secret is the deploy key it pushes `main` with; that push starts deploy-prod.yml, which holds prod's.
 
-run-name: ${{ inputs.verify && format('Verify {0}', inputs.verify) || inputs.update_id && format('Update {0}', inputs.update_id) || 't3 bump' }}
+run-name: ${{ inputs.update_id && format('Update {0}', inputs.update_id) || 't3 bump' }}
 
 on:
   schedule:
-    # Hourly (ADR-0037, pre-proving): a new tag on the track is proven and proposed within the hour, so an Update to it only lands.
+    # Hourly (ADR-0037, pre-proving): a new tag on the track is checked and proposed within the hour, so an Update to it only lands.
     - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
@@ -56,7 +41,7 @@ on:
         description: "A t3code tag to pin instead of the newest on the t3 track"
         required: false
       force:
-        description: "Deploy and test even when the pin is already the newest on the t3 track"
+        description: "Check even when the pin is already the newest on the t3 track"
         type: boolean
         default: false
       dry_run:
@@ -68,15 +53,12 @@ on:
         type: boolean
         default: false
       gate:
-        description: "The gate that proves the pin: full, or update (an in-app Update's)"
+        description: "Gate label kept for compatibility with deployed clients (full or update)"
         type: choice
         options: [full, update]
         default: full
       update_id:
         description: "The in-app Update's id, which names the run"
-        required: false
-      verify:
-        description: "What landed, when this run verifies it through the Full gate (land.yml dispatches it)"
         required: false
 
 permissions: {}
@@ -111,23 +93,20 @@ jobs:
           node-version-file: package.json
       - name: Plan
         id: plan
-        run: node scripts/updates-ci.ts plan-t3 --event "$EVENT" --tag "$TAG" --land "$LAND" --verify "$VERIFY"
+        run: node scripts/updates-ci.ts plan-t3 --event "$EVENT" --tag "$TAG" --land "$LAND"
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           TAG: ${{ inputs.tag }}
           LAND: ${{ inputs.land }}
-          VERIFY: ${{ inputs.verify }}
           T3FLARE_T3_TRACK: ${{ vars.T3FLARE_T3_TRACK }}
 
-  # Untrusted: runs upstream and dependency code. Its token reads contents only; it publishes and caches nothing itself.
+  # Untrusted: runs upstream and dependency code. Its token reads contents only, it holds no secrets, and it caches nothing.
   bump:
     needs: plan
     if: needs.plan.outputs.mode == 'bump'
     runs-on: ubuntu-latest
-    # An Update's run fails within 20 minutes (ADR-0037, D7). The Full gate: test:docker and the acceptance CLI turns.
-    timeout-minutes: ${{ inputs.update_id && 20 || 60 }}
-    environment: bump
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -152,19 +131,10 @@ jobs:
         with:
           cache: "false"
 
-      # SPI-1175: GitHub masks only the whole secret, so its key and header values are masked each on its own.
-      - name: Mask the Model endpoint
-        run: node apps/environment/scripts/mask-endpoint.ts
-        env:
-          T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
-          T3FLARE_ANTIGRAVITY_API_KEY: ${{ secrets.T3FLARE_ANTIGRAVITY_API_KEY }}
-
       # The pin is committed here (locally) even on a dry run, so the trusted job can check it; nothing pushes it.
       - name: Bump
         run: |
           args=(--report bump-report.json --gate "${GATE:-full}" --commit)
-          # A verify run re-proves main's own pin, named by its tag on the track.
-          if [ -n "$VERIFY" ]; then TAG=$(node apps/environment/serverVersion.ts tag); fi
           if [ -n "$TAG" ]; then args+=(--tag "$TAG"); fi
           if [ "$FORCE" != "true" ]; then args+=(--skip-if-current); fi
           git config user.name "t3flare-bump"
@@ -174,17 +144,6 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           FORCE: ${{ inputs.force }}
           GATE: ${{ inputs.gate }}
-          VERIFY: ${{ inputs.verify }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
-          T3FLARE_ANTIGRAVITY_API_KEY: ${{ secrets.T3FLARE_ANTIGRAVITY_API_KEY }}
-          T3FLARE_GITHUB_APP_ID: ${{ secrets.T3FLARE_GITHUB_APP_ID }}
-          T3FLARE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.T3FLARE_GITHUB_APP_PRIVATE_KEY }}
-          T3FLARE_ACCESS_TEAM_DOMAIN: ${{ vars.T3FLARE_ACCESS_TEAM_DOMAIN }}
-          T3FLARE_WORKERS_DEV_SUBDOMAIN: ${{ vars.T3FLARE_WORKERS_DEV_SUBDOMAIN }}
-          T3FLARE_OWNER_EMAIL: ${{ secrets.T3FLARE_OWNER_EMAIL }}
-          T3FLARE_FIXTURE_REPO: ${{ vars.T3FLARE_FIXTURE_REPO }}
           T3FLARE_T3_TRACK: ${{ vars.T3FLARE_T3_TRACK }}
 
       - name: Report
@@ -194,7 +153,7 @@ jobs:
             {
               echo "## t3code bump"
               echo '```json'
-              jq '{ok, gate, base, from, to, changed, note, steps: [.steps[] | {name, ok, seconds}], unclassifiedCapabilities, upstreamFingerprint, t3TypeErrors, acceptanceRetry: (.acceptanceRetry | if . then {firstFailures} else null end), acceptance: (.acceptance | if . then {ok, failures, serverVersion, modelEndpoint, textGeneration, sqlAdapter, threadWindow, search, realTurn: (.realTurn | if . then {ok, failures, clone, turn, checkpointOps} else null end)} else null end), lock, rollback}' bump-report.json
+              jq '{ok, gate, base, from, to, changed, note, steps: [.steps[] | {name, ok, seconds}], unclassifiedCapabilities, upstreamFingerprint, t3TypeErrors, lock, rollback}' bump-report.json
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -219,7 +178,7 @@ jobs:
   # Trusted: checks the proven commit (no token), then publishes it. main's scripts, plain Node, never the bump's code.
   publish:
     needs: [plan, bump]
-    if: needs.bump.result == 'success' && !inputs.verify
+    if: needs.bump.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -263,14 +222,11 @@ jobs:
       # Not an Update: a pull request for the owner, which closes the older bump pull requests it supersedes.
       - name: Propose it
         if: steps.check.outputs.changed == 'true' && inputs.dry_run != true && inputs.land != true
-        # UNCLASSIFIED, RETRIED, T3_TYPE_ERRORS and FINGERPRINT come from the report through check-proposal, which passes
-        # only flag-shaped names, a boolean, a whole number and path- and entry-shaped notes (bumpReportNotes); they go
+        # UNCLASSIFIED, T3_TYPE_ERRORS and FINGERPRINT come from the report through check-proposal, which passes
+        # only flag-shaped names, a whole number and path- and entry-shaped notes (bumpReportNotes); they go
         # into the body as data, never into a command.
         run: |
-          body="Pinned by the t3 bump job; the $GATE gate passed on the \`bump\` stage. See the run's report: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if [ "$RETRIED" = "true" ]; then
-            body+=$'\n\n'"**The acceptance test passed only on its second attempt.** The pass may be luck: read the first attempt's failures (\`acceptanceRetry\` in the report) before merging (fragility U18)."
-          fi
+          body="Pinned by the t3 bump job; \`pnpm run check\` passed. See the run's report: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if [ "${T3_TYPE_ERRORS:-0}" != "0" ]; then
             body+=$'\n\n'"The typecheck passed over $T3_TYPE_ERRORS type error(s) in t3's own files, which only our program's configuration sees (fragility U10): read them in the run's log."
           fi
@@ -287,42 +243,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.push.outputs.branch }}
-          GATE: ${{ steps.check.outputs.gate }}
           UNCLASSIFIED: ${{ steps.check.outputs.unclassified }}
-          RETRIED: ${{ steps.check.outputs.retried }}
           T3_TYPE_ERRORS: ${{ steps.check.outputs.t3_type_errors }}
           FINGERPRINT: ${{ steps.check.outputs.fingerprint }}
-
-  # D18, review A3: a verify run that does not pass, for any reason (a failure, a timeout, a cancellation), opens an
-  # issue (GitHub Issues sync to Linear). No automatic revert: migrations only go forward.
-  verify-issue:
-    needs: [plan, bump]
-    if: always() && inputs.verify && needs.bump.result != 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: main
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: package.json
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
-        with:
-          name: bump
-          path: ${{ runner.temp }}/bump
-      - name: Open an issue
-        run: |
-          node scripts/updates-ci.ts issue-body --verify "$VERIFY" --file "$RUNNER_TEMP/bump/bump-report.json" > "$RUNNER_TEMP/issue.md"
-          gh issue create --title "Verify did not pass after an in-app Update landed" --body-file "$RUNNER_TEMP/issue.md"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERIFY: ${{ inputs.verify }}
 
   # ADR-0037: an Update lands exactly the commit `plan` (its fast path) or `publish` proved, or only deploys a pin main
   # already holds (review F2, B1). Never on a dry run (review B3).

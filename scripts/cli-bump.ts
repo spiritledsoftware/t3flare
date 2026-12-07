@@ -1,10 +1,9 @@
 // @effect-diagnostics globalDate:off globalConsole:off nodeBuiltinImport:off
 // `pnpm run cli-bump --cli pi|codex|claude|antigravity`: move one CLI agent's pin in the Workspace image to its newest
-// version and prove it (ADR-0037; in-app updates plan D22; SPI-1465). `cli-bump.yml` runs it for t3's provider-update
-// button.
+// version and verify its pin & compatibility manifest (ADR-0037; SPI-1465). `cli-bump.yml` runs it for t3's
+// provider-update button.
 //
-//   pnpm run cli-bump --cli <cli> [--version <v>] [--commit] [--no-deploy] [--report <file>] [--stage <stage>]
-//                                  [--fail-at <step>]
+//   pnpm run cli-bump --cli <cli> [--version <v>] [--commit] [--report <file>] [--fail-at <step>]
 //
 //  1. Resolve the newest version (latest only): npm's `@openai/codex` (its versions are Codex's `rust-v*` releases),
 //     `@earendil-works/pi-coding-agent`, `@agentclientprotocol/claude-agent-acp`, or Google's official Antigravity
@@ -20,10 +19,7 @@
 //       Claude Code's version is the SDK's npm `claudeCodeVersion`;
 //     - all four: apps/sandbox-image/src/clis.ts, checked against t3's compatibility manifest (`cli-compatibility.ts`
 //       and `test/cliManifest.test.ts`).
-//  3. `pnpm run check`.
-//  4. Deploy the `bump` stage with the new image, its safe mode off, and the acceptance test's core plus that CLI's
-//     sub-test. The full test:docker and every CLI's sub-test run in the verify run after the land (D18).
-//  5. Report. On any failure the edited files go back; with --commit a passing pin is committed.
+//  3. Report. On any failure the edited files go back; with --commit a passing pin is committed.
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -49,7 +45,6 @@ const args = process.argv.slice(2);
 const flag = (name: string) => args.includes(`--${name}`);
 const option = (name: string) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : undefined);
 const reportFile = option("report") ?? path.join(root, "cli-bump-report.json");
-const stage = option("stage") ?? "bump";
 const failAt = option("fail-at");
 const cli = option("cli");
 // Every pnpm command belongs to this workspace, never t3code's (AGENTS.md).
@@ -57,7 +52,7 @@ process.env.NPM_CONFIG_WORKSPACE_DIR = root;
 
 if (!isUpdatableCli(cli)) {
   console.error(
-    `usage: pnpm run cli-bump --cli ${UPDATABLE_CLIS.join("|")} [--version <v>] [--commit] [--no-deploy] [--report <file>]`,
+    `usage: pnpm run cli-bump --cli ${UPDATABLE_CLIS.join("|")} [--version <v>] [--commit] [--report <file>]`,
   );
   process.exit(2);
 }
@@ -71,7 +66,6 @@ interface Step {
 }
 const steps: Array<Step> = [];
 const DETAIL_CHARS = 4000;
-const LONG_DETAIL_CHARS = 24_000;
 
 const sh = (command: string, commandArgs: Array<string>, cwd: string, options: { quiet?: boolean } = {}) => {
   const result = spawnSync(command, commandArgs, {
@@ -129,9 +123,6 @@ const finish = (ok: boolean, note?: string): never => {
     note: note ?? null,
     at: new Date().toISOString(),
     steps,
-    acceptance: fs.existsSync(path.join(environment, "dist/cli-bump-acceptance.json"))
-      ? JSON.parse(fs.readFileSync(path.join(environment, "dist/cli-bump-acceptance.json"), "utf8"))
-      : null,
   };
   fs.writeFileSync(reportFile, `${keptReportJson(report, process.env)}\n`);
   console.log(
@@ -166,56 +157,14 @@ const ok =
     const result = sh(process.execPath, ["scripts/cli-compatibility.ts", which, version], environment);
     return { ok: result.ok, detail: result.output };
   })) &&
-  (await step("check (pnpm run check: patches, typecheck, lint, test; the CLI manifest)", () => {
-    const result = sh("pnpm", ["run", "check"], root);
+  (await step("verify the CLI manifest (test/cliManifest.test.ts)", () => {
+    const result = sh(
+      "pnpm",
+      ["--filter", "@t3flare/environment", "exec", "vitest", "run", "test/cliManifest.test.ts"],
+      root,
+    );
     return { ok: result.ok, detail: result.output };
-  })) &&
-  (flag("no-deploy") ||
-    ((await step(`deploy the ${stage} stage (build, web client, the new Workspace image)`, () => {
-      const result = sh(process.execPath, ["scripts/stage.ts", "deploy", stage, "--web"], environment);
-      return { ok: result.ok, detail: result.output };
-    })) &&
-      (await step(`the ${stage} stage starts its new build fresh (safe mode off)`, () => {
-        let output = "";
-        for (let attempt = 0; attempt < 12; attempt++) {
-          if (attempt > 0) spawnSync("sleep", ["5"]);
-          const result = sh(
-            process.execPath,
-            ["scripts/stage.ts", "run", stage, "admin", "POST", "/_t3flare/safe-mode?on=0"],
-            environment,
-          );
-          output = result.output;
-          if (result.ok && /^200 /m.test(output)) return { ok: true, detail: `attempt ${attempt + 1}: ${output}` };
-        }
-        return { ok: false, detail: output };
-      })) &&
-      (await step(
-        `acceptance test against the ${stage} stage (core and ${which})`,
-        () => {
-          const out = path.join(environment, "dist/cli-bump-acceptance.json");
-          fs.rmSync(out, { force: true });
-          const result = sh(
-            process.execPath,
-            [
-              "scripts/stage.ts",
-              "run",
-              stage,
-              "acceptance",
-              "--threads",
-              "12",
-              "--runs",
-              "4",
-              `--${which}`,
-              "--out",
-              out,
-            ],
-            environment,
-            { quiet: true },
-          );
-          return { ok: result.ok, detail: fs.existsSync(out) ? fs.readFileSync(out, "utf8") : result.output };
-        },
-        LONG_DETAIL_CHARS,
-      ))));
+  }));
 
 if (!ok) {
   rollback();

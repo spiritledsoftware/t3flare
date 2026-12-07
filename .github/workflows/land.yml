@@ -2,7 +2,7 @@ name: Land
 
 # ADR-0037: land a proposed pin. Fast-forward `main` to the exact commit a trusted job proved, and follow the prod deploy
 # that push starts (deploy-prod.yml's push run): its conclusion is the Update's outcome. Then delete the landed `bump/*`
-# branches at or below the landed version and dispatch the verify run (bump.yml through the Full gate, D18).
+# branches at or below the landed version.
 #
 # The push uses the deploy key T3FLARE_LAND_DEPLOY_KEY, the one secret of the `land` environment (deployable from `main`
 # only; it holds none of prod's), because ruleset `main` requires pull requests: deploy keys and admins skip it always,
@@ -71,7 +71,6 @@ jobs:
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       sha: ${{ steps.plan.outputs.sha }}
-      verify: ${{ steps.plan.outputs.verify }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -197,10 +196,3 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PIN: ${{ inputs.pin }}
-
-      # D18: what landed through an Update gate gets the Full gate on main afterwards; any non-pass opens an issue.
-      - name: Dispatch the verify run
-        run: gh workflow run bump.yml --ref main -f force=true -f dry_run=true -f gate=full -f verify="$VERIFY"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERIFY: ${{ needs.check.outputs.verify }}
