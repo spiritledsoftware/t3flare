@@ -192,7 +192,15 @@ export const makePiDurableAdapter = (
         if (config === undefined) return undefined;
         const gatewayPrefix = `${config.endpoint}/up/`;
         const safe =
-          config.tools === undefined ? [] : cliSafeMcpTools(config.tools, config.endpoint, config.endpoint).servers;
+          config.tools === undefined
+            ? []
+            : cliSafeMcpTools(
+                config.tools,
+                config.endpoint,
+                config.endpoint,
+                config.authorizationHeader,
+                environmentServices().relayServers(),
+              ).servers;
         const gatewayServers: Array<T3McpGatewayServer> = [];
         for (const server of safe) {
           if (server.transport.type !== "http") continue;

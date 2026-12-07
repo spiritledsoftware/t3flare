@@ -14,8 +14,11 @@ import type {
 import type { McpCallAnswer, McpView } from "../extensions/mcp.ts";
 import { MCP_PROTOCOL_VERSION, messageOf } from "./t3McpClient.ts";
 
-/** Upper bound on `tools/list` pagination pages per server so a misbehaving server cannot loop forever. */
-const MAX_LIST_PAGES = 8;
+/**
+ * Guards `tools/list` pagination against an upstream MCP server that cycles or never clears `nextCursor` (ADR-0049:
+ * named generous constant for t3flare's own machinery; surfaces itself in the server's instructions if hit).
+ */
+export const MAX_LIST_PAGES = 100;
 
 interface GatewayToolDef {
   readonly name: string;
@@ -38,12 +41,21 @@ const sha256Hex = async (text: string): Promise<string> => {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 };
 
-const targetOf = (server: T3McpGatewayServer): McpRpcTarget | undefined =>
-  server.kind === "gateway"
-    ? { kind: "gateway", server: server.name }
-    : server.url === undefined
-      ? undefined
-      : { kind: "public", url: server.url };
+const targetOf = (server: T3McpGatewayServer): McpRpcTarget =>
+  server.kind === "gateway" ? { kind: "gateway", server: server.name } : { kind: "public", url: server.url };
+
+const errorMessageOf = (body: string): string | undefined => {
+  try {
+    const parsed = JSON.parse(body) as { readonly message?: unknown; readonly error?: { readonly message?: unknown } };
+    if (typeof parsed.message === "string" && parsed.message.trim() !== "") return parsed.message.trim();
+    if (typeof parsed.error?.message === "string" && parsed.error.message.trim() !== "") {
+      return parsed.error.message.trim();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 export const gatewayServersVersion = async (servers: ReadonlyArray<McpView["servers"][number]>): Promise<string> =>
   sha256Hex(
@@ -70,7 +82,7 @@ export class GatewayMcpClient {
   }
 
   #sessionKey(server: T3McpGatewayServer, authorization: string): string {
-    return `${server.name}\0${server.kind === "public" ? (server.url ?? "") : authorization}`;
+    return `${server.name}\0${server.kind === "public" ? server.url : authorization}`;
   }
 
   async #initialize(
@@ -122,7 +134,6 @@ export class GatewayMcpClient {
     params: unknown,
   ): Promise<{ readonly answer: McpRpcAnswer; readonly instructions?: string } | undefined> {
     const target = targetOf(server);
-    if (target === undefined) return undefined;
     const credential = this.#credential();
     if (server.kind === "gateway" && credential === undefined) return undefined;
     const authorization = credential?.authorization ?? "";
@@ -158,6 +169,7 @@ export class GatewayMcpClient {
     const rawTools: Array<GatewayToolDef> = [];
     let cursor: string | undefined;
     let instructions: string | undefined;
+    let truncatedByPageLimit = false;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const response = await this.#request(server, "tools/list", cursor === undefined ? {} : { cursor });
       if (response === undefined || response.answer.status !== 200) return undefined;
@@ -169,7 +181,15 @@ export class GatewayMcpClient {
       rawTools.push(...parsed.result.tools);
       const next = parsed.result.nextCursor;
       if (typeof next !== "string" || next === "") break;
+      if (page === MAX_LIST_PAGES - 1) {
+        truncatedByPageLimit = true;
+        break;
+      }
       cursor = next;
+    }
+    if (truncatedByPageLimit) {
+      const limitNote = `Tool listing stopped after t3flare's fixed MAX_LIST_PAGES limit (${MAX_LIST_PAGES} pages); later pages were omitted.`;
+      instructions = instructions === undefined ? limitNote : `${instructions}\n\n${limitNote}`;
     }
 
     const { names } = toolNamesOf(
@@ -242,7 +262,12 @@ export class GatewayMcpClient {
       };
     }
     if (answer.status !== 200) {
-      return { kind: "result", text: `${server.name} answered HTTP ${answer.status}.`, isError: true };
+      const detail = errorMessageOf(answer.body);
+      return {
+        kind: "result",
+        text: detail === undefined ? `${server.name} answered HTTP ${answer.status}.` : `${server.name}: ${detail}`,
+        isError: true,
+      };
     }
     const message = messageOf(answer);
     if (message?.error !== undefined) return { kind: "result", text: message.error.message, isError: true };

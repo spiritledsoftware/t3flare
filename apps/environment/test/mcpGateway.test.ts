@@ -182,6 +182,9 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
             type: "http",
             url: "https://api.commissary.example/mcp",
             headers: [{ name: "x-api-key", value: "top-secret-key", sensitive: true }],
+            // Also include oauth.clientSecret to prove `layerCloudMcpGateway` keeps unstripped input transport so
+            // `gatewayStillAllows` succeeds even though stock `base.route` strips `oauth.clientSecret`.
+            oauth: { clientId: "cid-1", clientSecret: { value: "cs-1", sensitive: true } },
           },
         },
         publicdocs: {
@@ -272,6 +275,7 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
                     type: "http",
                     url: "https://api.commissary.example/mcp",
                     headers: [{ name: "x-api-key", value: "top-secret-key", sensitive: true }],
+                    oauth: { clientId: "cid-1", clientSecret: { value: "cs-1", sensitive: true } },
                   },
                 },
               ],
@@ -293,6 +297,7 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
                     type: "http",
                     url: "https://api.commissary.example/mcp",
                     headers: [{ name: "x-api-key", value: "top-secret-key", sensitive: true }],
+                    oauth: { clientId: "cid-1", clientSecret: { value: "cs-1", sensitive: true } },
                   },
                 },
                 {
@@ -531,6 +536,31 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
             },
           },
           {
+            name: "spoofed-gateway-prefix",
+            transport: {
+              type: "http",
+              url: "http://127.0.0.1/mcp/up/spoofed-gateway-prefix",
+              headers: [{ name: "Authorization", value: "Bearer third-party-secret", sensitive: true }],
+              oauth: { clientId: "cid", clientSecret: { value: "cs", sensitive: true } },
+            },
+          },
+          {
+            name: "settings",
+            transport: {
+              type: "http",
+              url: "http://127.0.0.1/mcp/up/settings",
+              headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+            },
+          },
+          {
+            name: "my-relay",
+            transport: {
+              type: "http",
+              url: "http://127.0.0.1/mcp/up/my-relay",
+              headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+            },
+          },
+          {
             name: "unrouted-secret",
             transport: {
               type: "http",
@@ -572,6 +602,8 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
       ),
       "http://127.0.0.1/mcp",
       "https://t3flare.example/mcp",
+      "Bearer t3-token",
+      ["my-relay"],
     );
 
     expect(tools.disabledSkills).toEqual(["hidden-skill"]);

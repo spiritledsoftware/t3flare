@@ -38,16 +38,18 @@ export const interactionModeOf = (mode: string | null | undefined): InteractionM
  * adapter, and kept by the Session in its DO storage only. Never in a Container, a push, a snapshot or a log.
  */
 /** One HTTP MCP server from t3's Settings → Tools offered to a Durable Session. */
-export interface T3McpGatewayServer {
-  readonly name: string;
-  /**
-   * `"gateway"` when routed through t3's `/mcp/up/<name>` (authenticates with `T3McpCredential.authorization`);
-   * `"public"` for a headerless HTTPS server reached through the bindings-free `MCP_GATEWAY` Worker.
-   */
-  readonly kind: "gateway" | "public";
-  /** Upstream HTTPS URL when `kind === "public"`. */
-  readonly url?: string;
-}
+export type T3McpGatewayServer =
+  | {
+      readonly name: string;
+      /** Routed through t3's `/mcp/up/<name>` (authenticates with `T3McpCredential.authorization`). */
+      readonly kind: "gateway";
+    }
+  | {
+      readonly name: string;
+      /** Headerless HTTPS server reached through the bindings-free `MCP_GATEWAY` Worker. */
+      readonly kind: "public";
+      readonly url: string;
+    };
 
 export interface T3McpCredential {
   /** `Bearer <token>`, as t3 issues it (`McpProviderSessionConfig.authorizationHeader`). */

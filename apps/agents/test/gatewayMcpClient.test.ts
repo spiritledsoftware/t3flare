@@ -176,5 +176,34 @@ describe("GatewayMcpClient", () => {
       message: "Sign in to linear in Settings → Tools, then try again.",
       mayHaveRun: false,
     });
+
+    // Surfaces 502 error messages (such as MCP_RESULT_KIB limit hits) verbatim instead of a generic status code.
+    const limitClient = new GatewayMcpClient(
+      async (input) => {
+        const parsed = JSON.parse(input.body) as { id?: number; method: string };
+        if (parsed.method === "initialize") {
+          return {
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} }),
+          };
+        }
+        return {
+          status: 502,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: "mcp_result_too_large",
+            message: "The MCP server's response exceeded t3flare's fixed 1024 KiB limit (MCP_RESULT_KIB).",
+          }),
+        };
+      },
+      () => ({ authorization: "Bearer tok", providerSessionId: "s1", instructions: "" }),
+    );
+    const tooLarge = await limitClient.callTool({ name: "linear", kind: "gateway" }, "big-dump", {});
+    expect(tooLarge).toEqual({
+      kind: "result",
+      text: "linear: The MCP server's response exceeded t3flare's fixed 1024 KiB limit (MCP_RESULT_KIB).",
+      isError: true,
+    });
   });
 });

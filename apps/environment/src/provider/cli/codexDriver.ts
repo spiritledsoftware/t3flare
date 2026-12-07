@@ -252,7 +252,11 @@ export const CodexCliDriver: ProviderDriver<CodexSettings, CodexCliDriverEnv> = 
     const sessions: CliSessions = new Map();
     // t3's own tools with t3's per-thread bearer, as stock t3 hands them, at t3's public `/mcp` (owner, 2026-11-12, back
     // to stock; relayedMcp.ts).
-    const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
+    const relayed = t3McpForCli(
+      realMcpSessions,
+      () => environmentServices().t3McpUrl(),
+      () => environmentServices().relayServers(),
+    );
     // binaryPath, homePath and launchArgs are not used: the image's binary and the CLI profile decide (plan §3).
     const settings = {
       ...config,

@@ -199,6 +199,10 @@ export const layerCloudMcpGateway = Layer.effectContext(
         yield* removeWhere((threadId) => threadId === input.threadId);
         return baseRouted;
       }
+      // Keep unstripped input transports by name: stock `base.route` strips `oauth.clientSecret` from un-routed
+      // servers, which would cause `gatewayStillAllows` to reject static-header servers that also configure an OAuth
+      // client secret.
+      const inputByName = new Map(input.tools.servers.map((server) => [server.name, server]));
       const gatewayPrefix = `${input.endpoint}/up/`;
       const upstreams = new Map<string, McpGateway.McpGatewayUpstream>();
       const servers: Array<ResolvedMcpServer> = [];
@@ -209,7 +213,10 @@ export const layerCloudMcpGateway = Layer.effectContext(
           server.transport.headers.length > 0 &&
           isHttpsWithoutCredentials(server.transport.url)
         ) {
-          upstreams.set(server.name, { name: server.name, transport: server.transport });
+          const original = inputByName.get(server.name);
+          const upstreamTransport =
+            original !== undefined && original.transport.type === "http" ? original.transport : server.transport;
+          upstreams.set(server.name, { name: server.name, transport: upstreamTransport });
           servers.push({
             name: server.name,
             transport: {
@@ -367,6 +374,7 @@ export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) 
           const router = yield* HttpRouter.HttpRouter;
           const settings = yield* ServerSettings.ServerSettingsService;
           const registry = yield* McpSessionRegistry.McpSessionRegistry;
+          const gateway = yield* McpGateway.McpGateway;
           const staticRoutes = yield* StaticHeaderMcpRoutes;
           const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
           const client = yield* HttpClient.HttpClient;
@@ -499,9 +507,14 @@ export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) 
                       const bearer = parseBearerToken(request) ?? "";
                       const scope = bearer.length > 0 ? yield* registry.resolve(bearer) : undefined;
                       if (scope !== undefined) {
-                        const route = yield* staticRoutes.upstream(scope, name);
-                        if (route !== undefined) {
-                          return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
+                        // Prefer stock OAuth routing when active so a server that gained an OAuth grant mid-session
+                        // switches cleanly to OAuth rather than staying pinned to static headers.
+                        const oauthRoute = yield* gateway.upstream(scope, name);
+                        if (oauthRoute === undefined) {
+                          const route = yield* staticRoutes.upstream(scope, name);
+                          if (route !== undefined) {
+                            return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
+                          }
                         }
                       }
                     }

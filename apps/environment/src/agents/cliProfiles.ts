@@ -6,6 +6,9 @@
 import { isSignIn, type ModelEndpoint, parseEndpointSlug, SETUP_HINT, SIGN_IN_COMPAT } from "@t3flare/models/endpoints";
 import { endpointProviderId, MODEL_HANDLE_ENV, modelRelayUrl, type RelayedEndpoint } from "@t3flare/models/relay";
 import {
+  cliToolTimeoutSec,
+  DEFAULT_MCP_CALL_MS,
+  DEFAULT_PARK_AFTER_MS,
   DEFAULT_PI_SESSION_RETENTION_DAYS,
   MCP_RELAY_PREFIX,
   RELAY_SERVERS_ENV,
@@ -15,6 +18,8 @@ import { CLI_ROOTS, directoriesUp, SKILLS_MOUNT } from "@t3flare/skills";
 import { HARNESS_ROOT, normalize, REPO_ROOT, toWorkspace } from "@t3flare/workspace-client";
 
 import { codexModelRoute, type CodexRouteEndpoint } from "../provider/cli/codexGuard.ts";
+import { RESERVED_MCP_SERVER_NAMES } from "../provider/cli/relayedMcp.ts";
+import { isHttpsWithoutCredentials } from "../t3/mcpGateway.ts";
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import type { ProcessCheck, ProcessFile, ProcessLink, ProcessSeed } from "@t3flare/sandbox-image/process";
 
@@ -491,12 +496,6 @@ export const piRelayModelsJson = (relay: PiRelay): string =>
     1,
   )}\n`;
 
-const isHttpsNoCredentials = (text: string): boolean => {
-  if (!URL.canParse(text)) return false;
-  const url = new URL(text);
-  return url.protocol === "https:" && url.username === "" && url.password === "";
-};
-
 /**
  * pi's MCP entries (ADR-0028, SPI-1076, settings-mcp plan D4): its user-level `mcp.json` in the agent directory
  * (`PI_CODING_AGENT_DIR`), one streamable-HTTP server per relayed source plus any stock t3 MCP gateway or headerless
@@ -508,7 +507,7 @@ export const piMcpJson = (
   toolTimeoutSec: number,
   gatewayServers: ReadonlyArray<PiGatewayMcpServer> = [],
 ): string => {
-  const relaySet = new Set(servers);
+  const blocked = new Set([...RESERVED_MCP_SERVER_NAMES, ...servers]);
   const entries: Array<[string, Record<string, unknown>]> = servers.map((server) => [
     server,
     {
@@ -519,7 +518,7 @@ export const piMcpJson = (
     },
   ]);
   for (const server of gatewayServers) {
-    if (server.name === "t3-code" || server.name === "t3" || relaySet.has(server.name)) continue;
+    if (blocked.has(server.name)) continue;
     entries.push([
       server.name,
       {
@@ -659,11 +658,11 @@ const piLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => 
     const relayServers = relay?.servers ?? [];
     const gatewayServers = (context.piGatewayMcp ?? []).filter(
       (server) =>
-        isHttpsNoCredentials(server.url) &&
+        isHttpsWithoutCredentials(server.url) &&
         (!server.useT3Bearer || (hasT3Bearer && server.url.startsWith(`${t3Url}/up/`))),
     );
     if (relayServers.length > 0 || gatewayServers.length > 0) {
-      const toolTimeoutSec = relay?.toolTimeoutSec ?? 900;
+      const toolTimeoutSec = relay?.toolTimeoutSec ?? cliToolTimeoutSec(DEFAULT_PARK_AFTER_MS, DEFAULT_MCP_CALL_MS);
       files.push({
         path: `${home}/agent/mcp.json`,
         text: piMcpJson(relayServers, toolTimeoutSec, gatewayServers),

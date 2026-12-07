@@ -142,7 +142,11 @@ export const PiCliDriver: ProviderDriver<PiSettings, PiCliDriverEnv> = {
     // t3's own tools and MCP gateway servers at t3's public `/mcp` (owner, 2026-11-12, back to stock; relayedMcp.ts).
     // Pi's upstream adapter ignores `tools.servers`, so we also record the thread's safe HTTP servers for `cliProcess.ts`
     // to write into pi's per-process `mcp.json`.
-    const baseRelayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
+    const baseRelayed = t3McpForCli(
+      realMcpSessions,
+      () => environmentServices().t3McpUrl(),
+      () => environmentServices().relayServers(),
+    );
     const relayed = McpProviderSessions.McpProviderSessions.of({
       ...baseRelayed,
       read: (threadId) =>

@@ -2179,6 +2179,18 @@ Moved from U58 when its Commissary readers went (SPI-1176).
 - **Blast radius**: medium-high. A missed export on a Shadow breaks bundling or typecheck; a changed `server.reportClientActivity` payload shape would either wake t3 every 25 s (defeating hibernation) or misclassify active input.
 - **Fix**: diff the four fingerprinted t3 files between tags, update the Shadows or `classifyRpcClientFrame` / `voidRpcSuccessExit` accordingly, and re-run `node apps/environment/scripts/upstream-fingerprint.ts --update`.
 
+### U119. Cloud MCP gateway Layer over t3's `McpGateway`, `McpGatewayHttp`, `McpClientOAuth`, and `McpServerIcons`
+
+- **Where**: `apps/environment/src/t3/mcpGateway.ts`, `apps/environment/src/provider/cli/relayedMcp.ts`, `apps/environment/src/provider/cli/acpDriver.ts`, `apps/environment/src/provider/cli/piDriver.ts`, `apps/environment/src/provider/adapter.ts`.
+- **Lean**:
+  - `layerCloudMcpClientOAuth`, `layerCloudMcpServerIcons`, and `layerCloudMcpGatewayHttp` supply `FetchHttpClient.Fetch` at request/call time so Effect's `FetchHttpClient.layer` executes every outbound request through `t3flare-mcp`'s `McpGatewayFetch` (`MCP_GATEWAY`) instead of the Environment DO's `globalThis.fetch`.
+  - `layerCloudMcpGateway` wraps `McpGateway.McpGateway` to also route static-header HTTPS servers through `/mcp/up/<name>` (preserving unstripped input transports for `gatewayStillAllows`), and `layerCloudMcpGatewayHttp` wraps `HttpRouter.HttpRouter.add` around `McpGatewayHttp.layer` to serve static-header routes when stock `gateway.upstream` has no active OAuth route.
+  - `cliSafeMcpTools` verifies stock `McpGateway.route`'s exact rewritten shape (`${endpoint}/up/${name}`, single `Authorization` header matching `authorizationHeader`, no `oauth`) before rewriting to `https://<host>/mcp/up/<name>`.
+- **Breaks when**: t3 changes `McpGateway` / `McpClientOAuth` / `McpServerIcons` service shapes, switches `McpGatewayHttp.layer` from `HttpRouter.add` to `addAll`, stops using `FetchHttpClient.layer` (or caches `globalThis.fetch` outside `FetchHttpClient.Fetch`), or changes `/mcp/up/<name>`'s rewritten transport shape.
+- **Detection**: `apps/environment/test/mcpGateway.test.ts` exercises `layerCloudMcpClientOAuth`, `layerCloudMcpServerIcons`, `layerCloudMcpGateway`, `layerCloudMcpGatewayHttp` (both OAuth and static-header relays with `globalThis.fetch` throwing), `cliSafeMcpTools`, `mergeAcpMcpActivation`, and Pi CLI `profileLaunch`; `apps/agents/test/gatewayMcpClient.test.ts` covers Pi Durable's client.
+- **Blast radius**: medium. A `FetchHttpClient` or `HttpRouter.add` change could either fail typecheck or silently bypass `MCP_GATEWAY` isolation (caught by `mcpGateway.test.ts`'s `globalThis.fetch` spy).
+- **Fix**: update `apps/environment/src/t3/mcpGateway.ts` and `relayedMcp.ts` against t3's `apps/server/src/mcp/McpGateway*.ts`, `McpClientOAuth.ts`, and `McpServerIcons.ts`.
+
 ## Retired entries
 
 Entries whose dependency is gone. Their ids are not reused.

@@ -499,6 +499,27 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         return new TextDecoder().decode(merged);
       };
 
+      const boundedRpcAnswer = async (response: Response): Promise<McpRpcAnswer> => {
+        const body = await readBoundedBody(response, MCP_RESULT_KIB * 1024);
+        if (body === undefined) {
+          return {
+            status: 502,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: "mcp_result_too_large",
+              message: `The MCP server's response exceeded t3flare's fixed ${MCP_RESULT_KIB} KiB limit (MCP_RESULT_KIB).`,
+            }),
+          };
+        }
+        const sessionId = response.headers.get("mcp-session-id") ?? undefined;
+        return {
+          status: response.status,
+          contentType: response.headers.get("content-type") ?? "",
+          ...(sessionId === undefined ? {} : { sessionId }),
+          body,
+        };
+      };
+
       if (input.target?.kind === "public") {
         // Headerless public HTTPS MCP server: executed exclusively through the bindings-free `MCP_GATEWAY` Worker.
         const gatewayFetch = makeGatewayFetch(this.env.MCP_GATEWAY);
@@ -524,24 +545,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
               }),
             };
           }
-          const body = await readBoundedBody(response, MCP_RESULT_KIB * 1024);
-          if (body === undefined) {
-            return {
-              status: 502,
-              contentType: "application/json",
-              body: JSON.stringify({
-                error: "mcp_result_too_large",
-                message: `The MCP server's response exceeded t3flare's ${MCP_RESULT_KIB} KiB limit.`,
-              }),
-            };
-          }
-          const sessionId = response.headers.get("mcp-session-id") ?? undefined;
-          return {
-            status: response.status,
-            contentType: response.headers.get("content-type") ?? "",
-            ...(sessionId === undefined ? {} : { sessionId }),
-            body,
-          };
+          return await boundedRpcAnswer(response);
         } catch {
           return {
             status: 502,
@@ -552,7 +556,11 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       }
 
       if (input.target?.kind === "gateway") {
-        if (!/^[a-z0-9][a-z0-9_-]*$/i.test(input.target.server)) {
+        if (
+          input.target.server.length === 0 ||
+          input.target.server.includes("/") ||
+          input.target.server.includes("..")
+        ) {
           return { status: 404, contentType: "application/json", body: "" };
         }
         const runtime = await this.boot("mcp");
@@ -571,24 +579,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
             body: input.body,
           }),
         );
-        const body = await readBoundedBody(response, MCP_RESULT_KIB * 1024);
-        if (body === undefined) {
-          return {
-            status: 502,
-            contentType: "application/json",
-            body: JSON.stringify({
-              error: "mcp_result_too_large",
-              message: `The MCP server's response exceeded t3flare's ${MCP_RESULT_KIB} KiB limit.`,
-            }),
-          };
-        }
-        const sessionId = response.headers.get("mcp-session-id") ?? undefined;
-        return {
-          status: response.status,
-          contentType: response.headers.get("content-type") ?? "",
-          ...(sessionId === undefined ? {} : { sessionId }),
-          body,
-        };
+        return await boundedRpcAnswer(response);
       }
 
       // SPI-1079: an MCP server's question is the owner's; an agent's `t3_pending_request` on its card never reaches t3.

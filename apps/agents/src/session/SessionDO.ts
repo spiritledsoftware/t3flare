@@ -749,14 +749,16 @@ export class SessionDO extends DurableObject<SessionEnv> {
       if (hostView === undefined && gatewayConfigured.length === 0) {
         return console.warn(JSON.stringify({ t3flare: "mcp-view-timeout" }));
       }
-      const hostServers = hostView?.servers ?? [];
-      const hostNames = new Set(hostServers.map((server) => server.name));
-      const previousByName = new Map(
-        (this.#mcpBuild()?.servers ?? [])
-          .filter((server) => server.kind === "gateway")
-          .map((server) => [server.name, server]),
+      const previous = this.#mcpBuild();
+      // Preserve previously installed host servers (`settings` and direct relay servers) when `mcpView()` times out so
+      // a transient timeout never drops them or allows a same-named gateway server to shadow them.
+      const hostServers = hostView?.servers ?? (previous?.servers ?? []).filter((server) => server.kind !== "gateway");
+      const hostVersion = hostView?.version ?? previous?.version.split("|gw:")[0] ?? "none";
+      const blockedNames = new Set(["settings", "t3", "t3-code", ...hostServers.map((server) => server.name)]);
+      const previousGatewayByName = new Map(
+        (previous?.servers ?? []).filter((server) => server.kind === "gateway").map((server) => [server.name, server]),
       );
-      const pendingGateway = gatewayConfigured.filter((server) => !hostNames.has(server.name));
+      const pendingGateway = gatewayConfigured.filter((server) => !blockedNames.has(server.name));
       const gatewayViews: Array<McpView["servers"][number]> =
         pendingGateway.length === 0
           ? []
@@ -767,7 +769,7 @@ export class SessionDO extends DurableObject<SessionEnv> {
                   readMs,
                 );
                 if (listed !== undefined) return listed;
-                const prior = previousByName.get(server.name);
+                const prior = previousGatewayByName.get(server.name);
                 if (prior !== undefined && prior.tools.length > 0) return { ...prior, state: "stale" };
                 return {
                   name: server.name,
@@ -780,9 +782,7 @@ export class SessionDO extends DurableObject<SessionEnv> {
               }),
             );
       const version =
-        gatewayViews.length === 0
-          ? hostView!.version
-          : `${hostView?.version ?? "none"}|gw:${await gatewayServersVersion(gatewayViews)}`;
+        gatewayViews.length === 0 ? hostVersion : `${hostVersion}|gw:${await gatewayServersVersion(gatewayViews)}`;
       const view: McpView = {
         version,
         servers: [...hostServers, ...gatewayViews],
