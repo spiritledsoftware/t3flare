@@ -33,23 +33,24 @@ const SCHEMAS = [
 )`,
 ];
 
-/** Initial and follow-up page sizes for descending-rev index scans of `vfs_nodes` and `vfs_changes`. */
-const FIRST_SCAN_PAGE = 4;
-const SCAN_PAGE = 64;
-
 /**
- * Maximum descending-rev rows scanned on a first-ever cold start (when `t3flare_rev_state` has no baseline yet)
- * before falling back once to the full subtree / prefix query and persisting the watermark.
+ * Sanity bound (ADR-0048) guarding SQLite row reads during descending-`rev` scans of `vfs_nodes` and `vfs_changes`:
+ * if more than this many newer rows sit outside the target scope (e.g., a bulk write in `/workspace/repo` before
+ * `revision("git-dir")`, or a first-ever cold lookup), fall back to the scope's subtree / prefix query.
  */
-const COLD_SCAN_CAP = 512;
+const SCAN_CAP = 512;
 
 /**
  * Advance the persisted `t3flare_rev_state.global_rev` at least every this many global writes outside the scope,
- * so a cold DO wake after writes outside `/workspace/repo` (e.g. `.t3flare` snapshots) scans at most this many rows.
+ * guarding cold-wake scan work after writes outside `/workspace/repo` (e.g., periodic `.t3flare` snapshots).
  */
 const PERSIST_REV_STRIDE = 16;
 
-/** Safety bound on directory depth while climbing `vfs_dirents_by_child` to test scope membership. */
+/**
+ * Sanity bound (ADR-0048) on directory-climb depth in `isInSubtree`, guarding stack/SQLite work on pathological
+ * nesting (`visited` already breaks cycles). Exceeding it triggers a fallback to `fullSubtreeMaxNodeRev` so deep
+ * paths are never silently missed.
+ */
 const MAX_DIR_DEPTH = 256;
 
 /**
@@ -113,17 +114,30 @@ export const readKey = async (input: {
  */
 export const keepsAnswer = (status: string): boolean => status === "completed" || status === "failed";
 
-interface ScopeMemo {
+interface ScopeWatermark {
   readonly global: number;
   readonly rev: number;
   readonly rootInode: number | null;
-  readonly persistedGlobal: number;
-  readonly persistedRev: number;
-  readonly persistedRootInode: number | null;
 }
 
-/** Whether `startInode` is `scopeInode` or has `scopeInode` as an ancestor in `vfs_dirents`. */
-const isInSubtree = (sql: SqlStorage, startInode: number, scopeInode: number, cache: Map<number, boolean>): boolean => {
+interface ScopeMemo {
+  readonly current: ScopeWatermark;
+  readonly persisted: ScopeWatermark | undefined;
+}
+
+const sameWatermark = (left: ScopeWatermark, right: ScopeWatermark): boolean =>
+  left.global === right.global && left.rev === right.rev && left.rootInode === right.rootInode;
+
+/**
+ * Whether `startInode` is `scopeInode` or has `scopeInode` as an ancestor in `vfs_dirents`.
+ * Returns `"overflow"` if directory depth reaches `MAX_DIR_DEPTH` so callers fall back to `fullSubtreeMaxNodeRev`.
+ */
+const isInSubtree = (
+  sql: SqlStorage,
+  startInode: number,
+  scopeInode: number,
+  cache: Map<number, boolean>,
+): boolean | "overflow" => {
   const cached = cache.get(startInode);
   if (cached !== undefined) return cached;
   if (startInode === scopeInode) {
@@ -138,7 +152,7 @@ const isInSubtree = (sql: SqlStorage, startInode: number, scopeInode: number, ca
   const stack: Array<{ readonly inode: number; readonly depth: number }> = [{ inode: startInode, depth: 0 }];
   while (stack.length > 0) {
     const current = stack.pop()!;
-    if (current.depth >= MAX_DIR_DEPTH) continue;
+    if (current.depth >= MAX_DIR_DEPTH) return "overflow";
     const parents = sql
       .exec<{ parent_inode: number }>("SELECT parent_inode FROM vfs_dirents WHERE child_inode = ?", current.inode)
       .toArray();
@@ -156,7 +170,7 @@ const isInSubtree = (sql: SqlStorage, startInode: number, scopeInode: number, ca
   return false;
 };
 
-/** Full subtree fallback for a cold first-ever revision lookup when >COLD_SCAN_CAP newer non-scope nodes exist. */
+/** Full subtree fallback when >`SCAN_CAP` newer non-scope nodes exist or directory depth exceeds `MAX_DIR_DEPTH`. */
 const fullSubtreeMaxNodeRev = (sql: SqlStorage, scopeInode: number): number =>
   sql
     .exec<{ rev: number | null }>(
@@ -171,104 +185,65 @@ const fullSubtreeMaxNodeRev = (sql: SqlStorage, scopeInode: number): number =>
     .toArray()[0]?.rev ?? 0;
 
 /**
- * Highest `vfs_nodes.rev > afterRev` for any inode inside `scopeInode`, scanning `vfs_nodes_by_rev` in descending
- * `rev` order and stopping at the first in-scope match.
+ * Lazily scans a descending-`rev` index cursor (`vfs_nodes_by_rev` or `vfs_changes_by_rev`), returning the first
+ * matching row's `rev`. Falls back if more than `SCAN_CAP` non-matching rows are inspected or `match` returns
+ * `"fallback"`. Using cursor iteration avoids both page overshoot and $O(N^2)$ re-scanning on tied `rev`s.
  */
-const maxNodeRevSince = (sql: SqlStorage, scopeInode: number, afterRev: number, coldCap: number | null): number => {
+const scanDescRev = <Row extends { readonly rev: number }>(
+  cursor: Iterable<Row>,
+  match: (row: Row) => boolean | "fallback",
+  fallback: () => number,
+): number => {
+  let checked = 0;
+  for (const row of cursor) {
+    const decision = match(row);
+    if (decision === true) return row.rev;
+    if (decision === "fallback") return fallback();
+    checked++;
+    if (checked >= SCAN_CAP) return fallback();
+  }
+  return 0;
+};
+
+/** Highest `vfs_nodes.rev > afterRev` for any inode inside `scopeInode`. */
+const maxNodeRevSince = (sql: SqlStorage, scopeInode: number, afterRev: number): number => {
   const membership = new Map<number, boolean>([
     [scopeInode, true],
     [1, false],
   ]);
-  let checked = 0;
-  let cursorRev: number | null = null;
-  let cursorInode: number | null = null;
-  for (;;) {
-    const pageLimit = cursorRev === null ? FIRST_SCAN_PAGE : SCAN_PAGE;
-    const rows: Array<{ inode: number; rev: number }> =
-      cursorRev === null
-        ? sql
-            .exec<{ inode: number; rev: number }>(
-              "SELECT inode, rev FROM vfs_nodes WHERE rev > ? ORDER BY rev DESC, inode DESC LIMIT ?",
-              afterRev,
-              pageLimit,
-            )
-            .toArray()
-        : sql
-            .exec<{ inode: number; rev: number }>(
-              "SELECT inode, rev FROM vfs_nodes WHERE rev > ? AND (rev, inode) < (?, ?) ORDER BY rev DESC, inode DESC LIMIT ?",
-              afterRev,
-              cursorRev,
-              cursorInode,
-              pageLimit,
-            )
-            .toArray();
-    if (rows.length === 0) return 0;
-    for (const row of rows) {
-      if (isInSubtree(sql, row.inode, scopeInode, membership)) return row.rev;
-      checked++;
-      if (coldCap !== null && checked >= coldCap) {
-        return fullSubtreeMaxNodeRev(sql, scopeInode);
-      }
-    }
-    if (rows.length < pageLimit) return 0;
-    const last = rows.at(-1)!;
-    cursorRev = last.rev;
-    cursorInode = last.inode;
-  }
+  return scanDescRev(
+    sql.exec<{ inode: number; rev: number }>(
+      "SELECT inode, rev FROM vfs_nodes WHERE rev > ? ORDER BY rev DESC",
+      afterRev,
+    ),
+    (row) => {
+      const hit = isInSubtree(sql, row.inode, scopeInode, membership);
+      return hit === "overflow" ? "fallback" : hit;
+    },
+    () => fullSubtreeMaxNodeRev(sql, scopeInode),
+  );
 };
 
-/**
- * Highest `vfs_changes.rev > afterRev` matching `prefix` or `prefix/...`, scanning `vfs_changes_by_rev` in
- * descending `rev` order and stopping at the first match.
- */
-const maxDeleteRevSince = (sql: SqlStorage, prefix: string, afterRev: number, coldCap: number | null): number => {
+/** Highest `vfs_changes.rev > afterRev` matching `prefix` or `prefix/...`. */
+const maxDeleteRevSince = (sql: SqlStorage, prefix: string, afterRev: number): number => {
   const prefixSlash = `${prefix}/`;
-  let checked = 0;
-  let cursorRev: number | null = null;
-  let cursorId: number | null = null;
-  for (;;) {
-    const pageLimit = cursorRev === null ? FIRST_SCAN_PAGE : SCAN_PAGE;
-    const rows: Array<{ id: number; rev: number; path: string }> =
-      cursorRev === null
-        ? sql
-            .exec<{ id: number; rev: number; path: string }>(
-              "SELECT id, rev, path FROM vfs_changes WHERE rev > ? ORDER BY rev DESC, id DESC LIMIT ?",
-              afterRev,
-              pageLimit,
-            )
-            .toArray()
-        : sql
-            .exec<{ id: number; rev: number; path: string }>(
-              "SELECT id, rev, path FROM vfs_changes WHERE rev > ? AND (rev, id) < (?, ?) ORDER BY rev DESC, id DESC LIMIT ?",
-              afterRev,
-              cursorRev,
-              cursorId,
-              pageLimit,
-            )
-            .toArray();
-    if (rows.length === 0) return 0;
-    for (const row of rows) {
-      if (row.path === prefix || row.path.startsWith(prefixSlash)) return row.rev;
-      checked++;
-      if (coldCap !== null && checked >= coldCap) {
-        return (
-          sql
-            .exec<{ rev: number | null }>(
-              "SELECT MAX(rev) AS rev FROM vfs_changes WHERE rev > ? AND (path = ? OR (path >= ? AND path < ?))",
-              afterRev,
-              prefix,
-              prefixSlash,
-              `${prefix}0`,
-            )
-            .toArray()[0]?.rev ?? 0
-        );
-      }
-    }
-    if (rows.length < pageLimit) return 0;
-    const last = rows.at(-1)!;
-    cursorRev = last.rev;
-    cursorId = last.id;
-  }
+  return scanDescRev(
+    sql.exec<{ rev: number; path: string }>(
+      "SELECT rev, path FROM vfs_changes WHERE rev > ? ORDER BY rev DESC",
+      afterRev,
+    ),
+    (row) => row.path === prefix || row.path.startsWith(prefixSlash),
+    () =>
+      sql
+        .exec<{ rev: number | null }>(
+          "SELECT MAX(rev) AS rev FROM vfs_changes WHERE rev > ? AND (path = ? OR (path >= ? AND path < ?))",
+          afterRev,
+          prefix,
+          prefixSlash,
+          `${prefix}0`,
+        )
+        .toArray()[0]?.rev ?? 0,
+  );
 };
 
 /**
@@ -284,7 +259,7 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
     for (const schema of SCHEMAS) sql.exec(schema);
     ready = true;
   };
-  const persistScope = (scope: RevisionScope, global: number, rev: number, rootInode: number | null) => {
+  const persistScope = (scope: RevisionScope, mark: ScopeWatermark) => {
     sql.exec(
       `INSERT INTO t3flare_rev_state (scope, global_rev, scope_rev, root_inode)
        VALUES (?, ?, ?, ?)
@@ -293,17 +268,36 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
          scope_rev = excluded.scope_rev,
          root_inode = excluded.root_inode`,
       scope,
-      global,
-      rev,
-      rootInode,
+      mark.global,
+      mark.rev,
+      mark.rootInode,
     );
+  };
+  const lookup = (
+    key: string,
+    rev: number,
+  ): { readonly rev: number; readonly answer: CachedAnswer; readonly hit: boolean } | undefined => {
+    ensure();
+    const row = sql
+      .exec<{ rev: number; answer: string }>("SELECT rev, answer FROM t3flare_git_reads WHERE key = ?", key)
+      .toArray()[0];
+    if (row === undefined) return undefined;
+    return {
+      rev: row.rev,
+      answer: JSON.parse(row.answer) as CachedAnswer,
+      hit: rev >= 0 && row.rev === rev,
+    };
+  };
+  const touch = (key: string): void => {
+    ensure();
+    sql.exec("UPDATE t3flare_git_reads SET used_at = ? WHERE key = ?", Date.now(), key);
   };
   return {
     /**
      * The repo's revision (or its `.git`'s, for `git-dir`): the newest revision of any file, folder or deletion under
      * it in computer's VFS (`vfs_nodes.rev`, and `vfs_changes` for deletions).
      *
-     * Recomputed incrementally from `t3flare_rev_state` / in-memory memo by scanning `vfs_nodes_by_rev` and
+     * Recomputed incrementally from `t3flare_rev_state` / in-memory memo by lazily scanning `vfs_nodes_by_rev` and
      * `vfs_changes_by_rev` in descending `rev` order only past the last observed global revision, so writes outside
      * `/workspace/repo` (such as periodic `.t3flare` snapshots) and cold DO wakes never re-walk the entire repo tree.
      */
@@ -311,18 +305,16 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
       try {
         const global = sql.exec<{ v: number }>("SELECT v FROM vfs_meta WHERE k = 'rev'").toArray()[0]?.v ?? 0;
         const known = memo.get(scope);
-        if (known !== undefined && known.global === global) {
-          if (options?.persist === true && known.persistedGlobal !== global) {
+        if (known !== undefined && known.current.global === global) {
+          if (
+            options?.persist === true &&
+            (known.persisted === undefined || !sameWatermark(known.persisted, known.current))
+          ) {
             ensure();
-            persistScope(scope, global, known.rev, known.rootInode);
-            memo.set(scope, {
-              ...known,
-              persistedGlobal: global,
-              persistedRev: known.rev,
-              persistedRootInode: known.rootInode,
-            });
+            persistScope(scope, known.current);
+            memo.set(scope, { current: known.current, persisted: known.current });
           }
-          return known.rev;
+          return known.current.rev;
         }
         ensure();
         const segments = scope === "git-dir" ? [ROOT_NAME, REPO_NAME, ".git"] : [ROOT_NAME, REPO_NAME];
@@ -341,11 +333,8 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
         }
         const rootInode = inode ?? null;
 
-        let prev: { readonly global: number; readonly rev: number; readonly rootInode: number | null } | undefined =
-          known;
-        let persistedGlobal: number | undefined = known?.persistedGlobal;
-        let persistedRev: number | undefined = known?.persistedRev;
-        let persistedRootInode: number | null | undefined = known?.persistedRootInode;
+        let prev: ScopeWatermark | undefined = known?.current;
+        let persisted: ScopeWatermark | undefined = known?.persisted;
         if (prev === undefined) {
           const saved = sql
             .exec<{ global_rev: number; scope_rev: number; root_inode: number | null }>(
@@ -355,21 +344,12 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
             .toArray()[0];
           if (saved !== undefined) {
             prev = { global: saved.global_rev, rev: saved.scope_rev, rootInode: saved.root_inode };
-            persistedGlobal = saved.global_rev;
-            persistedRev = saved.scope_rev;
-            persistedRootInode = saved.root_inode;
+            persisted = prev;
           }
         }
 
         if (prev !== undefined && prev.global === global && prev.rootInode === rootInode) {
-          memo.set(scope, {
-            global,
-            rev: prev.rev,
-            rootInode,
-            persistedGlobal: persistedGlobal ?? global,
-            persistedRev: persistedRev ?? prev.rev,
-            persistedRootInode: persistedRootInode ?? rootInode,
-          });
+          memo.set(scope, { current: prev, persisted: persisted ?? prev });
           return prev.rev;
         }
 
@@ -378,78 +358,45 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
         // Revisions in dofs are monotonic; preserving the prior scope rev floor ensures pruning `vfs_changes`
         // cannot move a scope's revision backwards if its directory is recreated.
         const baseRev = prev !== undefined && prev.global <= global ? prev.rev : 0;
-        const coldCap = incremental ? null : COLD_SCAN_CAP;
 
-        const nodeRev = inode === undefined ? 0 : maxNodeRevSince(sql, inode, baseGlobal, coldCap);
+        const nodeRev = inode === undefined ? 0 : maxNodeRevSince(sql, inode, baseGlobal);
         const delLower = Math.max(baseGlobal, nodeRev);
-        const delRev = delLower >= global ? 0 : maxDeleteRevSince(sql, prefix, delLower, coldCap);
-        const rev = Math.max(baseRev, nodeRev, delRev);
+        const delRev = delLower >= global ? 0 : maxDeleteRevSince(sql, prefix, delLower);
+        const current: ScopeWatermark = { global, rev: Math.max(baseRev, nodeRev, delRev), rootInode };
 
         const shouldPersist =
           options?.persist === true ||
-          persistedGlobal === undefined ||
-          rev !== persistedRev ||
-          rootInode !== persistedRootInode ||
-          global - persistedGlobal >= PERSIST_REV_STRIDE;
+          persisted === undefined ||
+          current.rev !== persisted.rev ||
+          current.rootInode !== persisted.rootInode ||
+          current.global - persisted.global >= PERSIST_REV_STRIDE;
 
         if (shouldPersist) {
-          persistScope(scope, global, rev, rootInode);
-          persistedGlobal = global;
-          persistedRev = rev;
-          persistedRootInode = rootInode;
+          persistScope(scope, current);
+          persisted = current;
         }
 
-        memo.set(scope, {
-          global,
-          rev,
-          rootInode,
-          persistedGlobal: persistedGlobal ?? 0,
-          persistedRev: persistedRev ?? 0,
-          persistedRootInode: persistedRootInode ?? null,
-        });
-        return rev;
+        memo.set(scope, { current, persisted });
+        return current.rev;
       } catch {
         return -1;
       }
     },
     /** Single-read lookup returning the stored entry (if any) and whether it matches `rev`. */
-    lookup(
-      key: string,
-      rev: number,
-    ): { readonly rev: number; readonly answer: CachedAnswer; readonly hit: boolean } | undefined {
-      ensure();
-      const row = sql
-        .exec<{ rev: number; answer: string }>("SELECT rev, answer FROM t3flare_git_reads WHERE key = ?", key)
-        .toArray()[0];
-      if (row === undefined) return undefined;
-      return {
-        rev: row.rev,
-        answer: JSON.parse(row.answer) as CachedAnswer,
-        hit: rev >= 0 && row.rev === rev,
-      };
-    },
+    lookup,
     /** Updates `used_at` on a cache hit so LRU eviction keeps hot entries. */
-    touch(key: string): void {
-      ensure();
-      sql.exec("UPDATE t3flare_git_reads SET used_at = ? WHERE key = ?", Date.now(), key);
-    },
+    touch,
     get(key: string, rev: number): CachedAnswer | undefined {
-      ensure();
       if (rev < 0) return undefined;
-      const row = sql
-        .exec<{ rev: number; answer: string }>("SELECT rev, answer FROM t3flare_git_reads WHERE key = ?", key)
-        .toArray()[0];
-      if (row === undefined || row.rev !== rev) return undefined;
-      sql.exec("UPDATE t3flare_git_reads SET used_at = ? WHERE key = ?", Date.now(), key);
-      return JSON.parse(row.answer) as CachedAnswer;
+      const found = lookup(key, rev);
+      if (found === undefined || !found.hit) return undefined;
+      touch(key);
+      return found.answer;
     },
     /** The last real answer for `key` at any revision, and the revision it was made at (the stale reads' base). */
     last(key: string): { readonly rev: number; readonly answer: CachedAnswer } | undefined {
-      ensure();
-      const row = sql
-        .exec<{ rev: number; answer: string }>("SELECT rev, answer FROM t3flare_git_reads WHERE key = ?", key)
-        .toArray()[0];
-      return row === undefined ? undefined : { rev: row.rev, answer: JSON.parse(row.answer) as CachedAnswer };
+      const found = lookup(key, -1);
+      return found === undefined ? undefined : { rev: found.rev, answer: found.answer };
     },
     /**
      * Keeps `answer` for `key` at `rev`, whole unless it says where it was cut; an answer too large for a row

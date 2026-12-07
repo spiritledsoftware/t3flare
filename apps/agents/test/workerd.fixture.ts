@@ -14,7 +14,12 @@ import { keepPrimed, primeArgvs, primeReadsFor } from "../src/workspace/gitDirRe
 import { keptFor } from "../src/workspace/gitOutput.ts";
 import { readCache, readKey, type RevisionScope } from "../src/workspace/readCache.ts";
 import { mountWithFallback, skillSetMount, skillSetStore } from "../src/workspace/skillSet.ts";
-import { compactVfs, type VfsCompactOptions, type VfsCompactResult } from "../src/workspace/vfsCompact.ts";
+import {
+  compactVfs,
+  VfsCompactor,
+  type VfsCompactOptions,
+  type VfsCompactResult,
+} from "../src/workspace/vfsCompact.ts";
 
 export { ContainerBudget };
 export { WorkspaceDO } from "../src/workspace/WorkspaceDO.ts";
@@ -239,10 +244,7 @@ export class VfsProbe extends DurableObject {
 
   /** Executes `compactVfs` directly on this probe's `Workspace` SQLite. */
   async runCompact(
-    options: Omit<VfsCompactOptions, "beforePruneChanges"> & {
-      readonly persistScopes?: boolean;
-      readonly now?: number;
-    },
+    options: Omit<VfsCompactOptions, "beforePruneChanges"> & { readonly now?: number },
   ): Promise<VfsCompactResult> {
     await this.#workspace.ready();
     const cache = readCache(this.ctx.storage.sql, () => 500);
@@ -254,29 +256,70 @@ export class VfsProbe extends DurableObject {
       },
       {
         ...options,
-        ...(options.persistScopes === false
-          ? {}
-          : {
-              beforePruneChanges: () => {
-                cache.revision("repo", { persist: true });
-                cache.revision("git-dir", { persist: true });
-              },
-            }),
+        beforePruneChanges: () => {
+          cache.revision("repo", { persist: true });
+          cache.revision("git-dir", { persist: true });
+        },
       },
     );
   }
 
-  /** Inserts or clears a synthetic active `_vfs_sync_operations` row to test sync-active compaction guard. */
-  setSyncActive(active: boolean): void {
-    if (active) {
+  /** Inserts or clears a synthetic `_vfs_sync_operations` row with the given status (or clears when null). */
+  setSyncStatus(status: "capturing" | "pending" | "failed" | "lost" | null): void {
+    if (status !== null) {
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO _vfs_sync_operations
          (backend, direction, generation, status, internal_max_entries, internal_max_bytes, created_at, updated_at)
-         VALUES ('container-shell', 'pull', 'gen-1', 'pending', 100, 1048576, 1, 1)`,
+         VALUES ('container-shell', 'pull', 'gen-1', ?, 100, 1048576, 1, 1)`,
+        status,
       );
     } else {
       this.ctx.storage.sql.exec("DELETE FROM _vfs_sync_operations");
     }
+  }
+
+  /** Exercises `VfsCompactor.maybeCompactOnline()` after a simulated cold wake to verify unchanged rev skips scanning. */
+  async testColdWakeOnlineSkip(): Promise<{ readonly rowsRead: number; readonly compacted: boolean }> {
+    await this.#workspace.ready();
+    // 1. Complete a zero-grace compaction so KV baseline `{ rev, size }` is persisted.
+    const makeCompactor = (sql: SqlStorage, onLog: () => void) =>
+      new VfsCompactor({
+        sql,
+        kv: this.ctx.storage.kv,
+        transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+        workspaceId: () => "probe",
+        eligible: () => true,
+        containerRunning: () => true,
+        commandsRunning: () => 0,
+        lastCaptureRev: () => undefined,
+        persistScopeRevisions: () => undefined,
+        sweepTempFiles: () => Promise.resolve(),
+        log: () => onLog(),
+      });
+    const first = new VfsCompactor({
+      sql: this.ctx.storage.sql,
+      kv: this.ctx.storage.kv,
+      transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+      workspaceId: () => "probe",
+      eligible: () => true,
+      containerRunning: () => false,
+      commandsRunning: () => 0,
+      lastCaptureRev: () => undefined,
+      persistScopeRevisions: () => undefined,
+      sweepTempFiles: () => Promise.resolve(),
+    });
+    await first.compactNow({ force: true });
+
+    // 2. Simulate cold wake: brand-new VfsCompactor instance while Container is running, no writes since.
+    let compacted = false;
+    const metered = this.#meterSql();
+    const afterWake = makeCompactor(metered.proxy, () => {
+      compacted = true;
+    });
+    afterWake.maybeCompactOnline();
+    return { rowsRead: metered.read(), compacted };
   }
 
   /** Sets `container-shell` push cursor/watermark for testing `vfs_changes` pruning while Container runs. */
@@ -299,57 +342,92 @@ export class VfsProbe extends DurableObject {
     cache.put(key, rev, { exitCode: 0, stdout: "ok", stderr: "" });
   }
 
-  /** Measures `readCache.revision(scope)` with a fresh or reused instance, returning both the rev and SQLite `rowsRead`. */
-  #probeCache: ReturnType<typeof readCache> | undefined;
+  #meterSql() {
+    let rowsRead = 0;
+    const raw = this.ctx.storage.sql;
+    const proxy = {
+      exec: (query: string, ...bindings: Array<unknown>) => {
+        const cursor = raw.exec(query, ...bindings);
+        let accounted = 0;
+        const syncCount = () => {
+          const current = cursor.rowsRead;
+          if (current > accounted) {
+            rowsRead += current - accounted;
+            accounted = current;
+          }
+        };
+        return {
+          toArray: () => {
+            const out = cursor.toArray();
+            syncCount();
+            return out;
+          },
+          one: () => {
+            const out = cursor.one();
+            syncCount();
+            return out;
+          },
+          [Symbol.iterator]: () => {
+            const iter = cursor[Symbol.iterator]();
+            return {
+              next: () => {
+                const step = iter.next();
+                syncCount();
+                return step;
+              },
+              return: (value?: unknown) => {
+                const res = iter.return?.(value) ?? { done: true as const, value: undefined };
+                syncCount();
+                return res;
+              },
+            };
+          },
+        };
+      },
+      get databaseSize() {
+        return raw.databaseSize;
+      },
+    } as unknown as SqlStorage;
+    return {
+      proxy,
+      read: () => rowsRead,
+      reset: () => {
+        rowsRead = 0;
+      },
+    };
+  }
 
+  #reuseMeter: { readonly proxy: SqlStorage; readonly read: () => number; readonly reset: () => void } | undefined;
+  #reuseCache: ReturnType<typeof readCache> | undefined;
+
+  /** Measures `readCache.revision(scope)` with a fresh or reused instance, returning both the rev and SQLite `rowsRead`. */
   measureRevision(
     scope: RevisionScope,
-    options?: { readonly fresh?: boolean; readonly persist?: boolean },
+    options?: { readonly fresh?: boolean },
   ): {
     readonly rev: number;
     readonly rowsRead: number;
     readonly referenceRev: number;
     readonly referenceRowsRead: number;
   } {
-    const metered = () => {
-      let rowsRead = 0;
-      const raw = this.ctx.storage.sql;
-      const proxy = {
-        exec: (query: string, ...bindings: Array<unknown>) => {
-          const cursor = raw.exec(query, ...bindings);
-          return {
-            toArray: () => {
-              const out = cursor.toArray();
-              rowsRead += cursor.rowsRead;
-              return out;
-            },
-            one: () => {
-              const out = cursor.one();
-              rowsRead += cursor.rowsRead;
-              return out;
-            },
-          };
-        },
-        get databaseSize() {
-          return raw.databaseSize;
-        },
-      } as unknown as SqlStorage;
-      return { proxy, read: () => rowsRead };
-    };
-
-    const m = metered();
-    if (options?.fresh === true || this.#probeCache === undefined) {
-      this.#probeCache = readCache(m.proxy, () => 500);
+    let rev: number;
+    let rowsRead: number;
+    if (options?.fresh === true) {
+      const metered = this.#meterSql();
+      rev = readCache(metered.proxy, () => 500).revision(scope);
+      rowsRead = metered.read();
+    } else {
+      if (this.#reuseCache === undefined || this.#reuseMeter === undefined) {
+        this.#reuseMeter = this.#meterSql();
+        this.#reuseCache = readCache(this.#reuseMeter.proxy, () => 500);
+      }
+      this.#reuseMeter.reset();
+      rev = this.#reuseCache.revision(scope);
+      rowsRead = this.#reuseMeter.read();
     }
-    const cache = options?.fresh === true ? this.#probeCache : readCache(m.proxy, () => 500);
-    // Use the persistent in-DO instance when not fresh, wired to a metered sql wrapper for this call.
-    const rev =
-      options?.fresh === true
-        ? cache.revision(scope, options?.persist === undefined ? undefined : { persist: options.persist })
-        : this.#measureOnReuse(scope, options?.persist);
 
     // Brute-force reference query (old implementation) for exact equivalence and rowsRead comparison.
-    const ref = metered();
+    const ref = this.#meterSql();
     const segments = scope === "git-dir" ? ["workspace", "repo", ".git"] : ["workspace", "repo"];
     const prefix = `/${segments.join("/")}`;
     let inode: number | undefined = 1;
@@ -386,46 +464,12 @@ export class VfsProbe extends DurableObject {
           `${prefix}0`,
         )
         .toArray()[0]?.rev ?? 0;
-    const referenceRev = Math.max(nodes, deletions);
     return {
-      rev: typeof rev === "number" ? rev : rev.rev,
-      rowsRead: typeof rev === "number" ? m.read() : rev.rowsRead,
-      referenceRev,
+      rev,
+      rowsRead,
+      referenceRev: Math.max(nodes, deletions),
       referenceRowsRead: ref.read(),
     };
-  }
-
-  #reuseRowsRead = 0;
-  #reuseCache: ReturnType<typeof readCache> | undefined;
-
-  #measureOnReuse(scope: RevisionScope, persist?: boolean): { readonly rev: number; readonly rowsRead: number } {
-    if (this.#reuseCache === undefined) {
-      const raw = this.ctx.storage.sql;
-      const proxy = {
-        exec: (query: string, ...bindings: Array<unknown>) => {
-          const cursor = raw.exec(query, ...bindings);
-          return {
-            toArray: () => {
-              const out = cursor.toArray();
-              this.#reuseRowsRead += cursor.rowsRead;
-              return out;
-            },
-            one: () => {
-              const out = cursor.one();
-              this.#reuseRowsRead += cursor.rowsRead;
-              return out;
-            },
-          };
-        },
-        get databaseSize() {
-          return raw.databaseSize;
-        },
-      } as unknown as SqlStorage;
-      this.#reuseCache = readCache(proxy, () => 500);
-    }
-    this.#reuseRowsRead = 0;
-    const rev = this.#reuseCache.revision(scope, persist === undefined ? undefined : { persist });
-    return { rev, rowsRead: this.#reuseRowsRead };
   }
 }
 

@@ -68,28 +68,29 @@ describe("compactVfs", () => {
     expect(readBack.every((byte, idx) => byte === latest[idx])).toBe(true);
   });
 
-  it("skips compaction while a sync operation is active and respects minBlobAgeMs", async () => {
+  it("skips compaction only while a running Container has a capturing/pending sync, never wedging on failed/lost/stopped rows, and respects minBlobAgeMs", async () => {
     const p = probe();
     const file = `${HARNESS_ROOT}/opencode/opencode.db`;
     await p.writeBytes(file, payload(128 * 1024, 1));
     await p.writeBytes(file, payload(128 * 1024, 2));
 
-    // Active sync operation must block compaction completely.
-    await p.setSyncActive(true);
+    // Active pending sync while Container is running blocks compaction.
+    await p.setSyncStatus("pending");
     const blocked = await p.runCompact({ containerRunning: true, minBlobAgeMs: 0 });
     expect(blocked.skipped).toBe("sync-active");
     expect(blocked.blobsDeleted).toBe(0);
-    await p.setSyncActive(false);
 
-    // Online grace window protects recently-written unreferenced blobs.
-    const onlineRecent = await p.runCompact({
+    // Failed or lost sync rows must NOT wedge compaction.
+    await p.setSyncStatus("failed");
+    const failedNotWedged = await p.runCompact({
       containerRunning: true,
       minBlobAgeMs: 5 * 60_000,
       now: Date.now(),
     });
-    expect(onlineRecent.blobsDeleted).toBe(0);
+    expect(failedNotWedged.skipped).toBeUndefined();
+    expect(failedNotWedged.blobsDeleted).toBe(0); // still protected by minBlobAgeMs
 
-    // Once past the grace window, unreferenced blobs are collected.
+    // Once past the grace window, unreferenced blobs are collected even with a stale 'failed' row.
     const onlineOld = await p.runCompact({
       containerRunning: true,
       minBlobAgeMs: 5 * 60_000,
@@ -97,8 +98,26 @@ describe("compactVfs", () => {
     });
     expect(onlineOld.blobsDeleted).toBeGreaterThan(0);
 
+    // A stale 'pending' row when the Container is STOPPED must NOT wedge compaction either.
+    await p.writeBytes(file, payload(128 * 1024, 3));
+    await p.setSyncStatus("pending");
+    const stoppedUnwedged = await p.runCompact({ containerRunning: false, minBlobAgeMs: 0 });
+    expect(stoppedUnwedged.skipped).toBeUndefined();
+    expect(stoppedUnwedged.blobsDeleted).toBeGreaterThan(0);
+    await p.setSyncStatus(null);
+
     const back = await p.readBytes(file);
-    expect(back).toEqual(payload(128 * 1024, 2));
+    expect(back).toEqual(payload(128 * 1024, 3));
+  });
+
+  it("skips online compaction after a cold wake when VFS rev has not moved since the last compaction", async () => {
+    const p = probe();
+    // Write a 4.5 MiB live file so databaseSize exceeds VFS_COMPACT_MIN_GROWTH_BYTES (4 MiB).
+    await p.writeBytes(`${REPO_ROOT}/large.bin`, payload(4_600_000, 9));
+    const check = await p.testColdWakeOnlineSkip();
+    expect(check.compacted).toBe(false);
+    // Only reads `vfs_meta` (1 row) without scanning `vfs_blobs` or `vfs_manifests`.
+    expect(check.rowsRead).toBeLessThanOrEqual(2);
   });
 
   it("prunes non-repo and duplicate tombstones while keeping repo tombstones past floor and monotonic revisions", async () => {
@@ -226,6 +245,15 @@ describe("readCache.revision incremental row reads", () => {
     expect(gitAfter.rev).toBe(gitAfter.referenceRev);
     expect(gitAfter.rev).toBeGreaterThan(initGit.rev);
     expect(gitAfter.rowsRead).toBeLessThan(30);
+
+    // Tied-rev storm (directory rename stamps 261 nodes + 261 tombstones with the exact same `rev` outside `.git`):
+    // lazy cursor iteration stays linear (~4 rows/node ≈ 1,050 rows; quadratic pagination on 261 tied rows would be >3,000)
+    // and matches reference exactly.
+    await p.rename(`${REPO_ROOT}/src`, `${REPO_ROOT}/src-renamed`);
+    const gitAfterRename = await p.measureRevision("git-dir");
+    expect(gitAfterRename.rev).toBe(gitAfter.rev);
+    expect(gitAfterRename.rev).toBe(gitAfterRename.referenceRev);
+    expect(gitAfterRename.rowsRead).toBeLessThan(1_500);
   });
 });
 
@@ -248,6 +276,10 @@ describe("WorkspaceDO.compact", () => {
     expect(compact.skipped).toBeUndefined();
     expect(compact.complete).toBe(true);
     expect(compact.sizeAfter).toBeLessThan(700 * 1024);
+
+    // Second compact with no new writes skips cleanly as already-compacted.
+    const noop = await ws().compact();
+    expect(noop.skipped).toBe("already-compacted");
 
     // Writing more overwrites after the first wake's idle compact has already run, then calling `compact()` directly,
     // deterministically exercises explicit compaction.

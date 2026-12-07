@@ -1,5 +1,6 @@
 // @effect-diagnostics globalDate:off
-// Garbage collection and compaction for `@cloudflare/computer`'s (`dofs`) SQLite VFS tables in `WorkspaceDO`.
+// Garbage collection, compaction, and scheduling for `@cloudflare/computer`'s (`dofs`) SQLite VFS tables in
+// `WorkspaceDO`.
 //
 // `dofs` stores content-addressed file chunks in `vfs_blobs` + `vfs_blob_bytes`, file manifests in `vfs_manifests`,
 // and deletion tombstones in `vfs_changes`. When files are overwritten or deleted (`writeFile`, `unlink`, `rm`, or
@@ -7,17 +8,21 @@
 // `vfs_nodes` row, but never deletes unreferenced blobs, unreferenced manifests, or historical `vfs_changes` rows.
 //
 // This module reclaims those orphaned rows safely:
-// - Never runs while `_vfs_sync_operations` has an active push/pull operation (a pull stages blobs before linking them).
-// - When `minBlobAgeMs > 0` (periodic compaction while the Container or streamed writes may be active), skips blobs
-//   whose `last_seen` is newer than `now - minBlobAgeMs`, protecting in-flight streamed writes.
+// - Never runs online while a command (`#running > 0`), sync (`#activeSyncs > 0`), recent `WorkspaceStub` lease
+//   (`__getWorkspaceStub()`), or active `_vfs_sync_operations` (`status IN ('capturing', 'pending')`) may be in flight
+//   (preventing races with both `runPullBlock` and `pullOnceImpl`'s `hasObjects` -> `fetchObjects` -> `applyChanges`).
+// - Ignores stale `_vfs_sync_operations` rows (`status IN ('failed', 'lost')`, or any row when the Container is
+//   stopped) so crashed syncs never wedge compaction permanently.
+// - When `minBlobAgeMs > 0`, skips blobs whose `last_seen` is newer than `now - minBlobAgeMs`, protecting in-flight
+//   streamed writes.
 // - Explicitly deletes from `vfs_blob_bytes` before `vfs_blobs` inside `transactionSync`, never relying on
 //   `PRAGMA foreign_keys = ON`.
 // - Prunes `vfs_changes` only past the Container's push cursor (or current rev when the Container is stopped) and,
-//   for paths inside `repoRoot`, only past any caller-supplied floor (`lastCaptureRev`, oldest `t3flare_git_reads` rev),
-//   after `beforePruneChanges` has persisted the read cache's scope revision watermarks.
+//   for paths inside `REPO_ROOT`, only past any caller-supplied floor (`lastCaptureRev`, oldest `t3flare_git_reads`
+//   rev), after `beforePruneChanges` has persisted the read cache's scope revision watermarks.
 //
-// Bound parameters per SQL statement stay at or below `BATCH_SIZE` (80) to remain under Cloudflare DO SQLite's
-// 100-parameter limit.
+// Bound parameters per SQL statement stay at or below `COMPACT_BATCH_SIZE` (80) to remain under Cloudflare DO
+// SQLite's 100-parameter limit.
 import { REPO_ROOT } from "@t3flare/workspace-client";
 
 import { currentRevision, pushedThrough } from "./changeLog.ts";
@@ -27,16 +32,31 @@ import { CONTAINER_BACKEND } from "./constants.ts";
 export const COMPACT_BATCH_SIZE = 80;
 
 /**
- * Default maximum batches per table per compaction pass: 200 × 80 = 16,000 blobs (~1 GiB of 64 KiB chunks),
- * keeping each pass bounded while draining typical bloat in one run.
+ * Sanity bound (ADR-0048) guarding Worker CPU and DO request latency per compaction pass: 200 × 80 = 16,000 blobs
+ * (~1–8 GiB depending on chunk size), keeping each pass bounded while draining typical bloat in one run.
  */
 export const DEFAULT_MAX_BATCHES = 200;
 
 /**
- * Minimum age of unreferenced blobs during online (Container-running) compaction, in ms: protects in-flight
- * streamed writes (`writeFile` / `copyIn`) that stage chunks with `last_seen = Date.now()` before linking them.
+ * Minimum age of unreferenced blobs during online compaction or after a recent `WorkspaceStub` lease, in ms:
+ * protects in-flight streamed writes (`writeFile` / `copyIn` / WorkerShell) that stage chunks before linking them.
  */
 export const ONLINE_BLOB_GRACE_MS = 5 * 60_000;
+
+/** Minimum interval between online (Container-running) VFS compactions in `alarm()`: guards alarm CPU and row reads. */
+export const VFS_COMPACT_INTERVAL_MS = 5 * 60_000;
+
+/** Minimum SQLite growth since last compaction before online compaction triggers in `alarm()`: guards quiet Containers. */
+export const VFS_COMPACT_MIN_GROWTH_BYTES = 4 * 1024 * 1024;
+
+/** Minimum VFS revision advance before online compaction triggers in `alarm()` even if SQLite pages were reused. */
+export const VFS_COMPACT_MIN_REV_DELTA = 100;
+
+/** Minimum SQLite size before an idle wake triggers background compaction: skips tiny or empty Workspaces. */
+export const VFS_COMPACT_IDLE_MIN_BYTES = 1024 * 1024;
+
+/** KV key storing the last full-compaction baseline `{ rev, size }` so cold wakes skip already-compacted Workspaces. */
+export const VFS_COMPACTED_STATE_KEY = "t3flare:vfs-compacted-rev";
 
 export interface VfsCompactDeps {
   readonly sql: SqlStorage;
@@ -49,28 +69,24 @@ export interface VfsCompactOptions {
   readonly containerRunning: boolean;
   /**
    * Minimum age (ms) an unreferenced blob must have (`last_seen <= now - minBlobAgeMs`) before deletion.
-   * Use `0` only when no streamed writes are in flight (e.g., idle/stopped Container with `#activeFsWrites === 0`).
+   * Use `0` only when no streamed writes or Container syncs can be in flight.
    */
   readonly minBlobAgeMs?: number;
   /** Oldest repo revision still needed for `changedBetween` (e.g., `LAST_CAPTURE_KEY.rev`), if any. */
   readonly keepRepoAfterRev?: number | undefined;
   /** Called immediately before pruning `vfs_changes` so scope revision watermarks are persisted first. */
   readonly beforePruneChanges?: () => void;
-  /** Maximum keyset batches per table in this pass (default `DEFAULT_MAX_BATCHES`). */
-  readonly maxBatches?: number;
-  /** Repo path prefix whose tombstones honor `keepRepoAfterRev` (default `REPO_ROOT`). */
-  readonly repoRoot?: string;
 }
 
 export interface VfsCompactResult {
-  readonly skipped?: "sync-active" | "no-vfs";
+  readonly skipped?: "sync-active" | "no-vfs" | "already-compacted";
   readonly blobsDeleted: number;
   readonly blobBytesFreed: number;
   readonly manifestsDeleted: number;
   readonly changesDeleted: number;
   readonly sizeBefore: number;
   readonly sizeAfter: number;
-  /** True when all tables were swept to completion; false if `maxBatches` stopped a sweep early. */
+  /** True when all tables were swept to completion; false if `DEFAULT_MAX_BATCHES` stopped a sweep early. */
   readonly complete: boolean;
 }
 
@@ -80,6 +96,20 @@ const asBytes = (value: ArrayBuffer | Uint8Array): Uint8Array =>
 const tableExists = (sql: SqlStorage, name: string): boolean =>
   sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", name).toArray()
     .length > 0;
+
+export const skippedCompactResult = (
+  reason: NonNullable<VfsCompactResult["skipped"]>,
+  size: number,
+): VfsCompactResult => ({
+  skipped: reason,
+  blobsDeleted: 0,
+  blobBytesFreed: 0,
+  manifestsDeleted: 0,
+  changesDeleted: 0,
+  sizeBefore: size,
+  sizeAfter: size,
+  complete: reason !== "sync-active",
+});
 
 /**
  * The lowest revision already pushed to every active (non-`'default'`) sync backend when the Container is running;
@@ -119,6 +149,72 @@ const oldestGitReadRev = (sql: SqlStorage): number | undefined => {
 };
 
 /**
+ * Keyset-paginated sweep of unreferenced rows ordered by `hash` primary key, deleting in batches of
+ * `COMPACT_BATCH_SIZE` inside `transactionSync`. Visits each row of `table` at most once.
+ */
+const sweepByHash = (
+  deps: Pick<VfsCompactDeps, "sql" | "transactionSync">,
+  spec: {
+    readonly table: "vfs_blobs" | "vfs_manifests";
+    readonly refCheck: string;
+    readonly deleteTables: ReadonlyArray<"vfs_blob_bytes" | "vfs_blobs" | "vfs_manifests">;
+    readonly cutoff: number | null;
+  },
+): { readonly deleted: number; readonly bytes: number; readonly complete: boolean } => {
+  const { sql, transactionSync } = deps;
+  let deleted = 0;
+  let bytes = 0;
+  let complete = true;
+  let cursor: Uint8Array | null = null;
+
+  for (let batch = 0; batch < DEFAULT_MAX_BATCHES; batch++) {
+    const step = transactionSync(() => {
+      const clauses: Array<string> = [];
+      const bindings: Array<unknown> = [];
+      if (cursor !== null) {
+        clauses.push("t.hash > ?");
+        bindings.push(cursor);
+      }
+      if (spec.cutoff !== null) {
+        clauses.push("t.last_seen <= ?");
+        bindings.push(spec.cutoff);
+      }
+      clauses.push(`NOT EXISTS (${spec.refCheck})`);
+      bindings.push(COMPACT_BATCH_SIZE);
+
+      const rows = sql
+        .exec<{ hash: ArrayBuffer; size: number }>(
+          `SELECT t.hash AS hash, t.size AS size
+             FROM ${spec.table} t
+            WHERE ${clauses.join(" AND ")}
+            ORDER BY t.hash
+            LIMIT ?`,
+          ...bindings,
+        )
+        .toArray();
+      if (rows.length === 0) return { count: 0, bytes: 0, next: null as Uint8Array | null };
+
+      const hashes = rows.map((row) => asBytes(row.hash));
+      const placeholders = hashes.map(() => "?").join(", ");
+      for (const target of spec.deleteTables) {
+        sql.exec(`DELETE FROM ${target} WHERE hash IN (${placeholders})`, ...hashes);
+      }
+      let batchBytes = 0;
+      for (const row of rows) batchBytes += row.size;
+      return { count: rows.length, bytes: batchBytes, next: hashes.at(-1) ?? null };
+    });
+
+    deleted += step.count;
+    bytes += step.bytes;
+    if (step.count < COMPACT_BATCH_SIZE) break;
+    cursor = step.next;
+    if (batch === DEFAULT_MAX_BATCHES - 1) complete = false;
+  }
+
+  return { deleted, bytes, complete };
+};
+
+/**
  * Reclaims unreferenced `vfs_blob_bytes` / `vfs_blobs`, unreferenced `vfs_manifests`, and obsolete `vfs_changes`
  * rows from `@cloudflare/computer`'s SQLite VFS.
  */
@@ -128,187 +224,41 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
   const sizeBefore = sql.databaseSize;
 
   if (!tableExists(sql, "vfs_blobs") || !tableExists(sql, "vfs_chunks")) {
-    return {
-      skipped: "no-vfs",
-      blobsDeleted: 0,
-      blobBytesFreed: 0,
-      manifestsDeleted: 0,
-      changesDeleted: 0,
-      sizeBefore,
-      sizeAfter: sizeBefore,
-      complete: true,
-    };
+    return skippedCompactResult("no-vfs", sizeBefore);
   }
 
-  // Never delete staged blobs or tombstones while a dofs pull/push operation is active.
+  // Only an in-flight pull/push while the Container is running can rely on staged blobs; `'failed'` / `'lost'`
+  // rows (and any row left behind after a stopped Container) must never wedge compaction.
   if (
+    options.containerRunning &&
     tableExists(sql, "_vfs_sync_operations") &&
-    sql.exec("SELECT 1 AS active FROM _vfs_sync_operations LIMIT 1").toArray().length > 0
+    sql.exec("SELECT 1 AS active FROM _vfs_sync_operations WHERE status IN ('capturing', 'pending') LIMIT 1").toArray()
+      .length > 0
   ) {
-    return {
-      skipped: "sync-active",
-      blobsDeleted: 0,
-      blobBytesFreed: 0,
-      manifestsDeleted: 0,
-      changesDeleted: 0,
-      sizeBefore,
-      sizeAfter: sizeBefore,
-      complete: false,
-    };
+    return skippedCompactResult("sync-active", sizeBefore);
   }
 
-  const maxBatches = Math.max(1, options.maxBatches ?? DEFAULT_MAX_BATCHES);
   const minBlobAgeMs = Math.max(0, options.minBlobAgeMs ?? 0);
   const cutoff = minBlobAgeMs > 0 ? now - minBlobAgeMs : null;
 
-  let blobsDeleted = 0;
-  let blobBytesFreed = 0;
-  let blobsComplete = true;
-
   // 1. Keyset-paginated sweep of unreferenced `vfs_blobs` + `vfs_blob_bytes`.
-  //    Each row of `vfs_blobs` is visited at most once in primary-key (`hash`) order.
-  let blobCursor: Uint8Array | null = null;
-  for (let batch = 0; batch < maxBatches; batch++) {
-    const step = transactionSync(() => {
-      const rows =
-        blobCursor === null
-          ? cutoff === null
-            ? sql
-                .exec<{ hash: ArrayBuffer; size: number }>(
-                  `SELECT b.hash AS hash, b.size AS size
-                     FROM vfs_blobs b
-                    WHERE NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)
-                    ORDER BY b.hash
-                    LIMIT ?`,
-                  COMPACT_BATCH_SIZE,
-                )
-                .toArray()
-            : sql
-                .exec<{ hash: ArrayBuffer; size: number }>(
-                  `SELECT b.hash AS hash, b.size AS size
-                     FROM vfs_blobs b
-                    WHERE b.last_seen <= ?
-                      AND NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)
-                    ORDER BY b.hash
-                    LIMIT ?`,
-                  cutoff,
-                  COMPACT_BATCH_SIZE,
-                )
-                .toArray()
-          : cutoff === null
-            ? sql
-                .exec<{ hash: ArrayBuffer; size: number }>(
-                  `SELECT b.hash AS hash, b.size AS size
-                     FROM vfs_blobs b
-                    WHERE b.hash > ?
-                      AND NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)
-                    ORDER BY b.hash
-                    LIMIT ?`,
-                  blobCursor,
-                  COMPACT_BATCH_SIZE,
-                )
-                .toArray()
-            : sql
-                .exec<{ hash: ArrayBuffer; size: number }>(
-                  `SELECT b.hash AS hash, b.size AS size
-                     FROM vfs_blobs b
-                    WHERE b.hash > ?
-                      AND b.last_seen <= ?
-                      AND NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)
-                    ORDER BY b.hash
-                    LIMIT ?`,
-                  blobCursor,
-                  cutoff,
-                  COMPACT_BATCH_SIZE,
-                )
-                .toArray();
-      if (rows.length === 0) return { count: 0, bytes: 0, next: null as Uint8Array | null };
-      const hashes = rows.map((row) => asBytes(row.hash));
-      const placeholders = hashes.map(() => "?").join(", ");
-      sql.exec(`DELETE FROM vfs_blob_bytes WHERE hash IN (${placeholders})`, ...hashes);
-      sql.exec(`DELETE FROM vfs_blobs WHERE hash IN (${placeholders})`, ...hashes);
-      let bytes = 0;
-      for (const row of rows) bytes += row.size;
-      return { count: rows.length, bytes, next: hashes.at(-1) ?? null };
-    });
-    blobsDeleted += step.count;
-    blobBytesFreed += step.bytes;
-    if (step.count < COMPACT_BATCH_SIZE) break;
-    blobCursor = step.next;
-    if (batch === maxBatches - 1) blobsComplete = false;
-  }
+  const blobs = sweepByHash(deps, {
+    table: "vfs_blobs",
+    refCheck: "SELECT 1 FROM vfs_chunks c WHERE c.hash = t.hash",
+    deleteTables: ["vfs_blob_bytes", "vfs_blobs"],
+    cutoff,
+  });
 
   // 2. Keyset-paginated sweep of unreferenced `vfs_manifests`.
-  let manifestsDeleted = 0;
-  let manifestsComplete = true;
-  if (tableExists(sql, "vfs_manifests") && tableExists(sql, "vfs_nodes")) {
-    let manifestCursor: Uint8Array | null = null;
-    for (let batch = 0; batch < maxBatches; batch++) {
-      const step = transactionSync(() => {
-        const rows =
-          manifestCursor === null
-            ? cutoff === null
-              ? sql
-                  .exec<{ hash: ArrayBuffer }>(
-                    `SELECT m.hash AS hash
-                       FROM vfs_manifests m
-                      WHERE NOT EXISTS (SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = m.hash)
-                      ORDER BY m.hash
-                      LIMIT ?`,
-                    COMPACT_BATCH_SIZE,
-                  )
-                  .toArray()
-              : sql
-                  .exec<{ hash: ArrayBuffer }>(
-                    `SELECT m.hash AS hash
-                       FROM vfs_manifests m
-                      WHERE m.last_seen <= ?
-                        AND NOT EXISTS (SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = m.hash)
-                      ORDER BY m.hash
-                      LIMIT ?`,
-                    cutoff,
-                    COMPACT_BATCH_SIZE,
-                  )
-                  .toArray()
-            : cutoff === null
-              ? sql
-                  .exec<{ hash: ArrayBuffer }>(
-                    `SELECT m.hash AS hash
-                       FROM vfs_manifests m
-                      WHERE m.hash > ?
-                        AND NOT EXISTS (SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = m.hash)
-                      ORDER BY m.hash
-                      LIMIT ?`,
-                    manifestCursor,
-                    COMPACT_BATCH_SIZE,
-                  )
-                  .toArray()
-              : sql
-                  .exec<{ hash: ArrayBuffer }>(
-                    `SELECT m.hash AS hash
-                       FROM vfs_manifests m
-                      WHERE m.hash > ?
-                        AND m.last_seen <= ?
-                        AND NOT EXISTS (SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = m.hash)
-                      ORDER BY m.hash
-                      LIMIT ?`,
-                    manifestCursor,
-                    cutoff,
-                    COMPACT_BATCH_SIZE,
-                  )
-                  .toArray();
-        if (rows.length === 0) return { count: 0, next: null as Uint8Array | null };
-        const hashes = rows.map((row) => asBytes(row.hash));
-        const placeholders = hashes.map(() => "?").join(", ");
-        sql.exec(`DELETE FROM vfs_manifests WHERE hash IN (${placeholders})`, ...hashes);
-        return { count: rows.length, next: hashes.at(-1) ?? null };
-      });
-      manifestsDeleted += step.count;
-      if (step.count < COMPACT_BATCH_SIZE) break;
-      manifestCursor = step.next;
-      if (batch === maxBatches - 1) manifestsComplete = false;
-    }
-  }
+  const manifests =
+    tableExists(sql, "vfs_manifests") && tableExists(sql, "vfs_nodes")
+      ? sweepByHash(deps, {
+          table: "vfs_manifests",
+          refCheck: "SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = t.hash",
+          deleteTables: ["vfs_manifests"],
+          cutoff,
+        })
+      : { deleted: 0, bytes: 0, complete: true };
 
   // 3. Prune obsolete `vfs_changes` delete tombstones.
   let changesDeleted = 0;
@@ -317,9 +267,8 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
     options.beforePruneChanges?.();
     const containerSafe = containerSafeChangeRev(sql, options.containerRunning);
     if (containerSafe > 0) {
-      const repoRoot = options.repoRoot ?? REPO_ROOT;
-      const repoPrefix = `${repoRoot}/`;
-      const repoUpper = `${repoRoot}0`;
+      const repoPrefix = `${REPO_ROOT}/`;
+      const repoUpper = `${REPO_ROOT}0`;
       const floors = [containerSafe];
       if (options.keepRepoAfterRev !== undefined && options.keepRepoAfterRev >= 0) {
         floors.push(options.keepRepoAfterRev);
@@ -338,7 +287,7 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
           sql.exec("DELETE FROM vfs_changes WHERE rev <= ?", repoSafe);
           removed += deleted();
         }
-        // b) Tombstones outside `repoRoot` (e.g. `.t3flare/antigravity/*.tmp`, `.t3flare/opencode/*.tmp`,
+        // b) Tombstones outside `REPO_ROOT` (e.g. `.t3flare/antigravity/*.tmp`, `.t3flare/opencode/*.tmp`,
         //    `/.computer/output/*`) at or below `containerSafe`.
         if (containerSafe > repoSafe) {
           sql.exec(
@@ -348,7 +297,7 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
                 AND NOT (path >= ? AND path < ?)`,
             repoSafe,
             containerSafe,
-            repoRoot,
+            REPO_ROOT,
             repoPrefix,
             repoUpper,
           );
@@ -375,12 +324,262 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
   }
 
   return {
-    blobsDeleted,
-    blobBytesFreed,
-    manifestsDeleted,
+    blobsDeleted: blobs.deleted,
+    blobBytesFreed: blobs.bytes,
+    manifestsDeleted: manifests.deleted,
     changesDeleted,
     sizeBefore,
     sizeAfter: sql.databaseSize,
-    complete: blobsComplete && manifestsComplete,
+    complete: blobs.complete && manifests.complete,
   };
 };
+
+interface CompactedBaseline {
+  readonly rev: number;
+  readonly size: number;
+}
+
+const parseBaseline = (raw: unknown): CompactedBaseline | undefined => {
+  if (typeof raw === "number" && Number.isFinite(raw)) return { rev: raw, size: 0 };
+  if (
+    typeof raw === "object" &&
+    raw !== null &&
+    "rev" in raw &&
+    typeof raw.rev === "number" &&
+    "size" in raw &&
+    typeof raw.size === "number"
+  ) {
+    return { rev: raw.rev, size: raw.size };
+  }
+  return undefined;
+};
+
+export interface VfsCompactorDeps {
+  readonly sql: SqlStorage;
+  readonly kv: SyncKvStorage;
+  readonly transactionSync: <T>(closure: () => T) => T;
+  readonly waitUntil: (promise: Promise<unknown>) => void;
+  readonly workspaceId: () => string | null;
+  readonly eligible: () => boolean;
+  readonly containerRunning: () => boolean;
+  readonly commandsRunning: () => number;
+  readonly lastCaptureRev: () => number | undefined;
+  readonly persistScopeRevisions: () => void;
+  readonly sweepTempFiles: () => Promise<void>;
+  readonly now?: () => number;
+  readonly log?: (event: Record<string, unknown>) => void;
+}
+
+/**
+ * Coordinates safe VFS compaction across `WorkspaceDO`'s lifecycle (Container stop, throttled online alarms,
+ * one-shot idle wake catch-up, and explicit `compact()` RPCs) while guarding against concurrent syncs and writes.
+ */
+export class VfsCompactor {
+  readonly #deps: VfsCompactorDeps;
+  readonly #now: () => number;
+  #activeFsWrites = 0;
+  #activeSyncs = 0;
+  #lastStubAt = 0;
+  #compactedAt = 0;
+  #baseline: CompactedBaseline | undefined;
+  #idleScheduled = false;
+
+  constructor(deps: VfsCompactorDeps) {
+    this.#deps = deps;
+    this.#now = deps.now ?? (() => Date.now());
+  }
+
+  /** Tracks an async/streamed VFS write so zero-grace compaction never sweeps staged chunks. */
+  async trackFsWrite<T>(fn: () => Promise<T>): Promise<T> {
+    this.#activeFsWrites++;
+    try {
+      return await fn();
+    } finally {
+      this.#activeFsWrites--;
+    }
+  }
+
+  /** Tracks an active `pull`/`push` sync so online compaction never races with `hasObjects` -> `applyChanges`. */
+  async trackSync<T>(fn: () => Promise<T>): Promise<T> {
+    this.#activeSyncs++;
+    try {
+      return await fn();
+    } finally {
+      this.#activeSyncs--;
+    }
+  }
+
+  /** Records that a `WorkspaceStub` was handed out (e.g., to `SessionDO`), preventing zero-grace/online races. */
+  noteStubIssued(): void {
+    this.#lastStubAt = this.#now();
+  }
+
+  /** Resets in-memory scheduling state when a purged Workspace is revived in the same isolate. */
+  reset(): void {
+    this.#compactedAt = 0;
+    this.#baseline = undefined;
+    this.#idleScheduled = false;
+  }
+
+  #readBaseline(): CompactedBaseline | undefined {
+    this.#baseline ??= parseBaseline(this.#deps.kv.get(VFS_COMPACTED_STATE_KEY));
+    return this.#baseline;
+  }
+
+  #canZeroGrace(now: number): boolean {
+    return (
+      !this.#deps.containerRunning() &&
+      this.#deps.commandsRunning() === 0 &&
+      this.#activeSyncs === 0 &&
+      this.#activeFsWrites === 0 &&
+      (this.#lastStubAt === 0 || now - this.#lastStubAt >= ONLINE_BLOB_GRACE_MS)
+    );
+  }
+
+  #run(minBlobAgeMs: number): VfsCompactResult {
+    const size = this.#deps.sql.databaseSize;
+    if (!this.#deps.eligible()) return skippedCompactResult("no-vfs", size);
+    const result = compactVfs(
+      {
+        sql: this.#deps.sql,
+        transactionSync: this.#deps.transactionSync,
+        now: this.#now,
+      },
+      {
+        containerRunning: this.#deps.containerRunning(),
+        minBlobAgeMs,
+        keepRepoAfterRev: this.#deps.lastCaptureRev(),
+        beforePruneChanges: this.#deps.persistScopeRevisions,
+      },
+    );
+    if (result.skipped === undefined) {
+      const now = this.#now();
+      const rev = currentRevision(this.#deps.sql);
+      this.#compactedAt = now;
+      const next: CompactedBaseline = { rev, size: result.sizeAfter };
+      this.#baseline = next;
+      if (minBlobAgeMs === 0 && result.complete) {
+        this.#deps.kv.put(VFS_COMPACTED_STATE_KEY, next);
+      }
+      if (result.blobsDeleted > 0 || result.manifestsDeleted > 0 || result.changesDeleted > 0) {
+        this.#deps.log?.({
+          t3flare: "vfs-compact",
+          workspace: this.#deps.workspaceId(),
+          blobsDeleted: result.blobsDeleted,
+          blobBytesFreed: result.blobBytesFreed,
+          manifestsDeleted: result.manifestsDeleted,
+          changesDeleted: result.changesDeleted,
+          sizeBefore: result.sizeBefore,
+          sizeAfter: result.sizeAfter,
+          complete: result.complete,
+        });
+      }
+    }
+    return result;
+  }
+
+  /** Runs after `stopContainer()` destroys the Container: sweeps expired temp files, then compacts dead blobs. */
+  async onContainerStopped(): Promise<void> {
+    if (!this.#deps.eligible()) return;
+    await this.#deps.sweepTempFiles().catch(() => undefined);
+    const now = this.#now();
+    this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);
+  }
+
+  /**
+   * Throttled online compaction from `alarm()` while the Container runs. Skips whenever any command, sync, or recent
+   * `WorkspaceStub` lease could be running `pullOnceImpl`, and skips unchanged VFS revisions on cold wake.
+   */
+  maybeCompactOnline(): void {
+    if (!this.#deps.eligible()) return;
+    const now = this.#now();
+    if (now - this.#compactedAt < VFS_COMPACT_INTERVAL_MS) return;
+    if (this.#deps.commandsRunning() > 0 || this.#activeSyncs > 0) return;
+    if (this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS) return;
+    let rev = 0;
+    try {
+      rev = currentRevision(this.#deps.sql);
+    } catch {
+      return;
+    }
+    const baseline = this.#readBaseline();
+    if (baseline !== undefined && rev === baseline.rev) return;
+    const size = this.#deps.sql.databaseSize;
+    const baselineRev = baseline?.rev ?? 0;
+    const grew = baseline !== undefined && baseline.size > 0 && size - baseline.size >= VFS_COMPACT_MIN_GROWTH_BYTES;
+    const advanced = rev - baselineRev >= VFS_COMPACT_MIN_REV_DELTA;
+    if (!grew && !advanced) return;
+    this.#run(ONLINE_BLOB_GRACE_MS);
+  }
+
+  /**
+   * Non-blocking idle catch-up scheduled once per wake for stopped Workspaces with uncompacted revisions, so
+   * existing bloated objects reclaim dead blobs without waiting for a Container start/stop.
+   */
+  maybeCompactIdle(): void {
+    if (
+      this.#idleScheduled ||
+      !this.#deps.eligible() ||
+      this.#deps.containerRunning() ||
+      this.#deps.commandsRunning() > 0 ||
+      this.#activeSyncs > 0 ||
+      this.#activeFsWrites > 0
+    ) {
+      return;
+    }
+    if (this.#deps.sql.databaseSize < VFS_COMPACT_IDLE_MIN_BYTES) return;
+    let rev = 0;
+    try {
+      rev = currentRevision(this.#deps.sql);
+    } catch {
+      return;
+    }
+    const baseline = this.#readBaseline();
+    if (baseline !== undefined && baseline.rev === rev) {
+      this.#idleScheduled = true;
+      return;
+    }
+    this.#idleScheduled = true;
+    this.#deps.waitUntil(
+      (async () => {
+        if (!this.#deps.eligible() || this.#deps.containerRunning()) {
+          this.#idleScheduled = false;
+          return;
+        }
+        await this.#deps.sweepTempFiles().catch(() => undefined);
+        if (!this.#deps.eligible() || this.#deps.containerRunning()) {
+          this.#idleScheduled = false;
+          return;
+        }
+        const now = this.#now();
+        const result = this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);
+        if (result.skipped === "sync-active" || !result.complete) {
+          this.#idleScheduled = false;
+        }
+      })(),
+    );
+  }
+
+  /** Explicit compaction (called by Sweep on tombstones and tests); skips already-compacted idle Workspaces unless `force`. */
+  async compactNow(options?: { readonly force?: boolean }): Promise<VfsCompactResult> {
+    if (!this.#deps.eligible()) return skippedCompactResult("no-vfs", this.#deps.sql.databaseSize);
+    if (!this.#deps.containerRunning()) {
+      await this.#deps.sweepTempFiles().catch(() => undefined);
+    }
+    const rev = currentRevision(this.#deps.sql);
+    const baseline = this.#readBaseline();
+    if (options?.force !== true && !this.#deps.containerRunning() && baseline !== undefined && baseline.rev === rev) {
+      return skippedCompactResult("already-compacted", this.#deps.sql.databaseSize);
+    }
+    const now = this.#now();
+    if (
+      this.#deps.containerRunning() &&
+      (this.#deps.commandsRunning() > 0 ||
+        this.#activeSyncs > 0 ||
+        (this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS))
+    ) {
+      return skippedCompactResult("sync-active", this.#deps.sql.databaseSize);
+    }
+    return this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);
+  }
+}
