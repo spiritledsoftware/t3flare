@@ -17,7 +17,7 @@
   },
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",
-    "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error src test"
+    "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error src"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.5.0"

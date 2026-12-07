@@ -1,7 +1,6 @@
 // T-caller (plan §5, D3), M3 (SPI-1198): the Settings server's caller is derived by the Environment and fails closed.
-// A Durable thread's modes come from the adapter's record, written at `open` and `submitTurn` and cleared at
-// unregister; a write from a mode-less thread is refused while its reads run. Where the thread came from is not read:
-// Linked work writes as the owner's own thread does (ADR-0035's SPI-1356 refinement).
+// A Durable thread's modes are tracked per session so an older session cannot clear a newer one, and writes from a
+// mode-less thread are refused while reads still run.
 import { describe, expect, it } from "vitest";
 
 import { harnessStore } from "../src/harness/store.ts";

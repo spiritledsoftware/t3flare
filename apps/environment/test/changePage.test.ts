@@ -2,7 +2,7 @@
 // T-page (plan §5; ADR-0035, plan D6, D10), M4 (SPI-1199): the Change page. Every kind of D10's table renders escaped,
 // and a hostile value (`<script>`, a bidi control) is inert; the POST's guards; a secret typed on the page reaches the
 // secret store and nothing else; a sign-in's authorization URL goes only in the page's own response; the page's CSP is
-// hash-only and its script hash matches; the panel lists the Open changes.
+// hash-only and its script hash matches.
 import { createHash } from "node:crypto";
 
 import { CARD_WAIT_MS } from "@t3flare/harness-registry";
@@ -300,7 +300,7 @@ describe("the Change page's POST", () => {
   });
 });
 
-describe("the Change page's CSP and the panel's list", () => {
+describe("the Change page's CSP", () => {
   it("is hash-only, and its script hash matches the script", async () => {
     fixture = settingsFixture({ answer: () => new Promise(() => undefined) });
     const run = fixture;

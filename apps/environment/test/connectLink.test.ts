@@ -52,8 +52,6 @@ interface Harness {
   token: CliTokenManager.PersistedToken | undefined;
   /** What the fake relay's link answers as `endpointRuntime`. */
   endpointRuntime: unknown;
-  /** Whether the fake relay never answers a request to `path`. */
-  hangs?: (path: string) => boolean;
 }
 
 const harness = (): Harness => ({
@@ -80,8 +78,6 @@ const run = <A, E>(
   const relay = HttpClient.make(
     Effect.fn("relay")(function* (request) {
       const url = new URL(request.url);
-      // Before its body is read: a hung sign-in posts a form, not JSON.
-      if (h.hangs?.(url.pathname) === true) return yield* Effect.never;
       const body =
         request.body._tag === "Uint8Array"
           ? yield* decodeJsonObject(new TextDecoder().decode(request.body.body)).pipe(Effect.orDie)
