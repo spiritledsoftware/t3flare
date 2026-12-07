@@ -5,7 +5,8 @@
 // `t3flare:`.
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
 import type { RepositoryIdentity } from "@t3tools/contracts";
-import { EnvironmentHttpApi } from "@t3tools/contracts";
+import { CALM_HOST_PRESSURE, EnvironmentHttpApi } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Option from "effect/Option";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as NetService from "@t3tools/shared/Net";
@@ -211,6 +212,7 @@ import * as ServerActivation from "t3/src/serverActivation.ts";
 import { runMigrations } from "t3/src/persistence/Migrations.ts";
 
 import * as DoHttpServer from "../platform/httpServer.ts";
+import type { HibernatingSocketHub } from "../platform/hibernatingSockets.ts";
 import * as DoServices from "../platform/services.ts";
 import * as WorkspaceLayers from "../workspace/layers.ts";
 import * as WorkspaceCheckpoints from "../workspace/checkpoints.ts";
@@ -227,7 +229,7 @@ import * as CloudSelfUpdate from "../updates/selfUpdate.ts";
 import { layerManagedPolicy } from "./managedPolicy.ts";
 import { layerPeerLinksWithoutCause } from "./peerLinks.ts";
 import * as ConnectService from "../connect/service.ts";
-import { CONNECT_PUBLISH_LOG_KEPT, TRACE_FILES, TRACE_KIB } from "@t3flare/harness-registry";
+import { CONNECT_PUBLISH_LOG_KEPT, TRACE_BATCH_WINDOW_MS, TRACE_FILES, TRACE_KIB } from "@t3flare/harness-registry";
 import { makePublishRecorder } from "../connect/recorder.ts";
 import {
   layerFollowTextGenerationModel,
@@ -239,6 +241,8 @@ import { WORKTREES_ROOT } from "@t3flare/workspace-client";
 
 export interface CompositionOptions {
   readonly storage: DurableObjectStorage;
+  /** Hibernatable WebSocket hub from `EnvironmentDO` (ADR-0002). */
+  readonly sockets: HibernatingSocketHub;
   /**
    * t3's bootstrap token for the first pairing, from a Worker secret (ADR-0010). Set only while an admin
    * route has armed pairing; otherwise t3 seeds no bootstrap grant.
@@ -267,7 +271,7 @@ export const BASE_DIR = "/t3";
 const HTTP_ROUTER_CONFIG = { maxParamLength: 16 * 1024 } as const;
 
 export const make = (options: CompositionOptions) => {
-  const httpServer = DoHttpServer.make();
+  const httpServer = DoHttpServer.make(options.sockets);
   // t3flare: the outcome of each T3 Connect publish, read from t3's own log events (step 3+, plan section 4.4).
   const publishRecorder = makePublishRecorder(
     {
@@ -303,7 +307,8 @@ export const make = (options: CompositionOptions) => {
         logLevel: "Info",
         traceMinLevel: "Info",
         traceTimingEnabled: false,
-        traceBatchWindowMs: 200,
+        // t3flare: coalesce span bursts into DO SQLite appends (`TRACE_BATCH_WINDOW_MS` in harness-registry).
+        traceBatchWindowMs: TRACE_BATCH_WINDOW_MS,
         traceMaxBytes: TRACE_KIB * 1024,
         traceMaxFiles: TRACE_FILES,
         // t3flare: the OTLP endpoints the owner saved in t3's settings, read at boot as t3 reads them (`otlp.ts`).
@@ -400,8 +405,30 @@ export const make = (options: CompositionOptions) => {
     Layer.provide(layerServerSettings),
   );
 
+  // t3flare: the Environment DO has no Linux `/proc` or `/sys/fs/cgroup`; stock `HostResources.layer`
+  // polls 7 `/proc` & `/sys` paths through `FileSystem` (DO SQLite `t3flare_files`) every 5 s while any
+  // client subscribes to server config (~5,040 wasted SQLite reads/hr). Answer calm pressure with no timer.
+  const layerHostResources = Layer.succeed(
+    HostResources.HostResources,
+    HostResources.HostResources.of({
+      read: Clock.currentTimeMillis.pipe(
+        Effect.map((sampledAt) => ({
+          sampledAt,
+          cpuUtilization: null,
+          cpuCount: 1,
+          availableMemoryBytes: 0,
+          totalMemoryBytes: 0,
+          diskFreeBytes: null,
+          diskTotalBytes: null,
+        })),
+      ),
+      pressure: Stream.never,
+      readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+    }),
+  );
+
   const layerResourceDiagnostics = Layer.mergeAll(
-    HostResources.layer.pipe(Layer.provide(layerNativeTelemetry)),
+    layerHostResources,
     layerResourceTelemetry,
     ProcessDiagnostics.layer.pipe(Layer.provide(layerResourceTelemetry)),
     ProcessResourceMonitor.layer.pipe(Layer.provide(layerResourceTelemetry)),

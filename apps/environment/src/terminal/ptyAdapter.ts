@@ -412,6 +412,13 @@ export class TerminalProcesses {
     );
   }
 
+  /** Stops the heartbeat interval and clears live terminal maps on runtime shutdown/hibernation. */
+  dispose(): void {
+    this.#stopHeartbeat();
+    this.#byKey.clear();
+    this.#byPid.clear();
+  }
+
   #startHeartbeat(): void {
     this.#heartbeat ??= setInterval(() => void this.beat(), HEARTBEAT_EVERY_MS);
   }

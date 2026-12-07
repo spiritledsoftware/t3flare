@@ -45,7 +45,10 @@ export const boot = async (options: Composition.CompositionOptions): Promise<Run
     run: (effect) =>
       Effect.runPromise(Effect.provideContext(effect, context as Context.Context<never>) as Effect.Effect<never>),
     context,
-    dispose: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+    dispose: async () => {
+      await http.shutdown();
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    },
     bootstrapSeeded: options.bootstrapToken !== undefined,
     commandReady: () =>
       Effect.runPromise(

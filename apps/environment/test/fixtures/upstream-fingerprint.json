@@ -155,6 +155,34 @@
       "hash": "8a3101649adbb269",
       "ourFile": "apps/environment/scripts/lib/cliPins.ts",
       "entry": "U90"
+    },
+    {
+      "file": "apps/server/src/socketHeartbeat.ts",
+      "symbol": "*",
+      "hash": "5a9fd6605293a3cc",
+      "ourFile": "apps/environment/src/shadows/socketHeartbeat.ts",
+      "entry": "U118"
+    },
+    {
+      "file": "apps/server/src/watchDirectoryReplacements.ts",
+      "symbol": "*",
+      "hash": "313026ebc66be81c",
+      "ourFile": "apps/environment/src/shadows/watchDirectoryReplacements.ts",
+      "entry": "U118"
+    },
+    {
+      "file": "apps/server/src/observability/HeapAttribution.ts",
+      "symbol": "*",
+      "hash": "7e752931a4573e10",
+      "ourFile": "apps/environment/src/shadows/heapAttribution.ts",
+      "entry": "U118"
+    },
+    {
+      "file": "apps/web/src/lib/backgroundActivityReporter.ts",
+      "symbol": "createActivityReport",
+      "hash": "2d1d7a986f443ec2",
+      "ourFile": "apps/environment/src/platform/hibernatingSockets.ts",
+      "entry": "U118"
     }
   ],
   "literals": [
@@ -463,6 +491,18 @@
       "literal": "`[${letter}${letter.toUpperCase()}${accentedForms.get(letter)?.join(\"\") ?? \"\"}]`",
       "ourFile": "apps/environment/src/platform/sqlAdapter.ts",
       "entry": "U8"
+    },
+    {
+      "file": "apps/server/src/socketHeartbeat.ts",
+      "literal": "export const SOCKET_HEARTBEAT_FRAME = '{\"_tag\":\"Pong\"}';",
+      "ourFile": "apps/environment/src/shadows/socketHeartbeat.ts",
+      "entry": "U118"
+    },
+    {
+      "file": "apps/web/src/lib/backgroundActivityReporter.ts",
+      "literal": "WS_METHODS.serverReportClientActivity,",
+      "ourFile": "apps/environment/src/platform/hibernatingSockets.ts",
+      "entry": "U118"
     }
   ],
   "files": {
@@ -470,6 +510,7 @@
     "apps/server/src/environment/ServerEnvironment.ts": "d518748c74965e0ca26c392636aa8961005a5c88",
     "apps/server/src/environmentTheme.ts": "73c5e9deb0deb4709578f74fac2290bdc69742f5",
     "apps/server/src/mcp/OrchestratorMcpService.ts": "3fd47ef487595a595708583955d57f5b35953de9",
+    "apps/server/src/observability/HeapAttribution.ts": "4b18efd0fb9119203f6a268351df4e6afa31bfe8",
     "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": "10d9ffe89112228259a061e60c1d3e96cd11e2b1",
     "apps/server/src/orchestration-v2/ThreadSearch.ts": "fa359eb299e535a9818afbdd939bd2c751796467",
     "apps/server/src/orchestration-v2/messageSearchIndex.ts": "f8b6c4c961a22b8cdcae72b4ac0892e246bf50c0",
@@ -485,11 +526,14 @@
     "apps/server/src/provider/antigravityCliRelease.ts": "d53f8a820bf2e3cf2e4283ffae96a52ffbb0e402",
     "apps/server/src/server.ts": "e431ee0c37b4b1e2734f6759f5382650f796bd8f",
     "apps/server/src/settingsSecrets.ts": "459f18ea504bc08cbfa6588b864417da081523af",
+    "apps/server/src/socketHeartbeat.ts": "6ffd9c9cf785c96049d13d88918dc57b42071b92",
     "apps/server/src/sourceControl/SourceControlDiscovery.ts": "9ddbc6aa9ec6ea62b561acdabc14eae474caed40",
     "apps/server/src/sourceControl/SourceControlRepositoryService.ts": "1f7631487bf046e43027c89d194f7c33bbfd21bf",
     "apps/server/src/terminal/Manager.ts": "c0337ee772ae671ac7e9489a44eabb85057c31a4",
     "apps/server/src/vcs/GitVcsDriverCore.ts": "3c59ce5436fe12150b8b1d478c340c6fadabaf74",
+    "apps/server/src/watchDirectoryReplacements.ts": "dea5f4ce8f5926f6864b24e6fc965537a7977cfc",
     "apps/web/src/components/settings/ProviderSettingsPanel.tsx": "97217cdfc6c740c7464e302b4dd92be8703dbf6f",
+    "apps/web/src/lib/backgroundActivityReporter.ts": "a9f90b1718140e3c548f71fb378ca833d678663b",
     "packages/contracts/src/peerLink.ts": "5ab5bb0dc2eaa58327e8f578ece468088eb65c66",
     "packages/source-control-github/src/server/GitHubCredentials.ts": "a490da112a28eeffc5b0d1eb8ec60ce257df8c21",
     "packages/source-control-github/src/server/GitHubHttpClient.ts": "ed394d1d49c4a5cb515cc143065d6e4d2c057bbd",

@@ -727,13 +727,19 @@ export const KILL_RETRY_MS = 5_000;
 /**
  * t3's trace file's size before it rotates, in KiB (SPI-1367, SPI-1387). A memory-safety bound for the Environment DO's
  * 128 MB isolate, which also runs t3's server: the State directory appends by reading the whole file and writing it back
- * joined (`writeFile`), and t3 flushes the trace about five times a second, so each flush holds about three times the
- * file at once.
+ * joined (`writeFile`), so each flush holds about three times the file at once.
  */
 export const TRACE_KIB = 1024;
 
 /** t3's older trace files kept after a rotation (SPI-1367, SPI-1387): diagnostics only. A value only t3flare's machinery uses. */
 export const TRACE_FILES = 1;
+
+/**
+ * How long t3 batches spans before appending to its trace file in the State directory (DO SQLite). Stock t3 uses 200 ms
+ * (up to five 1 MiB BLOB rewrites per second); 5 s coalesces bursts to curb DO SQLite write rows and isolate heap churn.
+ * A value only t3flare's machinery uses.
+ */
+export const TRACE_BATCH_WINDOW_MS = 5_000;
 
 /**
  * How far a Workspace reads its Repo skills (SPI-1365), in a Skills row of their own: discovery runs in the Workspace DO

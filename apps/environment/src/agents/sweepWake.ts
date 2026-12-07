@@ -73,6 +73,14 @@ export class SweepWake<R> {
     this.#deps.arm().catch((error: unknown) => this.#deps.failed("arm", error));
   }
 
+  /** Cancels a pending quiet debounce timer before hibernation; the DO alarm already covers `nextSweep`. */
+  cancelQuiet(): void {
+    if (this.#quiet !== undefined) {
+      clearTimeout(this.#quiet);
+      this.#quiet = undefined;
+    }
+  }
+
   /** The Sweep, if its stored time has come (the alarm, the idle check); never while a wake waits for quiet. */
   runIfDue(): Promise<void> {
     if (this.#running !== undefined) return this.#running;
