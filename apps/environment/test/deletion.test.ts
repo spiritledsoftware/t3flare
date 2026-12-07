@@ -3,9 +3,10 @@
 // and sweep planning across ready, tombstoned, deleting, provisioning, and failed rows.
 // @effect-diagnostics globalDate:off
 import { EMPTY_ENVIRONMENT, resolveEnvironment } from "@t3flare/harness-registry";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { planSweep, purgeDue, referencesFrom, sweepSettingsOf } from "../src/agents/deletion.ts";
+import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
+import { planSweep, purgeDue, referencesFrom, sweep, sweepSettingsOf } from "../src/agents/deletion.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
@@ -162,5 +163,88 @@ describe("Sweep plan & Grace data-loss protection", () => {
     expect(
       plan(row({ createdAt: now - DAY, unreferencedSince: now - DAY }), false, { ...shortest, purgingSince: 0 }),
     ).toMatchObject({ action: "purge" });
+  });
+});
+
+describe("sweep compacts remaining tombstoned Workspaces", () => {
+  const NOW = 30 * DAY;
+  const SWEEP_ON = {
+    purging: true,
+    graceMs: 3 * 60_000,
+    graceDays: 7,
+    overridden: true,
+    provisioningMs: 80 * 60_000,
+    dry: false,
+  };
+
+  // SAFETY: `undefined` is the binding's unset state, which its type does not name.
+  afterEach(() => bindEnvironmentServices(undefined as unknown as EnvironmentServices));
+
+  const bindTombstoneSweep = (rows: Array<WorkspaceRecord>, onCompact: (name: string) => Promise<unknown>) => {
+    const registry = {
+      list: () => rows,
+      get: (id: string) => rows.find((item) => item.id === id),
+      setState: (id: string, state: WorkspaceRecord["state"]) => {
+        const at = rows.findIndex((item) => item.id === id);
+        rows[at] = { ...rows[at]!, state };
+      },
+      setLastError: () => undefined,
+      setUnreferencedSince: () => undefined,
+      remove: (id: string) =>
+        void rows.splice(
+          rows.findIndex((item) => item.id === id),
+          1,
+        ),
+    };
+    const ns = (methods: (name: string) => Record<string, unknown>) => ({
+      idFromName: (name: string) => name,
+      get: (name: string) => methods(name),
+    });
+    // SAFETY: minimal stand-in for the registry and Durable Object namespaces that `sweep()` invokes.
+    bindEnvironmentServices({
+      workspaces: registry,
+      agents: {
+        SESSIONS: ns(() => ({ destroy: async () => undefined })),
+        WORKSPACES: ns((name) => ({
+          terminalState: async () => ({ keys: [] }),
+          destroy: async () => ({ destroyed: true }),
+          compact: () => onCompact(name),
+        })),
+      },
+    } as unknown as EnvironmentServices);
+  };
+
+  it("calls compact() on kept and in-grace tombstones (skipping ready rows) when not a dry run", async () => {
+    const sql = t3Tables();
+    const rows: Array<WorkspaceRecord> = [
+      row({ id: "app", state: "ready" }),
+      row({ id: ".wt/app/kept", state: "tombstoned", purgeAfter: null }),
+      row({ id: ".wt/app/in-grace", state: "tombstoned", deletedAt: NOW - 60_000, purgeAfter: NOW + 2 * 60_000 }),
+    ];
+    const compacted: Array<string> = [];
+    bindTombstoneSweep(rows, async (name) => {
+      compacted.push(name);
+      return {};
+    });
+    await sweep(sql, { ...SWEEP_ON, dry: true }, NOW, undefined, { get: () => NOW - DAY, set: () => undefined });
+    expect(compacted).toEqual([]);
+    await sweep(sql, SWEEP_ON, NOW, undefined, { get: () => NOW - DAY, set: () => undefined });
+    expect(compacted).toEqual([".wt/app/kept", ".wt/app/in-grace"]);
+  });
+
+  it("stops tombstone compaction cleanly on subrequest limit without failing the sweep", async () => {
+    const sql = t3Tables();
+    const rows: Array<WorkspaceRecord> = [
+      row({ id: ".wt/app/first", state: "tombstoned", purgeAfter: null }),
+      row({ id: ".wt/app/second", state: "tombstoned", purgeAfter: null }),
+    ];
+    const compacted: Array<string> = [];
+    bindTombstoneSweep(rows, async (name) => {
+      compacted.push(name);
+      throw new Error("Error: Too many subrequests.");
+    });
+    const report = await sweep(sql, SWEEP_ON, NOW, undefined, { get: () => NOW - DAY, set: () => undefined });
+    expect(report.ok).toBe(true);
+    expect(compacted).toEqual([".wt/app/first"]);
   });
 });
