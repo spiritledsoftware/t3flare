@@ -8,6 +8,7 @@
 // BLOBs over 8 MB.
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 
+import { registerRuntimeCleanup } from "../host/memoryCleanup.ts";
 import { migrate, type Migration } from "./migrate.ts";
 
 /** Bytes per stored row: half of DO SQLite's 8 MB row limit. */
@@ -153,6 +154,10 @@ type Row = {
  */
 const wAccesses = new Map<string, { count: number; sample: string }>();
 export const workspacePathAccesses = () => Object.fromEntries(wAccesses);
+export const clearWorkspacePathAccesses = () => {
+  wAccesses.clear();
+};
+registerRuntimeCleanup(clearWorkspacePathAccesses);
 const isUnderW = (path: string) => path === "/w" || path.startsWith("/w/");
 const noteW = (method: string, path: string) => {
   const stack = new Error("t3flare: node:fs on a Workspace path").stack?.split("\n").slice(2, 7).join(" | ") ?? "";

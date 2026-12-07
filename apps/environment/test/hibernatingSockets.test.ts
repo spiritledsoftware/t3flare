@@ -2,21 +2,29 @@
 // Unit tests for DO WebSocket hibernation, RPC frame classification, idle-socket parking,
 // HTTP response stream abortion on shutdown, and the idle-polling Shadows.
 import type { DurableObjectState, WebSocket as CfWebSocket } from "@cloudflare/workers-types/index.ts";
+import { WS_METHODS } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
+import type * as T3HeapAttribution from "t3/src/observability/HeapAttribution.ts";
+import type * as T3SocketHeartbeat from "t3/src/socketHeartbeat.ts";
+import type * as T3WatchDirectory from "t3/src/watchDirectoryReplacements.ts";
 import { describe, expect, it, vi } from "vitest";
 
 import { SweepWake } from "../src/agents/sweepWake.ts";
 import * as Idle from "../src/host/idle.ts";
+import { runRuntimeCleanups } from "../src/host/memoryCleanup.ts";
 import {
   classifyRpcClientFrame,
+  CLIENT_ACTIVITY_RPC_TAG,
   HibernatingSocketHub,
   voidRpcSuccessExit,
   WS_PING_FRAME,
@@ -24,9 +32,12 @@ import {
   WS_WAKE_CLOSE_CODE,
 } from "../src/platform/hibernatingSockets.ts";
 import * as DoHttpServer from "../src/platform/httpServer.ts";
+import * as StateStore from "../src/platform/stateStore.ts";
 import * as HeapAttributionShadow from "../src/shadows/heapAttribution.ts";
 import * as SocketHeartbeatShadow from "../src/shadows/socketHeartbeat.ts";
 import * as WatchDirectoryShadow from "../src/shadows/watchDirectoryReplacements.ts";
+import { checkpointTrace } from "../src/workspace/checkpoints.ts";
+import { routerTrace, traceProtocol } from "../src/agents/processRouter.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
 interface FakeSocket {
@@ -130,7 +141,7 @@ describe("classifyRpcClientFrame", () => {
       ),
     ).toEqual({ kind: "client-activity", id: 8, active: false });
 
-    // Visible window with recent user input: active.
+    // Visible window with recent Owner input: active.
     expect(
       classifyRpcClientFrame(
         JSON.stringify({
@@ -151,7 +162,8 @@ describe("classifyRpcClientFrame", () => {
     expect(classifyRpcClientFrame("{not-json")).toEqual({ kind: "rpc" });
   });
 
-  it("encodes voidRpcSuccessExit as a valid Effect RPC JSON Exit frame", () => {
+  it("encodes voidRpcSuccessExit as a valid Effect RPC JSON Exit frame and matches WS_METHODS", () => {
+    expect(CLIENT_ACTIVITY_RPC_TAG).toBe(WS_METHODS.serverReportClientActivity);
     const wire = voidRpcSuccessExit("42");
     const decoded = RpcSerialization.json.makeUnsafe().decode(wire);
     expect(decoded).toEqual([{ _tag: "Exit", requestId: "42", exit: { _tag: "Success", value: null } }]);
@@ -169,12 +181,13 @@ describe("HibernatingSocketHub", () => {
       onRpcActivity: () => events.push("rpc-activity"),
       onPreviewOpened: () => events.push("preview-open"),
       onPreviewClosed: () => events.push("preview-close"),
+      onWake: () => events.push("wake"),
     });
 
     const rpc = fakeSocket();
     const bridged = hub.accept(rpc.ws, "rpc");
     expect(events).toEqual(["rpc-open"]);
-    expect(rpc.attachment).toEqual({ kind: "rpc", hibernating: false });
+    expect(rpc.attachment).toEqual({ kind: "rpc" });
 
     const effectMessages: Array<unknown> = [];
     const effectCloses: Array<unknown> = [];
@@ -201,7 +214,7 @@ describe("HibernatingSocketHub", () => {
     // Detaching for hibernation notifies Effect of close WITHOUT closing the real Cloudflare WebSocket.
     expect(hub.detachRpcSocketsForHibernation()).toBe(1);
     expect(rpc.closed).toBeNull();
-    expect(rpc.attachment).toEqual({ kind: "rpc", hibernating: true });
+    expect(rpc.attachment).toEqual({ kind: "rpc" });
     expect(effectCloses).toHaveLength(1);
     expect(hub.hibernatingCount()).toBe(1);
     expect(events).toEqual(["rpc-open", "rpc-activity", "rpc-detach"]);
@@ -227,7 +240,7 @@ describe("HibernatingSocketHub", () => {
     expect(rpc.sent).toEqual([WS_PONG_FRAME, voidRpcSuccessExit("3")]);
     expect(rpc.closed).toBeNull();
 
-    // Active user return (`visible && recentlyInteracted`) closes with 1012 so client reconnects cleanly.
+    // Active Owner return (`visible && recentlyInteracted`) pre-warms via onWake and closes with 1012.
     hub.onMessage(
       rpc.ws,
       JSON.stringify({
@@ -237,8 +250,38 @@ describe("HibernatingSocketHub", () => {
         payload: { visible: true, focused: true, recentlyInteracted: true },
       }),
     );
+    expect(events).toEqual(["rpc-open", "rpc-activity", "rpc-detach", "wake"]);
     expect(rpc.closed).toEqual({ code: WS_WAKE_CLOSE_CODE, reason: "Environment waking" });
     drop(rpc.ws);
+  });
+
+  it("closes all live sockets cleanly on non-hibernating runtime stop (closeAllLiveSockets)", () => {
+    const { ctx } = fakeCtx();
+    const events: Array<string> = [];
+    const hub = new HibernatingSocketHub(ctx, {
+      onRpcOpened: () => events.push("rpc-open"),
+      onRpcClosed: () => events.push("rpc-close"),
+      onRpcDetached: () => events.push("rpc-detach"),
+      onRpcActivity: () => events.push("rpc-activity"),
+      onPreviewOpened: () => events.push("preview-open"),
+      onPreviewClosed: () => events.push("preview-close"),
+    });
+
+    const rpc = fakeSocket();
+    const preview = fakeSocket();
+    const rpcBridge = hub.accept(rpc.ws, "rpc");
+    const previewBridge = hub.accept(preview.ws, "preview");
+    const closes: Array<string> = [];
+    rpcBridge.addEventListener("close", () => closes.push("rpc"));
+    previewBridge.addEventListener("close", () => closes.push("preview"));
+
+    expect(hub.closeAllLiveSockets("Environment restarting")).toBe(2);
+    expect(closes).toEqual(["rpc", "preview"]);
+    expect(events).toEqual(["rpc-open", "preview-open", "rpc-close", "preview-close"]);
+    expect(rpc.closed).toEqual({ code: WS_WAKE_CLOSE_CODE, reason: "Environment restarting" });
+    expect(preview.closed).toEqual({ code: WS_WAKE_CLOSE_CODE, reason: "Environment restarting" });
+    // Idempotent second call closes zero sockets.
+    expect(hub.closeAllLiveSockets("Environment restarting")).toBe(0);
   });
 
   it("closes hibernated sockets on wake without touching newly connected live sockets or preview sockets", () => {
@@ -303,50 +346,195 @@ describe("Idle verdict with hibernatable RPC sockets", () => {
   });
 });
 
-describe("DoHttpServer stream abortion on shutdown", () => {
-  it("aborts open streaming HTTP responses (SSE) when abortStreams() is called", async () => {
-    const made = DoHttpServer.make();
-    const route = HttpRouter.add(
-      "GET",
-      "/events",
-      Effect.succeed(
-        HttpServerResponse.stream(Stream.concat(Stream.make(new TextEncoder().encode("data: hi\n\n")), Stream.never), {
-          contentType: "text/event-stream",
-        }),
+describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
+  const makeHub = () => {
+    const { ctx } = fakeCtx();
+    return new HibernatingSocketHub(ctx, {
+      onRpcOpened: () => Idle.rpcSocketOpened(),
+      onRpcClosed: () => Idle.rpcSocketClosed(),
+      onRpcDetached: () => Idle.rpcSocketDetached(),
+      onRpcActivity: () => Idle.activityTouched(),
+      onPreviewOpened: () => Idle.socketOpened(),
+      onPreviewClosed: () => Idle.socketClosed(),
+    });
+  };
+
+  it("aborts open SSE streams, distinguishes SSE comments from real events, tracks non-SSE streams, and interrupts active fibers on shutdown()", async () => {
+    const made = DoHttpServer.make(makeHub());
+    const sseQueue = await Effect.runPromise(Queue.unbounded<Uint8Array>());
+    let fiberInterrupted = false;
+    const routes = Layer.mergeAll(
+      HttpRouter.add(
+        "GET",
+        "/events",
+        Effect.succeed(HttpServerResponse.stream(Stream.fromQueue(sseQueue), { contentType: "text/event-stream" })),
+      ),
+      HttpRouter.add(
+        "GET",
+        "/download",
+        Effect.succeed(
+          HttpServerResponse.stream(Stream.concat(Stream.make(new TextEncoder().encode("chunk-1")), Stream.never), {
+            contentType: "application/octet-stream",
+          }),
+        ),
+      ),
+      HttpRouter.add(
+        "GET",
+        "/hang",
+        Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              fiberInterrupted = true;
+            }),
+          ),
+        ),
       ),
     );
     const scope = Scope.makeUnsafe();
     await Effect.runPromise(
       Layer.buildWithScope(
-        HttpRouter.serve(route, { disableLogger: true, disableListenLog: true }).pipe(
+        HttpRouter.serve(routes, { disableLogger: true, disableListenLog: true }).pipe(
           Layer.provide(DoHttpServer.layer(made)),
         ),
         scope,
       ),
     );
-    const response = await made.http.handle(new Request("https://env.example/events"));
-    expect(response.status).toBe(200);
-    const reader = response.body!.getReader();
-    const first = await reader.read();
-    expect(first.done).toBe(false);
-    expect(new TextDecoder().decode(first.value)).toBe("data: hi\n\n");
 
-    const next = reader.read();
-    made.http.abortStreams();
-    // Aborting the shutdown signal terminates the detached ReadableStream (done or abort rejection).
+    // 1. SSE: comment heartbeat does not advance idleSince; real event data does; does not hold inFlight.
+    const inFlightBefore = Idle.activity.inFlight;
+    Idle.activity.idleSince = 1_000;
+    const sseResponse = await made.http.handle(new Request("https://env.example/events"));
+    expect(sseResponse.status).toBe(200);
+    expect(Idle.activity.inFlight).toBe(inFlightBefore);
+    const sseReader = sseResponse.body!.getReader();
+    await Effect.runPromise(Queue.offer(sseQueue, new TextEncoder().encode(": ping\n\n")));
+    const commentChunk = await sseReader.read();
+    expect(new TextDecoder().decode(commentChunk.value)).toBe(": ping\n\n");
+    expect(Idle.activity.idleSince).toBe(1_000);
+    await Effect.runPromise(Queue.offer(sseQueue, new TextEncoder().encode("data: hi\n\n")));
+    const dataChunk = await sseReader.read();
+    expect(new TextDecoder().decode(dataChunk.value)).toBe("data: hi\n\n");
+    expect(Idle.activity.idleSince).toBeGreaterThan(1_000);
+
+    // 2. Non-SSE finite stream: holds inFlight while open, releases when cancelled or aborted.
+    const dlResponse = await made.http.handle(new Request("https://env.example/download"));
+    expect(dlResponse.status).toBe(200);
+    expect(Idle.activity.inFlight).toBe(inFlightBefore + 1);
+    const dlReader = dlResponse.body!.getReader();
+    expect(new TextDecoder().decode((await dlReader.read()).value)).toBe("chunk-1");
+    expect(Idle.activity.inFlight).toBe(inFlightBefore + 1);
+
+    // 3. Detached hanging fiber starts running.
+    const hangPromise = made.http.handle(new Request("https://env.example/hang"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // 4. shutdown() aborts streams, drops non-SSE inFlight, and interrupts active fibers.
+    const sseNext = sseReader.read();
+    await made.http.shutdown();
+    expect(fiberInterrupted).toBe(true);
+    expect(Idle.activity.inFlight).toBe(inFlightBefore);
+    const hangRes = await hangPromise;
+    expect(hangRes.status).toBe(503);
     const settled = await Promise.race([
-      next.then(
+      sseNext.then(
         (chunk) => (chunk.done ? "done" : "chunk"),
         () => "aborted",
       ),
       new Promise((resolve) => setTimeout(() => resolve("hung"), 2_000)),
     ]);
     expect(["done", "aborted"]).toContain(settled);
+    await dlReader.cancel().catch(() => undefined);
     await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+  });
+
+  it("releases Idle.activity.sockets when a preview stream destroys its shimmed socket", async () => {
+    const socketsBefore = Idle.activity.sockets;
+    const client = fakeSocket();
+    const server = fakeSocket();
+    const originalPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const NativeResponse = globalThis.Response;
+    (globalThis as Record<string, unknown>).WebSocketPair = class {
+      0 = client.ws;
+      1 = server.ws;
+    };
+    vi.stubGlobal(
+      "Response",
+      class extends NativeResponse {
+        constructor(body?: BodyInit | null, init?: ResponseInit) {
+          if (init?.status === 101) {
+            super(null, { status: 200 });
+            Object.defineProperty(this, "status", { value: 101 });
+            return;
+          }
+          super(body, init);
+        }
+      },
+    );
+    const made = DoHttpServer.make(makeHub());
+    let destroyFn: (() => void) | undefined;
+    const route = HttpRouter.add(
+      "GET",
+      "/api/preview-stream/test",
+      Effect.gen(function* () {
+        const req = yield* HttpServerRequest.HttpServerRequest;
+        const source = (req as unknown as { source?: { socket?: { destroy: () => void } } }).source;
+        destroyFn = () => source?.socket?.destroy();
+        yield* req.upgrade;
+        return HttpServerResponse.empty();
+      }),
+    );
+    const scope = Scope.makeUnsafe();
+    try {
+      await Effect.runPromise(
+        Layer.buildWithScope(
+          HttpRouter.serve(route, { disableLogger: true, disableListenLog: true }).pipe(
+            Layer.provide(DoHttpServer.layer(made)),
+          ),
+          scope,
+        ),
+      );
+      const response = await made.http.handle(
+        new Request("https://env.example/api/preview-stream/test", { headers: { upgrade: "websocket" } }),
+      );
+      expect(response.status).toBe(101);
+      expect(Idle.activity.sockets).toBe(socketsBefore + 1);
+      expect(destroyFn).toBeDefined();
+      destroyFn!();
+      expect(Idle.activity.sockets).toBe(socketsBefore);
+      expect(server.closed).toEqual({ code: 1011, reason: "slow viewer" });
+    } finally {
+      vi.unstubAllGlobals();
+      if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;
+      else (globalThis as Record<string, unknown>).WebSocketPair = originalPair;
+      await made.http.shutdown();
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+    }
   });
 });
 
-describe("Idle-polling Shadows and SweepWake cleanup", () => {
+describe("Idle-polling Shadows, memory cleanup, and SweepWake cleanup", () => {
+  it("matches upstream module export types for all three Shadows", () => {
+    const watchShadow = WatchDirectoryShadow satisfies typeof T3WatchDirectory;
+    const heartbeatShadow = SocketHeartbeatShadow satisfies typeof T3SocketHeartbeat;
+    const heapShadow = HeapAttributionShadow satisfies typeof T3HeapAttribution;
+    expect(typeof watchShadow.watchDirectoryPath).toBe("function");
+    expect(typeof heartbeatShadow.withSocketHeartbeat).toBe("function");
+    expect(typeof heapShadow.make).toBe("function");
+  });
+
+  it("clears module-level diagnostic buffers on runRuntimeCleanups()", () => {
+    traceProtocol("codex", "test", "detail");
+    checkpointTrace.push({ at: 1, op: "capture", cwd: "/w/a", by: "do", ms: 1 });
+    StateStore.get("/w/a");
+    expect(routerTrace().length).toBeGreaterThan(0);
+    expect(checkpointTrace.length).toBeGreaterThan(0);
+    expect(Object.keys(StateStore.workspacePathAccesses()).length).toBeGreaterThan(0);
+
+    runRuntimeCleanups();
+    expect(routerTrace()).toEqual([]);
+    expect(checkpointTrace).toEqual([]);
+    expect(StateStore.workspacePathAccesses()).toEqual({});
+  });
   it("watchDirectoryReplacements shadow completes watchDirectoryPath without polling and marks watchDirectoryEntry ready", async () => {
     const items = await Effect.runPromise(
       Stream.runCollect(WatchDirectoryShadow.watchDirectoryPath("/t3/themes", Stream.never, Effect.succeed(false))),

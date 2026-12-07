@@ -14,6 +14,7 @@ import * as VcsDriverRegistry from "t3/src/vcs/VcsDriverRegistry.ts";
 
 import { checkpointMsNow } from "../agents/bindings.ts";
 import { locate } from "../agents/workspaceClient.ts";
+import { registerRuntimeCleanup } from "../host/memoryCleanup.ts";
 
 /** Checkpoint operations the Workspace DOs answered, by the side that made them (the admin trace). */
 export const checkpointTrace: Array<{
@@ -23,6 +24,11 @@ export const checkpointTrace: Array<{
   readonly by: string;
   readonly ms: number;
 }> = [];
+
+export const clearCheckpointTrace = (): void => {
+  checkpointTrace.splice(0);
+};
+registerRuntimeCleanup(clearCheckpointTrace);
 
 const failure = (operation: string, cwd: string, detail: string): VcsError =>
   new VcsProcessExitError({ operation, command: "git", cwd, exitCode: 1, detail });

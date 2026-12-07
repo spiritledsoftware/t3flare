@@ -62,7 +62,7 @@ describe("HibernatingSocketHub in workerd", () => {
       expect(hub.detachRpcSocketsForHibernation()).toBe(1);
       expect(state.getWebSockets("rpc")).toHaveLength(1);
       expect(hub.hibernatingCount()).toBe(1);
-      expect(state.getWebSockets("rpc")[0]!.deserializeAttachment()).toEqual({ kind: "rpc", hibernating: true });
+      expect(state.getWebSockets("rpc")[0]!.deserializeAttachment()).toEqual({ kind: "rpc" });
     });
 
     // 1. Edge auto-response answers `{"_tag":"Ping"}` with `{"_tag":"Pong"}` without waking webSocketMessage.
@@ -82,7 +82,7 @@ describe("HibernatingSocketHub in workerd", () => {
     );
     expect(await exitPromise).toBe(voidRpcSuccessExit("99"));
 
-    // 3. Active user return (`visible && recentlyInteracted`) closes with 1012 so client reconnects cleanly.
+    // 3. Active Owner return (`visible && recentlyInteracted`) closes with 1012 so client reconnects cleanly.
     client.send(
       JSON.stringify({
         _tag: "Request",

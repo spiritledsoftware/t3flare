@@ -30,6 +30,7 @@ import type * as ChildProcess from "effect/process/ChildProcess";
 
 import * as StateStore from "../platform/stateStore.ts";
 import { exitedFields } from "../platform/childProcess.ts";
+import { registerRuntimeCleanup } from "../host/memoryCleanup.ts";
 import { HTML_BROWSER_KEEP_ALIVE_SECONDS, ROUTER_TRACE_ENTRIES } from "@t3flare/harness-registry";
 
 import { checkpointMsNow, cloneMsNow, environmentServices } from "./bindings.ts";
@@ -129,6 +130,7 @@ export const clearRouterTrace = (): void => {
   trace.splice(0);
   traceTotal = 0;
 };
+registerRuntimeCleanup(clearRouterTrace);
 
 const record = (entry: TraceEntry) => {
   const bytes = traceEntryBytes(entry);

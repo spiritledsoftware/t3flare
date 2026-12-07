@@ -91,6 +91,7 @@ import { HarnessOAuth, type McpOAuthBinding, OAUTH_CALLBACK_PATH, OAUTH_CLIENT_P
 import { type McpCallAnswer, McpHost, type McpEngineBinding, type McpHostDeps, type McpView } from "./mcp/host.ts";
 import { DURABLE_AGENT } from "./provider/threadCaller.ts";
 import { currentTerminals, resetTerminals } from "./terminal/current.ts";
+import { runRuntimeCleanups } from "./host/memoryCleanup.ts";
 import type { Runtime } from "./runtime.ts";
 import type { BrowserRunBinding, BrowserRunFetcher } from "./preview/browserRun.ts";
 import type { ContainerPreviewProps } from "./preview/containerPreviews.ts";
@@ -208,14 +209,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * `/mcp` waits for it, so a linked environment following such a task never reads the cut run as its end.
    */
   #reraised: Promise<unknown> = Promise.resolve();
-  /** Step 4a: this instance's CLI processes in the Workspaces' Containers. */
-  readonly #processes: ProcessChannel;
+  /** True once storage/service bindings have been initialized for a non-hibernated wake. */
+  #initialized = false;
+  /** Step 4a: this instance's CLI processes in the Workspaces' Containers (lazy so idle WS wakes do zero SQLite/KV work). */
+  #processes: ProcessChannel | undefined;
   /** Hibernatable WebSocket hub: bridges `/ws` and preview sockets and answers idle polls without waking t3. */
   readonly #sockets: HibernatingSocketHub;
   /** The Owner clients' table (settings/clients.ts), one per instance so its DDL runs once, not per request. */
   #ownerClients: OwnerClients | undefined;
-  /** SPI-1389: CLI agents' parked cards, in this object's SQLite. */
-  readonly #parked: ParkedCards;
+  /** SPI-1389: CLI agents' parked cards, in this object's SQLite (lazy so idle WS wakes do zero SQLite/KV work). */
+  #parked: ParkedCards | undefined;
   /** SPI-1404: the runs that bring parked change cards in line with their closed changes, one at a time. */
   #parkedChangesCleared: Promise<void> = Promise.resolve();
 
@@ -241,8 +244,27 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       onRpcActivity: () => Idle.activityTouched(),
       onPreviewOpened: () => Idle.socketOpened(),
       onPreviewClosed: () => Idle.socketClosed(),
+      onWake: () => {
+        const boot = this.boot("ws-wake").catch((error: unknown) => {
+          if (!(error instanceof SafeModeError)) {
+            console.error(JSON.stringify({ t3flare: "ws-wake-boot-failed", error: String(error) }));
+          }
+        });
+        this.ctx.waitUntil(boot);
+      },
     });
     this.#sockets.installAutoResponse();
+  }
+
+  /**
+   * Initializes storage bindings, SQLite tables, and service handles on the first non-hibernated wake.
+   * Keeping this out of the constructor ensures hibernated `webSocketMessage` idle-poll wakes execute
+   * zero SQLite DDL/reads and zero KV reads/writes before returning to hibernation.
+   */
+  #ensureInitialized(): void {
+    if (this.#initialized) return;
+    this.#initialized = true;
+    const { ctx, env } = this;
     // Before any t3 code runs: the `node:fs` shim and FileSystem Layer read this.
     bindStateStorage({ sql: ctx.storage.sql, transactionSync: (closure) => ctx.storage.transactionSync(closure) });
     const wokeFromCleanHibernate = ctx.storage.kv.get<boolean>(RUNTIME_ACTIVE_KEY) === false;
@@ -363,6 +385,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     // keep them until their keep-alive. Closed now, from this object's own list (never Browser Run's account-wide one).
     if (!wokeFromCleanHibernate && env.BROWSER !== undefined)
       ctx.waitUntil(closeLeftoverSessions(env.BROWSER, previewStore(ctx.storage.sql)));
+  }
+
+  #processChannel(): ProcessChannel {
+    this.#ensureInitialized();
+    return this.#processes!;
+  }
+
+  #parkedCards(): ParkedCards {
+    this.#ensureInitialized();
+    return this.#parked!;
   }
 
   /** Hibernatable WebSocket handlers (ADR-0002): active sockets route to Effect, hibernating sockets handle idle polls. */
@@ -495,6 +527,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     readonly expiresAt?: number;
     readonly repo?: { readonly owner: string; readonly name: string };
   }> {
+    this.#ensureInitialized();
     Idle.requestStarted();
     try {
       const { workspaceGitHubToken } = await import("./agents/processRouter.ts");
@@ -524,7 +557,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * open, and ends the runs sent under an older one. Never boots t3, and is not activity (ADR-0003).
    */
   async environmentEpoch(): Promise<number> {
-    return this.#processes.environmentEpoch;
+    return this.#processChannel().environmentEpoch;
   }
 
   /**
@@ -547,6 +580,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * Never boots t3. Not reachable through `fetch`.
    */
   async harness(request: Request, caller: AccessCaller): Promise<Response> {
+    this.#ensureInitialized();
     const [{ handleHarness }, { changesApiOf }, clients, { settingsMcpUrl }] = await Promise.all([
       import("./harness/panel.ts"),
       import("./settings/server.ts"),
@@ -715,6 +749,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * Never logs the key. Never boots t3.
    */
   async modelRelayTarget(input: { readonly endpointId: string }): Promise<ModelRelayTarget> {
+    this.#ensureInitialized();
     const endpointId = String(input.endpointId);
     if (isAntigravityRelayTargetId(endpointId)) {
       return resolveAntigravityRelayTarget(endpointId, {
@@ -727,6 +762,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /** Every configured Antigravity provider instance's `ag-<hash>` relay target id, for the admin leak check (SPI-1462). */
   async antigravityRelayTargetIds(): Promise<ReadonlyArray<string>> {
+    this.#ensureInitialized();
     return antigravityRelayTargetIds(() => this.#readSettingsJson());
   }
 
@@ -753,6 +789,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * are not valid are dropped. Every endpoint is counted, Commissary's included (SPI-1176). Never boots t3.
    */
   async recordUsage(input: unknown): Promise<{ readonly kept: number }> {
+    this.#ensureInitialized();
     const { environmentServices } = await import("./agents/bindings.ts");
     return acceptUsage(input, {
       store: environmentServices().usage,
@@ -768,6 +805,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * running t3 pushes kept readings to its clients within a few seconds (a burst once).
    */
   async recordLimits(input: unknown): Promise<{ readonly kept: number }> {
+    this.#ensureInitialized();
     return this.#limits().record(input);
   }
 
@@ -785,6 +823,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * application (D13). Never boots t3. Open work while it runs, and while a held stream is open (plan D17).
    */
   async settingsMcp(request: Request, caller: AccessCaller): Promise<Response> {
+    this.#ensureInitialized();
     Idle.requestStarted();
     try {
       const [{ handleSettingsMcp }, { settingsStateKey }, clients] = await Promise.all([
@@ -924,7 +963,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     try {
       // An answer's decision is noted on the parked cards now, so a delivery retried after the change's row is pruned
       // still answers with it.
-      parked = noteChangeClosed(this.#parked, id, state);
+      parked = noteChangeClosed(this.#parkedCards(), id, state);
     } catch (error) {
       console.warn(JSON.stringify({ t3flare: "cli-park-clear-failed", change: id, error: String(error) }));
       return;
@@ -971,7 +1010,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
           this.#settingsDeps(),
         ]);
         const cleared = await clearClosedParkedChanges({
-          parked: this.#parked,
+          parked: this.#parkedCards(),
           change: (changeId) => settings.changes.get(changeId),
           question: (requestId) => questions.parkQuestionOf(this.ctx.storage.sql, requestId),
           answer: (card, approve) =>
@@ -1103,6 +1142,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     /** The id the Session's Stop names in `cancelAsk` (plan D9): a Settings server call is stopped by it. */
     readonly stopId?: string;
   }): Promise<McpCallAnswer> {
+    this.#ensureInitialized();
     Idle.requestStarted();
     try {
       const { sessionMcpCall } = await import("./mcp/callStops.ts");
@@ -1122,6 +1162,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * the process's tool handle. Open work while it runs (a held call keeps the idle reset away, review M9).
    */
   async mcpRelay(input: McpRelayInput): Promise<McpRelayAnswer> {
+    this.#ensureInitialized();
     Idle.requestStarted();
     try {
       const [{ relayMessage }, { approveCliTool, cliQuestionAsker, cliThreadState }, { stoppableCall }] =
@@ -1316,7 +1357,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /** Diagnosis and the reboot check: this instance's channel. */
   get processChannel(): ProcessChannel {
-    return this.#processes;
+    return this.#processChannel();
   }
 
   /** Resets the object, as an eviction or deploy does: memory and sockets go, storage stays. */
@@ -1368,6 +1409,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /** Boots t3 if it is not running. Throws SafeModeError in safe mode. */
   boot(trigger: string, request?: Request): Promise<Runtime> {
+    this.#ensureInitialized();
     this.#runtime ??= this.#startRuntime(trigger, request).catch((error) => {
       this.#runtime = undefined;
       throw error;
@@ -1453,12 +1495,17 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   /** Disposes t3's runtime in place: same object, same isolate. The next request or `boot` starts it again. */
-  async stopRuntime(): Promise<void> {
+  async stopRuntime(options: { readonly preserveSockets?: boolean } = {}): Promise<void> {
+    this.#ensureInitialized();
     const runtime = this.#runtime;
     this.#runtime = undefined;
     this.#stopIdleChecks();
     this.#relayAccepted.clear();
-    if (runtime === undefined) return;
+    if (!options.preserveSockets) this.#sockets.closeAllLiveSockets("Environment restarting");
+    if (runtime === undefined) {
+      runRuntimeCleanups();
+      return;
+    }
     const finish = (async () => {
       try {
         await (await runtime).dispose();
@@ -1467,6 +1514,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       } finally {
         currentTerminals()?.dispose();
         resetTerminals();
+        runRuntimeCleanups();
       }
     })();
     this.#disposing = this.#disposing.then(() => finish);
@@ -1579,6 +1627,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /** Runs the Workspace sweep (step 2b); `dry` only reports. Never boots t3: it reads t3's tables directly. */
   async runSweep(options: { readonly dry: boolean }): Promise<SweepReport> {
+    this.#ensureInitialized();
     const { sweep } = await import("./agents/deletion.ts");
     const { environmentServices } = await import("./agents/bindings.ts");
     const store = harnessStore(this.ctx.storage.kv);
@@ -1613,6 +1662,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * Settings server: t3's projection here, the registry, the Grace as stored now, and each Workspace DO.
    */
   async workspacesApi(): Promise<WorkspacesApi> {
+    this.#ensureInitialized();
     const { openTerminals, purgeWorkspace, restoreWorkspace } = await import("./agents/deletion.ts");
     const services = environmentServices();
     const store = harnessStore(this.ctx.storage.kv);
@@ -1675,18 +1725,34 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   /** The last unreadable-tables failure logged, so a failure that stays is logged once. */
   #unreadableLogged: string | undefined;
 
+  #activityResumedSince(checkedIdleSince: number): string | undefined {
+    if (this.#runtime === undefined) return "t3 is no longer running";
+    if (Idle.activity.inFlight > 0) return `${Idle.activity.inFlight} requests in flight`;
+    if (Idle.activity.adminInFlight > 0) return `${Idle.activity.adminInFlight} admin requests in flight`;
+    if (Idle.activity.sockets > 0) return `${Idle.activity.sockets} open preview sockets`;
+    const processes = this.#processChannel().size;
+    if (processes > 0) return `${processes} active CLI processes`;
+    if (Idle.activity.idleSince !== checkedIdleSince) return "activity resumed during idle check";
+    const holds = Idle.activeHolds(Date.now());
+    if (holds.length > 0) return `held by ${holds.join(", ")}`;
+    return undefined;
+  }
+
   /**
    * ADR-0003 + Hibernation: when idle, set one alarm for t3's next due work. If hibernatable
    * WebSockets are connected, detach them and dispose t3 in place so Cloudflare hibernates the DO
    * with edge auto-pong; with no sockets connected, reset via `ctx.abort()` as before.
    */
   async checkIdle(options: { readonly force?: boolean } = {}): Promise<Idle.IdleVerdict & { alarm?: string | null }> {
+    this.#ensureInitialized();
     if (this.#runtime === undefined) return { reset: false, why: "t3 is not running" };
     if (this.#hibernating) return { reset: false, why: "idle transition already in progress" };
-    if (this.#processes.size > 0) return { reset: false, why: `${this.#processes.size} active CLI processes` };
+    const processes = this.#processChannel().size;
+    if (processes > 0) return { reset: false, why: `${processes} active CLI processes` };
     void this.#sweepIfDue().catch(() => undefined);
     const now = new Date();
     const settings = this.#environmentNow();
+    const checkedIdleSince = Idle.activity.idleSince;
     const verdict = Idle.idleVerdict(
       this.ctx.storage.sql,
       now,
@@ -1728,23 +1794,34 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // closed now, not left to Browser Run's 10-minute keep-alive.
       if (this.env.BROWSER !== undefined)
         await closeLeftoverSessions(this.env.BROWSER, previewStore(this.ctx.storage.sql)).catch(() => 0);
+
+      const hibernating = this.#sockets.connectedCount() > 0;
+      if (hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
+      // `ctx.abort()` discards writes not yet durable: on production the alarm was lost without this.
+      await this.ctx.storage.sync();
+      const stored = await this.ctx.storage.getAlarm();
+      const alarm = stored === null ? null : new Date(stored).toISOString();
+
+      // Re-check activity after the async storage/browser awaits so a request, RPC frame, preview
+      // socket, or CLI process that arrived mid-transition aborts hibernation cleanly.
+      const resumedReason = this.#activityResumedSince(checkedIdleSince);
+      if (resumedReason !== undefined) {
+        if (hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, true);
+        return { reset: false, why: resumedReason };
+      }
+
       this.#stopIdleChecks();
       this.#sweepWake.cancelQuiet();
 
       if (this.#sockets.connectedCount() > 0) {
-        // Hibernate in place: detach RPC sockets before disposing t3 so Cloudflare keeps the WebSockets
-        // open with edge auto-pong while evicting the DO's JS runtime and memory.
+        if (!hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
         try {
-          this.#parked.dropAllAllowances();
+          this.#parkedCards().dropAllAllowances();
         } catch {
           // Best-effort cleanup before hibernation.
         }
-        this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, false);
-        await this.ctx.storage.sync();
-        const stored = await this.ctx.storage.getAlarm();
-        const alarm = stored === null ? null : new Date(stored).toISOString();
         const detached = this.#sockets.detachRpcSocketsForHibernation();
-        await this.stopRuntime();
+        await this.stopRuntime({ preserveSockets: true });
         console.log(
           JSON.stringify({
             t3flare: "idle-hibernate",
@@ -1759,10 +1836,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         return { ...verdict, alarm };
       }
 
-      // `ctx.abort()` discards writes not yet durable: on production the alarm was lost without this.
-      await this.ctx.storage.sync();
-      const stored = await this.ctx.storage.getAlarm();
-      const alarm = stored === null ? null : new Date(stored).toISOString();
+      if (hibernating) this.ctx.storage.kv.put(RUNTIME_ACTIVE_KEY, true);
       console.log(
         JSON.stringify({
           t3flare: "idle-reset",
@@ -1795,6 +1869,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   override async alarm(): Promise<void> {
+    this.#ensureInitialized();
     const runtime = this.#runtime === undefined ? undefined : await this.#runtime.catch(() => undefined);
     // An earlier alarm may have displaced the window's close: onAlarm sets it again while the window is open.
     if (
@@ -1849,6 +1924,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    this.#ensureInitialized();
     const url = new URL(request.url);
     if (url.pathname.startsWith("/_t3flare/")) {
       // The Worker verified the caller (access.ts) before forwarding. An admin call holds the Environment up while in

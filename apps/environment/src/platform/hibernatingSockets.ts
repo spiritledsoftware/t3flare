@@ -31,7 +31,6 @@ export type SocketKind = "rpc" | "preview";
 
 export interface SocketAttachment {
   readonly kind: SocketKind;
-  readonly hibernating: boolean;
 }
 
 export type RpcClientFrame =
@@ -42,7 +41,7 @@ export type RpcClientFrame =
 
 /**
  * Classifies an inbound `/ws` Effect RPC JSON frame to distinguish liveness/housekeeping traffic
- * from real user activity.
+ * from real Owner activity.
  */
 export const classifyRpcClientFrame = (message: string | ArrayBuffer): RpcClientFrame => {
   if (typeof message !== "string") return { kind: "rpc" };
@@ -70,7 +69,7 @@ export const classifyRpcClientFrame = (message: string | ArrayBuffer): RpcClient
         typeof record.payload === "object" && record.payload !== null
           ? (record.payload as Record<string, unknown>)
           : undefined;
-      // Only a visible window with recent user input counts as active; an open window left
+      // Only a visible window with recent Owner input counts as active; an open window left
       // untouched overnight stops reporting `recentlyInteracted` after 45 s.
       const active = payload?.visible === true && payload?.recentlyInteracted === true;
       return { kind: "client-activity", id, active };
@@ -203,11 +202,6 @@ class HibernatingSocketBridge {
   detachForHibernation(): void {
     if (this.#detached || this.#closed) return;
     this.#detached = true;
-    try {
-      this.ws.serializeAttachment({ kind: this.kind, hibernating: true } satisfies SocketAttachment);
-    } catch {
-      // Socket already closed.
-    }
     this.#emit("close", { code: 1000, reason: "Environment hibernating", wasClean: true });
     this.#listeners.clear();
   }
@@ -233,6 +227,8 @@ export interface HibernatingSocketHubCallbacks {
   readonly onRpcActivity: () => void;
   readonly onPreviewOpened: () => void;
   readonly onPreviewClosed: () => void;
+  /** Called right before closing a hibernated RPC socket with 1012 so the DO can pre-warm t3's runtime. */
+  readonly onWake?: () => void;
 }
 
 /**
@@ -272,19 +268,16 @@ export class HibernatingSocketHub {
   accept(socket: CfWebSocket, kind: SocketKind): globalThis.WebSocket {
     this.#ctx.acceptWebSocket(socket, [kind]);
     try {
-      socket.serializeAttachment({ kind, hibernating: false } satisfies SocketAttachment);
+      socket.serializeAttachment({ kind } satisfies SocketAttachment);
     } catch {
       // Ignore if mock WebSocket does not implement attachments.
     }
     if (kind === "rpc") this.#callbacks.onRpcOpened();
     else this.#callbacks.onPreviewOpened();
 
-    const release = () => {
-      if (!this.#bridges.delete(socket)) return;
-      if (kind === "rpc") this.#callbacks.onRpcClosed();
-      else this.#callbacks.onPreviewClosed();
-    };
-    const bridge = new HibernatingSocketBridge(socket, kind, release);
+    const bridge = new HibernatingSocketBridge(socket, kind, () => {
+      this.#releaseBridge(socket);
+    });
     this.#bridges.set(socket, bridge);
     return bridge as unknown as globalThis.WebSocket;
   }
@@ -329,33 +322,41 @@ export class HibernatingSocketHub {
       }
       return;
     }
-    // Active user interaction or real RPC request: close with 1012 so the client immediately
-    // reconnects to a freshly booted runtime with live subscriptions.
+    // Active Owner interaction or real RPC request: pre-warm the runtime and close with 1012 so
+    // the client immediately reconnects to a freshly booted runtime with live subscriptions.
+    try {
+      this.#callbacks.onWake?.();
+    } catch {
+      // Never prevent the 1012 close that triggers client reconnect.
+    }
     safeClose(ws, WS_WAKE_CLOSE_CODE, WS_WAKE_CLOSE_REASON);
   }
 
   /** Handles `EnvironmentDO.webSocketClose`. */
   onClose(ws: CfWebSocket, code: number, reason: string, wasClean: boolean): void {
-    const bridge = this.#bridges.get(ws);
-    if (bridge !== undefined) {
-      this.#bridges.delete(ws);
-      if (bridge.kind === "rpc") this.#callbacks.onRpcClosed();
-      else this.#callbacks.onPreviewClosed();
-      bridge.dispatchClose(code, reason, wasClean);
-    }
+    this.#releaseBridge(ws)?.dispatchClose(code, reason, wasClean);
     safeClose(ws, code, reason);
   }
 
   /** Handles `EnvironmentDO.webSocketError`. */
   onError(ws: CfWebSocket, error: unknown): void {
-    const bridge = this.#bridges.get(ws);
-    if (bridge !== undefined) {
-      this.#bridges.delete(ws);
-      if (bridge.kind === "rpc") this.#callbacks.onRpcClosed();
-      else this.#callbacks.onPreviewClosed();
-      bridge.dispatchError(error);
-    }
+    this.#releaseBridge(ws)?.dispatchError(error);
     safeClose(ws, 1011, "WebSocket error");
+  }
+
+  /**
+   * Closes every live (attached) WebSocket with 1012 when the runtime stops or restarts without
+   * hibernating, so Effect listeners unwind, idle socket counts drop to zero, and clients reconnect.
+   */
+  closeAllLiveSockets(reason: string): number {
+    let closed = 0;
+    for (const [ws, bridge] of Array.from(this.#bridges.entries())) {
+      this.#releaseBridge(ws);
+      bridge.dispatchClose(WS_WAKE_CLOSE_CODE, reason, true);
+      safeClose(ws, WS_WAKE_CLOSE_CODE, reason);
+      closed++;
+    }
+    return closed;
   }
 
   /**
@@ -403,6 +404,15 @@ export class HibernatingSocketHub {
       if (!this.#bridges.has(ws)) count++;
     }
     return count;
+  }
+
+  #releaseBridge(ws: CfWebSocket): HibernatingSocketBridge | undefined {
+    const bridge = this.#bridges.get(ws);
+    if (bridge === undefined) return undefined;
+    this.#bridges.delete(ws);
+    if (bridge.kind === "rpc") this.#callbacks.onRpcClosed();
+    else this.#callbacks.onPreviewClosed();
+    return bridge;
   }
 
   #kindOf(ws: CfWebSocket): SocketKind {

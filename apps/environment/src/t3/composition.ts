@@ -229,7 +229,7 @@ import * as CloudSelfUpdate from "../updates/selfUpdate.ts";
 import { layerManagedPolicy } from "./managedPolicy.ts";
 import { layerPeerLinksWithoutCause } from "./peerLinks.ts";
 import * as ConnectService from "../connect/service.ts";
-import { CONNECT_PUBLISH_LOG_KEPT, TRACE_FILES, TRACE_KIB } from "@t3flare/harness-registry";
+import { CONNECT_PUBLISH_LOG_KEPT, TRACE_BATCH_WINDOW_MS, TRACE_FILES, TRACE_KIB } from "@t3flare/harness-registry";
 import { makePublishRecorder } from "../connect/recorder.ts";
 import {
   layerFollowTextGenerationModel,
@@ -242,7 +242,7 @@ import { WORKTREES_ROOT } from "@t3flare/workspace-client";
 export interface CompositionOptions {
   readonly storage: DurableObjectStorage;
   /** Hibernatable WebSocket hub from `EnvironmentDO` (ADR-0002). */
-  readonly sockets?: HibernatingSocketHub;
+  readonly sockets: HibernatingSocketHub;
   /**
    * t3's bootstrap token for the first pairing, from a Worker secret (ADR-0010). Set only while an admin
    * route has armed pairing; otherwise t3 seeds no bootstrap grant.
@@ -307,9 +307,8 @@ export const make = (options: CompositionOptions) => {
         logLevel: "Info",
         traceMinLevel: "Info",
         traceTimingEnabled: false,
-        // t3flare: batch trace flushes to 5 s (vs 200 ms) so span bursts coalesce into one DO SQLite
-        // BLOB append instead of rewriting up to 1 MiB of `t3flare_files` hundreds of times an hour.
-        traceBatchWindowMs: 5_000,
+        // t3flare: coalesce span bursts into DO SQLite appends (`TRACE_BATCH_WINDOW_MS` in harness-registry).
+        traceBatchWindowMs: TRACE_BATCH_WINDOW_MS,
         traceMaxBytes: TRACE_KIB * 1024,
         traceMaxFiles: TRACE_FILES,
         // t3flare: the OTLP endpoints the owner saved in t3's settings, read at boot as t3 reads them (`otlp.ts`).
