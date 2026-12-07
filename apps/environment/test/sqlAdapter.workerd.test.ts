@@ -90,4 +90,35 @@ describe("DO SQLite adapter", () => {
       expect(sqlStats.rowsWritten - before).toBe(3);
     });
   });
+
+  it("DO SQLite refuses ThreadSearch's >50-byte accentInsensitive GLOB; the adapter guards it so scan search succeeds", async () => {
+    await runInDurableObject(env.TEST_OBJECTS.getByName("accent-glob"), async (_instance, state) => {
+      state.storage.sql.exec("CREATE TABLE msgs (id INTEGER PRIMARY KEY, text TEXT)");
+      state.storage.sql.exec("INSERT INTO msgs VALUES (1, 'pelican'), (2, 'pélican'), (3, 'résumé'), (4, 'hello')");
+      const query = `SELECT id FROM msgs WHERE NOT EXISTS (
+        SELECT 1 FROM (SELECT text) AS message, json_each(?) AS substring
+        WHERE instr(lower(message.text), json_extract(substring.value, '$.token')) = 0
+          AND NOT (
+            (json_extract(substring.value, '$.accented') OR instr(CAST(message.text AS BLOB), x'c3') > 0)
+            AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')
+          )
+      ) ORDER BY id`;
+      const longGlob = JSON.stringify([
+        {
+          token: "pelican",
+          accentInsensitive: "*[pP][eEèéêëēĕėęěȅȇẹẻẽếềểễệ][lL][iIìíîïĩīĭįı][cC][aAàáâãäåāăą][nN]*",
+          accented: false,
+        },
+      ]);
+      expect(() => state.storage.sql.exec(query, longGlob).toArray()).toThrow(/LIKE or GLOB pattern too complex/);
+
+      const sql = adaptSqlStorage(state.storage.sql);
+      const errorsBefore = sqlStats.errors.length;
+      expect(sql.exec(query, longGlob).toArray()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+      // Patterns <= 50 UTF-8 bytes still run GLOB directly in DO SQLite.
+      const shortGlob = JSON.stringify([{ token: "pe", accentInsensitive: "*[pP][eEé]*", accented: false }]);
+      expect(sql.exec(query, shortGlob).toArray()).toEqual([{ id: 1 }, { id: 2 }]);
+      expect(sqlStats.errors.length).toBe(errorsBefore);
+    });
+  });
 });

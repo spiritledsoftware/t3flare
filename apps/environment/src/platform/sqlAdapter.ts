@@ -6,6 +6,7 @@
 // | 100 bound parameters                                       | inline escaped literals above 100              |
 // | 5 terms per compound SELECT                                | regroup UNION chains into nested subqueries    |
 // | ~100 view/subquery expansions per statement (production)   | run each CTE alone, pass rows on via json_each |
+// | 50-byte LIKE / GLOB patterns (ThreadSearch accent GLOBs)   | guard accentInsensitive GLOB > 50 bytes to JS  |
 // | storage PRAGMAs t3 reads every minute are not authorized   | answered here with 0 (cost audit F8)          |
 //
 // Everything here is pure text work over `SqlStorage.exec`, so it is tested on Node against real SQLite
@@ -14,6 +15,7 @@ import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 
 export const MAX_BOUND_PARAMETERS = 100;
 export const MAX_COMPOUND_TERMS = 5;
+export const MAX_LIKE_PATTERN_BYTES = 50;
 
 /** What the adapter did since the isolate started; read by the admin health route. */
 export const sqlStats = {
@@ -425,11 +427,31 @@ const counted = (cursor: Rows): Rows => {
  */
 const STORAGE_PRAGMA_READ = /^\s*PRAGMA\s+(auto_vacuum|page_count|freelist_count)\s*;?\s*$/i;
 
+/**
+ * t3's `ThreadSearch.messageHitsQuery` pre-filters scan-mode candidates with
+ * `message.text GLOB json_extract(substring.value, '$.accentInsensitive')`, where `accentInsensitive` expands each
+ * ASCII letter into its Latin accent character class (often >100 UTF-8 bytes even for a single letter). DO SQLite
+ * enforces `SQLITE_MAX_LIKE_PATTERN_LENGTH = 50` bytes on both `LIKE` and `GLOB` and refuses longer patterns with
+ * `LIKE or GLOB pattern too complex`. Guarding the `GLOB` with a 50-byte UTF-8 length check passes accented candidates
+ * through to `ThreadSearch`'s JS `messageMatcher` (which performs the exact accent-insensitive match) while keeping
+ * SQL `instr(lower(...))` filtering intact for ASCII messages and evaluating `GLOB` normally when <= 50 bytes.
+ */
+const ACCENT_GLOB = /\b([A-Za-z_][\w.]*)\s+GLOB\s+(json_extract\([^)]+,\s*'\$\.accentInsensitive'\))/gi;
+
+export const rewriteLongAccentGlobs = (query: string): string =>
+  !query.includes("accentInsensitive")
+    ? query
+    : query.replace(ACCENT_GLOB, (match, lhs: string, patternExpr: string) =>
+        lhs.toUpperCase() === "NOT"
+          ? match
+          : `(length(CAST(${patternExpr} AS BLOB)) > ${MAX_LIKE_PATTERN_BYTES} OR ${match})`,
+      );
+
 /** `exec` with the adapter's rewrites: what t3's SQL client calls through `storageForClient`. */
 export const adaptedExec = (target: SqlStorage, raw: string, params: ReadonlyArray<unknown>): Rows => {
   const pragma = STORAGE_PRAGMA_READ.exec(raw)?.[1];
   if (pragma !== undefined) return rowsCursor([pragma.toLowerCase()], [[0]]);
-  let query = rewriteCompoundSelects(raw);
+  let query = rewriteLongAccentGlobs(rewriteCompoundSelects(raw));
   let bound = params;
   if (params.length > MAX_BOUND_PARAMETERS) {
     sqlStats.statementsInlined++;

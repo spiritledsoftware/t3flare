@@ -8,6 +8,7 @@ import {
   inlineParameters,
   materializeCtes,
   rewriteCompoundSelects,
+  rewriteLongAccentGlobs,
   splitWith,
   sqlLiteral,
 } from "../src/platform/sqlAdapter.ts";
@@ -110,5 +111,44 @@ describe("splitWith and materializeCtes", () => {
 
   it("declines CTEs with column lists", () => {
     expect(materializeCtes(seeded(), "WITH a(x) AS (SELECT 1) SELECT * FROM a")).toBeNull();
+  });
+});
+
+describe("rewriteLongAccentGlobs", () => {
+  it("guards ThreadSearch's accentInsensitive GLOB over 50 UTF-8 bytes and leaves unrelated queries alone", () => {
+    expect(rewriteLongAccentGlobs("SELECT * FROM items WHERE label GLOB '*foo*'")).toBe(
+      "SELECT * FROM items WHERE label GLOB '*foo*'",
+    );
+    const notGlob = "SELECT 1 WHERE message.text NOT GLOB json_extract(substring.value, '$.accentInsensitive')";
+    expect(rewriteLongAccentGlobs(notGlob)).toBe(notGlob);
+
+    const query = `SELECT id FROM msgs WHERE NOT EXISTS (
+      SELECT 1 FROM (SELECT text) AS message, json_each(?) AS substring
+      WHERE instr(lower(message.text), json_extract(substring.value, '$.token')) = 0
+        AND NOT (
+          (json_extract(substring.value, '$.accented') OR instr(CAST(message.text AS BLOB), x'c3') > 0)
+          AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')
+        )
+    ) ORDER BY id`;
+    const rewritten = rewriteLongAccentGlobs(query);
+    expect(rewritten).toContain(
+      "(length(CAST(json_extract(substring.value, '$.accentInsensitive') AS BLOB)) > 50 OR message.text GLOB json_extract(substring.value, '$.accentInsensitive'))",
+    );
+
+    const sql = nodeSqlStorage();
+    sql.exec("CREATE TABLE msgs (id INTEGER PRIMARY KEY, text TEXT)");
+    sql.exec("INSERT INTO msgs VALUES (1, 'pelican'), (2, 'pélican'), (3, 'résumé'), (4, 'hello')");
+    const shortGlob = JSON.stringify([{ token: "fx", accentInsensitive: "*[fF][xX]*", accented: false }]);
+    expect(rows(sql, rewritten, shortGlob)).toEqual(rows(sql, query, shortGlob));
+
+    const longGlob = JSON.stringify([
+      {
+        token: "pelican",
+        accentInsensitive: "*[pP][eEèéêëēĕėęěȅȇẹẻẽếềểễệ][lL][iIìíîïĩīĭįı][cC][aAàáâãäåāăą][nN]*",
+        accented: false,
+      },
+    ]);
+    // Keeps matching ASCII row (1) and passes accented candidates (2, 3) to JS messageMatcher, while filtering ASCII miss (4).
+    expect(rows(sql, rewritten, longGlob)).toEqual([[1], [2], [3]]);
   });
 });
