@@ -8,9 +8,10 @@
 // `vfs_nodes` row, but never deletes unreferenced blobs, unreferenced manifests, or historical `vfs_changes` rows.
 //
 // This module reclaims those orphaned rows safely:
-// - Never runs online while a command (`#running > 0`), sync (`#activeSyncs > 0`), recent `WorkspaceStub` lease
-//   (`__getWorkspaceStub()`), or active `_vfs_sync_operations` (`status IN ('capturing', 'pending')`) may be in flight
-//   (preventing races with both `runPullBlock` and `pullOnceImpl`'s `hasObjects` -> `fetchObjects` -> `applyChanges`).
+// - Never runs online while a command (`#running > 0`), sync (`#activeSyncs > 0`), active VFS mutation
+//   (`#activeFsWrites > 0`), recent `WorkspaceStub` lease (`__getWorkspaceStub()`), or active `_vfs_sync_operations`
+//   (`status IN ('capturing', 'pending')`) may be in flight (preventing races with `runPullBlock`, `pullOnceImpl`,
+//   `MountIndex.ensureIndexed()`, and streamed writes).
 // - Ignores stale `_vfs_sync_operations` rows (`status IN ('failed', 'lost')`, or any row when the Container is
 //   stopped) so crashed syncs never wedge compaction permanently.
 // - When `minBlobAgeMs > 0`, skips blobs whose `last_seen` is newer than `now - minBlobAgeMs`, protecting in-flight
@@ -35,7 +36,7 @@ export const COMPACT_BATCH_SIZE = 80;
  * Sanity bound (ADR-0048) guarding Worker CPU and DO request latency per compaction pass: 200 × 80 = 16,000 blobs
  * (~1–8 GiB depending on chunk size), keeping each pass bounded while draining typical bloat in one run.
  */
-export const DEFAULT_MAX_BATCHES = 200;
+export const MAX_COMPACT_BATCHES = 200;
 
 /**
  * Minimum age of unreferenced blobs during online compaction or after a recent `WorkspaceStub` lease, in ms:
@@ -56,7 +57,7 @@ export const VFS_COMPACT_MIN_REV_DELTA = 100;
 export const VFS_COMPACT_IDLE_MIN_BYTES = 1024 * 1024;
 
 /** KV key storing the last full-compaction baseline `{ rev, size }` so cold wakes skip already-compacted Workspaces. */
-export const VFS_COMPACTED_STATE_KEY = "t3flare:vfs-compacted-rev";
+export const VFS_COMPACTED_STATE_KEY = "t3flare:vfs-compacted";
 
 export interface VfsCompactDeps {
   readonly sql: SqlStorage;
@@ -86,7 +87,7 @@ export interface VfsCompactResult {
   readonly changesDeleted: number;
   readonly sizeBefore: number;
   readonly sizeAfter: number;
-  /** True when all tables were swept to completion; false if `DEFAULT_MAX_BATCHES` stopped a sweep early. */
+  /** True when all tables were swept to completion; false if `MAX_COMPACT_BATCHES` stopped a sweep early. */
   readonly complete: boolean;
 }
 
@@ -167,7 +168,7 @@ const sweepByHash = (
   let complete = true;
   let cursor: Uint8Array | null = null;
 
-  for (let batch = 0; batch < DEFAULT_MAX_BATCHES; batch++) {
+  for (let batch = 0; batch < MAX_COMPACT_BATCHES; batch++) {
     const step = transactionSync(() => {
       const clauses: Array<string> = [];
       const bindings: Array<unknown> = [];
@@ -208,10 +209,79 @@ const sweepByHash = (
     bytes += step.bytes;
     if (step.count < COMPACT_BATCH_SIZE) break;
     cursor = step.next;
-    if (batch === DEFAULT_MAX_BATCHES - 1) complete = false;
+    if (batch === MAX_COMPACT_BATCHES - 1) complete = false;
   }
 
   return { deleted, bytes, complete };
+};
+
+/**
+ * Prunes obsolete `vfs_changes` delete tombstones up to `containerSafe`, keeping repo tombstones past `repoSafe`
+ * (and persisting read-cache scope revision watermarks first whenever any tombstone may be deleted).
+ */
+const pruneChanges = (
+  deps: Pick<VfsCompactDeps, "sql" | "transactionSync">,
+  options: Pick<VfsCompactOptions, "containerRunning" | "keepRepoAfterRev" | "beforePruneChanges">,
+): number => {
+  const { sql, transactionSync } = deps;
+  if (!tableExists(sql, "vfs_changes")) return 0;
+  const containerSafe = containerSafeChangeRev(sql, options.containerRunning);
+  if (containerSafe <= 0) return 0;
+
+  // Persist scope revision watermarks before deleting any tombstone so `readCache.revision()` never moves backwards.
+  options.beforePruneChanges?.();
+
+  const repoPrefix = `${REPO_ROOT}/`;
+  const repoUpper = `${REPO_ROOT}0`;
+  const floors = [containerSafe];
+  if (options.keepRepoAfterRev !== undefined && options.keepRepoAfterRev >= 0) {
+    floors.push(options.keepRepoAfterRev);
+  }
+  const gitFloor = oldestGitReadRev(sql);
+  if (gitFloor !== undefined && gitFloor >= 0) {
+    floors.push(gitFloor);
+  }
+  const repoSafe = Math.max(0, Math.min(...floors));
+
+  return transactionSync(() => {
+    const deleted = () => sql.exec<{ n: number }>("SELECT changes() AS n").toArray()[0]?.n ?? 0;
+    let removed = 0;
+    // a) All tombstones (inside or outside repo) at or below `repoSafe`.
+    if (repoSafe > 0) {
+      sql.exec("DELETE FROM vfs_changes WHERE rev <= ?", repoSafe);
+      removed += deleted();
+    }
+    if (containerSafe > repoSafe) {
+      // b) Tombstones outside `REPO_ROOT` (e.g. `.t3flare/antigravity/*.tmp`, `.t3flare/opencode/*.tmp`,
+      //    `/.computer/output/*`) at or below `containerSafe`.
+      sql.exec(
+        `DELETE FROM vfs_changes
+          WHERE rev > ? AND rev <= ?
+            AND path <> ?
+            AND NOT (path >= ? AND path < ?)`,
+        repoSafe,
+        containerSafe,
+        REPO_ROOT,
+        repoPrefix,
+        repoUpper,
+      );
+      removed += deleted();
+      // c) Duplicate older tombstones for the same path (e.g. `.git/index.lock` deleted repeatedly)
+      //    up to `containerSafe`: every reader only ever inspects the latest tombstone per path.
+      sql.exec(
+        `DELETE FROM vfs_changes
+          WHERE rev <= ?
+            AND EXISTS (
+              SELECT 1 FROM vfs_changes newer
+               WHERE newer.path = vfs_changes.path
+                 AND newer.id > vfs_changes.id
+            )`,
+        containerSafe,
+      );
+      removed += deleted();
+    }
+    return removed;
+  });
 };
 
 /**
@@ -219,7 +289,7 @@ const sweepByHash = (
  * rows from `@cloudflare/computer`'s SQLite VFS.
  */
 export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): VfsCompactResult => {
-  const { sql, transactionSync } = deps;
+  const { sql } = deps;
   const now = (deps.now ?? (() => Date.now()))();
   const sizeBefore = sql.databaseSize;
 
@@ -261,67 +331,7 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
       : { deleted: 0, bytes: 0, complete: true };
 
   // 3. Prune obsolete `vfs_changes` delete tombstones.
-  let changesDeleted = 0;
-  if (tableExists(sql, "vfs_changes")) {
-    // Persist scope revision watermarks before deleting any tombstone so `readCache.revision()` never moves backwards.
-    options.beforePruneChanges?.();
-    const containerSafe = containerSafeChangeRev(sql, options.containerRunning);
-    if (containerSafe > 0) {
-      const repoPrefix = `${REPO_ROOT}/`;
-      const repoUpper = `${REPO_ROOT}0`;
-      const floors = [containerSafe];
-      if (options.keepRepoAfterRev !== undefined && options.keepRepoAfterRev >= 0) {
-        floors.push(options.keepRepoAfterRev);
-      }
-      const gitFloor = oldestGitReadRev(sql);
-      if (gitFloor !== undefined && gitFloor >= 0) {
-        floors.push(gitFloor);
-      }
-      const repoSafe = Math.max(0, Math.min(...floors));
-
-      changesDeleted = transactionSync(() => {
-        const deleted = () => sql.exec<{ n: number }>("SELECT changes() AS n").toArray()[0]?.n ?? 0;
-        let removed = 0;
-        // a) All tombstones (inside or outside repo) at or below `repoSafe`.
-        if (repoSafe > 0) {
-          sql.exec("DELETE FROM vfs_changes WHERE rev <= ?", repoSafe);
-          removed += deleted();
-        }
-        // b) Tombstones outside `REPO_ROOT` (e.g. `.t3flare/antigravity/*.tmp`, `.t3flare/opencode/*.tmp`,
-        //    `/.computer/output/*`) at or below `containerSafe`.
-        if (containerSafe > repoSafe) {
-          sql.exec(
-            `DELETE FROM vfs_changes
-              WHERE rev > ? AND rev <= ?
-                AND path <> ?
-                AND NOT (path >= ? AND path < ?)`,
-            repoSafe,
-            containerSafe,
-            REPO_ROOT,
-            repoPrefix,
-            repoUpper,
-          );
-          removed += deleted();
-        }
-        // c) Duplicate older tombstones for the same path (e.g. `.git/index.lock` deleted repeatedly)
-        //    up to `containerSafe`: every reader only ever inspects the latest tombstone per path.
-        if (containerSafe > repoSafe) {
-          sql.exec(
-            `DELETE FROM vfs_changes
-              WHERE rev <= ?
-                AND EXISTS (
-                  SELECT 1 FROM vfs_changes newer
-                   WHERE newer.path = vfs_changes.path
-                     AND newer.id > vfs_changes.id
-                )`,
-            containerSafe,
-          );
-          removed += deleted();
-        }
-        return removed;
-      });
-    }
-  }
+  const changesDeleted = pruneChanges(deps, options);
 
   return {
     blobsDeleted: blobs.deleted,
@@ -339,8 +349,15 @@ interface CompactedBaseline {
   readonly size: number;
 }
 
+interface OnlineBaseline extends CompactedBaseline {
+  /**
+   * True once a complete online pass ran at `rev` after every blob created at or before `rev` aged past
+   * `ONLINE_BLOB_GRACE_MS` (or ran with zero grace), so no further online scan is needed while `rev` stays unchanged.
+   */
+  readonly drained: boolean;
+}
+
 const parseBaseline = (raw: unknown): CompactedBaseline | undefined => {
-  if (typeof raw === "number" && Number.isFinite(raw)) return { rev: raw, size: 0 };
   if (
     typeof raw === "object" &&
     raw !== null &&
@@ -381,15 +398,19 @@ export class VfsCompactor {
   #activeSyncs = 0;
   #lastStubAt = 0;
   #compactedAt = 0;
-  #baseline: CompactedBaseline | undefined;
+  /** Completed zero-grace compaction watermark (persisted in KV); never stamped by grace-filtered or partial runs. */
+  #fullBaseline: CompactedBaseline | undefined;
+  /** In-memory throttle watermark for online (`alarm()`) passes; split from `#fullBaseline` so partial/grace passes retry cleanly. */
+  #onlineBaseline: OnlineBaseline | undefined;
   #idleScheduled = false;
+  #idleRetryAfter = 0;
 
   constructor(deps: VfsCompactorDeps) {
     this.#deps = deps;
     this.#now = deps.now ?? (() => Date.now());
   }
 
-  /** Tracks an async/streamed VFS write so zero-grace compaction never sweeps staged chunks. */
+  /** Tracks an async/streamed VFS write so compaction never sweeps staged chunks. */
   async trackFsWrite<T>(fn: () => Promise<T>): Promise<T> {
     this.#activeFsWrites++;
     try {
@@ -399,7 +420,7 @@ export class VfsCompactor {
     }
   }
 
-  /** Tracks an active `pull`/`push` sync so online compaction never races with `hasObjects` -> `applyChanges`. */
+  /** Tracks an active `pull`/`push` sync so compaction never races with `hasObjects` -> `applyChanges`. */
   async trackSync<T>(fn: () => Promise<T>): Promise<T> {
     this.#activeSyncs++;
     try {
@@ -417,23 +438,36 @@ export class VfsCompactor {
   /** Resets in-memory scheduling state when a purged Workspace is revived in the same isolate. */
   reset(): void {
     this.#compactedAt = 0;
-    this.#baseline = undefined;
+    this.#fullBaseline = undefined;
+    this.#onlineBaseline = undefined;
     this.#idleScheduled = false;
+    this.#idleRetryAfter = 0;
   }
 
-  #readBaseline(): CompactedBaseline | undefined {
-    this.#baseline ??= parseBaseline(this.#deps.kv.get(VFS_COMPACTED_STATE_KEY));
-    return this.#baseline;
+  #readFullBaseline(): CompactedBaseline | undefined {
+    this.#fullBaseline ??= parseBaseline(this.#deps.kv.get(VFS_COMPACTED_STATE_KEY));
+    return this.#fullBaseline;
+  }
+
+  #tryCurrentRevision(): number | undefined {
+    try {
+      return currentRevision(this.#deps.sql);
+    } catch {
+      return undefined;
+    }
+  }
+
+  #isBusy(now: number): boolean {
+    return (
+      this.#deps.commandsRunning() > 0 ||
+      this.#activeSyncs > 0 ||
+      this.#activeFsWrites > 0 ||
+      (this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS)
+    );
   }
 
   #canZeroGrace(now: number): boolean {
-    return (
-      !this.#deps.containerRunning() &&
-      this.#deps.commandsRunning() === 0 &&
-      this.#activeSyncs === 0 &&
-      this.#activeFsWrites === 0 &&
-      (this.#lastStubAt === 0 || now - this.#lastStubAt >= ONLINE_BLOB_GRACE_MS)
-    );
+    return !this.#deps.containerRunning() && !this.#isBusy(now);
   }
 
   #run(minBlobAgeMs: number): VfsCompactResult {
@@ -455,11 +489,18 @@ export class VfsCompactor {
     if (result.skipped === undefined) {
       const now = this.#now();
       const rev = currentRevision(this.#deps.sql);
+      const prevOnline = this.#onlineBaseline;
+      const prevCompactedAt = this.#compactedAt;
       this.#compactedAt = now;
-      const next: CompactedBaseline = { rev, size: result.sizeAfter };
-      this.#baseline = next;
-      if (minBlobAgeMs === 0 && result.complete) {
-        this.#deps.kv.put(VFS_COMPACTED_STATE_KEY, next);
+      if (result.complete) {
+        const drained =
+          minBlobAgeMs === 0 ||
+          (prevOnline !== undefined && prevOnline.rev === rev && now - prevCompactedAt >= ONLINE_BLOB_GRACE_MS);
+        this.#onlineBaseline = { rev, size: result.sizeAfter, drained };
+        if (minBlobAgeMs === 0) {
+          this.#fullBaseline = { rev, size: result.sizeAfter };
+          this.#deps.kv.put(VFS_COMPACTED_STATE_KEY, this.#fullBaseline);
+        }
       }
       if (result.blobsDeleted > 0 || result.manifestsDeleted > 0 || result.changesDeleted > 0) {
         this.#deps.log?.({
@@ -487,28 +528,33 @@ export class VfsCompactor {
   }
 
   /**
-   * Throttled online compaction from `alarm()` while the Container runs. Skips whenever any command, sync, or recent
-   * `WorkspaceStub` lease could be running `pullOnceImpl`, and skips unchanged VFS revisions on cold wake.
+   * Throttled online compaction from `alarm()` while the Container runs. Skips whenever any command, sync, active
+   * write, or recent `WorkspaceStub` lease could be in flight, and skips unchanged VFS revisions on cold wake.
    */
   maybeCompactOnline(): void {
     if (!this.#deps.eligible()) return;
     const now = this.#now();
     if (now - this.#compactedAt < VFS_COMPACT_INTERVAL_MS) return;
-    if (this.#deps.commandsRunning() > 0 || this.#activeSyncs > 0) return;
-    if (this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS) return;
-    let rev = 0;
-    try {
-      rev = currentRevision(this.#deps.sql);
-    } catch {
-      return;
+    if (this.#isBusy(now)) return;
+    const rev = this.#tryCurrentRevision();
+    if (rev === undefined) return;
+    const full = this.#readFullBaseline();
+    if (full !== undefined && rev === full.rev) return;
+    const online = this.#onlineBaseline;
+    if (online !== undefined && online.rev === rev) {
+      if (online.drained) return;
+      // One follow-up pass after `ONLINE_BLOB_GRACE_MS` elapsed since the earlier online pass at this same `rev`:
+      // every unreferenced blob created at or before `rev` is now past the grace window and can be drained.
+    } else {
+      const anchor = online ?? full;
+      const size = this.#deps.sql.databaseSize;
+      const grew =
+        anchor !== undefined && anchor.size > 0
+          ? size - anchor.size >= VFS_COMPACT_MIN_GROWTH_BYTES
+          : size >= VFS_COMPACT_MIN_GROWTH_BYTES;
+      const advanced = rev - (anchor?.rev ?? 0) >= VFS_COMPACT_MIN_REV_DELTA;
+      if (!grew && !advanced) return;
     }
-    const baseline = this.#readBaseline();
-    if (baseline !== undefined && rev === baseline.rev) return;
-    const size = this.#deps.sql.databaseSize;
-    const baselineRev = baseline?.rev ?? 0;
-    const grew = baseline !== undefined && baseline.size > 0 && size - baseline.size >= VFS_COMPACT_MIN_GROWTH_BYTES;
-    const advanced = rev - baselineRev >= VFS_COMPACT_MIN_REV_DELTA;
-    if (!grew && !advanced) return;
     this.#run(ONLINE_BLOB_GRACE_MS);
   }
 
@@ -517,8 +563,10 @@ export class VfsCompactor {
    * existing bloated objects reclaim dead blobs without waiting for a Container start/stop.
    */
   maybeCompactIdle(): void {
+    const now = this.#now();
     if (
       this.#idleScheduled ||
+      now < this.#idleRetryAfter ||
       !this.#deps.eligible() ||
       this.#deps.containerRunning() ||
       this.#deps.commandsRunning() > 0 ||
@@ -528,14 +576,10 @@ export class VfsCompactor {
       return;
     }
     if (this.#deps.sql.databaseSize < VFS_COMPACT_IDLE_MIN_BYTES) return;
-    let rev = 0;
-    try {
-      rev = currentRevision(this.#deps.sql);
-    } catch {
-      return;
-    }
-    const baseline = this.#readBaseline();
-    if (baseline !== undefined && baseline.rev === rev) {
+    const rev = this.#tryCurrentRevision();
+    if (rev === undefined) return;
+    const full = this.#readFullBaseline();
+    if (full !== undefined && full.rev === rev) {
       this.#idleScheduled = true;
       return;
     }
@@ -551,10 +595,16 @@ export class VfsCompactor {
           this.#idleScheduled = false;
           return;
         }
-        const now = this.#now();
-        const result = this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);
+        const runNow = this.#now();
+        const minAge = this.#canZeroGrace(runNow) ? 0 : ONLINE_BLOB_GRACE_MS;
+        const result = this.#run(minAge);
         if (result.skipped === "sync-active" || !result.complete) {
           this.#idleScheduled = false;
+          this.#idleRetryAfter = 0;
+        } else if (minAge > 0) {
+          this.#idleScheduled = false;
+          this.#idleRetryAfter =
+            this.#lastStubAt > 0 ? this.#lastStubAt + ONLINE_BLOB_GRACE_MS : runNow + ONLINE_BLOB_GRACE_MS;
         }
       })(),
     );
@@ -566,18 +616,14 @@ export class VfsCompactor {
     if (!this.#deps.containerRunning()) {
       await this.#deps.sweepTempFiles().catch(() => undefined);
     }
-    const rev = currentRevision(this.#deps.sql);
-    const baseline = this.#readBaseline();
-    if (options?.force !== true && !this.#deps.containerRunning() && baseline !== undefined && baseline.rev === rev) {
+    const rev = this.#tryCurrentRevision();
+    if (rev === undefined) return skippedCompactResult("no-vfs", this.#deps.sql.databaseSize);
+    const full = this.#readFullBaseline();
+    if (options?.force !== true && !this.#deps.containerRunning() && full !== undefined && full.rev === rev) {
       return skippedCompactResult("already-compacted", this.#deps.sql.databaseSize);
     }
     const now = this.#now();
-    if (
-      this.#deps.containerRunning() &&
-      (this.#deps.commandsRunning() > 0 ||
-        this.#activeSyncs > 0 ||
-        (this.#lastStubAt > 0 && now - this.#lastStubAt < ONLINE_BLOB_GRACE_MS))
-    ) {
+    if ((this.#deps.containerRunning() && this.#isBusy(now)) || this.#activeSyncs > 0) {
       return skippedCompactResult("sync-active", this.#deps.sql.databaseSize);
     }
     return this.#run(this.#canZeroGrace(now) ? 0 : ONLINE_BLOB_GRACE_MS);

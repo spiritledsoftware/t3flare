@@ -176,7 +176,7 @@ const fullSubtreeMaxNodeRev = (sql: SqlStorage, scopeInode: number): number =>
     .exec<{ rev: number | null }>(
       `WITH RECURSIVE sub(inode) AS (
          SELECT ?
-         UNION ALL
+         UNION
          SELECT d.child_inode FROM sub JOIN vfs_dirents d ON d.parent_inode = sub.inode
        )
        SELECT MAX(n.rev) AS rev FROM sub JOIN vfs_nodes n ON n.inode = sub.inode`,
@@ -349,7 +349,7 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
         }
 
         if (prev !== undefined && prev.global === global && prev.rootInode === rootInode) {
-          memo.set(scope, { current: prev, persisted: persisted ?? prev });
+          memo.set(scope, { current: prev, persisted: prev });
           return prev.rev;
         }
 

@@ -418,27 +418,42 @@ export class WorkspaceEnvHost {
 
   /** Create the Workspace root, and remove reader links that no client will close and stale temp files. */
   async prepare(root: string, now: number): Promise<void> {
-    const staleTempMs = this.#staleTempMs();
     const fs = this.#workspace.fs;
 
     await ensureDirectory(fs, root);
-    await fs.mkdir(READERS_DIR, { recursive: true });
+    await ensureDirectory(fs, READERS_DIR);
+    await ensureDirectory(fs, TEMP_DIR);
+    await this.sweepStale(now);
+  }
 
-    for (const entry of await fs.readdir(READERS_DIR)) {
-      const openedAt = Number.parseInt(entry.name, 10);
+  /**
+   * Remove stale reader links and expired temp files without creating missing directories (avoiding unnecessary
+   * `vfs_meta.rev` bumps on idle or already-compacted Workspaces).
+   */
+  async sweepStale(now: number): Promise<void> {
+    const staleTempMs = this.#staleTempMs();
+    const fs = this.#workspace.fs;
 
-      if (Number.isNaN(openedAt) || now - openedAt > STALE_READER_MS) {
-        await fs.rm(`${READERS_DIR}/${entry.name}`, { force: true });
+    const readers = await fs.readdir(READERS_DIR).catch(() => undefined);
+    if (readers !== undefined) {
+      for (const entry of readers) {
+        const openedAt = Number.parseInt(entry.name, 10);
+
+        if (Number.isNaN(openedAt) || now - openedAt > STALE_READER_MS) {
+          await fs.rm(`${READERS_DIR}/${entry.name}`, { force: true });
+        }
       }
     }
 
-    await ensureDirectory(fs, TEMP_DIR);
+    const temps = await fs.readdir(TEMP_DIR).catch(() => undefined);
+    if (temps !== undefined) {
+      for (const entry of temps) {
+        const path = `${TEMP_DIR}/${entry.name}`;
+        const stat = await fs.lstat(path).catch(() => undefined);
 
-    for (const entry of await fs.readdir(TEMP_DIR)) {
-      const path = `${TEMP_DIR}/${entry.name}`;
-
-      if (now - (await fs.lstat(path)).mtime > staleTempMs) {
-        await fs.rm(path, { recursive: true, force: true });
+        if (stat !== undefined && now - stat.mtime > staleTempMs) {
+          await fs.rm(path, { recursive: true, force: true });
+        }
       }
     }
   }

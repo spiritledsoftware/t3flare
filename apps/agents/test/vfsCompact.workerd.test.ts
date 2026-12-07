@@ -55,11 +55,13 @@ describe("compactVfs", () => {
     expect(result.complete).toBe(true);
     expect(result.blobsDeleted).toBeGreaterThanOrEqual(7);
     expect(result.blobBytesFreed).toBeGreaterThanOrEqual(7 * chunkSize);
+    expect(result.manifestsDeleted).toBeGreaterThanOrEqual(7);
     expect(result.changesDeleted).toBeGreaterThanOrEqual(8);
 
     const afterCounts = await p.vfsCounts();
     expect(afterCounts.blobs).toBe(1);
     expect(afterCounts.blobBytes).toBe(1);
+    expect(afterCounts.manifests).toBe(1);
     expect(result.sizeAfter).toBeLessThan(sizeBefore / 2);
 
     // Live file remains byte-for-byte intact.
@@ -115,9 +117,20 @@ describe("compactVfs", () => {
     // Write a 4.5 MiB live file so databaseSize exceeds VFS_COMPACT_MIN_GROWTH_BYTES (4 MiB).
     await p.writeBytes(`${REPO_ROOT}/large.bin`, payload(4_600_000, 9));
     const check = await p.testColdWakeOnlineSkip();
-    expect(check.compacted).toBe(false);
+    expect(check.touchedBlobs).toBe(false);
     // Only reads `vfs_meta` (1 row) without scanning `vfs_blobs` or `vfs_manifests`.
     expect(check.rowsRead).toBeLessThanOrEqual(2);
+  });
+
+  it("does not poison full-compaction baseline when a grace-filtered pass skips fresh blobs", async () => {
+    const p = probe();
+    const file = `${HARNESS_ROOT}/antigravity/conversations/grace.db`;
+    await p.writeBytes(file, payload(128 * 1024, 1));
+    await p.writeBytes(file, payload(128 * 1024, 2));
+    const { afterGrace, afterFull } = await p.testGraceDoesNotPoisonFullBaseline(Date.now());
+    expect(afterGrace.skipped).toBeUndefined();
+    expect(afterGrace.blobsDeleted).toBeGreaterThanOrEqual(1);
+    expect(afterFull.skipped).toBe("already-compacted");
   });
 
   it("prunes non-repo and duplicate tombstones while keeping repo tombstones past floor and monotonic revisions", async () => {
@@ -263,6 +276,13 @@ describe("WorkspaceDO.compact", () => {
     const ws = () => bindings.WORKSPACE.get(bindings.WORKSPACE.idFromName(name));
     expect(await ws().makeEmpty({ id: name })).toEqual({ ok: null });
 
+    // Create `${HARNESS_ROOT}/tmp/fresh.tmp` too: `sweepTempFiles()` must NOT bump `vfs_meta.rev` when
+    // `${HARNESS_ROOT}/tmp` exists with only fresh files, otherwise the second `compact()` could never skip.
+    expect(
+      await ws().fs({ op: "write", path: `${HARNESS_ROOT}/tmp/fresh.tmp`, data: new TextEncoder().encode("ok") }),
+    ).toEqual({
+      ok: null,
+    });
     const path = `${HARNESS_ROOT}/antigravity/conversations/live.db`;
     let latest = payload(256 * 1024, 0);
     for (let i = 1; i <= 6; i++) {
@@ -270,14 +290,15 @@ describe("WorkspaceDO.compact", () => {
       expect(await ws().fs({ op: "write", path, data: latest })).toEqual({ ok: null });
     }
 
-    // Explicit `compact()` reclaims any remaining unreferenced blobs (if idle compaction hasn't already drained them)
+    // Explicit `compact()` reclaims unreferenced blobs (mutating `fs` writes never schedule idle compaction)
     // and leaves SQLite size well below the 6 × 256 KiB (~1.5 MiB) pre-compaction footprint.
     const compact = await ws().compact();
     expect(compact.skipped).toBeUndefined();
     expect(compact.complete).toBe(true);
+    expect(compact.blobsDeleted).toBeGreaterThanOrEqual(5);
     expect(compact.sizeAfter).toBeLessThan(700 * 1024);
 
-    // Second compact with no new writes skips cleanly as already-compacted.
+    // Second compact with `${HARNESS_ROOT}/tmp` present and no new writes skips cleanly as already-compacted.
     const noop = await ws().compact();
     expect(noop.skipped).toBe("already-compacted");
 

@@ -5,7 +5,12 @@
 //
 // It is a plain DurableObject: computer reaches it through `__getWorkspaceStub()` with raw Workers RPC, and its Worker
 // Shell calls back into it through `WorkspaceServiceProxy` (exported by the Worker's entry).
-import { Workspace as ComputerWorkspace, type WorkspaceBackend, type WorkspaceStub } from "@cloudflare/computer";
+import {
+  Workspace as ComputerWorkspace,
+  type WorkspaceBackend,
+  type WorkspaceSpan,
+  type WorkspaceStub,
+} from "@cloudflare/computer";
 import {
   ContainerBackend,
   type ContainerLaunchSpec,
@@ -399,6 +404,18 @@ const REPO_SIZES_KEY = "t3flare:repo-sizes";
 /** t3's repository probe, answered from the Workspace's own files when it was never answered (`#emulatedRead`). */
 const VCS_DETECT = "rev-parse --is-inside-work-tree --show-toplevel --git-common-dir";
 
+/** No-op span handle passed to `ComputerWorkspace`'s `observer` callbacks (only lifecycle tracking is needed). */
+const NOOP_SPAN: WorkspaceSpan = { setAttribute() {} };
+
+/** `ComputerWorkspace` filesystem mutation spans tracked by `VfsCompactor` so compaction never races staged writes. */
+const TRACKED_FS_SPANS = new Set([
+  "workspace.fs.writeFile",
+  "workspace.fs.rm",
+  "workspace.fs.rename",
+  "workspace.fs.mkdir",
+  "workspace.fs.symlink",
+]);
+
 const ContainerHost = withWorkspaceContainer(class extends DurableObject<WorkspaceEnv> {});
 
 export class WorkspaceDO extends ContainerHost {
@@ -681,9 +698,35 @@ export class WorkspaceDO extends ContainerHost {
       kv: ctx.storage.kv,
       transactionSync: <T>(closure: () => T): T => ctx.storage.transactionSync(closure),
     });
+    this.#compactor = new VfsCompactor({
+      sql: ctx.storage.sql,
+      kv: ctx.storage.kv,
+      transactionSync: <T>(closure: () => T): T => ctx.storage.transactionSync(closure),
+      waitUntil: (promise) => ctx.waitUntil(promise),
+      workspaceId: () => this.#workspaceId() ?? null,
+      eligible: () => !this.#isDestroyed() && !this.#isBuilder() && !this.#isAuthRunner(),
+      containerRunning: () => this.containerRunning(),
+      commandsRunning: () => this.#running,
+      lastCaptureRev: () => ctx.storage.kv.get<LastCapture>(LAST_CAPTURE_KEY)?.rev,
+      persistScopeRevisions: () => {
+        this.#reads.revision("repo", { persist: true });
+        this.#reads.revision("git-dir", { persist: true });
+      },
+      sweepTempFiles: () => this.#sweepTempFiles(),
+      log: (event) => console.log(JSON.stringify(event)),
+    });
     const skillSet = this.#skillSet;
     this.#workspace = new ComputerWorkspace({
       storage: ctx.storage,
+      // Track every sync (including `SessionDO` post-exec `pullOnceImpl`) and fs mutation so VFS compaction
+      // never races in-flight pulls, pushes, or streamed writes regardless of command duration.
+      observer: {
+        span: (name, _attrs, run) => {
+          if (name.startsWith("workspace.sync.")) return this.#compactor.trackSync(() => run(NOOP_SPAN));
+          if (TRACKED_FS_SPANS.has(name)) return this.#compactor.trackFsWrite(() => run(NOOP_SPAN));
+          return run(NOOP_SPAN);
+        },
+      },
       // The Environment skill set appears read-only: a write under the mount fails with EROFS, and a set of another
       // hash replaces the copy (`takeEnvironmentSkills`).
       mounts: { [SKILLS_MOUNT]: skillSetMount(skillSet) },
@@ -718,23 +761,6 @@ export class WorkspaceDO extends ContainerHost {
         staleTempMs: () => TEMP_FILES_HOURS * 3_600_000,
       },
     );
-    this.#compactor = new VfsCompactor({
-      sql: ctx.storage.sql,
-      kv: ctx.storage.kv,
-      transactionSync: <T>(closure: () => T): T => ctx.storage.transactionSync(closure),
-      waitUntil: (promise) => ctx.waitUntil(promise),
-      workspaceId: () => this.#workspaceId() ?? null,
-      eligible: () => !this.#isDestroyed() && !this.#isBuilder() && !this.#isAuthRunner(),
-      containerRunning: () => this.containerRunning(),
-      commandsRunning: () => this.#running,
-      lastCaptureRev: () => ctx.storage.kv.get<LastCapture>(LAST_CAPTURE_KEY)?.rev,
-      persistScopeRevisions: () => {
-        this.#reads.revision("repo", { persist: true });
-        this.#reads.revision("git-dir", { persist: true });
-      },
-      sweepTempFiles: () => this.#sweepTempFiles(),
-      log: (event) => console.log(JSON.stringify(event)),
-    });
     const { BASH_ENV: _bashEnv, ...terminalEnv } = COMMAND_ENV;
     this.#terminalSync = new TerminalSync({
       now: () => Date.now(),
@@ -1187,7 +1213,7 @@ export class WorkspaceDO extends ContainerHost {
       },
     );
     await this.#priorChecked;
-    await this.#workspace.ready();
+    await this.#compactor.trackFsWrite(() => this.#workspace.ready());
     // Once a wake, before any command can read one; the alarm sweeps again while the Container runs.
     this.#secretsSwept ??= this.#sweepSecretFiles();
     await this.#secretsSwept;
@@ -1732,14 +1758,12 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /**
-   * Sweeps stale `${HARNESS_ROOT}/tmp` files (older than `TEMP_FILES_HOURS`) and reader links via
-   * `WorkspaceEnvHost.prepare`, only when `${HARNESS_ROOT}/tmp` already exists so empty Workspaces stay untouched.
+   * Sweeps stale `${HARNESS_ROOT}/tmp` files (older than `TEMP_FILES_HOURS`) and reader links without creating
+   * directories, so idle or already-compacted Workspaces never bump `vfs_meta.rev`.
    */
   async #sweepTempFiles(): Promise<void> {
     if (this.#isDestroyed() || this.#isBuilder() || this.#isAuthRunner()) return;
-    const exists = await this.#workspace.fs.stat(`${HARNESS_ROOT}/tmp`).catch(() => undefined);
-    if (exists === undefined) return;
-    await this.#host.prepare(WORKSPACE_ROOT, Date.now());
+    await this.#host.sweepStale(Date.now());
   }
 
   /** Runs VFS compaction now (called by Sweep on tombstoned Workspaces, reclaiming dead blobs and tombstones). */
@@ -1817,7 +1841,9 @@ export class WorkspaceDO extends ContainerHost {
   async fs(op: FsOp): Promise<FsAnswer<unknown>> {
     this.#alive();
     await this.#ready();
-    this.#compactor.maybeCompactIdle();
+    if (op.op !== "write" && op.op !== "mkdir" && op.op !== "remove" && op.op !== "rename") {
+      this.#compactor.maybeCompactIdle();
+    }
     const ops = fileOps(this.#workspace);
     switch (op.op) {
       case "stat":
@@ -1896,7 +1922,7 @@ export class WorkspaceDO extends ContainerHost {
         allowed: allowed !== undefined,
         emulated: allowed?.name === "remotes",
       });
-      if (decision === "stale") return this.#stale(run, key, stored);
+      if (decision === "stale") return this.#stale(run, key, stored ?? null);
       if (decision === "run-starting-container") {
         startedBy = allowed!.name;
         console.log(
@@ -2038,7 +2064,7 @@ export class WorkspaceDO extends ContainerHost {
   async #stale(
     run: GitRun,
     key: string,
-    prefetched?: { readonly rev: number; readonly answer: CachedAnswer },
+    prefetched?: { readonly rev: number; readonly answer: CachedAnswer } | null,
   ): Promise<GitAnswer> {
     const global = currentRevision(this.ctx.storage.sql);
     const memoKey = `${key} ${gitOutputCut(run.maxOutputBytes)}`;
@@ -2047,7 +2073,7 @@ export class WorkspaceDO extends ContainerHost {
     const started = Date.now();
     // SPI-1375: a last answer the Container cut is only a head, which a patch would change in length and not in truth;
     // it is answered as it is, its cut flagged, so the router gives t3 its head past t3's cap.
-    const own = prefetched ?? this.#reads.last(key);
+    const own = prefetched === undefined ? this.#reads.last(key) : (prefetched ?? undefined);
     const ownAnswer = own === undefined ? undefined : keptFor(own.answer, run.maxOutputBytes);
     let outcome: StaleOutcome;
     if (ownAnswer !== undefined && gitAnswerOf(ownAnswer).cut !== undefined)
@@ -3221,7 +3247,6 @@ export class WorkspaceDO extends ContainerHost {
     const environment = environmentStub(this.env.ENVIRONMENT);
     await dropOrphanedRuns(this.#runCancels, () => environment.environmentEpoch());
     await this.#sweepSecretFiles();
-    this.#compactor.maybeCompactOnline();
     const lastUse = (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? 0;
     const held = idleStopHeld(this.#holdSources(), this.#terminalHold());
     if (this.#running === 0 && !held && Date.now() - lastUse >= this.#idleMs()) {
@@ -3237,6 +3262,7 @@ export class WorkspaceDO extends ContainerHost {
       await this.stopContainer();
       return;
     }
+    this.#compactor.maybeCompactOnline();
     // A step whose exec failed, or that never ran (only passive reads connected), runs here, not awaited, whoever
     // calls next (ADR-0032's Global mise config refinement, ADR-0047 §7).
     if (this.#steps.catchUp(this.#runtime))

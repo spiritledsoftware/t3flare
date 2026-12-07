@@ -279,10 +279,9 @@ export class VfsProbe extends DurableObject {
   }
 
   /** Exercises `VfsCompactor.maybeCompactOnline()` after a simulated cold wake to verify unchanged rev skips scanning. */
-  async testColdWakeOnlineSkip(): Promise<{ readonly rowsRead: number; readonly compacted: boolean }> {
+  async testColdWakeOnlineSkip(): Promise<{ readonly rowsRead: number; readonly touchedBlobs: boolean }> {
     await this.#workspace.ready();
-    // 1. Complete a zero-grace compaction so KV baseline `{ rev, size }` is persisted.
-    const makeCompactor = (sql: SqlStorage, onLog: () => void) =>
+    const makeCompactor = (sql: SqlStorage, containerRunning: boolean) =>
       new VfsCompactor({
         sql,
         kv: this.ctx.storage.kv,
@@ -290,14 +289,32 @@ export class VfsProbe extends DurableObject {
         waitUntil: (promise) => this.ctx.waitUntil(promise),
         workspaceId: () => "probe",
         eligible: () => true,
-        containerRunning: () => true,
+        containerRunning: () => containerRunning,
         commandsRunning: () => 0,
         lastCaptureRev: () => undefined,
         persistScopeRevisions: () => undefined,
         sweepTempFiles: () => Promise.resolve(),
-        log: () => onLog(),
       });
-    const first = new VfsCompactor({
+    // 1. Complete a zero-grace compaction so KV baseline `{ rev, size }` is persisted.
+    await makeCompactor(this.ctx.storage.sql, false).compactNow({ force: true });
+
+    // 2. Simulate cold wake: brand-new VfsCompactor instance while Container is running, no writes since.
+    const metered = this.#meterSql();
+    makeCompactor(metered.proxy, true).maybeCompactOnline();
+    return {
+      rowsRead: metered.read(),
+      touchedBlobs: metered.queries().some((q) => q.includes("vfs_blobs") || q.includes("vfs_manifests")),
+    };
+  }
+
+  /** Verifies that a grace-filtered run (e.g., recent `WorkspaceStub` lease) does not poison `#fullBaseline`. */
+  async testGraceDoesNotPoisonFullBaseline(startMs: number): Promise<{
+    readonly afterGrace: VfsCompactResult;
+    readonly afterFull: VfsCompactResult;
+  }> {
+    await this.#workspace.ready();
+    let clock = startMs;
+    const compactor = new VfsCompactor({
       sql: this.ctx.storage.sql,
       kv: this.ctx.storage.kv,
       transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
@@ -309,17 +326,16 @@ export class VfsProbe extends DurableObject {
       lastCaptureRev: () => undefined,
       persistScopeRevisions: () => undefined,
       sweepTempFiles: () => Promise.resolve(),
+      now: () => clock,
     });
-    await first.compactNow({ force: true });
-
-    // 2. Simulate cold wake: brand-new VfsCompactor instance while Container is running, no writes since.
-    let compacted = false;
-    const metered = this.#meterSql();
-    const afterWake = makeCompactor(metered.proxy, () => {
-      compacted = true;
-    });
-    afterWake.maybeCompactOnline();
-    return { rowsRead: metered.read(), compacted };
+    // Simulate a stub lease right before container stop: onContainerStopped runs with ONLINE_BLOB_GRACE_MS.
+    compactor.noteStubIssued();
+    await compactor.onContainerStopped();
+    // Advance clock past grace; compactNow() without `force` must still reclaim the dead blobs, NOT skip.
+    clock += 6 * 60_000;
+    const afterGrace = await compactor.compactNow();
+    const afterFull = await compactor.compactNow();
+    return { afterGrace, afterFull };
   }
 
   /** Sets `container-shell` push cursor/watermark for testing `vfs_changes` pruning while Container runs. */
@@ -344,9 +360,12 @@ export class VfsProbe extends DurableObject {
 
   #meterSql() {
     let rowsRead = 0;
+    const seen: Array<string> = [];
     const raw = this.ctx.storage.sql;
+    // SAFETY: `readCache` and `VfsCompactor` only call `exec` (`toArray`/`one`/`[Symbol.iterator]`) and `databaseSize`.
     const proxy = {
       exec: (query: string, ...bindings: Array<unknown>) => {
+        seen.push(query);
         const cursor = raw.exec(query, ...bindings);
         let accounted = 0;
         const syncCount = () => {
@@ -391,13 +410,22 @@ export class VfsProbe extends DurableObject {
     return {
       proxy,
       read: () => rowsRead,
+      queries: () => seen,
       reset: () => {
         rowsRead = 0;
+        seen.length = 0;
       },
     };
   }
 
-  #reuseMeter: { readonly proxy: SqlStorage; readonly read: () => number; readonly reset: () => void } | undefined;
+  #reuseMeter:
+    | {
+        readonly proxy: SqlStorage;
+        readonly read: () => number;
+        readonly queries: () => ReadonlyArray<string>;
+        readonly reset: () => void;
+      }
+    | undefined;
   #reuseCache: ReturnType<typeof readCache> | undefined;
 
   /** Measures `readCache.revision(scope)` with a fresh or reused instance, returning both the rev and SQLite `rowsRead`. */
@@ -428,7 +456,8 @@ export class VfsProbe extends DurableObject {
 
     // Brute-force reference query (old implementation) for exact equivalence and rowsRead comparison.
     const ref = this.#meterSql();
-    const segments = scope === "git-dir" ? ["workspace", "repo", ".git"] : ["workspace", "repo"];
+    const repoSegments = REPO_ROOT.split("/").filter(Boolean);
+    const segments = scope === "git-dir" ? [...repoSegments, ".git"] : repoSegments;
     const prefix = `/${segments.join("/")}`;
     let inode: number | undefined = 1;
     for (const name of segments) {
