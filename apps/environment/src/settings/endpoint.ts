@@ -915,7 +915,9 @@ export const handleSettingsMcp = async (
         ),
       // The client went away unanswered: the change is withdrawn (its close line says `cut`), and a response that arrives
       // later applies nothing.
-      onCut: async () => void (await withdrawOwnerChange(server, record.id, "stop", true)),
+      onCut: async () => {
+        await withdrawOwnerChange(server, record.id, "stop", true);
+      },
     });
   };
 

@@ -109,5 +109,3 @@ export default {
   open,
   constants,
 };
-
-void store;

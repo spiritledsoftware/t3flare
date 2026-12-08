@@ -71,7 +71,7 @@ const commissary = (): { readonly url: string; readonly key: string } => {
 };
 
 const { url: COMMISSARY_URL, key: KEY } = commissary();
-const { stage, report, handles, clean, check, leaks, fail, finish } = relayEvidence([KEY]);
+const { stage, report, clean, check, leaks, fail, finish } = relayEvidence([KEY]);
 if (COMMISSARY_URL === "" || KEY === "") {
   fail(
     "the run needs the owner's Commissary URL and key (MODEL_PROXY_URL and MODEL_PROXY_API_KEY in the shell or dev.env)",
@@ -425,5 +425,4 @@ report.relayLog = {
 };
 check("no key and no handle in either Worker's log", !leaks(all.text), { bytes: all.workers });
 check("no log names a Model proxy key route grant", !all.text.includes('"t3flare":"model-key"'));
-void handles;
 finish();

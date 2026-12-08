@@ -61,6 +61,8 @@ export interface StaleShape {
   readonly paths?: ReadonlyArray<string>;
   /** `ls-files --others --with-tree=HEAD`: a path HEAD has is not listed. */
   readonly withTree?: boolean;
+  /** `--full-index` (patch) or `--no-abbrev` (raw stats): emit full 40-char OIDs (t3 since v0.1.15). */
+  readonly fullIndex?: boolean;
 }
 
 const REVIEW_PREFIX = [
@@ -92,9 +94,11 @@ const OTHERS_SHAPE = ["ls-files", "--others", "--exclude-standard", "-z", "--"];
 const WITH_TREE = "--with-tree=HEAD";
 const OTHERS_WITH_TREE_SHAPE = ["ls-files", "--others", "--exclude-standard", WITH_TREE, "-z", "--"];
 /** The review reads' tails, before the base: the patch read and the stats read (t3's `getReviewDiffPreview`). */
-const REVIEW_MODES: ReadonlyArray<readonly [ReadonlyArray<string>, StaleKind]> = [
-  [["--patch"], "review-patch"],
-  [["--raw", "--numstat", "-z"], "review-stats"],
+const REVIEW_MODES: ReadonlyArray<readonly [ReadonlyArray<string>, StaleKind, boolean]> = [
+  [["--patch"], "review-patch", false],
+  [["--patch", "--full-index"], "review-patch", true],
+  [["--raw", "--numstat", "-z"], "review-stats", false],
+  [["--raw", "--no-abbrev", "--numstat", "-z"], "review-stats", true],
 ];
 /** How t3 names one file of the diff panel: its path, and a rename's previous path, each a literal pathspec. */
 const PATHSPEC = ":(top,literal)";
@@ -138,9 +142,11 @@ export const kindOf = (
   const dashes = rest.indexOf("--");
   const base = rest[dashes - 1];
   if (dashes < 1 || base === undefined || !(base === "HEAD" || /^[0-9a-f]{40}$/.test(base))) return undefined;
-  const kind = REVIEW_MODES.find(([mode]) => same(rest.slice(0, dashes - 1), mode))?.[1];
+  const matched = REVIEW_MODES.find(([mode]) => same(rest.slice(0, dashes - 1), mode));
   const one = pathspecs(rest.slice(dashes + 1));
-  return kind === undefined || one === undefined ? undefined : { kind, base, ...one };
+  return matched === undefined || one === undefined
+    ? undefined
+    : { kind: matched[1], base, ...one, ...(matched[2] ? { fullIndex: true } : {}) };
 };
 
 /** Whether `path` is `dir` or lies under it (repo-relative). */
@@ -387,7 +393,10 @@ const patchRecords = async (
 };
 
 /** git's raw record of a change: it names the working tree's blob only when the file is its index entry unchanged. */
-const rawOf = (change: Changed) => fileRaw(change, change.indexed);
+const rawOf =
+  (fullIndex: boolean) =>
+  (change: Changed): string =>
+    fileRaw(change, change.indexed, { fullIndex });
 
 const parseNumstat = (stdout: string): Array<AnswerRecord> => {
   const out: Array<AnswerRecord> = [];
@@ -426,11 +435,16 @@ const parseRawNumstat = (
 const patchNumstat = (stdout: string, journal: ReadonlyArray<string>, repo: RepoFacts): Promise<string> =>
   patchRecords([{ records: parseNumstat(stdout), render: fileNumstat }], journal, repo);
 
-const patchStats = (stdout: string, journal: ReadonlyArray<string>, repo: RepoFacts): Promise<string> => {
+const patchStats = (
+  stdout: string,
+  journal: ReadonlyArray<string>,
+  repo: RepoFacts,
+  fullIndex = false,
+): Promise<string> => {
   const { raw, numstat } = parseRawNumstat(stdout);
   return patchRecords(
     [
-      { records: raw, render: rawOf },
+      { records: raw, render: rawOf(fullIndex) },
       { records: numstat, render: fileNumstat },
     ],
     journal,
@@ -458,8 +472,17 @@ const sectionPaths = (header: string): ReadonlyArray<string> => {
   return match === null ? [] : [match[1]!, match[2]!];
 };
 
-const patchReview = (stdout: string, journal: ReadonlyArray<string>, repo: RepoFacts): Promise<string> =>
-  patchRecords([{ records: parseSections(stdout), render: filePatch }], journal, repo);
+const patchReview = (
+  stdout: string,
+  journal: ReadonlyArray<string>,
+  repo: RepoFacts,
+  fullIndex = false,
+): Promise<string> =>
+  patchRecords(
+    [{ records: parseSections(stdout), render: (change) => filePatch(change, { fullIndex }) }],
+    journal,
+    repo,
+  );
 
 const patchOthers = async (
   stdout: string,
@@ -506,9 +529,9 @@ export const patchAnswer = (
     case "ls-files-others":
       return patchOthers(stdout, journal, repo, shape.withTree === true);
     case "review-patch":
-      return patchReview(stdout, journal, repo);
+      return patchReview(stdout, journal, repo, shape.fullIndex === true);
     case "review-stats":
-      return patchStats(stdout, journal, repo);
+      return patchStats(stdout, journal, repo, shape.fullIndex === true);
   }
 };
 
@@ -532,8 +555,9 @@ const computeOneFile = async (shape: StaleShape, repo: RepoFacts): Promise<strin
   if (repo.base === null) return undefined;
   const changes = await changesOf(paths, repo);
   if (mayPairInexactly(changes)) return undefined;
-  if (shape.kind === "review-patch") return sorted(rendered(changes, filePatch));
-  return sorted(rendered(changes, rawOf)) + sorted(rendered(changes, fileNumstat));
+  if (shape.kind === "review-patch")
+    return sorted(rendered(changes, (change) => filePatch(change, { fullIndex: shape.fullIndex === true })));
+  return sorted(rendered(changes, rawOf(shape.fullIndex === true))) + sorted(rendered(changes, fileNumstat));
 };
 
 export { latin1 };

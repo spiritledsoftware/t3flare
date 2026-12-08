@@ -1998,16 +1998,6 @@ const m5a = async () => {
   {
     const list = async () => ((await modernCall("tools/list")).json?.result?.tools ?? []).map((t: any) => t.name);
     const env = await environment();
-    const write = async () =>
-      structured(
-        await modernCall("tools/call", {
-          name: "change_environment",
-          arguments: {
-            expectedRevision: env.revision,
-            settings: { containerIdleMinutes: Math.max(1, Number(env.resolved.containerIdleMinutes) - 1) },
-          },
-        }),
-      ) ?? null;
     const on = await list();
     await setAccess({ writes: false });
     const readOnly = {
@@ -2026,7 +2016,6 @@ const m5a = async () => {
     };
     await setAccess({ enabled: true, writes: true });
     const back = await list();
-    void write;
     const ok =
       on.length === 13 &&
       readOnly.tools.every((n: string) => !/^change_|^start_/.test(n)) &&

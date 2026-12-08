@@ -879,7 +879,9 @@ export class WorkspaceDO extends ContainerHost {
           env: this.#envWithVariables(env),
         });
       },
-      kill: async (markers) => void (await this.#killMarkers(markers)),
+      kill: async (markers) => {
+        await this.#killMarkers(markers);
+      },
       baseEnv: terminalEnv,
       remember: (markers) => ctx.storage.kv.put(PROCESS_MARKERS_KEY, [...markers]),
       remembered: () => ctx.storage.kv.get<ReadonlyArray<ProcessMarker>>(PROCESS_MARKERS_KEY) ?? [],

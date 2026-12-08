@@ -8,29 +8,46 @@ export const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDe
 /** `name@1.2.3(peer@4)(patch_hash=…)` → `name@1.2.3`. */
 export const bareKey = (key: string) => key.replace(/^(@?[^@]+@[^(]+).*$/, "$1");
 
+export interface ClosureOptions {
+  /**
+   * When set, an optional peer edge (`peerDependenciesMeta[dep].optional === true`) is followed only if the dependency's
+   * package name is in this set. Omit to follow every edge in the lockfile as recorded.
+   */
+  readonly optionalPeerNames?: ReadonlySet<string> | undefined;
+}
+
 /**
  * The snapshot keys (`name@version(peers…)`) reachable from the given importers: everything those importers install.
  * Workspace links are not followed; list every importer you want.
  */
-export const closure = (lock: Json, importers: Iterable<string>): Set<string> => {
+export const closure = (lock: Json, importers: Iterable<string>, options: ClosureOptions = {}): Set<string> => {
+  const { optionalPeerNames } = options;
   const reachable = new Set<string>();
-  const visit = (deps: Json | undefined, fromImporter: boolean) => {
+  const visit = (deps: Json | undefined, parentKey: string | undefined) => {
+    const peerMeta =
+      parentKey !== undefined && optionalPeerNames !== undefined
+        ? (lock.packages?.[bareKey(parentKey)]?.peerDependenciesMeta as
+            | Record<string, { optional?: boolean }>
+            | undefined)
+        : undefined;
     for (const [name, entry] of Object.entries(deps ?? {})) {
-      const version: string = fromImporter ? entry.version : entry;
+      const version: string = parentKey === undefined ? entry.version : entry;
       if (version.startsWith("link:")) continue;
+      if (optionalPeerNames !== undefined && peerMeta?.[name]?.optional === true && !optionalPeerNames.has(name))
+        continue;
       // An alias (`vite: npm:@voidzero-dev/vite-plus-core@…`) records the real package's own key.
       const key = /^\d/.test(version) ? `${name}@${version}` : version;
       if (reachable.has(key)) continue;
       reachable.add(key);
       const snapshot = lock.snapshots?.[key] as Json | undefined;
-      visit(snapshot?.dependencies, false);
-      visit(snapshot?.optionalDependencies, false);
+      visit(snapshot?.dependencies, key);
+      visit(snapshot?.optionalDependencies, key);
     }
   };
   for (const dir of importers) {
     const importer = lock.importers?.[dir] as Json | undefined;
     if (importer === undefined) throw new Error(`the lock has no importer ${dir}`);
-    for (const field of DEPENDENCY_FIELDS) visit(importer[field], true);
+    for (const field of DEPENDENCY_FIELDS) visit(importer[field], undefined);
   }
   return reachable;
 };

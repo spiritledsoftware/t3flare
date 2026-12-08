@@ -53,9 +53,14 @@ import * as ProviderProcesses from "t3/src/process/providerProcesses.ts";
 import * as ExternalLauncher from "t3/src/process/externalLauncher.ts";
 import * as PullRequestHttp from "t3/src/pullRequest/http.ts";
 import * as SpeechModelStore from "t3/src/speech/SpeechModelStore.ts";
+import * as LocalSpeechSynthesis from "t3/src/speech/LocalSpeechSynthesis.ts";
+import * as MathSpeech from "t3/src/speech/MathSpeech.ts";
+import * as SpeechAligner from "t3/src/speech/SpeechAligner.ts";
 import * as SpeechService from "t3/src/speech/SpeechService.ts";
 import * as CloudSpeech from "t3/src/speech/CloudSpeech.ts";
 import { speechHttpApiLayer } from "t3/src/speech/http.ts";
+import * as OpenRouterSignIn from "t3/src/speech/OpenRouterSignIn.ts";
+import * as SpeechSynthesisStreams from "t3/src/speech/synthesisStreams.ts";
 import * as PullRequestService from "t3/src/pullRequest/PullRequestService.ts";
 import * as IssueService from "t3/src/issue/IssueService.ts";
 import * as IssueTrackerConnections from "t3/src/issue/IssueTrackerConnections.ts";
@@ -76,7 +81,7 @@ import * as NativeChildWorkQuery from "t3/src/orchestration-v2/NativeChildWorkQu
 import * as CheckpointStore from "t3/src/checkpointing/CheckpointStore.ts";
 import * as SourceControlBuiltInDrivers from "t3/src/sourceControl/builtInDrivers.ts";
 import * as SourceControlSignIn from "t3/src/sourceControl/SourceControlSignIn.ts";
-import { BUILT_IN_SOURCE_CONTROL_DRIVER_LIST } from "t3/src/sourceControl/sourceControlDefinitions.ts";
+import { sourceControlDefinitions } from "t3/src/sourceControl/sourceControlDefinitions.ts";
 import * as TextGeneration from "t3/src/textGeneration/TextGeneration.ts";
 import * as SecretCheck from "t3/src/secrets/SecretCheck.ts";
 import * as SecretResolver from "t3/src/secrets/SecretResolver.ts";
@@ -119,6 +124,7 @@ import * as ProjectEnrichmentService from "t3/src/project/ProjectEnrichmentServi
 import * as NativeAppIconResolver from "t3/src/assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "t3/src/provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "t3/src/provider/providerInstallation.ts";
+import * as VendorCliInstallation from "t3/src/provider/VendorCliInstallation.ts";
 import * as CodexInstallation from "t3/src/provider/CodexInstallation.ts";
 import * as ProviderInstallationGate from "t3/src/provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "t3/src/provider/ProviderInstanceRegistry.ts";
@@ -468,7 +474,10 @@ export const make = (options: CompositionOptions) => {
       const registry = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
       return yield* RepositoryIdentityResolver.make({
         refine: Effect.fn(function* (identity: RepositoryIdentity) {
-          for (const { kind } of BUILT_IN_SOURCE_CONTROL_DRIVER_LIST) {
+          const claimed = identity.provider !== undefined && identity.provider !== "unknown";
+          for (const { kind } of sourceControlDefinitions.definitions) {
+            // A host refines only identities it claimed or no host did, so others stay unloaded.
+            if (claimed && kind !== identity.provider) continue;
             const provider = yield* registry.get(kind);
             if (provider.refineRepositoryIdentity === undefined) continue;
             const refined = yield* provider.refineRepositoryIdentity({
@@ -602,6 +611,7 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(ServerEnvironment.layerIdentity),
     Layer.provide(ProcessRunner.layer),
     Layer.provide(layerSecretStore),
+    Layer.provide(layerServerSettings),
   );
 
   const layerAuth = EnvironmentAuth.layer.pipe(
@@ -815,6 +825,7 @@ export const make = (options: CompositionOptions) => {
       Layer.mergeAll(
         AntigravityInstallation.AntigravityInstallation.layer.pipe(Layer.provide(layerServerSettings)),
         CodexInstallation.CodexInstallation.layer,
+        VendorCliInstallation.layer,
       ),
     ),
   );
@@ -969,8 +980,20 @@ export const make = (options: CompositionOptions) => {
         Layer.provideMerge(layerPeerLinksWithoutCause.pipe(Layer.provide(PeerLinks.layer))),
       ),
     ),
-    Layer.provide(SpeechService.layer.pipe(Layer.provide(layerServerSettings), Layer.provide(SpeechModelStore.layer))),
-    Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
+    Layer.provide(
+      SpeechSynthesisStreams.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            SpeechService.layer.pipe(Layer.provide(layerServerSettings)),
+            SpeechAligner.layer.pipe(Layer.provideMerge(LocalSpeechSynthesis.layer)),
+            MathSpeech.layer,
+          ).pipe(Layer.provide(SpeechModelStore.layer)),
+        ),
+      ),
+    ),
+    Layer.provide(
+      OpenRouterSignIn.layer.pipe(Layer.provideMerge(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer)))),
+    ),
     Layer.provide(layerServerSettings),
     Layer.provide(PreviewAutomationBroker.layer),
     // t3flare (ADR-0037, in-app updates plan D3): the server Update dispatches CI, which proves and lands the bump.

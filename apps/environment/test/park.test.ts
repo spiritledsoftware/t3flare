@@ -74,7 +74,9 @@ const fixture = Effect.fn("fixture")(function* (options: FixtureOptions) {
     answerParkedChange: async () => ({ kind: "outcome", text: "" }),
     recheckParkedChange: async () => undefined,
     nativeCallOf: (nativeId) => ({ name: "Bash", kind: "execute", rawInput: { command: nativeId } }),
-    kill: () => void kills++,
+    kill: () => {
+      kills++;
+    },
     processKey: () => "proc-1",
     now: () => 1000,
     ours: (id) => id.includes(":t3flare-"),

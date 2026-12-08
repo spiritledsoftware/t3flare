@@ -23,4 +23,4 @@ export const readLock = (file: string): Lock => {
   return { main, documents };
 };
 
-export { bareKey, closure, DEPENDENCY_FIELDS, depPatchKey, versionsByName } from "./lockGraph.ts";
+export { bareKey, closure, DEPENDENCY_FIELDS, depPatchKey, nameOfKey, versionsByName } from "./lockGraph.ts";

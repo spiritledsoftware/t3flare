@@ -59,7 +59,10 @@ const makeInMemorySecretStore = () => {
     ServerSecretStore.ServerSecretStore.of({
       get: (name) => Effect.sync(() => Option.fromNullishOr(map.get(name))),
       set: (name, value) => Effect.sync(() => void map.set(name, Uint8Array.from(value))),
-      create: (name, value) => Effect.sync(() => void (map.has(name) || map.set(name, Uint8Array.from(value)))),
+      create: (name, value) =>
+        Effect.sync(() => {
+          if (!map.has(name)) map.set(name, Uint8Array.from(value));
+        }),
       getOrCreateRandom: (name, bytes) =>
         Effect.sync(() => {
           const existing = map.get(name);

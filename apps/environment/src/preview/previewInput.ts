@@ -108,7 +108,7 @@ export const withPreviewInputNotes = (real: Service, noter: PreviewInputNoter): 
     attachViewer: Effect.fn("t3flare.ServerBrowser.attachViewer")(function* (input) {
       const viewer = yield* real.attachViewer(input);
       return {
-        output: viewer.output,
+        ...viewer,
         input: (message: unknown) =>
           Effect.andThen(
             Effect.sync(() => noter.noteInput(input.threadId, message)),
