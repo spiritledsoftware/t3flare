@@ -13,8 +13,9 @@ dockerd_comm=${CONTAINER_DOCKER_DAEMON_COMM:-dockerd}
 activator_comm=${CONTAINER_DOCKER_ACTIVATOR_COMM:-t3flare-docker-}
 
 pid_alive() {
-  local file=$1 expected=$2 pid name stat
-  read -r pid 2>/dev/null < "$file" || return 1
+  local file=$1 expected=$2 pid="" name stat
+  # dockerd writes its pidfile without a trailing newline, so `read -r` hits EOF (exit 1) after populating $pid.
+  read -r pid 2>/dev/null < "$file" || [ -n "$pid" ] || return 1
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   if [ -d /proc ]; then
     read -r name 2>/dev/null < "/proc/$pid/comm" || return 1

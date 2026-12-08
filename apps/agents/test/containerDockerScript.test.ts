@@ -278,8 +278,9 @@ with open(os.path.join(log_dir, "daemon-env.json"), "w") as f:
         "sid": os.getsid(0),
         "has_exec_marker": "T3FLARE_EXEC" in os.environ,
     }, f)
+# Real dockerd writes its pidfile without a trailing newline (Go os.WriteFile of strconv.Itoa(pid)).
 with open(pidfile, "w") as f:
-    f.write(f"{os.getpid()}\\n")
+    f.write(f"{os.getpid()}")
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):

@@ -53,9 +53,10 @@ pid_matches() {
 }
 
 # The pid in $1 when that process runs under comm $2; else nothing, status 1.
+# dockerd writes its pidfile without a trailing newline, so `read -r` hits EOF (exit 1) after populating $pid.
 pid_of() {
-  local file=$1 expected=$2 pid
-  read -r pid 2>/dev/null < "$file" || return 1
+  local file=$1 expected=$2 pid=""
+  read -r pid 2>/dev/null < "$file" || [ -n "$pid" ] || return 1
   pid_matches "$pid" "$expected" || return 1
   echo "$pid"
 }
@@ -210,7 +211,8 @@ stop() {
         sleep "$stop_sigkill_interval"
       done
     fi
-    read -r current_pid 2>/dev/null < "$pidfile" || current_pid=""
+    current_pid=""
+    read -r current_pid 2>/dev/null < "$pidfile" || true
     if [ "$current_pid" = "$pid" ] || ! dockerd_pid >/dev/null; then
       rm -f "$pidfile"
     fi
