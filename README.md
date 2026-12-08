@@ -5,8 +5,9 @@
   </picture>
 </h1>
 
-A self-hosted [t3code](https://github.com/pingdotgg/t3code) Environment on Cloudflare: the stock T3 Code clients (web,
-desktop, mobile) attach to it like any other Environment, and run coding agents in the cloud beside your laptop.
+A self-hosted [t3code](https://github.com/pingdotgg/t3code) Environment on your own Cloudflare account: pair the stock
+T3 Code clients (web, desktop, mobile) like any other Environment and run coding agents in the cloud beside your laptop,
+with your own model keys or CLI sign-ins, zero telemetry, and containers that start on demand and stop when idle.
 
 https://github.com/user-attachments/assets/5dbc7d46-0e75-45ba-b2b1-4526ab2d507d
 
@@ -23,29 +24,44 @@ the milestones done so far.
 
 ## What you get
 
-- **A cloud Environment for the stock clients.** Pair the web, desktop or mobile client and work with projects, threads,
-  diffs, approvals, terminals and worktrees as t3 shows them; the Environment survives restarts and resets itself when
-  idle.
-- **Durable agents.** Pi Durable runs in Durable Objects, keeps its turn through a restart, and runs commands in a
-  Workspace's Container, started only when needed.
-- **CLI agents.** Codex, Claude Code, OpenCode and the pi CLI run in the Workspace's Container, on your Model endpoints,
-  with no vendor credential inside it.
-- **A laptop link.** Your laptop's T3 Code can delegate a task to a cloud agent and follow it, and a phone notification
-  through T3 Connect tells you when a cloud run finishes or waits for you.
-- **A Settings page.** Your Model endpoints, MCP servers and settings in one page, behind Cloudflare Access; agents get
-  code mode, tool search and the MCP servers you add.
+- **A Cloud Environment for the stock clients.** Pair the web, desktop or mobile client and work with projects, threads,
+  diffs, approvals, plan mode, terminals, worktrees, scheduled tasks and webhooks as t3 shows them. The Environment DO
+  hibernates idle WebSockets at the Cloudflare edge and wakes on demand.
+- **Durable agents.** Pi Durable runs in Durable Objects, keeps its turn through an Environment restart, and runs
+  commands in a Workspace's Container only when needed.
+- **CLI agents with real credential boundaries.** Codex, Claude Code, OpenCode, Antigravity and the pi CLI run in each
+  Workspace's Container. API keys stay sealed in the Environment DO and are swapped at the Model relay outside the
+  Container, while Claude Pro/Max and Antigravity OAuth sign in directly through each unmodified CLI in a short-lived
+  Auth runner Container ([ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)).
+- **Browser previews and an X11 Container desktop.** Preview web apps in a live browser tab routed to the Container's
+  `localhost` ([ADR-0031](docs/adr/0031-previews-run-in-browser-run-with-localhost-routed-to-the-threads-container.md)),
+  or build and test native GUI apps (Electron, Tauri, GTK, Qt) on an on-demand X11 Container desktop driven by
+  `agent-desktop` and watched live over noVNC ([docs/container-desktop.md](docs/container-desktop.md)).
+- **Bidirectional laptop links and phone notifications.** Delegate tasks between your Laptop Environment and Cloud
+  Environment over Peer links, and get phone notifications through a publish-only T3 Connect link when a cloud run
+  finishes or waits on you.
+- **MCP servers, code mode and one Settings page.** Manage Model endpoints, Environment skills, Base snapshots and
+  settings behind Cloudflare Access, and wire MCP servers through stock t3's MCP gateway (`Settings → Tools`) or
+  t3flare's MCP host with code mode and tool search
+  ([ADR-0028](docs/adr/0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md)).
 
 ## How it works
 
-Two Workers ([ADR-0014](docs/adr/0014-two-workers-environment-and-agents.md)). The environment Worker runs t3's server
-in one Durable Object, the Environment DO, which the clients reach over a plain WebSocket
-([ADR-0002](docs/adr/0002-the-environment-is-one-durable-object-and-clients-connect-over-a-plain-websocket.md)). The
-agents Worker holds the Sessions and Workspaces: each Workspace is a Durable Object with a Container it starts on
-demand. Every model call goes to a Model endpoint you add, with its key held by the Environment, never by a Container.
-t3code is a pinned submodule, changed only by Layers, then Shadows, then Patches
-([ADR-0001](docs/adr/0001-t3code-is-a-pinned-submodule-changed-by-layer-then-shadow-then-patch.md)), and an hourly job
-proposes each new t3code release on the Deployment's t3 track, stable or nightly, once it passes on a test Stage
-([ADR-0041](docs/adr/0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md)).
+The environment Worker runs t3's server in one Durable Object, the Environment DO, which clients reach over hibernatable
+WebSockets with edge auto-pong
+([ADR-0002](docs/adr/0002-the-environment-is-one-durable-object-and-clients-connect-over-a-plain-websocket.md),
+[ADR-0014](docs/adr/0014-two-workers-environment-and-agents.md)). The agents Worker holds the Sessions and Workspaces:
+each Workspace is a Durable Object with a Container it starts on demand from a cached Base snapshot
+([ADR-0047](docs/adr/0047-every-container-starts-from-a-base-snapshot-the-builder-makes-from-the-image-setup.md)). A
+bindings-free MCP Worker isolates outbound third-party MCP and OAuth traffic
+([ADR-0028](docs/adr/0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md)). Every API-key model call goes
+through a Model endpoint you add, with its key held by the Environment and never inside a Container. Direct CLI sign-ins
+for Claude Code and Antigravity run unmodified CLIs through an ephemeral Auth runner Container
+([ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)). `t3code` stays a
+pinned submodule, changed only by Layers, then Shadows, then Patches
+([ADR-0001](docs/adr/0001-t3code-is-a-pinned-submodule-changed-by-layer-then-shadow-then-patch.md)), and automated bump
+jobs propose each new t3code or CLI release once it passes on your chosen track (`stable` or `nightly`,
+[ADR-0041](docs/adr/0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md)).
 
 ## Requirements
 
@@ -82,8 +98,11 @@ your Deployment repository, pushing `main` deploys `prod`, and the stock clients
 
 ## Cost
 
-At light and moderate use the bill is almost all of Cloudflare's $5 Workers Paid minimum; heavy use (a client connected
-around the clock, many turns) is about $35 a month. [`docs/cost.md`](docs/cost.md) has the model and what to watch.
+At light to moderate use the bill is mostly Cloudflare's $5 Workers Paid minimum (about $5.87/mo light and $9.85/mo
+moderate on default `standard-3` Containers in [`docs/cost.md`](docs/cost.md)). Environment DO WebSocket hibernation
+keeps an idle open browser or desktop tab from burning Durable Object duration overnight
+([ADR-0002](docs/adr/0002-the-environment-is-one-durable-object-and-clients-connect-over-a-plain-websocket.md)), and
+Containers start on demand and stop when idle. [`docs/cost.md`](docs/cost.md) has the full model and what to watch.
 
 ## Privacy
 
@@ -105,6 +124,7 @@ publishes a prebuilt image ([ADR-0040](docs/adr/0040-the-workspace-image-is-buil
 | [Claude Code](https://code.claude.com), with the Claude Agent SDK                                      | Anthropic                      | Proprietary: use is subject to [Anthropic's legal agreements](https://code.claude.com/docs/en/legal-and-compliance) |
 | [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), Claude Code's ACP adapter | Agent Client Protocol          | Apache-2.0                                                                                                          |
 | [OpenCode](https://github.com/anomalyco/opencode)                                                      | Anomaly                        | MIT                                                                                                                 |
+| [Antigravity](https://antigravity.google) (`agy`)                                                      | Google                         | Proprietary: use is subject to [Google Antigravity Additional Terms of Service](https://antigravity.google/terms)   |
 | [pi](https://github.com/earendil-works/pi)                                                             | Earendil Works (Mario Zechner) | MIT                                                                                                                 |
 
 ## Support and contributing
