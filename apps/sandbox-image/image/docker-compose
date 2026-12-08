@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# docker-compose's shim (#332, ADR-0052): runs the next `docker-compose` on PATH if present, otherwise delegates to
+# `docker compose` through the sibling `docker` shim.
+set -u
+
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+here=$(dirname -- "$self")
+IFS=: read -r -a dirs <<< "${PATH:-}"
+for dir in "${dirs[@]}"; do
+  [ -n "$dir" ] && [ -x "$dir/docker-compose" ] && [ ! -d "$dir/docker-compose" ] || continue
+  [ "$(readlink -f -- "$dir/docker-compose")" = "$self" ] && continue
+  exec "$dir/docker-compose" "$@"
+done
+exec "$here/docker" compose "$@"

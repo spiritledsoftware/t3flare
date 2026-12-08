@@ -59,6 +59,7 @@ import { describeFailure, gitOutputCut, HARNESS_ROOT, REPO_ROOT, startRefusal } 
 import * as git from "isomorphic-git";
 
 import { CREDENTIAL_HELPER, CREDENTIAL_PATH } from "./credentialHelper.ts";
+import { USAGE_SCRIPT } from "./usageScript.ts";
 import { BUDGET_NAME, type ContainerBudget, RENEW_EVERY_MS } from "../budget.ts";
 import { type EnvironmentDO, environmentStub } from "../environment.ts";
 import {
@@ -328,16 +329,6 @@ const STARTED_AT_KEY = "t3flare:container-started-at";
 const ENVIRONMENT_KEY = "t3flare:environment";
 /** What the Container last started with (size, `instance`, idle time): a running Container keeps them until it stops. */
 const LAUNCH_KEY = "t3flare:container-launch";
-/**
- * Prints the memory peak (`peak <bytes>`) and CPU time (`usage_usec <µs>`) of the cgroup v2 the Container's commands run
- * in (`/cloudchamber` on the platform's microVM; the root cgroup has no `memory.peak`).
- */
-const USAGE_SCRIPT = [
-  "cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)",
-  'peak=$(cat "$cg/memory.peak" 2>/dev/null) && echo "peak $peak"',
-  `grep -E '^usage_usec ' "$cg/cpu.stat" 2>/dev/null`,
-  "true",
-].join("\n");
 /** Set by `destroy()` (review F4): every RPC but provisioning refuses, so a purged Workspace is never recreated. */
 const DESTROYED_KEY = "t3flare:destroyed";
 /** The reason `destroy` restarts the object with, which the Environment's `makeEmpty` retries on (routingFileSystem.ts). */

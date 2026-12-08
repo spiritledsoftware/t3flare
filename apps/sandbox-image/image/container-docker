@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# container-docker: Container Docker (#332, ADR-0052), rootful Docker Engine in a Workspace's Container activated on
+# first use via t3flare-docker-activate (or started directly in the Builder, where no activator runs).
+#
+#   container-docker ensure          ensure dockerd answers /_ping (silent on success; diagnostics on stderr on error)
+#   container-docker status          print dockerd state without dialing the socket; exit 0 running, 3 stopped
+#   container-docker stop            stop dockerd cleanly without killing t3flare-docker-activate
+#   container-docker _exec-activated internal entrypoint invoked by t3flare-docker-activate with FD 3 / LISTEN_PID
+#
+# apps/sandbox-image/src/docker.ts holds the same default paths. The CONTAINER_DOCKER_* variables move its state,
+# socket, pidfiles and daemon binary for unit tests only.
+set -u
+
+state=${CONTAINER_DOCKER_STATE:-/run/container-docker}
+socket=${CONTAINER_DOCKER_SOCKET:-/var/run/docker.sock}
+pidfile=${CONTAINER_DOCKER_PIDFILE:-/var/run/docker.pid}
+activator_pidfile=${CONTAINER_DOCKER_ACTIVATOR_PIDFILE:-$state/activator.pid}
+dockerd_bin=${CONTAINER_DOCKER_DAEMON:-/usr/bin/dockerd}
+dockerd_comm=${CONTAINER_DOCKER_DAEMON_COMM:-dockerd}
+activator_comm=${CONTAINER_DOCKER_ACTIVATOR_COMM:-t3flare-docker-}
+# Guards against a hung lock or a daemon that never answers /_ping.
+wait_seconds=30
+
+say() { printf 'container-docker: %s\n' "$*" >&2; }
+
+# The pid in $1 when that process runs under comm $2; else nothing, status 1.
+pid_of() {
+  local file=$1 expected=$2 pid name
+  read -r pid 2>/dev/null < "$file" || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  if [ -d /proc ]; then
+    read -r name 2>/dev/null < "/proc/$pid/comm" || return 1
+    [ "$name" = "$expected" ] || return 1
+  else
+    kill -0 "$pid" 2>/dev/null || return 1
+    name=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+    [[ $name == *"$expected"* ]] || return 1
+  fi
+  echo "$pid"
+}
+
+dockerd_pid() { pid_of "$pidfile" "$dockerd_comm"; }
+activator_pid() { pid_of "$activator_pidfile" "$activator_comm"; }
+
+ping_dockerd() {
+  local max_time=${1:-2}
+  [ -S "$socket" ] || return 1
+  curl -fsS --max-time "$max_time" --unix-socket "$socket" http://localhost/_ping >/dev/null 2>&1
+}
+
+# Lazily prepares cgroup v2 subtree delegation on first dockerd start so `--memory`/`--cpus` work inside the microVM.
+# Moves existing processes in $cg into $cg/init to satisfy cgroup v2's no-internal-processes rule.
+prepare_cgroup_v2() {
+  [ -r /proc/self/cgroup ] || return 0
+  local rel cg ctrl want pid attempt
+  rel=$(sed -n 's/^0:://p' /proc/self/cgroup | sed 's#/init$##')
+  cg="/sys/fs/cgroup${rel%/}"
+  [ -f "$cg/cgroup.controllers" ] && [ -w "$cg/cgroup.subtree_control" ] || return 0
+  [ -s "$cg/cgroup.subtree_control" ] && return 0
+  mkdir -p "$cg/init" 2>/dev/null || return 0
+  for attempt in 1 2 3 4 5; do
+    while IFS= read -r pid; do
+      [ -n "$pid" ] && printf '%s\n' "$pid" > "$cg/init/cgroup.procs" 2>/dev/null || true
+    done < "$cg/cgroup.procs"
+    want=""
+    for ctrl in $(cat "$cg/cgroup.controllers"); do
+      case $ctrl in
+        cpu|cpuset|io|memory|pids) want="$want +$ctrl" ;;
+      esac
+    done
+    [ -n "$want" ] || return 0
+    if printf '%s\n' "${want# }" > "$cg/cgroup.subtree_control" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  for ctrl in cpu cpuset io memory pids; do
+    grep -qw "$ctrl" "$cg/cgroup.controllers" 2>/dev/null || continue
+    printf '+%s\n' "$ctrl" > "$cg/cgroup.subtree_control" 2>/dev/null || true
+  done
+  return 0
+}
+
+exec_activated() {
+  mkdir -p "$state"
+  if [ -e "$pidfile" ] && ! dockerd_pid >/dev/null; then
+    rm -f "$pidfile"
+  fi
+  prepare_cgroup_v2
+  # exec preserves PID so systemd-style LISTEN_PID still matches dockerd on FD 3.
+  exec "$dockerd_bin" -H fd:// --pidfile="$pidfile"
+}
+
+status() {
+  local pid apid
+  if pid=$(dockerd_pid); then
+    echo "dockerd: running (pid $pid)"
+    return 0
+  fi
+  if apid=$(activator_pid) && [ -S "$socket" ]; then
+    echo "dockerd: stopped (socket-armed, activator pid $apid)"
+    return 3
+  fi
+  echo "dockerd: stopped"
+  return 3
+}
+
+ensure() {
+  local deadline=$((SECONDS + wait_seconds)) remaining launched
+  # When t3flare-docker-activate owns the socket, never hold $state/lock (avoids any lock contention with activation):
+  # dialing /_ping wakes dockerd through FD 3 and returns once dockerd is ready.
+  if activator_pid >/dev/null && [ -S "$socket" ]; then
+    while :; do
+      remaining=$((deadline - SECONDS))
+      ((remaining > 0)) || break
+      if ping_dockerd "$remaining"; then
+        return 0
+      fi
+      sleep 0.2
+    done
+    say "dockerd did not answer on $socket within ${wait_seconds}s; its log, $state/dockerd.log, ends:"
+    [ -r "$state/dockerd.log" ] && tail -n 10 "$state/dockerd.log" >&2
+    return 1
+  fi
+
+  # Builder / standalone fallback (no socket activator running): serialize startup with flock.
+  mkdir -p "$state" "$(dirname -- "$socket")" "$(dirname -- "$pidfile")" || return 1
+  exec 9> "$state/lock"
+  flock -w "$wait_seconds" 9 || { say "another container-docker held $state/lock for ${wait_seconds}s"; return 1; }
+
+  if dockerd_pid >/dev/null && ping_dockerd 2; then
+    exec 9>&-
+    return 0
+  fi
+
+  if ! dockerd_pid >/dev/null; then
+    rm -f "$pidfile" "$socket"
+  fi
+
+  prepare_cgroup_v2
+  : > "$state/dockerd.log"
+  if [ -x /usr/bin/setsid ]; then
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+      /usr/bin/setsid "$dockerd_bin" --host="unix://$socket" --pidfile="$pidfile" \
+      < /dev/null >> "$state/dockerd.log" 2>&1 9>&- &
+  else
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+      "$dockerd_bin" --host="unix://$socket" --pidfile="$pidfile" \
+      < /dev/null >> "$state/dockerd.log" 2>&1 9>&- &
+  fi
+  launched=$!
+
+  until ping_dockerd 2; do
+    if ! kill -0 "$launched" 2>/dev/null || ((SECONDS >= deadline)); then
+      say "dockerd did not start within ${wait_seconds}s; its log, $state/dockerd.log, ends:"
+      tail -n 10 "$state/dockerd.log" >&2
+      exec 9>&-
+      return 1
+    fi
+    sleep 0.1
+  done
+  exec 9>&-
+  return 0
+}
+
+stop() {
+  local pid i has_activator=0
+  if activator_pid >/dev/null; then
+    has_activator=1
+  fi
+  if [ ! -e "$pidfile" ] && { [ "$has_activator" = 1 ] || [ ! -S "$socket" ]; }; then
+    return 0
+  fi
+
+  mkdir -p "$state"
+  exec 9> "$state/lock"
+  flock -w "$wait_seconds" 9 || { say "another container-docker held $state/lock for ${wait_seconds}s"; return 1; }
+
+  if pid=$(dockerd_pid); then
+    kill -TERM "$pid" 2>/dev/null
+    for ((i = 0; i < 100; i++)); do
+      dockerd_pid >/dev/null || break
+      sleep 0.1
+    done
+    if dockerd_pid >/dev/null; then
+      kill -KILL "$pid" 2>/dev/null
+      for ((i = 0; i < 20; i++)); do
+        dockerd_pid >/dev/null || break
+        sleep 0.05
+      done
+    fi
+  fi
+
+  rm -f "$pidfile"
+  # Only remove the socket when no socket activator owns it (Builder mode); in a Workspace Container the activator
+  # keeps the listening socket bound so the next connection transparently re-activates dockerd.
+  if ! activator_pid >/dev/null; then
+    rm -f "$socket"
+  fi
+  exec 9>&-
+  return 0
+}
+
+case "${1:-}" in
+  ensure) ensure ;;
+  status) status ;;
+  stop) stop ;;
+  _exec-activated) exec_activated ;;
+  *)
+    say "usage: container-docker ensure | status | stop"
+    exit 2
+    ;;
+esac

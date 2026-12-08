@@ -15,7 +15,8 @@
     "./globalMise": "./src/globalMise.ts",
     "./containerSetup": "./src/containerSetup.ts",
     "./mcp-bridge": "./src/mcp-bridge.ts",
-    "./desktop": "./src/desktop.ts"
+    "./desktop": "./src/desktop.ts",
+    "./docker": "./src/docker.ts"
   },
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",

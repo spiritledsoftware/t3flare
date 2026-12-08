@@ -30,6 +30,9 @@ ARG AGENT_DESKTOP_VERSION=1.3.1
 ARG AGENT_DESKTOP_SHA256=ca77b6b75034eeb12e537dd8c0a4f2a3424119253f38b7e6bd79ba0d2fef1264
 ARG NOVNC_VERSION=1.7.0
 ARG NOVNC_SHA256=b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6
+# Container Docker (#332, ADR-0052): Docker's official Ubuntu APT signing key fingerprint
+# (apps/sandbox-image/src/docker.ts holds the same value).
+ARG DOCKER_APT_GPG_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 
 # Every base image is pinned by digest as well as by tag, so a rebuild cannot move to another computerd build or Ubuntu
 # point release. Refresh a digest together with its tag: computerd's is the manifest of
@@ -105,6 +108,16 @@ RUN apt-get update \
       noVNC-${NOVNC_VERSION}/app noVNC-${NOVNC_VERSION}/core noVNC-${NOVNC_VERSION}/vendor \
       noVNC-${NOVNC_VERSION}/vnc.html noVNC-${NOVNC_VERSION}/defaults.json noVNC-${NOVNC_VERSION}/mandatory.json \
       noVNC-${NOVNC_VERSION}/package.json noVNC-${NOVNC_VERSION}/LICENSE.txt
+
+# Container Docker's socket activator (#332, ADR-0052), compiled in a stage of its own so the final image holds only
+# the stripped binary.
+FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS docker-activate
+COPY t3flare-docker-activate.c /src/t3flare-docker-activate.c
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
+ && gcc -O2 -Wall -Wextra -Werror -o /t3flare-docker-activate /src/t3flare-docker-activate.c \
+ && strip /t3flare-docker-activate \
+ && chmod 755 /t3flare-docker-activate
 
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
 
@@ -206,6 +219,31 @@ COPY --from=desktop --chown=0:0 /agent-desktop /opt/t3flare/agent-desktop
 COPY --from=desktop --chown=0:0 /novnc /opt/t3flare/novnc
 COPY --chmod=755 container-desktop agent-desktop /opt/t3flare/desktop/bin/
 
+# Container Docker (#332, ADR-0052), in its own layer after the Container desktop: GPG-verified rootful Docker CE from
+# Docker's official Ubuntu 26.04 (resolute) APT repository, iptables for default-bridge NAT/Compose networking, daemon
+# config matching Cloudflare Containers' 1420 MTU and cgroupfs, user_allow_other in /etc/fuse.conf so non-root Docker
+# workloads can bind-mount computerd's FUSE /workspace, the socket activator, and the Builder-fallback PATH shims.
+ARG DOCKER_APT_GPG_FINGERPRINT
+RUN install -m 0755 -d /etc/apt/keyrings /etc/docker \
+ && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /tmp/docker.asc \
+ && gpg --batch --with-colons --show-keys /tmp/docker.asc \
+      | awk -F: '/^pub:/ {pub=1; next} pub && /^fpr:/ {print $10; exit}' \
+      | grep -qx "${DOCKER_APT_GPG_FINGERPRINT}" \
+ && gpg --batch --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc \
+ && chmod a+r /etc/apt/keyrings/docker.gpg \
+ && rm -f /tmp/docker.asc \
+ && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu resolute stable" \
+      > /etc/apt/sources.list.d/docker.list \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      iptables docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+ && rm -rf /var/lib/apt/lists/* \
+ && sed -i 's/^# *user_allow_other/user_allow_other/' /etc/fuse.conf \
+ && grep -qx 'user_allow_other' /etc/fuse.conf
+COPY --from=docker-activate --chown=0:0 /t3flare-docker-activate /usr/local/bin/t3flare-docker-activate
+COPY daemon.json /etc/docker/daemon.json
+COPY --chmod=755 container-docker docker docker-compose /opt/t3flare/docker/bin/
+
 COPY --chmod=755 supervise /usr/local/bin/t3flare-supervise
 
 # The memory guard, which the supervisor runs: earlyoom (an apt package above), and a note for the commands that run
@@ -233,20 +271,23 @@ RUN cp -a /usr/local/share/t3flare /usr/local/share/cloudpid
 # computerd keeps its copy of the Workspace in COMPUTERD_DB, on the Container's disk, so a snapshot holds it with its
 # sync positions: a Container restored from one is sent only what changed since, not every file. In memory, the
 # default, it is rebuilt from the Workspace DO at each start.
-# The Container desktop's directory (`DESKTOP_BIN`) comes before mise's shims, so a Toolchain's own agent-desktop never
-# skips the desktop's start; its display and session bus are named here for the image's own processes, and reach a
-# command, a Terminal and a CLI agent through `COMMAND_ENV`, since computerd passes on only PATH. So do the two switches
-# that make Electron (ACCESSIBILITY_ENABLED) and Qt (QT_LINUX_ACCESSIBILITY_ALWAYS_ON) apps show their accessibility
-# trees to agent-desktop: without them they do only when a screen reader runs.
+# The Container Docker (`DOCKER_BIN`) and Container desktop (`DESKTOP_BIN`) directories come before mise's shims, so a
+# Toolchain's own `docker` or `agent-desktop` never skips startup; `COMPUTERD_FUSE_EXTRA_OPTS=allow_other` lets non-root
+# Docker workloads bind-mount `/workspace` and `/w/<id>` (requires `user_allow_other` in `/etc/fuse.conf` above). The
+# desktop's display and session bus are named here for the image's own processes, and reach a command, a Terminal and a
+# CLI agent through `COMMAND_ENV`, since computerd passes on only PATH. So do the two switches that make Electron
+# (ACCESSIBILITY_ENABLED) and Qt (QT_LINUX_ACCESSIBILITY_ALWAYS_ON) apps show their accessibility trees to
+# agent-desktop: without them they do only when a screen reader runs.
 ENV PORT=8080 \
     MOUNT_POINT=/workspace \
     FUSE_MOUNT=auto \
+    COMPUTERD_FUSE_EXTRA_OPTS=allow_other \
     COMPUTERD_DB=/var/lib/computerd/state.db \
     DISPLAY=:99 \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/container-desktop/bus \
     ACCESSIBILITY_ENABLED=1 \
     QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 \
-    PATH=/opt/t3flare/desktop/bin:/root/.local/share/mise/shims:/usr/local/share/mise/shims:${PATH}
+    PATH=/opt/t3flare/docker/bin:/opt/t3flare/desktop/bin:/root/.local/share/mise/shims:/usr/local/share/mise/shims:${PATH}
 RUN mkdir -p /var/lib/computerd
 EXPOSE 8080
 

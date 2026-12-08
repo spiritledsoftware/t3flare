@@ -33,10 +33,12 @@ the milestones done so far.
   Workspace's Container. API keys stay sealed in the Environment DO and are swapped at the Model relay outside the
   Container, while Claude Pro/Max and Antigravity OAuth sign in directly through each unmodified CLI in a short-lived
   Auth runner Container ([ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)).
-- **Browser previews and an X11 Container desktop.** Preview web apps in a live browser tab routed to the Container's
-  `localhost` ([ADR-0031](docs/adr/0031-previews-run-in-browser-run-with-localhost-routed-to-the-threads-container.md)),
-  or build and test native GUI apps (Electron, Tauri, GTK, Qt) on an on-demand X11 Container desktop driven by
-  `agent-desktop` and watched live over noVNC ([docs/container-desktop.md](docs/container-desktop.md)).
+- **Browser previews, X11 Container desktop, and Container Docker.** Preview web apps in a live browser tab routed to
+  the Container's `localhost` ([ADR-0031](docs/adr/0031-previews-run-in-browser-run-with-localhost-routed-to-the-threads-container.md)),
+  build and test native GUI apps (Electron, Tauri, GTK, Qt) on an on-demand X11 Container desktop driven by
+  `agent-desktop` and watched live over noVNC ([docs/container-desktop.md](docs/container-desktop.md)), and run
+  `docker`, `docker build`, `docker compose`, and Testcontainers via on-demand socket-activated rootful Docker Engine
+  ([docs/container-docker.md](docs/container-docker.md)).
 - **Bidirectional laptop links and phone notifications.** Delegate tasks between your Laptop Environment and Cloud
   Environment over Peer links, and get phone notifications through a publish-only T3 Connect link when a cloud run
   finishes or waits on you.
@@ -142,6 +144,7 @@ publishes a prebuilt image ([ADR-0040](docs/adr/0040-the-workspace-image-is-buil
 - Deployers: [`docs/deploy.md`](docs/deploy.md), [`docs/model-endpoints.md`](docs/model-endpoints.md),
   [`docs/cost.md`](docs/cost.md).
 - Owners: [`docs/container-desktop.md`](docs/container-desktop.md), the Linux desktop agents drive in a Workspace's
+  Container; [`docs/container-docker.md`](docs/container-docker.md), on-demand Docker Engine in a Workspace's
   Container.
 - Contributors: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`GLOSSARY.md`](GLOSSARY.md), the decisions in
   [`docs/adr/`](docs/adr/), the platform facts in [`docs/research/`](docs/research/), and

@@ -16,16 +16,25 @@
 # before its OOM killer acts, and every command stalls, `echo` included. Its lines go where computerd's do, so an exit
 # report carries them too.
 #
+# It also runs Container Docker's socket activator (`t3flare-docker-activate`, #332, ADR-0052), which owns
+# `/var/run/docker.sock` with zero `dockerd` RAM until a client connects and wakes `dockerd -H fd://` on demand.
+#
 # Before anything else runs, it makes the Container's start marker anew, for a scan before a snapshot to search only the
 # files whose status changed after it. Nothing in t3flare reads the marker yet.
 #
-# T3FLARE_COMPUTERD, T3FLARE_MEMORY_GUARD, T3FLARE_MEMORY_NOTES, T3FLARE_START_MARKER and T3FLARE_REPORT_* override
-# their defaults; the image sets none of them.
+# T3FLARE_COMPUTERD, T3FLARE_MEMORY_GUARD, T3FLARE_MEMORY_NOTES, T3FLARE_DOCKER_ACTIVATE, T3FLARE_DOCKER_STATE,
+# T3FLARE_DOCKER_SOCKET, T3FLARE_DOCKER_PIDFILE, T3FLARE_CONTAINER_DOCKER, T3FLARE_START_MARKER and T3FLARE_REPORT_*
+# override their defaults; the image sets none of them.
 set -u
 
 computerd=${T3FLARE_COMPUTERD:-/usr/local/bin/computerd}
 memory_guard=${T3FLARE_MEMORY_GUARD:-/usr/local/bin/t3flare-memory-guard}
 memory_notes=${T3FLARE_MEMORY_NOTES:-/run/t3flare-memory-guard}
+docker_activate=${T3FLARE_DOCKER_ACTIVATE:-/usr/local/bin/t3flare-docker-activate}
+docker_state=${T3FLARE_DOCKER_STATE:-/run/container-docker}
+docker_socket=${T3FLARE_DOCKER_SOCKET:-/var/run/docker.sock}
+docker_pidfile=${T3FLARE_DOCKER_PIDFILE:-/var/run/docker.pid}
+docker_ctl=${T3FLARE_CONTAINER_DOCKER:-/opt/t3flare/docker/bin/container-docker}
 start_marker=${T3FLARE_START_MARKER:-/run/t3flare-started}
 report_host=${T3FLARE_REPORT_HOST:-t3flare.internal}
 report_port=${T3FLARE_REPORT_PORT:-80}
@@ -68,13 +77,22 @@ if [ "${T3FLARE_RESET_STORE:-}" = 1 ] && [ -n "${COMPUTERD_DB:-}" ]; then
   rm -f -- "$COMPUTERD_DB" "$COMPUTERD_DB-wal" "$COMPUTERD_DB-shm"
 fi
 
-# The guard's notes are for the commands of this Container start: those a snapshot kept are not.
-rm -rf -- "$memory_notes"
+# The guard's notes and Container Docker's runtime state are for this Container start: those a snapshot kept are not.
+rm -rf -- "$memory_notes" "$docker_state"
+rm -f -- "$docker_pidfile" "$docker_socket"
 
 guard_pid=
 if [ -x "$memory_guard" ]; then
   "$memory_guard" >&3 &
   guard_pid=$!
+fi
+
+docker_pid=
+if [ -x "$docker_activate" ] && [ -x "$docker_ctl" ]; then
+  mkdir -p -- "$docker_state"
+  "$docker_activate" "$docker_socket" "$docker_state/activator.pid" "$docker_state/dockerd.log" \
+    "$docker_ctl" _exec-activated >&3 2>&1 3>&- &
+  docker_pid=$!
 fi
 
 started=$SECONDS
@@ -91,7 +109,11 @@ while :; do
   kill -0 "$computerd_pid" 2>/dev/null || break
 done
 
-# The guard has nothing left to keep up, and its output is the last writer this script knows of.
+# The guard and Docker activator have nothing left to keep up, and their output is the last writer this script knows of.
+if [ -n "$docker_pid" ]; then
+  kill -TERM "$docker_pid" 2>/dev/null
+  wait "$docker_pid" 2>/dev/null
+fi
 if [ -n "$guard_pid" ]; then
   kill "$guard_pid" 2>/dev/null
   wait "$guard_pid" 2>/dev/null
