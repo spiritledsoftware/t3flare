@@ -72,6 +72,13 @@ What moves the total:
   CLI agents' processes, derived from the Container size's memory: one per 440 MiB past 1 GiB, 4 on `cpu-1` and 16 on
   `standard-3` (`cliProcessesPerWorkspace`; SPI-1364, SPI-1387). An
   `acp-request` log line (Environment Worker) records each session's `initialize`, `session/new` and `session/load`.
+- **Container Docker (#332, ADR-0052).** Rootful Docker CE (`docker-ce`, `docker-ce-cli`, `containerd.io`,
+  `docker-buildx-plugin`, `docker-compose-plugin`, `iptables`) adds about 98 MiB compressed (~355 MiB unpacked) to the
+  Workspace image. Because `t3flare-docker-activate` starts `dockerd` only on the first `/var/run/docker.sock`
+  connection, it uses `0 MiB` of daemon RAM on Containers that never run Docker (keeping the 2 GiB right-sizing path
+  below intact) and about 133 MiB RSS once started. Pulled images and BuildKit caches live on the Container's ephemeral
+  disk under `/var/lib/docker`: use `standard-3` (16 GB disk) or `standard-4` (20 GB disk) for heavier Docker builds
+  and Testcontainers workloads rather than `standard-1` (8 GB disk).
 
 ## Base snapshots (SPI-1332, ADR-0047)
 

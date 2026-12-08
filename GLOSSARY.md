@@ -138,6 +138,10 @@ _Avoid_: port proxy, tunnel, preview URL (t3's configured URL)
 The virtual display in a Workspace's Container that agents drive for computer use, and that the Owner watches as a Container preview. Gone when the Container stops.
 _Avoid_: desktop (that is t3's desktop client), VNC, VM, sandbox display
 
+**Container Docker**:
+The Docker Engine in a Workspace's Container that agents and tools use to build images and run Docker workloads. Gone when the Container stops.
+_Avoid_: DinD, Docker-in-Docker, nested Docker, nested container, inner container
+
 **Session**:
 One Durable agent's conversation, kept in its own Durable Object.
 _Avoid_: thread (that is t3's), run

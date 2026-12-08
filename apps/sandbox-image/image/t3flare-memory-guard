@@ -20,9 +20,10 @@ notes=${T3FLARE_MEMORY_NOTES:-/run/t3flare-memory-guard}
 # SIGTERM below the lower of 15% of the memory and 1 GiB available, SIGKILL below the lower of 8% and 512 MiB.
 memory_percent=15,8
 memory_kib=1048576,524288
-# Process names (at most 15 characters, as the kernel keeps them) earlyoom never stops: computerd, the supervisor and
-# this script.
-avoid='^(computerd|t3flare-supervi|t3flare-memory-)$'
+# Process names (at most 15 characters, as the kernel keeps them) earlyoom never stops: computerd, the supervisor, this
+# script, and Container Docker's socket activator (`t3flare-docker-activate`). `dockerd` and `containerd` stay killable
+# so OOMing Docker builds never stall computerd; the activator transparently re-arms the socket on the next connect.
+avoid='^(computerd|t3flare-supervi|t3flare-memory-|t3flare-docker-)$'
 
 mkdir -p -- "$notes"
 

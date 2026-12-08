@@ -2194,6 +2194,17 @@ Moved from U58 when its Commissary readers went (SPI-1176).
 - **Blast radius**: medium. A `FetchHttpClient` or `HttpRouter.add` change could either fail typecheck or silently bypass `MCP_GATEWAY` isolation (caught by `mcpGateway.test.ts`'s `globalThis.fetch` spy).
 - **Fix**: update `apps/environment/src/t3/mcpGateway.ts` and `relayedMcp.ts` against t3's `apps/server/src/mcp/McpGateway*.ts`, `McpClientOAuth.ts`, and `McpServerIcons.ts`.
 
+### U120. Container Docker: `computerd` FUSE `COMPUTERD_FUSE_EXTRA_OPTS=allow_other` and `USAGE_SCRIPT` `/init` cgroup layout (#332)
+
+- **Where**: `apps/sandbox-image/image/Dockerfile` (`ENV COMPUTERD_FUSE_EXTRA_OPTS=allow_other`, `user_allow_other` in `/etc/fuse.conf`), `apps/sandbox-image/image/container-docker` (`prepare_cgroup_v2`), and `apps/agents/src/workspace/usageScript.ts` (`USAGE_SCRIPT`).
+- **Leans on**:
+  - `computerd` `0.11.2`'s `buildFuseMountOptions` / `parseExtraOptions` reading `COMPUTERD_FUSE_EXTRA_OPTS=allow_other` to pass `-o allow_other` when mounting `/workspace` via FUSE while preserving `FUSE_MOUNT=auto` fallback when `/dev/fuse` is absent.
+  - Cloudflare Containers' cgroup v2 hierarchy (`/cloudchamber` or `/`) accepting PID migration into `<cg>/init` for `cgroup.subtree_control` delegation, and `USAGE_SCRIPT` stripping trailing `/init` from `/proc/self/cgroup` to read the parent Container cgroup's `memory.peak` and `cpu.stat`.
+- **Breaks when**: a newer `@cloudflare/computer` / `computerd` renames or removes `COMPUTERD_FUSE_EXTRA_OPTS` (causing non-root Docker bind mounts of `/workspace` or `/w/<id>` to fail with `Permission denied`), or Cloudflare Containers changes its cgroup v2 nesting or disallows `cgroup.subtree_control` writes.
+- **Detection**: `apps/agents/test/containerDockerScript.test.ts` pins `USAGE_SCRIPT`'s `/init` normalization across `/`, `/init`, `/cloudchamber`, and `/cloudchamber/init`. **Silent**: `computerd` ignoring `COMPUTERD_FUSE_EXTRA_OPTS` (only surfaces when a non-root Docker workload bind-mounts `/workspace` on a live Stage; verify after any `COMPUTERD_VERSION` bump).
+- **Blast radius**: medium. Root Docker workloads continue working, but non-root bind mounts (e.g. `postgres`, `--user 1000:1000`) hit `Permission denied`, or `container-idle-stop` logs `memoryPeakBytes: null`.
+- **Fix**: inspect `computerd`'s FUSE mount option env var on a `@cloudflare/computer` upgrade and update `Dockerfile`'s `ENV` (or `USAGE_SCRIPT`'s parent cgroup path if Cloudflare's cgroup layout changes).
+
 ## Retired entries
 
 Entries whose dependency is gone. Their ids are not reused.
