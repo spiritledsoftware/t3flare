@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse, stringify } from "yaml";
-import { bareKey, closure, depPatchKey, readLock, versionsByName } from "./lock.ts";
+import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const t3 = path.join(root, "t3code");
@@ -46,13 +46,6 @@ const OUR_OVERRIDES: Record<string, string> = {
   // just-bash (3.6.0, and 3.6.1, the latest) pins guarded-fetch 0.1.3, which pins undici 7.29.0: open Dependabot alerts
   // (< 7.30.1). 7.30.2 is the 7.x t3's graph already installs. Drop this once a just-bash release moves past them.
   "guarded-fetch>undici": "7.30.2",
-};
-
-// Ours, merged into t3's peerDependencyRules.allowedVersions (t3's strictPeerDependencies covers our packages too).
-const OUR_ALLOWED_PEERS: Record<string, string> = {
-  // Our oxlint (1.94.0) asks for a newer oxlint-tsgolint than vite-plus brings. Our lint never uses that backend:
-  // oxlint --type-aware prefers tsrs's tsrs-lint when it is installed (ADR-0030).
-  "oxlint>oxlint-tsgolint": "7.0.2004",
 };
 
 // Dependency build scripts are denied (review H4): nothing in the Worker needs a native build, and CI's deploy step
@@ -93,15 +86,25 @@ if (unknown.length > 0) {
 }
 
 // t3's patches for packages our install contains (review H1): pnpm fails on a patch that matches nothing, so a key is
-// kept only when its name@version is installed by our t3 importers in t3's lock, or by any importer in our own lock
-// (our packages' own dependencies, such as alchemy). A first install without a root lock can miss the latter;
-// `--check` then reports the file stale, and verify-lock.ts fails on any t3-patched version left unpatched.
+// kept only when its name@version is installed by our t3 importers in t3's lock, or by our own importers in our lock
+// (such as alchemy). Optional peers that t3's excluded apps (mobile, desktop, docs) populated in t3's lock — such as
+// react-native or jsdom — are dropped by pnpm 12.26+ when nothing in our workspace provides them, so only optional peers
+// whose package name is provided by non-optional-peer dependencies of our members or our own importers are followed.
+// A first install without a root lock can miss our own importers; `--check` then reports the file stale, and
+// verify-lock.ts fails on any t3-patched version left unpatched.
 const t3Lock = readLock(path.join(t3, "pnpm-lock.yaml")).main;
-const installed = new Set([...closure(t3Lock, members)].map(bareKey));
 const rootLockFile = path.join(root, "pnpm-lock.yaml");
-if (fs.existsSync(rootLockFile)) {
-  const rootLock = readLock(rootLockFile).main;
-  for (const key of closure(rootLock, Object.keys(rootLock.importers))) installed.add(bareKey(key));
+const rootLock = fs.existsSync(rootLockFile) ? readLock(rootLockFile).main : undefined;
+const ourImporters =
+  rootLock === undefined ? [] : Object.keys(rootLock.importers).filter((dir) => !dir.startsWith(PREFIX));
+const providedNames = providedPackageNames([
+  { lock: t3Lock, importers: members },
+  ...(rootLock === undefined ? [] : [{ lock: rootLock, importers: ourImporters }]),
+]);
+const t3Reachable = closure(t3Lock, members, { optionalPeerNames: providedNames });
+const installed = new Set([...t3Reachable].map(bareKey));
+if (rootLock !== undefined) {
+  for (const key of closure(rootLock, ourImporters, { optionalPeerNames: providedNames })) installed.add(bareKey(key));
 }
 
 // t3's edges into names its lock holds at several versions, pinned as t3 resolved them. A snapshot's key carries only
@@ -110,7 +113,7 @@ if (fs.existsSync(rootLockFile)) {
 // Single-version names need no pin: the seeded lock already holds them.
 const t3Versions = versionsByName(Object.keys(t3Lock.packages ?? {}));
 const T3_EDGE_PINS: Record<string, string> = {};
-for (const key of closure(t3Lock, members)) {
+for (const key of t3Reachable) {
   const snapshot = t3Lock.snapshots?.[key] as Json | undefined;
   // A snapshot lists its resolved peers among its dependencies; those follow the parent's context, not a pin.
   const peers = (t3Lock.packages?.[bareKey(key)] as Json | undefined)?.peerDependencies ?? {};
@@ -153,20 +156,28 @@ if (vpVersion === undefined || !/^\d+\.\d+\.\d+$/.test(vpVersion)) {
   throw new Error(`t3code/pnpm-workspace.yaml: expected an exact catalog entry for vite-plus, got ${vpVersion}`);
 }
 
-// Our packages' `vitest` (the runner @cloudflare/vitest-plugin needs) is the one t3's vite-plus depends on: vite-plus
-// pins vitest and its @vitest/* packages exactly, and a vitest of another version leaves their peers unmet, which t3's
-// strictPeerDependencies fails. Read from t3's lock, so a bump that moves vite-plus moves ours with it.
-const vitestVersions = new Set(
-  Object.entries<Json>(t3Lock.snapshots ?? {})
-    .filter(([key]) => key === `vite-plus@${vpVersion}` || key.startsWith(`vite-plus@${vpVersion}(`))
-    .map(([, snapshot]) => String(snapshot.dependencies?.vitest ?? "").replace(/\(.*$/, "")),
-);
-const [vitestVersion] = vitestVersions;
-if (vitestVersions.size !== 1 || !/^\d+\.\d+\.\d+/.test(vitestVersion ?? "")) {
-  throw new Error(
-    `t3code/pnpm-lock.yaml: expected one vitest under vite-plus@${vpVersion}, got ${[...vitestVersions].join(", ") || "none"}`,
+// Our packages' `vitest`, `oxlint` and `tsrs` are the ones t3's vite-plus depends on: vite-plus pins them and their
+// companion packages exactly, and another version leaves peers unmet or introduces duplicate toolchain copies. Read from
+// t3's lock, so a bump that moves vite-plus moves ours with it.
+const vitePlusDepVersion = (dep: string): string => {
+  const versions = new Set(
+    Object.entries<Json>(t3Lock.snapshots ?? {})
+      .filter(([key]) => key === `vite-plus@${vpVersion}` || key.startsWith(`vite-plus@${vpVersion}(`))
+      .map(([, snapshot]) => String(snapshot.dependencies?.[dep] ?? "").replace(/\(.*$/, "")),
   );
-}
+  const [version] = versions;
+  if (versions.size !== 1 || !/^\d+\.\d+\.\d+/.test(version ?? "")) {
+    throw new Error(
+      `t3code/pnpm-lock.yaml: expected one ${dep} under vite-plus@${vpVersion}, got ${[...versions].join(", ") || "none"}`,
+    );
+  }
+  return version!;
+};
+const VITE_PLUS_OVERRIDES = {
+  vitest: vitePlusDepVersion("vitest"),
+  oxlint: vitePlusDepVersion("oxlint"),
+  tsrs: vitePlusDepVersion("tsrs"),
+};
 
 const out: Json = {
   packages: [...OUR_WORKSPACES, ...[...members].sort().map((dir) => `${PREFIX}${dir}`)],
@@ -182,12 +193,7 @@ for (const key of Object.keys(ws)) {
         .filter(([pin]) => ws.overrides[pin] === undefined)
         .sort(([a], [b]) => a.localeCompare(b)),
     );
-    out.overrides = { ...ws.overrides, ...OUR_OVERRIDES, vitest: vitestVersion, ...pins };
-  } else if (key === "peerDependencyRules") {
-    out.peerDependencyRules = {
-      ...ws.peerDependencyRules,
-      allowedVersions: { ...ws.peerDependencyRules.allowedVersions, ...OUR_ALLOWED_PEERS },
-    };
+    out.overrides = { ...ws.overrides, ...OUR_OVERRIDES, ...VITE_PLUS_OVERRIDES, ...pins };
   } else out[key] = ws[key];
 }
 // A `pnpm run` with missing or stale dependencies fails instead of installing (review M3).

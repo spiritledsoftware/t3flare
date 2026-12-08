@@ -79,7 +79,7 @@ const check = (dir: string, from: string, to: string) => {
     old: change.old === null ? null : { ...change.old, bytes: blob(change.old.oid) },
     new: change.new === null ? null : { ...change.new, bytes: blob(change.new.oid) },
   }));
-  expect(asOutput(changes.map(filePatch).join(""))).toBe(realDiff(dir, from, to, "patch"));
+  expect(asOutput(changes.map((change) => filePatch(change)).join(""))).toBe(realDiff(dir, from, to, "patch"));
   expect(asOutput(changes.map(fileNumstat).join(""))).toBe(realDiff(dir, from, to, "numstat"));
 };
 

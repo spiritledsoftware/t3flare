@@ -18,6 +18,7 @@ Repo: https://github.com/spiritledsoftware/t3flare
 (Unofficial and independent from T3 Tools. It pins `t3code` as a submodule and adapts it by Layers, Shadows, and Patches rather than forking it.)
 
 What works today:
+
 - Stock T3 clients pair over a hibernatable WebSocket to a single Environment Durable Object. Threads, diffs, approvals, plan mode, worktrees, terminals, scheduled tasks, and webhooks work as stock.
 - Six built-in agents: Pi Durable (runs inside Durable Objects and survives an Environment restart mid-turn) plus Codex, Claude Code, OpenCode, Antigravity, and the pi CLI in on-demand Cloudflare Containers.
 - API keys stay sealed in the Environment DO and get swapped at a Model relay outside the Container. Claude Pro/Max and Antigravity OAuth sign in directly through each unmodified CLI in a short-lived Auth runner Container.
@@ -42,6 +43,7 @@ Sharing an open-source build that pushes a lot of the Workers platform at once: 
 Repo: https://github.com/spiritledsoftware/t3flare
 
 A few architectural details that might be useful if you are building agent harnesses on Containers + DOs:
+
 - **Environment DO WebSocket hibernation:** Production telemetry showed a single idle open browser tab keeping our Environment DO resident 24/7 (~11,059 GB-s/day, ~332k GB-s/month). We moved `/ws` onto `ctx.acceptWebSocket` with `ctx.setWebSocketAutoResponse` answering Effect RPC's 5s `{"_tag":"Ping"}` frames at the edge, answering idle background activity polls in place without touching SQLite, and closing hibernated sockets with RFC 6455 `1012` on real wake so stock clients reconnect cleanly without us owning a custom re-subscribe layer (`docs/adr/0002-...`).
 - **Workspace DO + on-demand Containers:** Each repo/worktree Workspace keeps its source-of-truth filesystem in a DO SQLite VFS and starts a Cloudflare Container from a prebuilt Container Base snapshot only when an agent needs real binaries, bash, git, or a CLI agent (Codex, Claude Code, OpenCode, Antigravity, Pi).
 - **Credential boundary:** API keys stay sealed in the Environment DO and are swapped at a Model relay outside the Container. Third-party MCP and OAuth outbound traffic runs through a separate bindings-free `global_fetch_strictly_public` Worker.
@@ -91,6 +93,7 @@ Repo: https://github.com/spiritledsoftware/t3flare
 **Real cost numbers (`docs/cost.md`)**
 
 On Cloudflare's $5 Workers Paid plan with `standard-3` Containers (2 vCPU, 8 GiB, 16 GB):
+
 - Light use (15 Container-hours/mo): ~$5.87/mo
 - Moderate use (60 Container-hours/mo): ~$9.85/mo
 - Heavy use before WebSocket hibernation (360 Container-hours/mo, client open 24/7): ~$51.70/mo (and hibernation cuts that 24/7 DO duration cliff down significantly)
@@ -134,7 +137,7 @@ It is experimental and maintained best-effort (it is my own daily setup publishe
 
 ## 6. Reddit: r/ClaudeCode (or r/codex / r/opencode)
 
-*Pick ONE of these subreddits first (do not spam all three at once). `r/ClaudeCode` has the largest active audience; adjust the lead sentence if posting to `r/codex` or `r/opencode`.*
+_Pick ONE of these subreddits first (do not spam all three at once). `r/ClaudeCode` has the largest active audience; adjust the lead sentence if posting to `r/codex` or `r/opencode`._
 
 **Title (for r/ClaudeCode):** `Built a self-hosted cloud environment to run Claude Code (plus Codex, OpenCode, Antigravity, Pi) from T3 Code mobile/web on my own Cloudflare account`
 
@@ -147,6 +150,7 @@ I built `t3flare`, an open-source (MIT) self-hosted Cloud Environment for the st
 Repo: https://github.com/spiritledsoftware/t3flare
 
 A few things specific to how Claude Code runs in it:
+
 - **Direct CLI sign-in or sealed API keys:** If you use an Anthropic API key, it stays sealed in the Environment Durable Object and gets swapped at a Model relay outside the Container, so commands running inside the Container never see your key. If you use a Claude Pro/Max subscription, you sign in directly to the unmodified `claude` CLI via a short-lived Auth runner Container (we do not proxy or intermediate Claude OAuth tokens).
 - **On-demand Containers:** Each project or worktree spins up a Cloudflare Container only when needed and stops automatically when idle (a cold Claude Code session answers its first prompt in about 18s after a Container stop).
 - **Real previews and X11 desktop:** If Claude is building a web app, you get a live preview tab routed to the Container's `localhost`. If it is building a native GUI app (Electron, Tauri, GTK), an on-demand X11 desktop starts lazily so you can watch and interact over noVNC.
@@ -171,6 +175,7 @@ I wanted coding agents that keep running when I close my laptop and let me revie
 I built `t3flare` (MIT, unofficial and not affiliated with T3 Tools) to run a self-hosted `t3code` Environment inside your own Cloudflare account so the unmodified T3 Code web, desktop, and mobile apps connect to it directly.
 
 How it works under the hood:
+
 - One Environment Durable Object runs `t3code`'s server on DO SQLite. Production telemetry showed a single idle browser tab burning ~11,059 GB-s/day (~332k GB-s/month), so we moved `/ws` onto Cloudflare's DO WebSocket Hibernation API with edge auto-pong for Effect RPC's 5s pings and `1012` close-on-wake so stock clients reconnect cleanly without a custom re-subscribe layer.
 - Each repo or worktree is a Workspace DO (SQLite VFS as source of truth) that starts a Cloudflare Container on demand from a cached Base snapshot and stops it when idle.
 - It runs Pi Durable (in Durable Objects, surviving Environment restarts mid-turn) alongside Codex, Claude Code, OpenCode, Antigravity, and Pi CLI in Containers.

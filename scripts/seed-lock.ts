@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse, stringify } from "yaml";
-import { bareKey, closure, readLock } from "./lock.ts";
+import { bareKey, closure, nameOfKey, providedPackageNames, readLock } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const PREFIX = "t3code/";
@@ -39,10 +39,18 @@ const members = workspace.packages
   .filter((entry) => entry.startsWith(PREFIX))
   .map((entry) => entry.slice(PREFIX.length));
 
+const currentFile = path.join(root, "pnpm-lock.yaml");
+const current =
+  fs.existsSync(currentFile) && !process.argv.includes("--refresh") ? readLock(currentFile).main : undefined;
+const ours = current === undefined ? [] : Object.keys(current.importers).filter((dir) => !dir.startsWith(PREFIX));
+const providedNames = providedPackageNames([
+  { lock: t3, importers: members },
+  ...(current === undefined ? [] : [{ lock: current, importers: ours }]),
+]);
 const importers: Record<string, unknown> = Object.fromEntries(
   members.sort().map((dir) => [`${PREFIX}${dir}`, t3.importers[dir]]),
 );
-const reachable = closure(t3, members);
+const reachable = closure(t3, members, { optionalPeerNames: providedNames });
 const installed = new Set([...reachable].map(bareKey));
 const snapshots: Record<string, unknown> = Object.fromEntries(
   Object.entries(t3.snapshots).filter(([key]) => reachable.has(key)),
@@ -68,16 +76,11 @@ const patchedDependencies = Object.fromEntries(
 // does not name, are kept, so a bump moves only what t3 moved and what follows from t3's catalog and overrides. A name
 // t3 installs is left out (kept, ours would win pnpm's deduplication and move t3's packages, see 4.): pnpm resolves
 // that dependency again against the seeded t3 graph.
-const currentFile = path.join(root, "pnpm-lock.yaml");
-const current =
-  fs.existsSync(currentFile) && !process.argv.includes("--refresh") ? readLock(currentFile).main : undefined;
-const t3Names = new Set([...installed].map((key) => key.replace(/^(@?[^@]+)@.*$/, "$1")));
-const nameOf = (key: string) => key.replace(/^(@?[^@]+)@.*$/, "$1");
+const t3Names = new Set([...installed].map(nameOfKey));
 if (current !== undefined) {
-  const ours = Object.keys(current.importers).filter((dir) => !dir.startsWith(PREFIX));
   for (const dir of ours) importers[dir] = current.importers[dir];
-  const kept = [...closure(current, ours)].filter(
-    (key) => !t3Names.has(nameOf(key)) && current.snapshots?.[key] !== undefined,
+  const kept = [...closure(current, ours, { optionalPeerNames: providedNames })].filter(
+    (key) => !t3Names.has(nameOfKey(key)) && current.snapshots?.[key] !== undefined,
   );
   for (const key of kept) {
     snapshots[key] = current.snapshots[key];

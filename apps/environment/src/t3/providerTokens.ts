@@ -227,18 +227,31 @@ export const environmentPins = (): ProviderPins => {
 
 const isGitHub = (kind: SourceControlProviderKind | IssueTrackerKind): boolean => kind === GITHUB;
 
+const wrapGitHub = <T extends { readonly kind: SourceControlProviderKind | IssueTrackerKind }>(
+  pins: () => ProviderPins,
+) => {
+  const cache = new WeakMap<T, T>();
+  return (service: T): T => {
+    if (!isGitHub(service.kind)) return service;
+    let wrapped = cache.get(service);
+    if (wrapped === undefined) {
+      wrapped = withProviderTokens(service, pins);
+      cache.set(service, wrapped);
+    }
+    return wrapped;
+  };
+};
+
 /** t3's pull request providers, GitHub's on the App's token for each repo. */
 export const withPullRequestTokens = (
   stock: PullRequestProviderRegistry.PullRequestProviderRegistry["Service"],
   pins: () => ProviderPins,
 ): PullRequestProviderRegistry.PullRequestProviderRegistry["Service"] => {
-  const wrapped = new Map(
-    stock.kinds.filter(isGitHub).flatMap((kind) => {
-      const provider = stock.get(kind);
-      return provider === null ? [] : [[kind, withProviderTokens(provider, pins)] as const];
-    }),
-  );
-  return { ...stock, get: (kind) => wrapped.get(kind) ?? stock.get(kind) };
+  const wrap = wrapGitHub<NonNullable<Effect.Success<ReturnType<typeof stock.get>>>>(pins);
+  return {
+    get: (kind) => stock.get(kind).pipe(Effect.map((provider) => (provider === null ? null : wrap(provider)))),
+    loaded: () => stock.loaded().map(wrap),
+  };
 };
 
 /** t3's issue trackers, GitHub's on the App's token for each repo; standalone trackers (Linear) are t3's own. */
@@ -246,13 +259,11 @@ export const withIssueTrackerTokens = (
   stock: IssueTrackerRegistry.IssueTrackerRegistry["Service"],
   pins: () => ProviderPins,
 ): IssueTrackerRegistry.IssueTrackerRegistry["Service"] => {
-  const wrapped = new Map(
-    stock.kinds.filter(isGitHub).flatMap((kind) => {
-      const tracker = stock.get(kind);
-      return tracker === null ? [] : [[kind, withProviderTokens(tracker, pins)] as const];
-    }),
-  );
-  return { ...stock, get: (kind) => wrapped.get(kind) ?? stock.get(kind) };
+  const wrap = wrapGitHub<NonNullable<Effect.Success<ReturnType<typeof stock.get>>>>(pins);
+  return {
+    ...stock,
+    get: (kind) => stock.get(kind).pipe(Effect.map((tracker) => (tracker === null ? null : wrap(tracker)))),
+  };
 };
 
 /** t3's source control providers, GitHub's on the App's token for the repo of each operation. */
@@ -260,17 +271,18 @@ export const withSourceControlTokens = (
   stock: SourceControlProviderRegistry.SourceControlProviderRegistry["Service"],
   pins: () => ProviderPins,
 ): SourceControlProviderRegistry.SourceControlProviderRegistry["Service"] => {
-  const pinned = (provider: SourceControlProvider["Service"]): SourceControlProvider["Service"] =>
-    isGitHub(provider.kind) ? withProviderTokens(provider, pins) : provider;
+  const pinned = wrapGitHub<SourceControlProvider["Service"]>(pins);
   return SourceControlProviderRegistry.SourceControlProviderRegistry.of({
     ...stock,
     // A link's subject is read by the provider t3 keeps inside the registry, so its lookup is pinned here.
-    resolveLink: (input) => {
-      const lookup = stock.resolveLink(input);
-      if (lookup === undefined) return undefined;
-      const sources = pins();
-      return pinnedTo(sources, () => pinTargetOf(input, sources.repoAt), lookup);
-    },
+    resolveLink: (input) =>
+      stock.resolveLink(input).pipe(
+        Effect.map((lookup) => {
+          if (lookup === undefined) return undefined;
+          const sources = pins();
+          return pinnedTo(sources, () => pinTargetOf(input, sources.repoAt), lookup);
+        }),
+      ),
     get: (kind) => stock.get(kind).pipe(Effect.map(pinned)),
     resolveHandle: (input) =>
       stock.resolveHandle(input).pipe(Effect.map((handle) => ({ ...handle, provider: pinned(handle.provider) }))),

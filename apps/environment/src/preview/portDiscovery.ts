@@ -371,6 +371,8 @@ export const make = Effect.gen(function* () {
     // before t3 added the hook.
     watchAgentCommandStops: () => Effect.void,
     stopServer,
+    // Agents run in Containers without per-thread listener attribution here (same as `trackAgent`).
+    hasAgentServerForThreads: () => Effect.succeed(false),
   });
 });
 

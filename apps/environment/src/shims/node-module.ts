@@ -9,6 +9,8 @@ export const Module = real.Module;
 export const register = real.register;
 export const syncBuiltinESMExports = real.syncBuiltinESMExports;
 export const findSourceMap = real.findSourceMap;
+// Disk package resolution has no filesystem in workerd (MathSpeech, synthesisAudio).
+export const findPackageJSON = (): string | undefined => undefined;
 export const registerHooks = (real as { registerHooks?: unknown }).registerHooks ?? (() => ({ deregister: () => {} }));
 export const stripTypeScriptTypes = (real as { stripTypeScriptTypes?: unknown }).stripTypeScriptTypes;
 // Compile caches are a Node startup optimisation; workerd has none.
@@ -48,4 +50,4 @@ export const createRequire = (from: string | URL) => {
 
 // `real` is the module namespace, not a class: its own exports are what is spread.
 // oxlint-disable-next-line typescript/no-misused-spread
-export default { ...real, createRequire };
+export default { ...real, createRequire, findPackageJSON };

@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse } from "yaml";
-import { bareKey, closure, depPatchKey, readLock, versionsByName, type Json } from "./lock.ts";
+import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName, type Json } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const PREFIX = "t3code/";
@@ -44,15 +44,22 @@ const driftOurs = (key: string) => PEER_DRIFT.some((drift) => drift.ours.test(ke
 // A `file:` dependency (a tarball in t3's tree) is keyed by its path from the lock's root, which is `t3code/` in ours.
 const fromOurRoot = (key: string) => (key.startsWith("file:") ? `file:${PREFIX}${key.slice("file:".length)}` : key);
 
-// t3's importers: the same closure.
+// t3's importers: the same closure, modulo optional peers that only t3's excluded apps (mobile, desktop, docs) provide.
+// pnpm 12.26+ drops optional peers when nothing in our workspace provides them; an optional peer whose package name IS
+// provided by a non-optional-peer dependency in our workspace is still checked.
+const providedNames = providedPackageNames([{ lock: ours, importers: Object.keys(ours.importers) }]);
 const t3Importers = Object.keys(ours.importers).filter((dir) => dir.startsWith(PREFIX));
 let compared = 0;
 for (const dir of t3Importers) {
-  const theirs = new Set([...closure(t3, [dir.slice(PREFIX.length)])].map((key) => fromOurRoot(bareKey(key))));
+  const t3Dir = dir.slice(PREFIX.length);
+  const theirsRequired = new Set(
+    [...closure(t3, [t3Dir], { optionalPeerNames: providedNames })].map((key) => fromOurRoot(bareKey(key))),
+  );
+  const theirsAll = new Set([...closure(t3, [t3Dir])].map((key) => fromOurRoot(bareKey(key))));
   const mine = new Set([...closure(ours, [dir])].map(bareKey));
-  compared += theirs.size;
-  const missing = [...theirs].filter((key) => !mine.has(key) && !driftT3.has(key));
-  const extra = [...mine].filter((key) => !theirs.has(key) && !driftOurs(key));
+  compared += theirsRequired.size;
+  const missing = [...theirsRequired].filter((key) => !mine.has(key) && !driftT3.has(key));
+  const extra = [...mine].filter((key) => !theirsAll.has(key) && !driftOurs(key));
   if (missing.length > 0 || extra.length > 0) {
     failures.push(
       `${dir}: t3 installs but we do not: ${missing.join(", ") || "-"}; we install but t3 does not: ${extra.join(", ") || "-"}`,

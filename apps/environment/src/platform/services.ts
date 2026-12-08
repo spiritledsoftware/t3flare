@@ -53,6 +53,7 @@ export const layerHostProcess = Layer.mergeAll(
   Layer.succeed(HostProcess.Platform, "linux"),
   Layer.succeed(HostProcess.Architecture, "x64"),
   Layer.succeed(HostProcess.LinuxLibc, "gnu"),
+  Layer.succeed(HostProcess.GlibcVersion, undefined),
   Layer.succeed(HostProcess.Hostname, "t3flare"),
   Layer.succeed(HostProcess.Username, "t3"),
   Layer.succeed(HostProcess.HomeDirectory, "/w"),

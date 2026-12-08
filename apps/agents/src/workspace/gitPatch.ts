@@ -32,6 +32,7 @@ export interface TreeEntry {
 }
 
 const ZERO = "0000000";
+const ZERO_FULL = "0".repeat(40);
 const CONTEXT = 3;
 /** git's buffer for the function-name line of a hunk header (`struct func_line`). */
 const FUNC_LINE_BYTES = 80;
@@ -59,6 +60,8 @@ export const asOutput = (text: string): string => new TextDecoder().decode(fromL
 export const isBinary = (bytes: Uint8Array): boolean => bytes.subarray(0, BINARY_SNIFF).includes(0);
 
 const abbrev = (oid: string) => oid.slice(0, 7);
+const formatOid = (oid: string | undefined, fullIndex: boolean): string =>
+  oid === undefined ? (fullIndex ? ZERO_FULL : ZERO) : fullIndex ? oid : abbrev(oid);
 
 const ESCAPES: Readonly<Record<number, string>> = {
   7: "a",
@@ -155,9 +158,11 @@ const SYMLINK = "120000";
 export const typeChanged = (change: FileChange): boolean =>
   change.old !== null && change.new !== null && (change.old.mode === SYMLINK) !== (change.new.mode === SYMLINK);
 
-/** One file's section of `git diff --patch`, as Latin-1 text (a type change's two sections). */
-export const filePatch = (change: FileChange): string => {
-  if (typeChanged(change)) return filePatch({ ...change, new: null }) + filePatch({ ...change, old: null });
+/** One file's section of `git diff --patch` (with `--full-index` when `options.fullIndex`), as Latin-1 text (a type change's two sections). */
+export const filePatch = (change: FileChange, options?: { readonly fullIndex?: boolean }): string => {
+  const fullIndex = options?.fullIndex === true;
+  if (typeChanged(change))
+    return filePatch({ ...change, new: null }, options) + filePatch({ ...change, old: null }, options);
   const { old: before, new: after } = change;
   let out = `diff --git ${prefixed("a/", change.oldPath)} ${prefixed("b/", change.newPath)}\n`;
   const renamed = change.oldPath !== change.newPath && before !== null && after !== null;
@@ -169,8 +174,8 @@ export const filePatch = (change: FileChange): string => {
   if (renamed)
     out += `similarity index 100%\nrename from ${quotePath(change.oldPath)}\nrename to ${quotePath(change.newPath)}\n`;
   if (before !== null && after !== null && before.oid === after.oid) return out;
-  const oldOid = before === null ? ZERO : abbrev(before.oid);
-  const newOid = after === null ? ZERO : abbrev(after.oid);
+  const oldOid = formatOid(before?.oid, fullIndex);
+  const newOid = formatOid(after?.oid, fullIndex);
   const modeSuffix = before !== null && after !== null && before.mode === after.mode ? ` ${before.mode}` : "";
   out += `index ${oldOid}..${newOid}${modeSuffix}\n`;
   const oldBytes = before?.bytes ?? new Uint8Array(0);
@@ -219,15 +224,16 @@ export const fileNumstat = (change: FileChange): string => {
  * working tree's blob when the file is its index entry unchanged (`indexed`) or a rename's new side, and zeros otherwise. git also writes zeros for a file
  * whose bytes match its index entry but whose stat it has not refreshed, which the bytes cannot tell.
  */
-export const fileRaw = (change: FileChange, indexed: boolean): string => {
+export const fileRaw = (change: FileChange, indexed: boolean, options?: { readonly fullIndex?: boolean }): string => {
+  const fullIndex = options?.fullIndex === true;
   const { old: before, new: after } = change;
   const renamed = change.oldPath !== change.newPath && before !== null && after !== null;
   const status = renamed ? "R100" : before === null ? "A" : after === null ? "D" : typeChanged(change) ? "T" : "M";
   // A rename's new side is a blob git found by its id, so git names it whatever the index says.
-  const newOid = after === null || !(indexed || renamed) ? ZERO : abbrev(after.oid);
+  const newOid = formatOid(after !== null && (indexed || renamed) ? after.oid : undefined, fullIndex);
   const path = (value: string) => latin1(new TextEncoder().encode(value));
   const paths = renamed ? `${path(change.oldPath)}\0${path(change.newPath)}` : path(change.newPath);
-  return `:${before?.mode ?? "000000"} ${after?.mode ?? "000000"} ${before === null ? ZERO : abbrev(before.oid)} ${newOid} ${status}\0${paths}\0`;
+  return `:${before?.mode ?? "000000"} ${after?.mode ?? "000000"} ${formatOid(before?.oid, fullIndex)} ${newOid} ${status}\0${paths}\0`;
 };
 
 /** git's path order (`strcmp` on the bytes). */

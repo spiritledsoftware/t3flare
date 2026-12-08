@@ -261,7 +261,9 @@ describe("Park-after exact-call security & ACP client capability fence", () => {
         harness.session.process = {
           key: "proc-park",
           parkAfterMs: undefined,
-          kill: () => void kills.count++,
+          kill: () => {
+            kills.count++;
+          },
           turn: () => undefined,
           modelFailure: async () => null,
         } as unknown as ChannelProcess;
