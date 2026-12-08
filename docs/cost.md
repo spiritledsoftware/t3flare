@@ -78,7 +78,7 @@ What moves the total:
   connection, it uses `0 MiB` of daemon RAM on Containers that never run Docker (keeping the 2 GiB right-sizing path
   below intact) and about 133 MiB RSS once started. Pulled images and BuildKit caches live on the Container's ephemeral
   disk under `/var/lib/docker`: use `standard-3` (16 GB disk) or `standard-4` (20 GB disk) for heavier Docker builds
-  and Testcontainers workloads rather than `standard-1` (4 GB disk).
+  and Testcontainers workloads rather than `standard-1` (8 GB disk).
 
 ## Base snapshots (SPI-1332, ADR-0047)
 

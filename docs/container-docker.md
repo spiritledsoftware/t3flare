@@ -28,7 +28,7 @@ and re-arms automatically for the next command.
 
 `computerd` mounts `/workspace` with FUSE `allow_other`, so both root and non-root Docker workloads (`--user 1000:1000`,
 Postgres, etc.) can bind-mount `/workspace/repo` and `/w/<id>` and have writes sync back to the Workspace. Files in
-`/workspace` are owned by `root:root` (`0:0`), so non-root containers that write into a bind-mounted directory need
+`/workspace` are owned by `root:root` (`0:0`), so non-root Docker workloads that write into a bind-mounted directory need
 standard Linux directory permissions (such as `chmod`) just as on any Linux host.
 
 ## Previewing Docker services
@@ -41,7 +41,7 @@ preview tab.
 ## Ephemeral storage, idle stop, and Base snapshot pre-warming
 
 Container Docker's processes are not input, so the Container stops on its usual **Idle time** schedule and takes
-`/var/lib/docker` (pulled images, build cache, volumes, and running containers) with it.
+`/var/lib/docker` (pulled images, build cache, volumes, and running Docker workloads) with it.
 
 To avoid re-pulling common base images on every Container start, pull them in **Image setup** (for example
 `docker pull postgres:16-alpine` or `docker pull alpine:3.20`). The **Builder** starts `dockerd` on demand via the
@@ -57,7 +57,7 @@ you stop them or the Container stops on **Idle time**.
 ## Container size and disk
 
 `dockerd` + `containerd` take about 133 MiB of RSS once started; image layers and BuildKit caches live on the
-Container's ephemeral disk under `/var/lib/docker`. `standard-1` (½ vCPU, 4 GiB RAM, 4 GB disk) is tight for multi-GB
+Container's ephemeral disk under `/var/lib/docker`. `standard-1` (½ vCPU, 4 GiB RAM, 8 GB disk) is tight for multi-GB
 images and builds. Use `standard-3` (the default: 2 vCPU, 8 GiB RAM, 16 GB disk) or `standard-4` (4 vCPU, 12 GiB RAM,
 20 GB disk) under **Container size** in the Settings page's Environment section for heavier Docker builds and
 Testcontainers suites.

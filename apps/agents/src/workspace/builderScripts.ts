@@ -10,16 +10,27 @@ import { GLOBAL_MISE_SCRIPT } from "@t3flare/sandbox-image/globalMise";
 /** The Builder's work directory on its Container: on `/run`, which is tmpfs (not captured by a snapshot). */
 export const BUILDER_DIR = "/run/t3flare-builder";
 
+const builderFiles = (dir: string) =>
+  ({
+    setup: `${dir}/image-setup.sh`,
+    mise: `${dir}/global-mise.toml`,
+    laydown: `${dir}/global-mise.sh`,
+    run: `${dir}/run.sh`,
+    exit: `${dir}/exit`,
+  }) as const;
+
+const DEFAULT_FILES = builderFiles(BUILDER_DIR);
+
 /** The files the Builder writes there before it starts the run, each from an exec's stdin. */
 export const BUILDER_FILES = {
-  setup: `${BUILDER_DIR}/image-setup.sh`,
-  mise: `${BUILDER_DIR}/global-mise.toml`,
-  laydown: `${BUILDER_DIR}/global-mise.sh`,
-  run: `${BUILDER_DIR}/run.sh`,
+  setup: DEFAULT_FILES.setup,
+  mise: DEFAULT_FILES.mise,
+  laydown: DEFAULT_FILES.laydown,
+  run: DEFAULT_FILES.run,
 } as const;
 
 export const BUILDER_LOG = `${BUILDER_DIR}/log`;
-export const BUILDER_EXIT = `${BUILDER_DIR}/exit`;
+export const BUILDER_EXIT = DEFAULT_FILES.exit;
 
 /** What `BUILDER_FILES.laydown` holds: the Workspace DO's own Global mise lay-down, unchanged. */
 export const LAYDOWN_SCRIPT = GLOBAL_MISE_SCRIPT;
@@ -34,22 +45,25 @@ export const LAYDOWN_SCRIPT = GLOBAL_MISE_SCRIPT;
  * `snapshotContainer()` without masking a non-zero setup exit code (#332, ADR-0052). Its exit code is written last,
  * atomically.
  */
-export const runScript = (dir = BUILDER_DIR, workdir = "/root"): string => `set -u
-dir=${dir}
-if [ -s "${dir}/global-mise.toml" ]; then
+export const runScript = (dir = BUILDER_DIR, workdir = "/root"): string => {
+  const files = builderFiles(dir);
+  return `set -u
+dir=${JSON.stringify(dir)}
+if [ -s ${JSON.stringify(files.mise)} ]; then
   echo "t3flare: laying down the Global mise config"
-  bash "${dir}/global-mise.sh" "$@" < "${dir}/global-mise.toml"
+  bash ${JSON.stringify(files.laydown)} "$@" < ${JSON.stringify(files.mise)}
 fi
 echo "t3flare: running the Image setup"
-cd "${workdir}"
-bash "${dir}/image-setup.sh"
+cd ${JSON.stringify(workdir)}
+bash ${JSON.stringify(files.setup)}
 code=$?
 if command -v container-docker >/dev/null 2>&1; then
   container-docker stop || true
 fi
 echo "t3flare: the Image setup exited $code"
-echo "$code" > "$dir/exit.tmp" && mv "$dir/exit.tmp" "${dir}/exit"
+echo "$code" > "$dir/exit.tmp" && mv "$dir/exit.tmp" ${JSON.stringify(files.exit)}
 `;
+};
 
 /** The production run script (`BUILDER_FILES.run`). */
 export const RUN_SCRIPT = runScript();

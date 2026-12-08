@@ -23,19 +23,25 @@ wait_seconds=30
 
 say() { printf 'container-docker: %s\n' "$*" >&2; }
 
-# The pid in $1 when that process runs under comm $2; else nothing, status 1.
-pid_of() {
-  local file=$1 expected=$2 pid name
-  read -r pid 2>/dev/null < "$file" || return 1
+# Whether $1 is a live process matching comm $2.
+pid_matches() {
+  local pid=$1 expected=$2 name
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   if [ -d /proc ]; then
     read -r name 2>/dev/null < "/proc/$pid/comm" || return 1
-    [ "$name" = "$expected" ] || return 1
+    [ "$name" = "$expected" ]
   else
     kill -0 "$pid" 2>/dev/null || return 1
     name=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
-    [[ $name == *"$expected"* ]] || return 1
+    [[ $name == *"$expected"* ]]
   fi
+}
+
+# The pid in $1 when that process runs under comm $2; else nothing, status 1.
+pid_of() {
+  local file=$1 expected=$2 pid
+  read -r pid 2>/dev/null < "$file" || return 1
+  pid_matches "$pid" "$expected" || return 1
   echo "$pid"
 }
 
@@ -52,11 +58,13 @@ ping_dockerd() {
 # Moves existing processes in $cg into $cg/init to satisfy cgroup v2's no-internal-processes rule.
 prepare_cgroup_v2() {
   [ -r /proc/self/cgroup ] || return 0
-  local rel cg ctrl want pid attempt
+  local rel cg cur="" ctrl want pid attempt
   rel=$(sed -n 's/^0:://p' /proc/self/cgroup | sed 's#/init$##')
   cg="/sys/fs/cgroup${rel%/}"
   [ -f "$cg/cgroup.controllers" ] && [ -w "$cg/cgroup.subtree_control" ] || return 0
-  [ -s "$cg/cgroup.subtree_control" ] && return 0
+  # cgroupfs/kernfs reports st_size == 0 even when controllers are enabled, so read the content rather than `[ -s ]`.
+  read -r cur 2>/dev/null < "$cg/cgroup.subtree_control" || true
+  [ -n "$cur" ] && return 0
   mkdir -p "$cg/init" 2>/dev/null || return 0
   for attempt in 1 2 3 4 5; do
     while IFS= read -r pid; do
@@ -107,6 +115,7 @@ status() {
 
 ensure() {
   local deadline=$((SECONDS + wait_seconds)) remaining launched
+  local -a setsid_cmd=()
   # When t3flare-docker-activate owns the socket, never hold $state/lock (avoids any lock contention with activation):
   # dialing /_ping wakes dockerd through FD 3 and returns once dockerd is ready.
   if activator_pid >/dev/null && [ -S "$socket" ]; then
@@ -139,15 +148,10 @@ ensure() {
 
   prepare_cgroup_v2
   : > "$state/dockerd.log"
-  if [ -x /usr/bin/setsid ]; then
-    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
-      /usr/bin/setsid "$dockerd_bin" --host="unix://$socket" --pidfile="$pidfile" \
-      < /dev/null >> "$state/dockerd.log" 2>&1 9>&- &
-  else
-    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
-      "$dockerd_bin" --host="unix://$socket" --pidfile="$pidfile" \
-      < /dev/null >> "$state/dockerd.log" 2>&1 9>&- &
-  fi
+  [ -x /usr/bin/setsid ] && setsid_cmd=(/usr/bin/setsid)
+  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+    "${setsid_cmd[@]}" "$dockerd_bin" --host="unix://$socket" --pidfile="$pidfile" \
+    < /dev/null >> "$state/dockerd.log" 2>&1 9>&- &
   launched=$!
 
   until ping_dockerd 2; do
@@ -164,7 +168,7 @@ ensure() {
 }
 
 stop() {
-  local pid i has_activator=0
+  local pid current_pid i has_activator=0
   if activator_pid >/dev/null; then
     has_activator=1
   fi
@@ -176,22 +180,29 @@ stop() {
   exec 9> "$state/lock"
   flock -w "$wait_seconds" 9 || { say "another container-docker held $state/lock for ${wait_seconds}s"; return 1; }
 
+  # Poll the captured PID directly rather than re-reading $pidfile: dockerd may unlink its pidfile before finishing
+  # shutdown (flushing /var/lib/docker), and socket activation could wake a newer PID concurrently.
   if pid=$(dockerd_pid); then
     kill -TERM "$pid" 2>/dev/null
     for ((i = 0; i < 100; i++)); do
-      dockerd_pid >/dev/null || break
+      pid_matches "$pid" "$dockerd_comm" || break
       sleep 0.1
     done
-    if dockerd_pid >/dev/null; then
+    if pid_matches "$pid" "$dockerd_comm"; then
       kill -KILL "$pid" 2>/dev/null
       for ((i = 0; i < 20; i++)); do
-        dockerd_pid >/dev/null || break
+        pid_matches "$pid" "$dockerd_comm" || break
         sleep 0.05
       done
     fi
+    read -r current_pid 2>/dev/null < "$pidfile" || current_pid=""
+    if [ "$current_pid" = "$pid" ] || ! dockerd_pid >/dev/null; then
+      rm -f "$pidfile"
+    fi
+  elif [ -e "$pidfile" ]; then
+    rm -f "$pidfile"
   fi
 
-  rm -f "$pidfile"
   # Only remove the socket when no socket activator owns it (Builder mode); in a Workspace Container the activator
   # keeps the listening socket bound so the next connection transparently re-activates dockerd.
   if ! activator_pid >/dev/null; then

@@ -226,9 +226,9 @@ COPY --chmod=755 container-desktop agent-desktop /opt/t3flare/desktop/bin/
 ARG DOCKER_APT_GPG_FINGERPRINT
 RUN install -m 0755 -d /etc/apt/keyrings /etc/docker \
  && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /tmp/docker.asc \
- && gpg --batch --with-colons --show-keys /tmp/docker.asc \
-      | awk -F: '/^pub:/ {pub=1; next} pub && /^fpr:/ {print $10; exit}' \
-      | grep -qx "${DOCKER_APT_GPG_FINGERPRINT}" \
+ && fprs="$(gpg --batch --with-colons --show-keys /tmp/docker.asc \
+      | awk -F: '/^pub:/ {pub=1; next} pub && /^fpr:/ {print $10; pub=0}')" \
+ && test "$fprs" = "${DOCKER_APT_GPG_FINGERPRINT}" \
  && gpg --batch --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc \
  && chmod a+r /etc/apt/keyrings/docker.gpg \
  && rm -f /tmp/docker.asc \

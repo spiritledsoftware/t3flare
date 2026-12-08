@@ -9,6 +9,7 @@
  * when supervise sends SIGTERM.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +29,26 @@
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+
+/* Upper bound on FDs closed when SYS_close_range is unavailable: guards against multi-million RLIMIT_NOFILE loops. */
+#define MAX_FALLBACK_CLOSE_FD 65536
+/* Cap on queued client connections drained after a fast crash: guards against connection floods starving backoff. */
+#define MAX_DRAIN_CONNECTIONS 256
+/* Listen backlog on the activation socket: guards against dropping concurrent Testcontainers / SDK connects on wake. */
+#define LISTEN_BACKLOG 128
+/* Grace period before SIGKILL when forwarding SIGTERM to dockerd on Container shutdown. */
+#define CHILD_SIGTERM_GRACE_MS 5000LL
+/* Poll interval while waiting for dockerd to exit during shutdown grace. */
+#define CHILD_POLL_INTERVAL_NS (50L * 1000L * 1000L)
+/* Pause before retrying poll() if fork() fails under transient memory/pid pressure. */
+#define FORK_RETRY_DELAY_MS 1000
+/* Child exits faster than this are treated as startup crashes or rapid kills for crash-loop protection. */
+#define FAST_EXIT_WINDOW_MS 5000LL
+/* Base and cap shift for exponential crash-loop backoff (1s -> 2s -> 4s cap). */
+#define BACKOFF_BASE_MS 1000
+#define BACKOFF_MAX_SHIFT 2
+/* Single fast SIGKILL (e.g. earlyoom) re-arms immediately; backoff starts on this many consecutive fast kills. */
+#define FAST_SIGKILL_BACKOFF_THRESHOLD 2
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_sig_write_fd = -1;
@@ -65,7 +86,7 @@ static void close_fds_from(int min_fd) {
   if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) return;
 #endif
   long max_fd = sysconf(_SC_OPEN_MAX);
-  if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+  if (max_fd < 0 || max_fd > MAX_FALLBACK_CLOSE_FD) max_fd = MAX_FALLBACK_CLOSE_FD;
   for (int fd = min_fd; fd < (int)max_fd; fd++) {
     (void)close(fd);
   }
@@ -97,7 +118,7 @@ static void drain_pending(int lfd) {
   int flags = fcntl(lfd, F_GETFL, 0);
   if (flags < 0) return;
   if (fcntl(lfd, F_SETFL, flags | O_NONBLOCK) < 0) return;
-  for (int i = 0; i < 256; i++) {
+  for (int i = 0; i < MAX_DRAIN_CONNECTIONS; i++) {
     int cfd = accept(lfd, NULL, NULL);
     if (cfd < 0) break;
     (void)close(cfd);
@@ -120,14 +141,21 @@ static void sleep_interruptible_ms(int sig_read_fd, int ms) {
   }
 }
 
+static void backoff_after_fast_exit(int lfd, int sig_read_fd, int shift) {
+  drain_pending(lfd);
+  if (shift < 0) shift = 0;
+  if (shift > BACKOFF_MAX_SHIFT) shift = BACKOFF_MAX_SHIFT;
+  sleep_interruptible_ms(sig_read_fd, (1 << shift) * BACKOFF_BASE_MS);
+}
+
 static void stop_child(pid_t child_pid) {
   if (kill(child_pid, SIGTERM) != 0 && errno == ESRCH) return;
-  long long deadline = now_ms() + 5000LL;
+  long long deadline = now_ms() + CHILD_SIGTERM_GRACE_MS;
   int status = 0;
   while (now_ms() < deadline) {
     pid_t w = waitpid(child_pid, &status, WNOHANG);
     if (w == child_pid || (w < 0 && errno == ECHILD)) return;
-    struct timespec ts = {0, 50 * 1000 * 1000L};
+    struct timespec ts = {0, CHILD_POLL_INTERVAL_NS};
     (void)nanosleep(&ts, NULL);
   }
   (void)kill(child_pid, SIGKILL);
@@ -199,12 +227,21 @@ int main(int argc, char *argv[]) {
 
   struct sockaddr_un addr;
   size_t sock_len = strlen(sock_path);
-  if (sock_len == 0 || sock_len >= sizeof(addr.sun_path)) {
-    fprintf(stderr, "t3flare-docker-activate: socket path too long: %s\n", sock_path);
+  size_t max_sock_len = sizeof(addr.sun_path) - 1;
+  if (sock_len == 0) {
+    fprintf(stderr, "t3flare-docker-activate: socket path must be non-empty\n");
+    return 2;
+  }
+  if (sock_len > max_sock_len) {
+    fprintf(stderr, "t3flare-docker-activate: socket path length %zu exceeds Unix socket limit of %zu bytes: %s\n",
+            sock_len, max_sock_len, sock_path);
     return 2;
   }
 
-  int sig_pipe[2];
+  int sig_pipe[2] = {-1, -1};
+  int lfd = -1;
+  int bound = 0;
+
   if (pipe(sig_pipe) != 0) {
     perror("t3flare-docker-activate: pipe");
     return 1;
@@ -222,14 +259,14 @@ int main(int argc, char *argv[]) {
   sa.sa_flags = 0; /* Do not set SA_RESTART so waitpid() wakes immediately on SIGTERM/SIGINT. */
   if (sigaction(SIGTERM, &sa, NULL) != 0 || sigaction(SIGINT, &sa, NULL) != 0) {
     perror("t3flare-docker-activate: sigaction");
-    return 1;
+    goto fail;
   }
   signal(SIGPIPE, SIG_IGN);
 
-  int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  lfd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (lfd < 0) {
     perror("t3flare-docker-activate: socket");
-    return 1;
+    goto fail;
   }
   (void)set_cloexec(lfd);
 
@@ -240,26 +277,20 @@ int main(int argc, char *argv[]) {
 
   if (bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
     perror("t3flare-docker-activate: bind");
-    (void)close(lfd);
-    return 1;
+    goto fail;
   }
+  bound = 1;
   if (chmod(sock_path, 0660) != 0) {
     perror("t3flare-docker-activate: chmod");
-    (void)unlink(sock_path);
-    (void)close(lfd);
-    return 1;
+    goto fail;
   }
-  if (listen(lfd, 128) != 0) {
+  if (listen(lfd, LISTEN_BACKLOG) != 0) {
     perror("t3flare-docker-activate: listen");
-    (void)unlink(sock_path);
-    (void)close(lfd);
-    return 1;
+    goto fail;
   }
   if (write_pidfile(pid_path) != 0) {
     perror("t3flare-docker-activate: write pidfile");
-    (void)unlink(sock_path);
-    (void)close(lfd);
-    return 1;
+    goto fail;
   }
 
   int consecutive_fast_failures = 0;
@@ -291,7 +322,7 @@ int main(int argc, char *argv[]) {
     pid_t child_pid = fork();
     if (child_pid < 0) {
       perror("t3flare-docker-activate: fork");
-      sleep_interruptible_ms(sig_pipe[0], 1000);
+      sleep_interruptible_ms(sig_pipe[0], FORK_RETRY_DELAY_MS);
       continue;
     }
     if (child_pid == 0) {
@@ -314,27 +345,21 @@ int main(int argc, char *argv[]) {
 
     long long elapsed_ms = now_ms() - started_ms;
     int clean_exit = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    int fast_sigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && elapsed_ms < 5000LL;
+    int fast_sigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && elapsed_ms < FAST_EXIT_WINDOW_MS;
 
-    if (clean_exit || elapsed_ms >= 5000LL) {
+    if (clean_exit || elapsed_ms >= FAST_EXIT_WINDOW_MS) {
       consecutive_fast_failures = 0;
       consecutive_fast_kills = 0;
     } else if (fast_sigkill) {
       consecutive_fast_kills++;
       consecutive_fast_failures = 0;
-      if (consecutive_fast_kills >= 2) {
-        drain_pending(lfd);
-        int shift = consecutive_fast_kills - 2;
-        if (shift > 2) shift = 2;
-        sleep_interruptible_ms(sig_pipe[0], (1 << shift) * 1000);
+      if (consecutive_fast_kills >= FAST_SIGKILL_BACKOFF_THRESHOLD) {
+        backoff_after_fast_exit(lfd, sig_pipe[0], consecutive_fast_kills - FAST_SIGKILL_BACKOFF_THRESHOLD);
       }
     } else {
       consecutive_fast_failures++;
       consecutive_fast_kills = 0;
-      drain_pending(lfd);
-      int shift = consecutive_fast_failures - 1;
-      if (shift > 2) shift = 2;
-      sleep_interruptible_ms(sig_pipe[0], (1 << shift) * 1000);
+      backoff_after_fast_exit(lfd, sig_pipe[0], consecutive_fast_failures - 1);
     }
   }
 
@@ -344,4 +369,11 @@ int main(int argc, char *argv[]) {
   (void)close(sig_pipe[0]);
   (void)close(sig_pipe[1]);
   return 0;
+
+fail:
+  if (bound) (void)unlink(sock_path);
+  if (lfd >= 0) (void)close(lfd);
+  if (sig_pipe[0] >= 0) (void)close(sig_pipe[0]);
+  if (sig_pipe[1] >= 0) (void)close(sig_pipe[1]);
+  return 1;
 }

@@ -1,5 +1,6 @@
 // Container Docker (#332, ADR-0052): proves the socket activator (`t3flare-docker-activate.c`), the `container-docker`
-// / `docker` / `docker-compose` shims, `USAGE_SCRIPT` cgroup v2 parent normalization, and Builder `RUN_SCRIPT` teardown.
+// / `docker` / `docker-compose` shims, `USAGE_SCRIPT` cgroup v2 parent normalization, Builder `RUN_SCRIPT` teardown,
+// and Dockerfile / `daemon.json` alignment with `@t3flare/sandbox-image/docker`.
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -7,6 +8,14 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import {
+  DOCKER_APT_GPG_FINGERPRINT,
+  DOCKER_BIN,
+  DOCKER_MTU,
+  DOCKER_PIDFILE,
+  DOCKER_SOCKET,
+  DOCKER_STATE_DIR,
+} from "@t3flare/sandbox-image/docker";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { runScript } from "../src/workspace/builderScripts.ts";
@@ -22,6 +31,27 @@ const waitFor = async (predicate: () => boolean, timeoutMs = 5_000): Promise<voi
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`timed out after ${timeoutMs}ms`);
+};
+
+const waitForExit = (pid: number): Promise<void> =>
+  waitFor(() => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+
+const compileActivator = (destDir: string): string => {
+  const bin = path.join(destDir, "t3flare-docker-activate");
+  const compile = spawnSync(
+    "gcc",
+    ["-O2", "-Wall", "-Wextra", "-Werror", "-o", bin, path.join(imageDir, "t3flare-docker-activate.c")],
+    { encoding: "utf8" },
+  );
+  expect(compile.status, compile.stderr).toBe(0);
+  return bin;
 };
 
 const unixRequest = (
@@ -49,9 +79,49 @@ const unixRequest = (
     socket.on("error", (err) => finish({ ok: false, data, error: err.message }));
   });
 
+const activatorDir = has("gcc") ? fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-docker-bin-")) : undefined;
+let compiledActivator: string | undefined;
+const getActivatorBin = (): string => {
+  compiledActivator ??= compileActivator(activatorDir!);
+  return compiledActivator;
+};
+
+afterAll(() => {
+  if (activatorDir) fs.rmSync(activatorDir, { recursive: true, force: true });
+});
+
+describe("Container Docker image wiring", () => {
+  it("keeps Dockerfile, daemon.json, and scripts aligned with @t3flare/sandbox-image/docker", () => {
+    const dockerfile = fs.readFileSync(path.join(imageDir, "Dockerfile"), "utf8");
+    const daemonJson = JSON.parse(fs.readFileSync(path.join(imageDir, "daemon.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    const ctl = fs.readFileSync(path.join(imageDir, "container-docker"), "utf8");
+
+    expect(/^ARG DOCKER_APT_GPG_FINGERPRINT=(.+)$/m.exec(dockerfile)?.[1]).toBe(DOCKER_APT_GPG_FINGERPRINT);
+    expect(dockerfile).toContain(`COPY --chmod=755 container-docker docker docker-compose ${DOCKER_BIN}/`);
+    expect(dockerfile).toContain(`PATH=${DOCKER_BIN}:`);
+    expect(dockerfile).toContain("COMPUTERD_FUSE_EXTRA_OPTS=allow_other");
+
+    expect(daemonJson["mtu"]).toBe(DOCKER_MTU);
+    expect(
+      (daemonJson["default-network-opts"] as Record<string, Record<string, string>>)["bridge"]?.[
+        "com.docker.network.driver.mtu"
+      ],
+    ).toBe(String(DOCKER_MTU));
+    expect(daemonJson["exec-opts"]).toEqual(["native.cgroupdriver=cgroupfs"]);
+    expect(daemonJson).not.toHaveProperty("storage-driver");
+    expect(daemonJson).not.toHaveProperty("hosts");
+
+    expect(ctl).toContain(`CONTAINER_DOCKER_STATE:-${DOCKER_STATE_DIR}`);
+    expect(ctl).toContain(`CONTAINER_DOCKER_SOCKET:-${DOCKER_SOCKET}`);
+    expect(ctl).toContain(`CONTAINER_DOCKER_PIDFILE:-${DOCKER_PIDFILE}`);
+  });
+});
+
 describe.skipIf(!has("gcc") || !has("python3"))("t3flare-docker-activate socket activation", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-docker-act-"));
-  const bin = path.join(root, "t3flare-docker-activate");
   const sockPath = path.join(root, "docker.sock");
   const actPidFile = path.join(root, "activator.pid");
   const logPath = path.join(root, "dockerd.log");
@@ -71,12 +141,7 @@ describe.skipIf(!has("gcc") || !has("python3"))("t3flare-docker-activate socket 
   });
 
   it("compiles cleanly with -Wall -Wextra -Werror and proves activation, isolation, re-arm, crash-loop backoff, and shutdown", async () => {
-    const compile = spawnSync(
-      "gcc",
-      ["-O2", "-Wall", "-Wextra", "-Werror", "-o", bin, path.join(imageDir, "t3flare-docker-activate.c")],
-      { encoding: "utf8" },
-    );
-    expect(compile.status, compile.stderr).toBe(0);
+    const bin = getActivatorBin();
 
     // Stub daemon speaking sd_listen_fds on FD 3.
     const stubSource = `#!/usr/bin/python3
@@ -167,14 +232,7 @@ sys.exit(0)
 
     // Clean SIGTERM of child (exit 0) preserves socket and re-arms immediately.
     process.kill(info1.pid, "SIGTERM");
-    await waitFor(() => {
-      try {
-        process.kill(info1.pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitForExit(info1.pid);
     expect(fs.existsSync(sockPath)).toBe(true);
 
     const second = await unixRequest(sockPath);
@@ -185,14 +243,7 @@ sys.exit(0)
 
     // Abrupt SIGKILL (simulating earlyoom) preserves socket and re-arms immediately on first fast kill.
     process.kill(info2.pid, "SIGKILL");
-    await waitFor(() => {
-      try {
-        process.kill(info2.pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitForExit(info2.pid);
     expect(fs.existsSync(sockPath)).toBe(true);
 
     const tKillWake = Date.now();
@@ -204,31 +255,25 @@ sys.exit(0)
 
     // Stop child cleanly before crash-loop test.
     process.kill(info3.pid, "SIGTERM");
-    await waitFor(() => {
-      try {
-        process.kill(info3.pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
+    await waitForExit(info3.pid);
 
-    // Fast startup error (exit 1): drains queued client fast (EOF, no hang) and backs off (~1s) without CPU spin.
+    // Fast startup error (exit 1): drains queued client fast (EOF, no hang), holds ~1s backoff without spin, then recovers.
     fs.writeFileSync(modeFile, "crash");
     const launchesBeforeCrash = fs.readFileSync(countFile, "utf8").trim().split("\n").length;
+    const tCrash = Date.now();
     const crashed = await unixRequest(sockPath, 2_000);
     expect(crashed.ok).toBe(false);
     expect(crashed.error).not.toBe("timeout");
 
-    // During backoff, activator must not spin launching more children.
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    const launchesDuringBackoff = fs.readFileSync(countFile, "utf8").trim().split("\n").length;
-    expect(launchesDuringBackoff - launchesBeforeCrash).toBe(1);
-
-    // Switch back to healthy mode and verify recovery once backoff completes.
+    // Immediately switch to healthy mode and connect while activator is sleeping its 1s backoff:
+    // recovery must wait for the backoff window (>= 850ms) and launch exactly once more (no CPU spin).
     fs.writeFileSync(modeFile, "serve");
     const recovered = await unixRequest(sockPath, 4_000);
+    const recoveryMs = Date.now() - tCrash;
     expect(recovered.ok, recovered.error).toBe(true);
+    expect(recoveryMs).toBeGreaterThanOrEqual(850);
+    const launchesAfterRecovery = fs.readFileSync(countFile, "utf8").trim().split("\n").length;
+    expect(launchesAfterRecovery - launchesBeforeCrash).toBe(2);
     const info4 = JSON.parse(fs.readFileSync(infoFile, "utf8")) as { pid: number };
     expect(recovered.data.trim()).toBe(`OK ${info4.pid}`);
 
@@ -250,7 +295,7 @@ describe.skipIf(!has("flock") || !has("curl") || !has("python3"))(
     const fakeDaemon = path.join(root, "fake-dockerd");
 
     const daemonSource = `#!/usr/bin/python3
-import http.server, json, os, signal, socket, socketserver, sys
+import http.server, json, os, signal, socket, socketserver, sys, time
 
 host = None
 pidfile = None
@@ -315,6 +360,12 @@ def on_term(_signum, _frame):
 signal.signal(signal.SIGTERM, on_term)
 while not stopping:
     httpd.handle_request()
+# Simulate dockerd unlinking its pidfile before finishing flush so stop must wait on the captured PID.
+try:
+    os.unlink(pidfile)
+except FileNotFoundError:
+    pass
+time.sleep(0.25)
 httpd.server_close()
 sys.exit(0)
 `;
@@ -325,7 +376,7 @@ sys.exit(0)
       fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it("serializes concurrent Builder ensures via flock, scrubs T3FLARE_EXEC, reports status without starting, and stops cleanly", async () => {
+    it("serializes concurrent Builder ensures via flock, scrubs T3FLARE_EXEC, reports status without starting, and waits for captured PID on stop", async () => {
       const stateDir = path.join(root, "builder-state");
       fs.mkdirSync(stateDir, { recursive: true });
       const sockPath = path.join(stateDir, "docker.sock");
@@ -383,6 +434,8 @@ sys.exit(0)
 
       const stopped = spawnSync(script, ["stop"], { env, encoding: "utf8" });
       expect(stopped.status, stopped.stderr).toBe(0);
+      // Even though fake-dockerd unlinks its pidfile 250ms before exiting, stop must wait until the PID is actually gone.
+      expect(() => process.kill(daemonInfo.pid, 0)).toThrow();
       expect(fs.existsSync(pidPath)).toBe(false);
       expect(fs.existsSync(sockPath)).toBe(false);
       expect(spawnSync(script, ["status"], { env, encoding: "utf8" }).status).toBe(3);
@@ -392,13 +445,7 @@ sys.exit(0)
       if (!has("gcc")) return;
       const stateDir = path.join(root, "act-state");
       fs.mkdirSync(stateDir, { recursive: true });
-      const bin = path.join(stateDir, "t3flare-docker-activate");
-      const compile = spawnSync(
-        "gcc",
-        ["-O2", "-Wall", "-Wextra", "-Werror", "-o", bin, path.join(imageDir, "t3flare-docker-activate.c")],
-        { encoding: "utf8" },
-      );
-      expect(compile.status, compile.stderr).toBe(0);
+      const bin = getActivatorBin();
 
       const sockPath = path.join(stateDir, "docker.sock");
       const actPidPath = path.join(stateDir, "activator.pid");
@@ -449,6 +496,7 @@ exec ${JSON.stringify(ctl)} _exec-activated
         // stop stops dockerd without killing activator or unlinking socket.
         const st = spawnSync(ctl, ["stop"], { env, encoding: "utf8" });
         expect(st.status, st.stderr).toBe(0);
+        expect(() => process.kill(pid1, 0)).toThrow();
         expect(act.exitCode).toBeNull();
         expect(fs.existsSync(sockPath)).toBe(true);
         const s2 = spawnSync(ctl, ["status"], { env, encoding: "utf8" });
@@ -540,7 +588,7 @@ exec ${JSON.stringify(ctl)} _exec-activated
       // docker-compose delegates to another docker-compose later on PATH when present.
       expect(
         runShim("docker-compose", ["ps"], {
-          PATH: `${shimDir}:${altComposeDir}:${realDir}:${process.env.PATH ?? ""}`,
+          PATH: `${shimDir}:${altComposeDir}:${realDir}:${hostPathWithoutCompose}`,
         }).status,
       ).toBe(0);
       expect(fs.readFileSync(altComposeLog, "utf8").trim()).toBe("ps");
