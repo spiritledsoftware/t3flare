@@ -94,11 +94,15 @@ const OTHERS_SHAPE = ["ls-files", "--others", "--exclude-standard", "-z", "--"];
 const WITH_TREE = "--with-tree=HEAD";
 const OTHERS_WITH_TREE_SHAPE = ["ls-files", "--others", "--exclude-standard", WITH_TREE, "-z", "--"];
 /** The review reads' tails, before the base: the patch read and the stats read (t3's `getReviewDiffPreview`). */
-const REVIEW_MODES: ReadonlyArray<readonly [ReadonlyArray<string>, StaleKind, boolean]> = [
-  [["--patch"], "review-patch", false],
-  [["--patch", "--full-index"], "review-patch", true],
-  [["--raw", "--numstat", "-z"], "review-stats", false],
-  [["--raw", "--no-abbrev", "--numstat", "-z"], "review-stats", true],
+const REVIEW_MODES: ReadonlyArray<{
+  readonly args: ReadonlyArray<string>;
+  readonly kind: StaleKind;
+  readonly fullIndex: boolean;
+}> = [
+  { args: ["--patch"], kind: "review-patch", fullIndex: false },
+  { args: ["--patch", "--full-index"], kind: "review-patch", fullIndex: true },
+  { args: ["--raw", "--numstat", "-z"], kind: "review-stats", fullIndex: false },
+  { args: ["--raw", "--no-abbrev", "--numstat", "-z"], kind: "review-stats", fullIndex: true },
 ];
 /** How t3 names one file of the diff panel: its path, and a rename's previous path, each a literal pathspec. */
 const PATHSPEC = ":(top,literal)";
@@ -142,11 +146,11 @@ export const kindOf = (
   const dashes = rest.indexOf("--");
   const base = rest[dashes - 1];
   if (dashes < 1 || base === undefined || !(base === "HEAD" || /^[0-9a-f]{40}$/.test(base))) return undefined;
-  const matched = REVIEW_MODES.find(([mode]) => same(rest.slice(0, dashes - 1), mode));
+  const matched = REVIEW_MODES.find(({ args }) => same(rest.slice(0, dashes - 1), args));
   const one = pathspecs(rest.slice(dashes + 1));
   return matched === undefined || one === undefined
     ? undefined
-    : { kind: matched[1], base, ...one, ...(matched[2] ? { fullIndex: true } : {}) };
+    : { kind: matched.kind, base, ...one, ...(matched.fullIndex ? { fullIndex: true } : {}) };
 };
 
 /** Whether `path` is `dir` or lies under it (repo-relative). */

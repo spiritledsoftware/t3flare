@@ -60,6 +60,8 @@ export const asOutput = (text: string): string => new TextDecoder().decode(fromL
 export const isBinary = (bytes: Uint8Array): boolean => bytes.subarray(0, BINARY_SNIFF).includes(0);
 
 const abbrev = (oid: string) => oid.slice(0, 7);
+const formatOid = (oid: string | undefined, fullIndex: boolean): string =>
+  oid === undefined ? (fullIndex ? ZERO_FULL : ZERO) : fullIndex ? oid : abbrev(oid);
 
 const ESCAPES: Readonly<Record<number, string>> = {
   7: "a",
@@ -172,10 +174,8 @@ export const filePatch = (change: FileChange, options?: { readonly fullIndex?: b
   if (renamed)
     out += `similarity index 100%\nrename from ${quotePath(change.oldPath)}\nrename to ${quotePath(change.newPath)}\n`;
   if (before !== null && after !== null && before.oid === after.oid) return out;
-  const zero = fullIndex ? ZERO_FULL : ZERO;
-  const fmt = (oid: string) => (fullIndex ? oid : abbrev(oid));
-  const oldOid = before === null ? zero : fmt(before.oid);
-  const newOid = after === null ? zero : fmt(after.oid);
+  const oldOid = formatOid(before?.oid, fullIndex);
+  const newOid = formatOid(after?.oid, fullIndex);
   const modeSuffix = before !== null && after !== null && before.mode === after.mode ? ` ${before.mode}` : "";
   out += `index ${oldOid}..${newOid}${modeSuffix}\n`;
   const oldBytes = before?.bytes ?? new Uint8Array(0);
@@ -229,13 +229,11 @@ export const fileRaw = (change: FileChange, indexed: boolean, options?: { readon
   const { old: before, new: after } = change;
   const renamed = change.oldPath !== change.newPath && before !== null && after !== null;
   const status = renamed ? "R100" : before === null ? "A" : after === null ? "D" : typeChanged(change) ? "T" : "M";
-  const zero = fullIndex ? ZERO_FULL : ZERO;
-  const fmt = (oid: string) => (fullIndex ? oid : abbrev(oid));
   // A rename's new side is a blob git found by its id, so git names it whatever the index says.
-  const newOid = after === null || !(indexed || renamed) ? zero : fmt(after.oid);
+  const newOid = formatOid(after !== null && (indexed || renamed) ? after.oid : undefined, fullIndex);
   const path = (value: string) => latin1(new TextEncoder().encode(value));
   const paths = renamed ? `${path(change.oldPath)}\0${path(change.newPath)}` : path(change.newPath);
-  return `:${before?.mode ?? "000000"} ${after?.mode ?? "000000"} ${before === null ? zero : fmt(before.oid)} ${newOid} ${status}\0${paths}\0`;
+  return `:${before?.mode ?? "000000"} ${after?.mode ?? "000000"} ${formatOid(before?.oid, fullIndex)} ${newOid} ${status}\0${paths}\0`;
 };
 
 /** git's path order (`strcmp` on the bytes). */

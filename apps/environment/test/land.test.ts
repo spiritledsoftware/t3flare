@@ -145,6 +145,45 @@ describe("t3 bump lockfile graph tampering guards (B2)", () => {
     expect(t3LockRefusal(input(moved))).toBeUndefined();
     expect(t3LockRefusal(input({ ...base, rolldown: "1.2.12" }))).toMatch(/repoints rolldown/);
 
+    // pnpm 12: moved workspace overrides rewrite resolved specifiers and matching peerDependencies on non-t3 packages,
+    // and pnpm 12.26+ prunes unprovided optional peers from snapshots; tampered specifiers/integrity/non-optional deps still fail.
+    const makeOverrideMoved = (tamper: (lock: Record<string, any>) => void = () => {}) => {
+      const value = input({ ...base, a: "1.1.0" }, (lock) => {
+        lock.importers["apps/environment"].dependencies.a = { specifier: "1.1.0", version: "1.1.0" };
+        lock.packages["rolldown@1.2.13"].peerDependencies = { a: "1.1.0" };
+        lock.packages["rolldown@1.2.13"].peerDependenciesMeta = { opt: { optional: true } };
+        lock.snapshots["rolldown@1.2.13"] = { dependencies: { b: "1.0.0" } };
+        tamper(lock);
+      });
+      value.main.main.importers["apps/environment"].dependencies.a = { specifier: "1.0.0", version: "1.0.0" };
+      value.main.main.packages["rolldown@1.2.13"].peerDependencies = { a: "1.0.0" };
+      value.main.main.packages["rolldown@1.2.13"].peerDependenciesMeta = { opt: { optional: true } };
+      value.main.main.snapshots["rolldown@1.2.13"] = { dependencies: { b: "1.0.0", opt: "1.0.0" } };
+      return value;
+    };
+    expect(t3LockRefusal(makeOverrideMoved())).toBeUndefined();
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.importers["apps/environment"].dependencies.a = { specifier: "9.9.9", version: "1.1.0" };
+        }),
+      ),
+    ).toMatch(/changes a's specifier/);
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.snapshots["rolldown@1.2.13"] = { dependencies: {} };
+        }),
+      ),
+    ).toMatch(/changes rolldown@1\.2\.13 outside t3's graph/);
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.packages["rolldown@1.2.13"].resolution = { integrity: "sha512-EVIL" };
+        }),
+      ),
+    ).toMatch(/changes the package rolldown@1\.2\.13 outside t3's graph/);
+
     expect(
       t3LockRefusal(
         input(moved, (lock) => {

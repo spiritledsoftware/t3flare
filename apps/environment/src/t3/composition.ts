@@ -926,6 +926,8 @@ export const make = (options: CompositionOptions) => {
       // As t3's `server.ts` (since v0.1.13): a linked client's thread stream, history and items.
       LinkThreadHttp.layer,
       Ws.layer,
+      // As t3's `server.ts` (since v0.1.15): serves audio chunks for cloud Read Aloud (`GET /api/voice/synthesis/audio`).
+      SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
     ),
     // t3flare (ADR-0028): t3's `/mcp/up/*` gateway plus static-header relay, with every outbound request executed in
     // the bindings-free, `global_fetch_strictly_public` `t3flare-mcp` Worker (`gatewayFetch`).

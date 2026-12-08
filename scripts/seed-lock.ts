@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse, stringify } from "yaml";
-import { bareKey, closure, nameOfKey, readLock } from "./lock.ts";
+import { bareKey, closure, nameOfKey, providedPackageNames, readLock } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const PREFIX = "t3code/";
@@ -43,13 +43,10 @@ const currentFile = path.join(root, "pnpm-lock.yaml");
 const current =
   fs.existsSync(currentFile) && !process.argv.includes("--refresh") ? readLock(currentFile).main : undefined;
 const ours = current === undefined ? [] : Object.keys(current.importers).filter((dir) => !dir.startsWith(PREFIX));
-const noOptionalPeers = new Set<string>();
-const providedNames = new Set(
-  [
-    ...closure(t3, members, { optionalPeerNames: noOptionalPeers }),
-    ...(current === undefined ? [] : closure(current, ours, { optionalPeerNames: noOptionalPeers })),
-  ].map(nameOfKey),
-);
+const providedNames = providedPackageNames([
+  { lock: t3, importers: members },
+  ...(current === undefined ? [] : [{ lock: current, importers: ours }]),
+]);
 const importers: Record<string, unknown> = Object.fromEntries(
   members.sort().map((dir) => [`${PREFIX}${dir}`, t3.importers[dir]]),
 );

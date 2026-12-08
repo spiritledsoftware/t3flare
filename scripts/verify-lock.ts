@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse } from "yaml";
-import { bareKey, closure, depPatchKey, nameOfKey, readLock, versionsByName, type Json } from "./lock.ts";
+import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName, type Json } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const PREFIX = "t3code/";
@@ -47,9 +47,7 @@ const fromOurRoot = (key: string) => (key.startsWith("file:") ? `file:${PREFIX}$
 // t3's importers: the same closure, modulo optional peers that only t3's excluded apps (mobile, desktop, docs) provide.
 // pnpm 12.26+ drops optional peers when nothing in our workspace provides them; an optional peer whose package name IS
 // provided by a non-optional-peer dependency in our workspace is still checked.
-const providedNames = new Set(
-  [...closure(ours, Object.keys(ours.importers), { optionalPeerNames: new Set() })].map(nameOfKey),
-);
+const providedNames = providedPackageNames([{ lock: ours, importers: Object.keys(ours.importers) }]);
 const t3Importers = Object.keys(ours.importers).filter((dir) => dir.startsWith(PREFIX));
 let compared = 0;
 for (const dir of t3Importers) {

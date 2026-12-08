@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse, stringify } from "yaml";
-import { bareKey, closure, depPatchKey, nameOfKey, readLock, versionsByName } from "./lock.ts";
+import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const t3 = path.join(root, "t3code");
@@ -47,9 +47,6 @@ const OUR_OVERRIDES: Record<string, string> = {
   // (< 7.30.1). 7.30.2 is the 7.x t3's graph already installs. Drop this once a just-bash release moves past them.
   "guarded-fetch>undici": "7.30.2",
 };
-
-// Ours, merged into t3's peerDependencyRules.allowedVersions (t3's strictPeerDependencies covers our packages too).
-const OUR_ALLOWED_PEERS: Record<string, string> = {};
 
 // Dependency build scripts are denied (review H4): nothing in the Worker needs a native build, and CI's deploy step
 // carries secrets. t3's `true`s become `false`; ours with install scripts are listed so pnpm does not fail on them.
@@ -100,13 +97,10 @@ const rootLockFile = path.join(root, "pnpm-lock.yaml");
 const rootLock = fs.existsSync(rootLockFile) ? readLock(rootLockFile).main : undefined;
 const ourImporters =
   rootLock === undefined ? [] : Object.keys(rootLock.importers).filter((dir) => !dir.startsWith(PREFIX));
-const noOptionalPeers = new Set<string>();
-const providedNames = new Set(
-  [
-    ...closure(t3Lock, members, { optionalPeerNames: noOptionalPeers }),
-    ...(rootLock === undefined ? [] : closure(rootLock, ourImporters, { optionalPeerNames: noOptionalPeers })),
-  ].map(nameOfKey),
-);
+const providedNames = providedPackageNames([
+  { lock: t3Lock, importers: members },
+  ...(rootLock === undefined ? [] : [{ lock: rootLock, importers: ourImporters }]),
+]);
 const t3Reachable = closure(t3Lock, members, { optionalPeerNames: providedNames });
 const installed = new Set([...t3Reachable].map(bareKey));
 if (rootLock !== undefined) {
@@ -200,11 +194,6 @@ for (const key of Object.keys(ws)) {
         .sort(([a], [b]) => a.localeCompare(b)),
     );
     out.overrides = { ...ws.overrides, ...OUR_OVERRIDES, ...VITE_PLUS_OVERRIDES, ...pins };
-  } else if (key === "peerDependencyRules") {
-    out.peerDependencyRules = {
-      ...ws.peerDependencyRules,
-      allowedVersions: { ...ws.peerDependencyRules.allowedVersions, ...OUR_ALLOWED_PEERS },
-    };
   } else out[key] = ws[key];
 }
 // A `pnpm run` with missing or stale dependencies fails instead of installing (review M3).

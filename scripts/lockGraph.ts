@@ -16,12 +16,12 @@ export interface ClosureOptions {
   readonly optionalPeerNames?: ReadonlySet<string> | undefined;
 }
 
-/**
- * The snapshot keys (`name@version(peers…)`) reachable from the given importers: everything those importers install.
- * Workspace links are not followed; list every importer you want.
- */
-export const closure = (lock: Json, importers: Iterable<string>, options: ClosureOptions = {}): Set<string> => {
-  const { optionalPeerNames } = options;
+const walkReachable = (
+  lock: Json,
+  importers: Iterable<string>,
+  optionalPeerNames: ReadonlySet<string> | undefined,
+  onEdge?: (edgeName: string, key: string) => void,
+): Set<string> => {
   const reachable = new Set<string>();
   const visit = (deps: Json | undefined, parentKey: string | undefined) => {
     const peerMeta =
@@ -37,6 +37,7 @@ export const closure = (lock: Json, importers: Iterable<string>, options: Closur
         continue;
       // An alias (`vite: npm:@voidzero-dev/vite-plus-core@…`) records the real package's own key.
       const key = /^\d/.test(version) ? `${name}@${version}` : version;
+      onEdge?.(name, key);
       if (reachable.has(key)) continue;
       reachable.add(key);
       const snapshot = lock.snapshots?.[key] as Json | undefined;
@@ -50,6 +51,33 @@ export const closure = (lock: Json, importers: Iterable<string>, options: Closur
     for (const field of DEPENDENCY_FIELDS) visit(importer[field], undefined);
   }
   return reachable;
+};
+
+/**
+ * The snapshot keys (`name@version(peers…)`) reachable from the given importers: everything those importers install.
+ * Workspace links are not followed; list every importer you want.
+ */
+export const closure = (lock: Json, importers: Iterable<string>, options: ClosureOptions = {}): Set<string> =>
+  walkReachable(lock, importers, options.optionalPeerNames);
+
+const NO_OPTIONAL_PEERS: ReadonlySet<string> = new Set();
+
+/**
+ * Package names (both alias edge names like `vite` and resolved names like `@voidzero-dev/vite-plus-core`) provided by
+ * non-optional-peer dependencies of `importers` in each `(lock, importers)` pair. Used to decide which optional peer
+ * edges survive pnpm 12.26+'s pruning of unprovided optional peers.
+ */
+export const providedPackageNames = (
+  sources: ReadonlyArray<{ readonly lock: Json; readonly importers: Iterable<string> }>,
+): Set<string> => {
+  const names = new Set<string>();
+  for (const { lock, importers } of sources) {
+    walkReachable(lock, importers, NO_OPTIONAL_PEERS, (edgeName, key) => {
+      names.add(edgeName);
+      names.add(nameOfKey(key));
+    });
+  }
+  return names;
 };
 
 /** Package keys (`name@version`) grouped by name: the versions of each name a lock holds. */

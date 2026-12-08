@@ -227,13 +227,16 @@ export const environmentPins = (): ProviderPins => {
 
 const isGitHub = (kind: SourceControlProviderKind | IssueTrackerKind): boolean => kind === GITHUB;
 
-const cachedWrap = <T extends object>(wrap: (value: T) => T) => {
+const wrapGitHub = <T extends { readonly kind: SourceControlProviderKind | IssueTrackerKind }>(
+  pins: () => ProviderPins,
+) => {
   const cache = new WeakMap<T, T>();
-  return (value: T): T => {
-    let wrapped = cache.get(value);
+  return (service: T): T => {
+    if (!isGitHub(service.kind)) return service;
+    let wrapped = cache.get(service);
     if (wrapped === undefined) {
-      wrapped = wrap(value);
-      cache.set(value, wrapped);
+      wrapped = withProviderTokens(service, pins);
+      cache.set(service, wrapped);
     }
     return wrapped;
   };
@@ -244,9 +247,7 @@ export const withPullRequestTokens = (
   stock: PullRequestProviderRegistry.PullRequestProviderRegistry["Service"],
   pins: () => ProviderPins,
 ): PullRequestProviderRegistry.PullRequestProviderRegistry["Service"] => {
-  const wrap = cachedWrap((provider: NonNullable<Effect.Success<ReturnType<typeof stock.get>>>) =>
-    isGitHub(provider.kind) ? withProviderTokens(provider, pins) : provider,
-  );
+  const wrap = wrapGitHub<NonNullable<Effect.Success<ReturnType<typeof stock.get>>>>(pins);
   return {
     get: (kind) => stock.get(kind).pipe(Effect.map((provider) => (provider === null ? null : wrap(provider)))),
     loaded: () => stock.loaded().map(wrap),
@@ -258,9 +259,7 @@ export const withIssueTrackerTokens = (
   stock: IssueTrackerRegistry.IssueTrackerRegistry["Service"],
   pins: () => ProviderPins,
 ): IssueTrackerRegistry.IssueTrackerRegistry["Service"] => {
-  const wrap = cachedWrap((tracker: NonNullable<Effect.Success<ReturnType<typeof stock.get>>>) =>
-    isGitHub(tracker.kind) ? withProviderTokens(tracker, pins) : tracker,
-  );
+  const wrap = wrapGitHub<NonNullable<Effect.Success<ReturnType<typeof stock.get>>>>(pins);
   return {
     ...stock,
     get: (kind) => stock.get(kind).pipe(Effect.map((tracker) => (tracker === null ? null : wrap(tracker)))),
