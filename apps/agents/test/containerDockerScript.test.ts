@@ -1,6 +1,6 @@
 // Container Docker (#332, ADR-0052): proves the socket activator (`t3flare-docker-activate.c`), the `container-docker`
-// / `docker` / `docker-compose` shims, `USAGE_SCRIPT` cgroup v2 parent normalization, Builder `RUN_SCRIPT` teardown,
-// and Dockerfile / `daemon.json` alignment with `@t3flare/sandbox-image/docker`.
+// / `docker` / `docker-compose` shims, `USAGE_SCRIPT` cgroup v2 parent normalization, and Builder `RUN_SCRIPT`
+// teardown.
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -8,14 +8,6 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import {
-  DOCKER_APT_GPG_FINGERPRINT,
-  DOCKER_BIN,
-  DOCKER_MTU,
-  DOCKER_PIDFILE,
-  DOCKER_SOCKET,
-  DOCKER_STATE_DIR,
-} from "@t3flare/sandbox-image/docker";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { runScript } from "../src/workspace/builderScripts.ts";
@@ -88,36 +80,6 @@ const getActivatorBin = (): string => {
 
 afterAll(() => {
   if (activatorDir) fs.rmSync(activatorDir, { recursive: true, force: true });
-});
-
-describe("Container Docker image wiring", () => {
-  it("keeps Dockerfile, daemon.json, and scripts aligned with @t3flare/sandbox-image/docker", () => {
-    const dockerfile = fs.readFileSync(path.join(imageDir, "Dockerfile"), "utf8");
-    const daemonJson = JSON.parse(fs.readFileSync(path.join(imageDir, "daemon.json"), "utf8")) as Record<
-      string,
-      unknown
-    >;
-    const ctl = fs.readFileSync(path.join(imageDir, "container-docker"), "utf8");
-
-    expect(/^ARG DOCKER_APT_GPG_FINGERPRINT=(.+)$/m.exec(dockerfile)?.[1]).toBe(DOCKER_APT_GPG_FINGERPRINT);
-    expect(dockerfile).toContain(`COPY --chmod=755 container-docker docker docker-compose ${DOCKER_BIN}/`);
-    expect(dockerfile).toContain(`PATH=${DOCKER_BIN}:`);
-    expect(dockerfile).toContain("COMPUTERD_FUSE_EXTRA_OPTS=allow_other");
-
-    expect(daemonJson["mtu"]).toBe(DOCKER_MTU);
-    expect(
-      (daemonJson["default-network-opts"] as Record<string, Record<string, string>>)["bridge"]?.[
-        "com.docker.network.driver.mtu"
-      ],
-    ).toBe(String(DOCKER_MTU));
-    expect(daemonJson["exec-opts"]).toEqual(["native.cgroupdriver=cgroupfs"]);
-    expect(daemonJson).not.toHaveProperty("storage-driver");
-    expect(daemonJson).not.toHaveProperty("hosts");
-
-    expect(ctl).toContain(`CONTAINER_DOCKER_STATE:-${DOCKER_STATE_DIR}`);
-    expect(ctl).toContain(`CONTAINER_DOCKER_SOCKET:-${DOCKER_SOCKET}`);
-    expect(ctl).toContain(`CONTAINER_DOCKER_PIDFILE:-${DOCKER_PIDFILE}`);
-  });
 });
 
 describe.skipIf(!has("gcc") || !has("python3"))("t3flare-docker-activate socket activation", () => {

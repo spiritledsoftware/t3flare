@@ -20,16 +20,31 @@ dockerd_comm=${CONTAINER_DOCKER_DAEMON_COMM:-dockerd}
 activator_comm=${CONTAINER_DOCKER_ACTIVATOR_COMM:-t3flare-docker-}
 # Guards against a hung lock or a daemon that never answers /_ping.
 wait_seconds=30
+# Bounded retries while moving PIDs into <cg>/init so a transient fork's EBUSY cannot fail cgroup v2 setup.
+cgroup_prep_attempts=5
+cgroup_prep_interval=0.05
+# Grace period (100 x 0.1s = 10s) for dockerd/containerd to flush /var/lib/docker on SIGTERM before SIGKILL.
+stop_sigterm_polls=100
+stop_sigterm_interval=0.1
+# Post-SIGKILL wait (20 x 0.05s = 1s) so stop returns only after dockerd is gone.
+stop_sigkill_polls=20
+stop_sigkill_interval=0.05
 
 say() { printf 'container-docker: %s\n' "$*" >&2; }
 
-# Whether $1 is a live process matching comm $2.
+# Whether $1 is a live (non-zombie) process matching comm $2.
 pid_matches() {
-  local pid=$1 expected=$2 name
+  local pid=$1 expected=$2 name stat
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   if [ -d /proc ]; then
     read -r name 2>/dev/null < "/proc/$pid/comm" || return 1
-    [ "$name" = "$expected" ]
+    [ "$name" = "$expected" ] || return 1
+    # Exclude unreaped zombies/dead tasks (e.g. dockerd reparented to Builder's `sleep infinity` PID 1).
+    read -r stat 2>/dev/null < "/proc/$pid/stat" || return 1
+    stat=${stat##*) }
+    case "${stat%% *}" in
+      Z | X) return 1 ;;
+    esac
   else
     kill -0 "$pid" 2>/dev/null || return 1
     name=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
@@ -66,7 +81,7 @@ prepare_cgroup_v2() {
   read -r cur 2>/dev/null < "$cg/cgroup.subtree_control" || true
   [ -n "$cur" ] && return 0
   mkdir -p "$cg/init" 2>/dev/null || return 0
-  for attempt in 1 2 3 4 5; do
+  for ((attempt = 1; attempt <= cgroup_prep_attempts; attempt++)); do
     while IFS= read -r pid; do
       [ -n "$pid" ] && printf '%s\n' "$pid" > "$cg/init/cgroup.procs" 2>/dev/null || true
     done < "$cg/cgroup.procs"
@@ -80,7 +95,7 @@ prepare_cgroup_v2() {
     if printf '%s\n' "${want# }" > "$cg/cgroup.subtree_control" 2>/dev/null; then
       return 0
     fi
-    sleep 0.05
+    sleep "$cgroup_prep_interval"
   done
   for ctrl in cpu cpuset io memory pids; do
     grep -qw "$ctrl" "$cg/cgroup.controllers" 2>/dev/null || continue
@@ -184,15 +199,15 @@ stop() {
   # shutdown (flushing /var/lib/docker), and socket activation could wake a newer PID concurrently.
   if pid=$(dockerd_pid); then
     kill -TERM "$pid" 2>/dev/null
-    for ((i = 0; i < 100; i++)); do
+    for ((i = 0; i < stop_sigterm_polls; i++)); do
       pid_matches "$pid" "$dockerd_comm" || break
-      sleep 0.1
+      sleep "$stop_sigterm_interval"
     done
     if pid_matches "$pid" "$dockerd_comm"; then
       kill -KILL "$pid" 2>/dev/null
-      for ((i = 0; i < 20; i++)); do
+      for ((i = 0; i < stop_sigkill_polls; i++)); do
         pid_matches "$pid" "$dockerd_comm" || break
-        sleep 0.05
+        sleep "$stop_sigkill_interval"
       done
     fi
     read -r current_pid 2>/dev/null < "$pidfile" || current_pid=""
