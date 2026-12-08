@@ -271,8 +271,7 @@ export const withSourceControlTokens = (
   stock: SourceControlProviderRegistry.SourceControlProviderRegistry["Service"],
   pins: () => ProviderPins,
 ): SourceControlProviderRegistry.SourceControlProviderRegistry["Service"] => {
-  const pinned = (provider: SourceControlProvider["Service"]): SourceControlProvider["Service"] =>
-    isGitHub(provider.kind) ? withProviderTokens(provider, pins) : provider;
+  const pinned = wrapGitHub<SourceControlProvider["Service"]>(pins);
   return SourceControlProviderRegistry.SourceControlProviderRegistry.of({
     ...stock,
     // A link's subject is read by the provider t3 keeps inside the registry, so its lookup is pinned here.

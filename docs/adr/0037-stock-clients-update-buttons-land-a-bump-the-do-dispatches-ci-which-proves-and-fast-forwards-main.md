@@ -238,3 +238,23 @@ acceptance retry, §3's two-gate live `bump`-stage acceptance runs, and §7's po
   runs (`gate=full`) still propose a PR if a fingerprint-held Update only pushed `gate=update`.
 - **Land (`land.yml`)** no longer dispatches a post-land verify run (and `bump.yml`'s `verify-issue` job is removed).
   The trusted `publish` / `land-check.ts` verification boundary (§4–§7) is unchanged.
+
+## Refinement (2026-12-08): `t3LockRefusal` accepts pnpm 12.26+ lockfile shapes without widening the B2 trust boundary
+
+Refines §5's `t3LockRefusal` rules for `pnpm@12.26.0` (which `t3code` `v0.1.15` adopted alongside `vite-plus@1.9.0`):
+
+- **Workspace-derived importer specifiers and override-rewritten `peerDependencies`:** when a moved workspace override or
+  catalog entry applies to a t3flare importer (such as `oxlint`, `tsrs`, or `vitest` following `vite-plus`), pnpm 12
+  records the resolved override/catalog version as the importer's `specifier` and rewrites matching `peerDependencies`
+  entries on existing non-t3 `packages` entries (e.g. `@cloudflare/vitest-plugin`'s `vitest` peer). `t3LockRefusal`
+  accepts those exact workspace-derived strings for moved names only; omitted/non-string specifiers and any other field
+  change remain refused.
+- **Optional-peer pruning and relocation on snapshots:** pnpm 12.26+ omits optional peers no workspace importer provides
+  and places resolved optional peers in `optionalDependencies` rather than `dependencies`. `t3LockRefusal` allows
+  pruning or relocating an edge between `dependencies` and `optionalDependencies` only when `pkgKey`'s
+  `peerDependenciesMeta` marks it optional, and refuses any key present in both maps.
+- **New `t3` package versions instantiated in t3flare's graph:** solely for a `pkgKey` absent from main's `snapshots`
+  (whose variants come only from `t3.main.snapshots`, such as a newly bumped `vite-plus-core` or `vitest`),
+  `t3LockRefusal` allows `optional: true` (when reached only via optional edges) and declared `peerDependencies`
+  resolved to an already-known version of the same package (e.g. t3flare's `typescript@5.9.3` instead of t3's
+  `6.0.3`). Existing `base` snapshots keep their original `optional` flag and cannot switch unmoved peers.

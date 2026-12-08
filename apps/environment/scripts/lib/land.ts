@@ -166,14 +166,19 @@ export interface T3LockInput {
 }
 
 /**
- * The t3 bump's lock against main's (review B2): it may differ only where t3 moved. Allowed to change, all derived from
- * the t3 side: t3's own importers and everything they install (`verify-lock.ts` holds that closure to t3's own lock),
- * the names t3's catalog, overrides and patches moved, and the names whose versions moved inside t3's closure. Outside
- * t3's graph, t3flare's importers and every snapshot and package are main's or t3's own: an importer entry may move only
- * for a moved name, to a version of the same package t3's graph or a lock holds; a snapshot may differ from one of the
- * same package and version only in a peer suffix or a moved dependency naming the same package. The header is t3's
- * (settings, catalogs) and the workspace's (overrides, patches with their files' hashes); pnpm's own document is t3's.
- * Returns why not, or undefined.
+ * The t3 bump's lock against main's (review B2, ADR-0037 §5 + 2026-12-08 refinement): it may differ only where t3
+ * moved. Allowed to change, all derived from the t3 side: t3's own importers and everything they install
+ * (`verify-lock.ts` holds that closure to t3's own lock), the names t3's catalog, overrides and patches moved, and the
+ * names whose versions moved inside t3's closure. Outside t3's graph, t3flare's importers and every snapshot and
+ * package are main's or t3's own: an importer entry may move only for a moved name, to a version of the same package
+ * t3's graph or a lock holds (recording the workspace's resolved override/catalog specifier where applicable); a
+ * snapshot may differ from one of the same package and version only in a peer suffix, a moved dependency naming the
+ * same package, a declared optional peer pruned or relocated between `dependencies` and `optionalDependencies` (pnpm
+ * 12.26+), or — solely for a package version absent from main's snapshots — its `optional` flag or a declared peer
+ * resolved to an already-known version of that package; a non-t3 package entry may differ from main's only where pnpm
+ * rewrote a moved override's matching `peerDependencies` specifier. The header is t3's (settings, catalogs) and the
+ * workspace's (overrides, patches with their files' hashes); pnpm's own document is t3's. Returns why not, or
+ * undefined.
  */
 export const t3LockRefusal = (input: T3LockInput): string | undefined => {
   const { after, main, t3 } = input;
@@ -261,11 +266,15 @@ export const t3LockRefusal = (input: T3LockInput): string | undefined => {
         if (!moved.has(name)) return `${dir} repoints ${name}, which t3 did not move`;
         // pnpm 12 records the resolved override/catalog version as the importer's specifier when an override or catalog
         // applies (e.g. `oxlint`/`tsrs`/`vitest` following `vite-plus`), so accept those exact workspace-derived values.
+        const spec = now[name].specifier;
+        const allowedOverrideSpec = resolved[name] !== undefined && spec === resolved[name];
+        const allowedCatalogSpec = workspace.catalog?.[name] !== undefined && spec === workspace.catalog[name];
         if (
-          now[name].specifier !== was[name].specifier &&
-          !String(was[name].specifier).startsWith("catalog:") &&
-          now[name].specifier !== resolved[name] &&
-          now[name].specifier !== workspace.catalog?.[name]
+          typeof spec !== "string" ||
+          (spec !== was[name].specifier &&
+            !String(was[name].specifier).startsWith("catalog:") &&
+            !allowedOverrideSpec &&
+            !allowedCatalogSpec)
         )
           return `${dir} changes ${name}'s specifier`;
         if (targetName(name, version) !== targetName(name, previous)) return `${dir} points ${name} at another package`;
@@ -278,57 +287,81 @@ export const t3LockRefusal = (input: T3LockInput): string | undefined => {
 
   // Snapshots: t3's own graph is held to t3's lock by verify-lock.ts. Every other one is main's, or a variant of a
   // snapshot of the same package and version in main's or t3's lock whose dependencies differ only in a peer suffix, a
-  // pruned optional peer (pnpm 12.26+ drops optional peers no importer in our workspace provides), or a name t3 moved,
-  // still naming the same package (review B2: nothing a moved entry reaches is taken on trust).
+  // declared optional peer pruned or relocated between `dependencies` and `optionalDependencies` (pnpm 12.26+), or a
+  // name t3 moved, still naming the same package; solely for a package version absent from main's snapshots, `optional`
+  // and declared peers resolved to already-known versions may also differ (review B2).
   const free = inT3;
+  const isPlainObject = (value: unknown): value is Json =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
   const isOptionalPeer = (pkgKey: string, depName: string) =>
     base.packages?.[pkgKey]?.peerDependenciesMeta?.[depName]?.optional === true ||
     t3.main.packages?.[pkgKey]?.peerDependenciesMeta?.[depName]?.optional === true;
   const isPeer = (pkgKey: string, depName: string) =>
     base.packages?.[pkgKey]?.peerDependencies?.[depName] !== undefined ||
     t3.main.packages?.[pkgKey]?.peerDependencies?.[depName] !== undefined;
-  const differsOnlyWhereMoved = (now: Json, was: Json, pkgKey: string) => {
+  const isAllowedSnapshotVariant = (now: Json, was: Json, pkgKey: string, isNewPackage: boolean) => {
     const {
       dependencies: d1,
       optionalDependencies: o1,
       transitivePeerDependencies: _t1,
-      optional: _opt1,
+      optional: opt1,
       ...rest1
     } = now;
     const {
       dependencies: d2,
       optionalDependencies: o2,
       transitivePeerDependencies: _t2,
-      optional: _opt2,
+      optional: opt2,
       ...rest2
     } = was;
     if (!sameJson(rest1, rest2)) return false;
-    // pnpm 12.26+ places resolved optional peers in `optionalDependencies` rather than `dependencies` and prunes
-    // unprovided optional peers; compare the combined edge map so every installed dependency edge is still checked.
-    const a: Json = { ...d1, ...o1 };
-    const b: Json = { ...d2, ...o2 };
-    for (const name of Object.keys(a)) {
-      if (!(name in b)) return false;
+    if (isNewPackage) {
+      if (opt1 !== undefined && opt1 !== true) return false;
+    } else if (!sameJson(opt1, opt2)) {
+      return false;
     }
-    for (const name of Object.keys(b)) {
-      if (!(name in a) && !isOptionalPeer(pkgKey, name)) return false;
+    if ((d1 !== undefined && !isPlainObject(d1)) || (o1 !== undefined && !isPlainObject(o1))) return false;
+    const nowDeps: Json = d1 ?? {};
+    const nowOpt: Json = o1 ?? {};
+    const wasDeps: Json = d2 ?? {};
+    const wasOpt: Json = o2 ?? {};
+    // Reject any package named in both maps so neither edge can shadow the other.
+    for (const name of Object.keys(nowDeps)) {
+      if (name in nowOpt) return false;
     }
-    for (const name of Object.keys(a)) {
-      if (a[name] === b[name]) continue;
-      if (targetName(name, String(a[name])) !== targetName(name, String(b[name]))) return false;
-      if (moved.has(name)) {
-        if (importerKey(name, String(a[name])) === undefined) return false;
-        continue;
+    // Relocation between `dependencies` and `optionalDependencies` (pnpm 12.26+ moves resolved optional peers into
+    // `optionalDependencies`) and pruning are permitted only for declared optional peers of `pkgKey`.
+    for (const name of Object.keys(nowDeps)) {
+      if (!(name in wasDeps) && !(name in wasOpt && isOptionalPeer(pkgKey, name))) return false;
+    }
+    for (const name of Object.keys(nowOpt)) {
+      if (!(name in wasOpt) && !(name in wasDeps && isOptionalPeer(pkgKey, name))) return false;
+    }
+    for (const name of [...Object.keys(wasDeps), ...Object.keys(wasOpt)]) {
+      if (!(name in nowDeps) && !(name in nowOpt) && !isOptionalPeer(pkgKey, name)) return false;
+    }
+    const compareEdge = (name: string, nowVal: unknown, wasVal: unknown): boolean => {
+      if (nowVal === wasVal) return true;
+      if (typeof nowVal !== "string" || typeof wasVal !== "string") return false;
+      if (targetName(name, nowVal) !== targetName(name, wasVal)) return false;
+      if (moved.has(name)) return importerKey(name, nowVal) !== undefined;
+      if (isNewPackage && isPeer(pkgKey, name)) {
+        const target = importerKey(name, nowVal);
+        return target !== undefined && known(target);
       }
-      if (isPeer(pkgKey, name)) {
-        const target = importerKey(name, String(a[name]));
-        if (target === undefined || !known(target)) return false;
-        continue;
-      }
-      if (bareKey(`${name}@${a[name]}`) !== bareKey(`${name}@${b[name]}`)) return false;
+      return bareKey(`${name}@${nowVal}`) === bareKey(`${name}@${wasVal}`);
+    };
+    for (const [name, nowVal] of Object.entries(nowDeps)) {
+      const wasVal = name in wasDeps ? wasDeps[name] : wasOpt[name];
+      if (!compareEdge(name, nowVal, wasVal)) return false;
+    }
+    for (const [name, nowVal] of Object.entries(nowOpt)) {
+      const wasVal = name in wasOpt ? wasOpt[name] : wasDeps[name];
+      if (!compareEdge(name, nowVal, wasVal)) return false;
     }
     return true;
   };
+  const baseSnapshotPackages = new Set(Object.keys(base.snapshots ?? {}).map(bareKey));
   const variants = new Map<string, Array<Json>>();
   for (const snapshots of [base.snapshots ?? {}, t3.main.snapshots ?? {}] as Array<Json>) {
     for (const [key, entry] of Object.entries<Json>(snapshots))
@@ -339,7 +372,8 @@ export const t3LockRefusal = (input: T3LockInput): string | undefined => {
     const pkgKey = bareKey(key);
     const candidates = variants.get(pkgKey) ?? [];
     if (candidates.length === 0) return `the lock adds ${pkgKey} outside t3's graph`;
-    if (!candidates.some((variant) => differsOnlyWhereMoved(entry, variant, pkgKey)))
+    const isNewPackage = !baseSnapshotPackages.has(pkgKey);
+    if (!candidates.some((variant) => isAllowedSnapshotVariant(entry, variant, pkgKey, isNewPackage)))
       return `the lock changes ${key} outside t3's graph`;
   }
   // Packages: t3's graph's go to `lockProvenance`; any other is main's or t3's, except pnpm rewrites `peerDependencies`
@@ -353,7 +387,8 @@ export const t3LockRefusal = (input: T3LockInput): string | undefined => {
     if (!sameJson(Object.keys(a).sort(), Object.keys(b).sort())) return false;
     for (const name of Object.keys(a)) {
       if (a[name] === b[name]) continue;
-      if (!moved.has(name) || a[name] !== resolved[name]) return false;
+      if (!moved.has(name) || typeof a[name] !== "string" || resolved[name] === undefined || a[name] !== resolved[name])
+        return false;
     }
     return true;
   };

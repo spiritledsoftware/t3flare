@@ -146,18 +146,20 @@ describe("t3 bump lockfile graph tampering guards (B2)", () => {
     expect(t3LockRefusal(input({ ...base, rolldown: "1.2.12" }))).toMatch(/repoints rolldown/);
 
     // pnpm 12: moved workspace overrides rewrite resolved specifiers and matching peerDependencies on non-t3 packages,
-    // and pnpm 12.26+ prunes unprovided optional peers from snapshots; tampered specifiers/integrity/non-optional deps still fail.
+    // and pnpm 12.26+ prunes or relocates declared optional peers on snapshots; tampered specifiers/integrity,
+    // shadowed or non-optional-peer relocations, and unmoved peer/optional tampering on base snapshots still fail.
     const makeOverrideMoved = (tamper: (lock: Record<string, any>) => void = () => {}) => {
       const value = input({ ...base, a: "1.1.0" }, (lock) => {
         lock.importers["apps/environment"].dependencies.a = { specifier: "1.1.0", version: "1.1.0" };
-        lock.packages["rolldown@1.2.13"].peerDependencies = { a: "1.1.0" };
+        lock.packages["rolldown@1.2.13"].peerDependencies = { a: "1.1.0", b: "^1.0.0" };
         lock.packages["rolldown@1.2.13"].peerDependenciesMeta = { opt: { optional: true } };
-        lock.snapshots["rolldown@1.2.13"] = { dependencies: { b: "1.0.0" } };
+        lock.snapshots["rolldown@1.2.13"] = { dependencies: { b: "1.0.0" }, optionalDependencies: { opt: "1.0.0" } };
         tamper(lock);
       });
       value.main.main.importers["apps/environment"].dependencies.a = { specifier: "1.0.0", version: "1.0.0" };
-      value.main.main.packages["rolldown@1.2.13"].peerDependencies = { a: "1.0.0" };
+      value.main.main.packages["rolldown@1.2.13"].peerDependencies = { a: "1.0.0", b: "^1.0.0" };
       value.main.main.packages["rolldown@1.2.13"].peerDependenciesMeta = { opt: { optional: true } };
+      value.main.main.packages["b@0.9.0"] = entry("sha512-B0");
       value.main.main.snapshots["rolldown@1.2.13"] = { dependencies: { b: "1.0.0", opt: "1.0.0" } };
       return value;
     };
@@ -165,10 +167,69 @@ describe("t3 bump lockfile graph tampering guards (B2)", () => {
     expect(
       t3LockRefusal(
         makeOverrideMoved((lock) => {
+          lock.snapshots["rolldown@1.2.13"] = { dependencies: { b: "1.0.0" } };
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
           lock.importers["apps/environment"].dependencies.a = { specifier: "9.9.9", version: "1.1.0" };
         }),
       ),
     ).toMatch(/changes a's specifier/);
+    // Omitted specifier on a moved dependency without an override/catalog entry must not match `undefined === undefined`.
+    expect(
+      t3LockRefusal(
+        input(moved, (lock) => {
+          delete lock.importers["apps/environment"].dependencies.react.specifier;
+        }),
+      ),
+    ).toMatch(/changes react's specifier/);
+    // Duplicate key across `dependencies` and `optionalDependencies` must not shadow the `dependencies` entry.
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.snapshots["rolldown@1.2.13"] = {
+            dependencies: { b: "link:../evil" },
+            optionalDependencies: { b: "1.0.0" },
+          };
+        }),
+      ),
+    ).toMatch(/changes rolldown@1\.2\.13 outside t3's graph/);
+    // Non-optional-peer relocation into `optionalDependencies` is refused.
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.snapshots["rolldown@1.2.13"] = { optionalDependencies: { b: "1.0.0" } };
+        }),
+      ),
+    ).toMatch(/changes rolldown@1\.2\.13 outside t3's graph/);
+    // Existing `base` snapshots must not switch an unmoved peer to another version or flip `optional: true`.
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.snapshots["rolldown@1.2.13"] = { dependencies: { b: "0.9.0" } };
+        }),
+      ),
+    ).toMatch(/changes rolldown@1\.2\.13 outside t3's graph/);
+    expect(
+      t3LockRefusal(
+        makeOverrideMoved((lock) => {
+          lock.snapshots["rolldown@1.2.13"] = { optional: true, dependencies: { b: "1.0.0" } };
+        }),
+      ),
+    ).toMatch(/changes rolldown@1\.2\.13 outside t3's graph/);
+    // A new `pkgKey` absent from `main`'s snapshots (introduced by t3) may adapt `optional` and a declared peer to a
+    // known version in our workspace.
+    const newFromT3 = input({ ...base, a: "1.1.0" }, (lock) => {
+      lock.packages["fresh@2.0.0"] = { ...entry("sha512-F"), peerDependencies: { b: "*" } };
+      lock.snapshots["fresh@2.0.0(b@0.9.0)"] = { optional: true, dependencies: { b: "0.9.0" } };
+    });
+    newFromT3.main.main.packages["b@0.9.0"] = entry("sha512-B0");
+    newFromT3.t3.main.packages["fresh@2.0.0"] = { ...entry("sha512-F"), peerDependencies: { b: "*" } };
+    newFromT3.t3.main.snapshots["fresh@2.0.0(b@1.0.0)"] = { dependencies: { b: "1.0.0" } };
+    expect(t3LockRefusal(newFromT3)).toBeUndefined();
     expect(
       t3LockRefusal(
         makeOverrideMoved((lock) => {
