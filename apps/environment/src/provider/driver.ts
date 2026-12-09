@@ -26,6 +26,7 @@ import { NO_ENDPOINT_MESSAGE } from "@t3flare/models/endpoints";
 
 import { environmentServices } from "../agents/bindings.ts";
 import { refreshOnEndpointsChanged } from "../endpoints/changes.ts";
+import { StaticHeaderMcpRoutes } from "../t3/mcpGateway.ts";
 import { makePiDurableAdapter } from "./adapter.ts";
 import { attachmentReader } from "./attachments.ts";
 import { PI_DURABLE_DRIVER } from "./capabilities.ts";
@@ -48,6 +49,7 @@ const decodeSettings = Schema.decodeSync(PiDurableSettings);
 export type PiDurableDriverEnv =
   | ProviderHost.ProviderHost
   | McpProviderSessions.McpProviderSessions
+  | StaticHeaderMcpRoutes
   | FileSystem.FileSystem;
 
 /** Pi Durable's snapshot: the endpoints' models, else needing setup (SPI-1176). */
@@ -106,6 +108,7 @@ export const PiDurableDriver: ProviderDriver<PiDurableSettings, PiDurableDriverE
     const textGeneration = makePiDurableTextGeneration();
     // t3's MCP credential per thread (step 3): the adapter hands it to the Session with each open and turn.
     const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    const staticRoutes = yield* StaticHeaderMcpRoutes;
     // t3's attachment store (SPI-993): the adapter turns a message's attachments into the Session's images and text.
     const attachments = attachmentReader(yield* ProviderHost.ProviderHost, yield* FileSystem.FileSystem);
     // SPI-1147: the Workspaces' Repo skills and Prompt templates, behind the Harness `skills` switch.
@@ -132,7 +135,7 @@ export const PiDurableDriver: ProviderDriver<PiDurableSettings, PiDurableDriverE
               }),
           ),
         ),
-      orchestrationAdapter: makePiDurableAdapter(instanceId, mcpSessions, attachments, skills),
+      orchestrationAdapter: makePiDurableAdapter(instanceId, mcpSessions, staticRoutes, attachments, skills),
       textGeneration,
     } satisfies ProviderInstance;
   }),

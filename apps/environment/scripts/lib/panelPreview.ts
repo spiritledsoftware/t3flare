@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off
 // The Settings page served on localhost with its API (SPI-1337): the real `handleHarness` over in-memory deps (the
-// stores, the MCP host, the Open changes and the Owner clients of test/settingsFixture.ts), seeded with the page's
+// stores, the Open changes and the Owner clients of test/settingsFixture.ts), seeded with the page's
 // fixture state (test/fixtures/harnessPage.ts), so Save, Rebuild, Test and the page's other controls run the real route
 // code. The live page sits behind Access: a stage's page asks for its Access sign-in first, and `wrangler dev` has no
 // Access application to admit a browser. This needs neither, nor Cloudflare.
@@ -11,8 +11,6 @@
 //   is not the preview's (`127.0.0.1:<port>` or `localhost:<port>`) is refused, so a rebound DNS name reads nothing.
 // - The Builder is simulated: a Rebuild is ready at once, a Test reports building, then ready `TEST_TAKES_MS` later.
 // - The Container budget shows one Container running; no Container starts.
-// - The MCP engine is simulated from the page fixture: its servers list as the fixture shows them (Commissary with no
-//   tools, `fixture` with its tools and refused tool, `docs` failing, `linear` never signed in, as there is no OAuth). A
 //   server the Owner adds lists nothing; no request leaves the machine, and no tool can be called.
 // - Skills come from a fake GitHub holding one repo, `PREVIEW_SKILLS_REPO`.
 // - The Model endpoints read no model list (no request leaves the machine): an add with a model typed works.

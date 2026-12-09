@@ -612,24 +612,6 @@ export const CLIENTS_PER_KEY = 50;
 export const CONNECT_PUBLISH_LOG_KEPT = 100;
 
 /**
- * Answers to one MCP call's pauses (SPI-1366, SPI-1387): a loop guard against a server that pauses forever. A value only
- * t3flare's machinery uses.
- */
-export const MCP_PAUSES_PER_CALL = 16;
-
-/**
- * How long a Container waits for an MCP server configured in its profile to start, in seconds (SPI-1366, SPI-1387).
- * A value only t3flare's machinery uses.
- */
-export const CLI_MCP_START_SECONDS = 20;
-
-/**
- * How long a server found to speak Legacy MCP is taken as Legacy before it is probed again, in hours (SPI-1368,
- * SPI-1387). A value only t3flare's machinery uses.
- */
-export const MCP_LEGACY_RECHECK_HOURS = 24;
-
-/**
  * How long an MCP server's OAuth sign-in may take, from its start to the server's redirect back, in minutes; each started
  * sign-in is kept sealed this long (SPI-1366, SPI-1387). A value only t3flare's machinery uses.
  */

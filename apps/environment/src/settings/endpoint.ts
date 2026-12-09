@@ -41,12 +41,13 @@ import { sha256Hex } from "@t3flare/skills";
 import { canonicalJson } from "../mcp/canonical.ts";
 import { type EndpointCaller, OFF_MESSAGE, type SettingsMcpCaller } from "./caller.ts";
 import type { SettingsCallAnswer } from "./types.ts";
-import { type ChangeRecord, isChangeId, isOpen, OWNER_MODES, type OwnerMode } from "./changes.ts";
+import { capKeyOf, type ChangeRecord, isChangeId, isOpen, OWNER_MODES, type OwnerMode } from "./changes.ts";
 import { CLIENT_NAME_MAX, clientNameOf, type OwnerClients } from "./clients.ts";
 import { type ChangeOutcome, closeOrSettle, outcomeOf, waitForChange } from "./openChanges.ts";
 import {
   answerDepsOf,
   answerOwnerChange,
+  callerWriteBar,
   changeUrlOf,
   EMPTY_SCHEMA,
   HIDDEN_SINCE_REFUSAL,
@@ -354,6 +355,8 @@ export const handleSettingsMcp = async (
   const now = deps.now ?? server.ops.now;
   const door = caller.kind === "agent" ? "own" : "owner";
   const key = caller.kind === "agent" ? caller.thread : caller.kind === "owner" ? caller.subject : "service-token";
+  // Isolate HMAC tokens and held-stream counts by door so an agent thread id can never collide with an Owner subject.
+  const tokenSub = capKeyOf(door, key);
   const log = (event: Record<string, unknown>) =>
     server.log?.({
       via: "mcp",
@@ -376,7 +379,9 @@ export const handleSettingsMcp = async (
   if (request.headers.has("origin") || request.headers.has("sec-fetch-site"))
     return refuse(403, "browser", plain(403, "The Settings server answers MCP clients, not browsers."));
   const url = new URL(request.url);
-  const explicit = elicitationModeOf(url);
+  // `?elicitation_mode=` is strictly for external Owner clients: own agents always follow the Settings page's
+  // `elicitationMode` setting so an agent cannot override `browser` / `native` via a URL query parameter.
+  const explicit = caller.kind === "agent" ? null : elicitationModeOf(url);
   if (explicit === undefined) {
     return refuse(
       400,
@@ -392,11 +397,11 @@ export const handleSettingsMcp = async (
     );
   }
   /**
-   * The request's Elicitation mode (plan D12): the query's, else for own agents the Settings server's elicitationMode
-   * (default `model`), else for external Owner clients the panel's per-client mode (default `browser`).
+   * The request's Elicitation mode (plan D12): for own agents always the Settings server's `elicitationMode` (default
+   * `model`); for external Owner clients the query's, else the panel's per-client mode (default `browser`).
    */
   const modeOf = (clientInfoName: unknown): OwnerMode => {
-    if (caller.kind === "agent") return explicit ?? settingsServerElicitationModeOf(server.ops.store.load());
+    if (caller.kind === "agent") return settingsServerElicitationModeOf(server.ops.store.load());
     const clientName = clientNameOf(clientInfoName);
     const kept = clientName === undefined ? undefined : deps.clients?.seen(key, clientName);
     return explicit ?? kept ?? "browser";
@@ -422,7 +427,7 @@ export const handleSettingsMcp = async (
   if (method === undefined) {
     if (id === undefined || !("result" in message || "error" in message))
       return json(rpcError(null, -32600, "Invalid request"), 400);
-    const verdict = await verifyToken(tokenKey, id, { kind: "elicit", sub: key, now: now() });
+    const verdict = await verifyToken(tokenKey, id, { kind: "elicit", sub: tokenSub, now: now() });
     if (!verdict.ok)
       return refuse(
         400,
@@ -439,7 +444,7 @@ export const handleSettingsMcp = async (
       // answer, and the change waits on its Change page.
       const session = await verifyToken(tokenKey, request.headers.get("mcp-session-id"), {
         kind: "session",
-        sub: key,
+        sub: tokenSub,
         now: now(),
       });
       if (modeOf(session.ok ? objectOf(session.payload.client)?.name : undefined) !== "native") {
@@ -471,6 +476,12 @@ export const handleSettingsMcp = async (
           caller.kind === "agent"
             ? { door: "own", kind: "agent", key, thread: caller.thread, agent: caller.agent }
             : { door: "owner", kind: caller.kind, key };
+        if (answerCaller.door === "own" && action === "accept") {
+          const barred = callerWriteBar(server, answerCaller);
+          if (barred !== undefined) {
+            return refuse(400, barred.reason, json(rpcError(null, -32600, barred.text), 400));
+          }
+        }
         await answerOwnerChange(server, record, answerCaller, "client", action);
       }
       // `cancel`, or a JSON-RPC error in place of a result (the client could not ask): withdrawn, so the held call ends.
@@ -529,7 +540,7 @@ export const handleSettingsMcp = async (
   } else {
     const session = await verifyToken(tokenKey, request.headers.get("mcp-session-id"), {
       kind: "session",
-      sub: key,
+      sub: tokenSub,
       now: now(),
     });
     const header = request.headers.get("mcp-protocol-version");
@@ -612,7 +623,7 @@ export const handleSettingsMcp = async (
       const at = now();
       const session = await signToken(tokenKey, {
         kind: "session",
-        sub: key,
+        sub: tokenSub,
         exp: at + SESSION_TTL_MS,
         iat: at,
         protocolVersion: version,
@@ -758,13 +769,13 @@ export const handleSettingsMcp = async (
   }): Response => {
     const releaseWork = deps.work?.() ?? (() => undefined);
     countUp(holds.byChange, record.id);
-    countUp(holds.byCaller, key);
+    countUp(holds.byCaller, tokenSub);
     let held = true;
     /** Ends this stream's hold once; answers how many streams still hold its change. */
     const releaseHold = (): number => {
       if (!held) return holds.byChange.get(record.id) ?? 0;
       held = false;
-      countDown(holds.byCaller, key);
+      countDown(holds.byCaller, tokenSub);
       return countDown(holds.byChange, record.id);
     };
     const encoder = new TextEncoder();
@@ -834,10 +845,11 @@ export const handleSettingsMcp = async (
 
   /** Why a new held stream on `record` would pass a cap (C3), said in the `W` it gets instead; undefined when it may hold. */
   const holdsFull = (record: ChangeRecord): string | undefined => {
-    const perCaller = holdsPerCaller(server.changes.limits().openPerOwner);
+    const limits = server.changes.limits();
+    const perCaller = holdsPerCaller(door === "own" ? limits.openPerThread : limits.openPerOwner);
     return (holds.byChange.get(record.id) ?? 0) >= HOLDS_PER_CHANGE
       ? `${HOLDS_PER_CHANGE} calls already wait on this change's question; answer it there or on its Change page.`
-      : (holds.byCaller.get(key) ?? 0) >= perCaller
+      : (holds.byCaller.get(tokenSub) ?? 0) >= perCaller
         ? `${perCaller} of your calls already wait on a question; answer them, or this change on its Change page.`
         : undefined;
   };
@@ -845,7 +857,7 @@ export const handleSettingsMcp = async (
   const stateOf = async (record: ChangeRecord) =>
     signToken(tokenKey, {
       kind: "state",
-      sub: key,
+      sub: tokenSub,
       exp: record.expiresAt ?? now(),
       change: record.id,
       digest: await callDigest(name, args),
@@ -870,7 +882,7 @@ export const handleSettingsMcp = async (
     // the change open for the page (plan D12).
     const elicitId = await signToken(tokenKey, {
       kind: "elicit",
-      sub: key,
+      sub: tokenSub,
       exp: record.expiresAt ?? now(),
       change: record.id,
     });
@@ -914,7 +926,7 @@ export const handleSettingsMcp = async (
     if (full !== undefined) return reply(toolResult(ownerWaiting(record, page, full)));
     const elicitId = await signToken(tokenKey, {
       kind: "elicit",
-      sub: key,
+      sub: tokenSub,
       exp: record.expiresAt ?? now(),
       change: record.id,
     });
@@ -970,7 +982,7 @@ export const handleSettingsMcp = async (
       log({ t3flare: "settings-refused", reason: "hidden", tool: name });
       return reply(toolResult(refusedResult(`Not changed: ${HIDDEN_SINCE_REFUSAL(name)}`)));
     }
-    const verdict = await verifyToken(tokenKey, params.requestState, { kind: "state", sub: key, now: now() });
+    const verdict = await verifyToken(tokenKey, params.requestState, { kind: "state", sub: tokenSub, now: now() });
     const stateProblem = !verdict.ok
       ? verdict.reason
       : verdict.payload.digest !== (await callDigest(name, args))

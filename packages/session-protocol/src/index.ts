@@ -41,6 +41,11 @@ export const interactionModeOf = (mode: string | null | undefined): InteractionM
 export type T3McpGatewayServer =
   | {
       readonly name: string;
+      /** Built-in Settings MCP server routed in-process through `/mcp/up/settings`. */
+      readonly kind: "settings";
+    }
+  | {
+      readonly name: string;
       /** Routed through t3's `/mcp/up/<name>` (authenticates with `T3McpCredential.authorization`). */
       readonly kind: "gateway";
     }

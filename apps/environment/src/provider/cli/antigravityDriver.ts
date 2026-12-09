@@ -3,7 +3,7 @@
 // t3code's Antigravity ACP stack (`AntigravityAdapterV2`, `AntigravityProtocol`, `AntigravityAcpSupport`,
 // `AntigravityProvider`) while keeping host-bound pieces off workerd (`clientFileReads: false`, no host `node:sqlite`,
 // pinned Workspace image version without spawning a Container, `makePiDurableTextGeneration()`, and `wrapCliAdapter`
-// for Container holds, Turn limit, Park after, and HTTP MCP relay for `t3-code` and Direct servers).
+// for Container holds, Turn limit, Park after, and stock t3 MCP gateway routing for `t3-code` and MCP servers).
 //
 // Supported auth modes:
 // - `oauth-personal` & `oauth-business`: CLI sign-in via the Auth runner Container (`antigravityAuth.ts`),
@@ -1246,8 +1246,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
   const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
   const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
 
-  // Layer over stock `makeAntigravityAcpAdapterFlavor` (omitting `profileDirectory` so no host `node:sqlite` runs),
-  // adding only auto-allow for relayed Direct MCP servers so the MCP relay owns their approval cards.
+  // Layer over stock `makeAntigravityAcpAdapterFlavor` (omitting `profileDirectory` so no host `node:sqlite` runs).
   const stockFlavor = makeAntigravityAcpAdapterFlavor({
     instanceId,
     selfInvocation: SELF_INVOCATION,

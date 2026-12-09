@@ -70,7 +70,6 @@ import {
   type ResolvedHarness,
   retriedSpanMs,
   SETTINGS_READ_MS,
-  SETTINGS_SERVER,
 } from "@t3flare/harness-registry";
 
 import { type EnvironmentDO, environmentStub, limitsSender, usageSender } from "../environment.ts";
@@ -209,6 +208,26 @@ const CONVERSATION_KEY = "t3flare:conversation";
 /** The fork this Session was seeded from (G6), so a repeated fork is answered, not seeded twice. */
 const FORK_KEY = "t3flare:fork";
 
+/** Applies the built-in Settings server's Harness exposure and per-tool exposure onto Pi Durable's `McpView`. */
+const withSettingsExposure = (view: McpView, harness: ResolvedHarness): McpView => {
+  const settingsServer = harness.settingsServer;
+  if (settingsServer === undefined) return view;
+  let changed = false;
+  const servers = view.servers.map((server) => {
+    if (server.kind !== "settings") return server;
+    changed = true;
+    return {
+      ...server,
+      exposure: settingsServer.exposure,
+      tools: server.tools.map((tool) => ({
+        ...tool,
+        exposure: ownEntry(settingsServer.toolExposure, tool.upstream) ?? settingsServer.exposure,
+      })),
+    };
+  });
+  return changed ? { ...view, servers } : view;
+};
+
 interface Meta {
   readonly threadId: string;
   readonly workspaceId: string | null;
@@ -326,8 +345,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
     if (catalog !== undefined) registry.install(this.#t3Extension(catalog));
     // The MCP tools the last turn had, then code mode and tool search as the settings last taken say (defaults before the
     // first), after every tool they reach.
-    const mcp = this.#mcpBuild();
-    if (mcp !== undefined) registry.install(this.#mcpExtension(mcp));
     this.#installHarness(ctx.storage.kv.get<ResolvedHarness>(HARNESS_KEY) ?? resolveHarness(EMPTY_HARNESS));
     this.#registry = registry;
     this.#models = compactionLimits(sessionModels(), this.#limits);
@@ -594,14 +611,16 @@ export class SessionDO extends DurableObject<SessionEnv> {
     } else {
       registry.uninstall({ name: CONTEXT_EXTENSION });
     }
+    const rawMcpView = this.#mcpBuild();
+    const effectiveMcpView = rawMcpView === undefined ? undefined : withSettingsExposure(rawMcpView, harness);
+    if (effectiveMcpView !== undefined) registry.install(this.#mcpExtension(effectiveMcpView));
     const sandbox = this.env.CODEMODE_SANDBOX;
     const sessionName = this.ctx.id.name ?? this.ctx.id.toString();
     if (harness.codemode.enabled && sandbox !== undefined) {
-      const view = this.#mcpBuild();
       registry.install(
         codemodeExtension(remoteSandbox(sandbox, sessionName, harness.codemode.interruptBudget), {
           inlineBudget: harness.codemode.inlineBudget,
-          namespaces: [...namespaces, ...(view === undefined ? [] : mcpNamespaces(view))],
+          namespaces: [...namespaces, ...(effectiveMcpView === undefined ? [] : mcpNamespaces(effectiveMcpView))],
         }),
       );
     } else {
@@ -738,7 +757,7 @@ export class SessionDO extends DurableObject<SessionEnv> {
                 if (prior !== undefined && prior.tools.length > 0) return { ...prior, state: "stale" };
                 return {
                   name: server.name,
-                  kind: server.name === SETTINGS_SERVER && server.kind === "gateway" ? "settings" : "gateway",
+                  kind: server.kind === "settings" ? "settings" : "gateway",
                   state: "unavailable",
                   listedAt: null,
                   exposure: "deferred",
@@ -755,7 +774,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
       for (let index = 0; index < chunks; index++)
         kv.put(`${MCP_BUILD_KEY}:${index}`, text.slice(index * MCP_CHUNK_CHARS, (index + 1) * MCP_CHUNK_CHARS));
       kv.put(MCP_BUILD_KEY, { version: view.version, chunks });
-      this.#registryWriter.install(this.#mcpExtension(view));
       this.#installHarness(kv.get<ResolvedHarness>(HARNESS_KEY) ?? resolveHarness(EMPTY_HARNESS));
       console.log(
         JSON.stringify({

@@ -2,7 +2,7 @@
 // reached through `EnvironmentDO.mcp` over Workers RPC (ADR-0028). Reuses the same lightweight Streamable HTTP
 // JSON-RPC protocol as `t3McpClient.ts` so the MCP SDK never enters the agents Worker.
 // @effect-diagnostics globalConsole:off globalDate:off
-import { classOf, SETTINGS_SERVER, toolNamesOf } from "@t3flare/harness-registry/mcp";
+import { classOf, toolNamesOf } from "@t3flare/harness-registry/mcp";
 import type {
   McpRpcAnswer,
   McpRpcRequest,
@@ -36,7 +36,7 @@ const sha256Hex = async (text: string): Promise<string> => {
 };
 
 const targetOf = (server: T3McpGatewayServer): McpRpcTarget =>
-  server.kind === "gateway" ? { kind: "gateway", server: server.name } : { kind: "public", url: server.url };
+  server.kind === "public" ? { kind: "public", url: server.url } : { kind: "gateway", server: server.name };
 
 const errorMessageOf = (body: string): string | undefined => {
   try {
@@ -56,9 +56,11 @@ export const gatewayServersVersion = async (servers: ReadonlyArray<McpView["serv
     JSON.stringify(
       servers.map((server) => ({
         name: server.name,
+        kind: server.kind,
         state: server.state,
+        exposure: server.exposure,
         instructions: server.instructions,
-        tools: server.tools.map((tool) => [tool.name, tool.hash, tool.class]),
+        tools: server.tools.map((tool) => [tool.name, tool.hash, tool.class, tool.exposure]),
       })),
     ),
   );
@@ -129,7 +131,7 @@ export class GatewayMcpClient {
   ): Promise<{ readonly answer: McpRpcAnswer; readonly instructions?: string } | undefined> {
     const target = targetOf(server);
     const credential = this.#credential();
-    if (server.kind === "gateway" && credential === undefined) return undefined;
+    if (server.kind !== "public" && credential === undefined) return undefined;
     const authorization = credential?.authorization ?? "";
     const key = this.#sessionKey(server, authorization);
 
@@ -204,7 +206,7 @@ export class GatewayMcpClient {
     }
     return {
       name: server.name,
-      kind: server.name === SETTINGS_SERVER && server.kind === "gateway" ? "settings" : "gateway",
+      kind: server.kind === "settings" ? "settings" : "gateway",
       state: "available",
       listedAt: Date.now(),
       exposure: "deferred",

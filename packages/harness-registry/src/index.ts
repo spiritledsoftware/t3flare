@@ -442,15 +442,14 @@ export type SettingRef =
   | { readonly settingsServer: SettingsServerLimitKey };
 
 /**
- * The Settings page's headings `settingPlace` names: its sections, and the Settings server's card in the MCP servers
- * section. The page renders these (apps/environment/test/harnessPage.test.ts holds the two to each other).
+ * The Settings page's headings `settingPlace` names: its sections. The page renders these
+ * (apps/environment/test/harnessPage.test.ts holds the two to each other).
  */
 export const SETTINGS_PAGE_PLACES = {
   environment: "Environment",
   workspaces: "Workspaces",
   extensions: "Extensions",
   tools: "Tools",
-  mcp: "MCP servers",
   settingsServer: "Settings server",
 } as const;
 
@@ -478,7 +477,7 @@ const placed = (
     };
   }
   if ("settingsServer" in ref)
-    return { entry: SETTINGS_SERVER_LIMITS[ref.settingsServer], at: [places.mcp, places.settingsServer] };
+    return { entry: SETTINGS_SERVER_LIMITS[ref.settingsServer], at: [places.settingsServer] };
   const extension = entryOf(ref.extension);
   const entry = extension?.settings[ref.key];
   if (extension === undefined || entry === undefined) throw new Error(`No setting ${ref.extension}.${ref.key}`);
@@ -851,6 +850,11 @@ export interface ResolvedHarness extends Partial<ResolvedTools> {
   >;
   readonly codemode: { readonly enabled: boolean; readonly inlineBudget: number; readonly interruptBudget: number };
   readonly toolSearch: { readonly enabled: boolean };
+  /** Built-in Settings server tool exposures, applied to Pi Durable's `settings` MCP server. */
+  readonly settingsServer?: {
+    readonly exposure: Exposure;
+    readonly toolExposure: Readonly<Record<string, Exposure>>;
+  };
   /**
    * A view from before Exposures existed: names or patterns of the tools offered without a search. A Session keeps the
    * view it last took (`resolvedToolsOf` reads it); a view resolved now has `tools` and `t3` instead.
@@ -902,6 +906,7 @@ export const resolveHarness = (
           : (choice?.enabled ?? entry.default === "on");
     extensions[entry.id] = { enabled, settings };
   }
+  const settingsEntry = mcpServersOf(stored)[SETTINGS_SERVER];
   return {
     revision: stored.revision,
     extensions,
@@ -911,6 +916,14 @@ export const resolveHarness = (
       interruptBudget: extensions.codemode!.settings.interruptBudget as number,
     },
     toolSearch: { enabled: extensions["tool-search"]!.enabled },
+    ...(settingsEntry === undefined
+      ? {}
+      : {
+          settingsServer: {
+            exposure: settingsEntry.exposure,
+            toolExposure: settingsEntry.toolExposure ?? {},
+          },
+        }),
     ...tools,
   };
 };

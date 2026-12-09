@@ -59,6 +59,7 @@ import { toWorkspace } from "@t3flare/workspace-client";
 
 import { environmentServices, turnLimitMsNow } from "../agents/bindings.ts";
 import { cliSafeMcpTools } from "./cli/relayedMcp.ts";
+import type { StaticHeaderMcpRoutes } from "../t3/mcpGateway.ts";
 import { byName, type SessionRpc } from "../agents/rpc.ts";
 import { registerSession } from "../agents/sessionSink.ts";
 import { durableModeRecord } from "./threadCaller.ts";
@@ -171,6 +172,7 @@ const call = <A>(instanceId: ProviderInstanceId, what: string, thunk: () => Prom
 export const makePiDurableAdapter = (
   instanceId: ProviderInstanceId,
   mcpSessions: McpProviderSessions.McpProviderSessions["Service"],
+  staticRoutes: StaticHeaderMcpRoutes["Service"],
   attachments: AttachmentReader,
   skills: SkillsAccess,
 ) =>
@@ -188,29 +190,39 @@ export const makePiDurableAdapter = (
       const sessionName = sessionNameOf(input.threadId);
       const client = (): SessionRpc => byName(environmentServices().agents.SESSIONS, sessionName, "SESSIONS");
       /** t3's MCP credential and safe gateway servers for this thread now (step 3, ADR-0028). */
-      const t3Mcp = Effect.map(mcpSessions.read(input.threadId), (config): T3McpCredential | undefined => {
-        if (config === undefined) return undefined;
-        const gatewayPrefix = `${config.endpoint}/up/`;
-        const safe =
-          config.tools === undefined
-            ? []
-            : cliSafeMcpTools(config.tools, config.endpoint, config.endpoint, config.authorizationHeader).servers;
-        const gatewayServers: Array<T3McpGatewayServer> = [];
-        for (const server of safe) {
-          if (server.transport.type !== "http") continue;
-          if (server.transport.url.startsWith(gatewayPrefix)) {
-            gatewayServers.push({ name: server.name, kind: "gateway" });
-          } else {
-            gatewayServers.push({ name: server.name, kind: "public", url: server.transport.url });
-          }
-        }
-        return {
-          authorization: config.authorizationHeader,
-          providerSessionId: config.providerSessionId,
-          instructions: T3_CODE_ORCHESTRATION_INSTRUCTIONS,
-          ...(gatewayServers.length === 0 ? {} : { gatewayServers }),
-        };
-      });
+      const t3Mcp = Effect.flatMap(
+        mcpSessions.read(input.threadId),
+        (config): Effect.Effect<T3McpCredential | undefined> => {
+          if (config === undefined) return Effect.undefined;
+          return Effect.gen(function* () {
+            const gatewayPrefix = `${config.endpoint}/up/`;
+            const safe =
+              config.tools === undefined
+                ? []
+                : cliSafeMcpTools(config.tools, config.endpoint, config.endpoint, config.authorizationHeader).servers;
+            const gatewayServers: Array<T3McpGatewayServer> = [];
+            for (const server of safe) {
+              if (server.transport.type !== "http") continue;
+              if (server.transport.url.startsWith(gatewayPrefix)) {
+                const isSettings = yield* staticRoutes.isInternalSettings(
+                  input.threadId,
+                  config.providerSessionId,
+                  server.name,
+                );
+                gatewayServers.push({ name: server.name, kind: isSettings ? "settings" : "gateway" });
+              } else {
+                gatewayServers.push({ name: server.name, kind: "public", url: server.transport.url });
+              }
+            }
+            return {
+              authorization: config.authorizationHeader,
+              providerSessionId: config.providerSessionId,
+              instructions: T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+              ...(gatewayServers.length === 0 ? {} : { gatewayServers }),
+            };
+          });
+        },
+      );
       const workspaceId = workspaceOfCwd(input.runtimePolicy.cwd);
       const workspaceInnerCwd = input.runtimePolicy.cwd ? (toWorkspace(input.runtimePolicy.cwd)?.inner ?? null) : null;
       // SPI-1147: the thread's Repo skills and Prompt templates, which a message's `$name` or leading `/` expands with.

@@ -132,6 +132,16 @@ describe("GatewayMcpClient", () => {
     expect(requests.filter((entry) => entry.method === "initialize")).toHaveLength(2);
     expect(requests.every((entry) => entry.target?.kind === "gateway" && entry.target.server === "linear")).toBe(true);
     expect(requests.every((entry) => entry.authorization === "Bearer t3-sess-token")).toBe(true);
+
+    // A third-party gateway server named `settings` stays `kind: "gateway"`, never `kind: "settings"`.
+    const thirdPartySettings = await client.listServer({ name: "settings", kind: "gateway" });
+    expect(thirdPartySettings?.kind).toBe("gateway");
+    // Only an explicit `kind: "settings"` server is marked `kind: "settings"` (and still routes through `/mcp/up/settings`).
+    const builtInSettings = await client.listServer({ name: "settings", kind: "settings" });
+    expect(builtInSettings?.kind).toBe("settings");
+    expect(await gatewayServersVersion([thirdPartySettings!])).not.toBe(
+      await gatewayServersVersion([builtInSettings!]),
+    );
   });
 
   it("reports sign-in required on 401 and routes public HTTPS servers without requiring a T3 credential", async () => {

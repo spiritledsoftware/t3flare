@@ -14,7 +14,7 @@ import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpS
 import * as Effect from "effect/Effect";
 import { agentTools } from "t3/src/mcp/resolveAgentTools.ts";
 
-import { isHttpsWithoutCredentials } from "../../t3/mcpGateway.ts";
+import { isHttpsWithoutCredentials, isInternalSettingsHost } from "../../t3/mcpGateway.ts";
 
 /**
  * Rewrites verified gateway URLs to the public host and drops any server that is reserved or would leak third-party
@@ -51,6 +51,7 @@ export const cliSafeMcpTools = (
     }
     if (
       !isHttpsWithoutCredentials(server.transport.url) ||
+      isInternalSettingsHost(server.transport.url) ||
       server.transport.headers.length > 0 ||
       server.transport.oauth?.clientSecret !== undefined
     ) {

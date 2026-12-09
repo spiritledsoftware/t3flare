@@ -80,7 +80,7 @@ import type { ChangeState } from "./settings/changes.ts";
 import type { SettingsServerDeps } from "./settings/server.ts";
 import { githubReader, readAccessFor } from "./skills/contents.ts";
 import { type SkillStore, skillStore } from "./skills/store.ts";
-import { isInternalSettingsUrl, makeGatewayFetch, type McpGatewayFetchBinding } from "./t3/mcpGateway.ts";
+import { isInternalSettingsHost, makeGatewayFetch, type McpGatewayFetchBinding } from "./t3/mcpGateway.ts";
 import { currentTerminals, resetTerminals } from "./terminal/current.ts";
 import { runRuntimeCleanups } from "./host/memoryCleanup.ts";
 import type { Runtime } from "./runtime.ts";
@@ -499,7 +499,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       };
 
       if (input.target?.kind === "public") {
-        if (isInternalSettingsUrl(input.target.url)) {
+        if (isInternalSettingsHost(input.target.url)) {
           return { status: 404, contentType: "application/json", body: "" };
         }
         // Headerless public HTTPS MCP server: executed exclusively through the bindings-free `MCP_GATEWAY` Worker.

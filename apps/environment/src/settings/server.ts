@@ -1041,6 +1041,11 @@ const resultOf = (
           `Purged: ${approved}. ${(record.shown?.reasons ?? []).join("; ")}. It cannot be undone.`,
           { changeId: record.id },
         );
+      if (record.entity === "base")
+        return written("applied", `Asked: ${approved}. ${planned.appliesAt}`, {
+          appliesAt: planned.appliesAt,
+          changeId: record.id,
+        });
       return written(
         "applied",
         `Applied: ${approved}. The ${name} settings are at revision ${outcome.revision ?? "?"}. ${planned.appliesAt}`,
@@ -1488,7 +1493,7 @@ const callerLog = (caller: EndpointCaller): Readonly<Record<string, unknown>> =>
     ? { door: "own", principal: "agent", agent: caller.agent, thread: caller.thread }
     : { door: "owner", principal: caller.kind };
 
-const callerWriteBar = (
+export const callerWriteBar = (
   deps: SettingsServerDeps,
   caller: EndpointCaller,
 ): { readonly reason: string; readonly text: string } | undefined =>
@@ -1564,7 +1569,7 @@ export const ownerPause = (
 ): SettingsCallAnswer => ({
   kind: "result",
   isError: false,
-  text: `${message}\n\n${PAUSE_LINE}`,
+  text: `${message}\n\nrequestId: ${record.id}\n${PAUSE_LINE}`,
   structured: {
     status: "approval-required",
     requestId: record.id,
@@ -1612,6 +1617,22 @@ export const answerOwnerChange = async (
   by: "client" | "agent",
   action: "accept" | "decline",
 ): Promise<SettingsCallAnswer> => {
+  if (caller.door === "own" && action === "accept") {
+    const barred = callerWriteBar(deps, caller);
+    if (barred !== undefined) {
+      deps.log?.({
+        t3flare: "settings-refused",
+        via: "mcp",
+        ...callerLog(caller),
+        tool: record.tool,
+        change: record.id,
+        by,
+        outcome: "refused",
+        reason: barred.reason,
+      });
+      return written("refused", barred.text, { changeId: record.id });
+    }
+  }
   const answered = await answerOpenChange(answerDepsOf(deps), record.id, {
     by,
     answerer:

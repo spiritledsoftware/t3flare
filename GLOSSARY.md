@@ -362,38 +362,21 @@ entrypoint (`MCP_GATEWAY`). Proxies OAuth-signed-in and static-header HTTPS serv
 third-party credentials never enter a Container, and dispatches `/mcp/up/settings` in-process to `handleSettingsMcp`
 (ADR-0028's 2026-12-09 refinement).
 
-_Retired (2026-12-09)_: **Direct server**, **MCP host**, **MCP relay**, **Tool handle** — replaced by stock t3's MCP
-gateway and in-process `/mcp/up/settings`.
+_Retired (2026-12-09)_: **Direct server**, **MCP host**, **MCP relay**, **Tool handle**, **Server question**, **Pausing server** — replaced by stock t3's MCP gateway and in-process `/mcp/up/settings`.
 
 **Exposure**:
 How a Durable agent is offered a tool: `direct` (in its tool list), `deferred` (found by a search), `codemode`
-(from scripts only) or `hidden`. Every tool has one: an MCP server's tools, t3's own, and the built-in tools, whose
-extension runs while any of its tools is not `hidden` (ADR-0042). A preset sets every tool that is not hidden and is not a switch (`codemode`, `tool_search`) at once, t3's and MCP servers' included (an MCP server's code-mode-only tools excepted).
+(from scripts only) or `hidden`. Every tool has one: the Settings server's tools, t3's own, and the built-in tools, whose
+extension runs while any of its tools is not `hidden` (ADR-0042). A preset sets every tool that is not hidden and is not a switch (`codemode`, `tool_search`) at once, t3's and the Settings server's included (code-mode-only tools excepted).
 
 **Tool class**:
-Read or write: the tool's own `readOnlyHint` (true is read; anything else, write), unless the Owner overrides it in
-the Settings page. A read runs; a write follows the thread's mode, Linked work included.
+Read or write: the tool's own `readOnlyHint` (true is read; anything else, write). A read runs; a write follows the thread's mode, Linked work included.
 _Avoid_: permission level
 
-**Tool handle**:
-An opaque per-process bearer a CLI agent sends to the MCP relay; useless outside its Workspace and after its process.
-_Avoid_: token, nonce
-
-**Server question**:
-What an MCP server asks the Owner during an agent's call: an elicitation (a form, or a page to open), or a Pause.
-The MCP host makes it a t3 card on the calling thread; only the Owner answers it, in a t3 client.
-_Avoid_: prompt, approval request (a Server question may ask for input)
-
 **Pause**:
-A tool result in which a server stops a call until someone answers (Executor's `approval-required` or
-`input-required`), to be continued with the server's `resume`. When t3flare's agents call a Pausing server, t3flare
-raises the card and calls `resume` itself; the agent never sees the request.
+A tool result in which the Settings server stops a call until the Owner answers (`approval-required`, with `requestId`),
+to be continued with `resume` in the `model` Elicitation mode.
 _Avoid_: pending interaction
-
-**Pausing server**:
-An MCP server that lists a `resume` taking a `requestId` and a `response` (Executor's "Through your agent" mode). When
-t3flare's agents reach one, its `resume` is t3flare's to call, never theirs. The Settings server is one only to an Owner
-client in the `model` Elicitation mode.
 
 **Settings server**:
 t3flare's own MCP server for the Harness settings, the Environment settings and the Environment skills, and for asking
@@ -432,7 +415,7 @@ _Avoid_: Proposal (a queue), pending request (t3's), draft
 
 **Change page**:
 A page under the Settings page for one Open change, where the Owner reads it and answers. It is the only place a secret is
-typed or a Direct server's sign-in is started for a change an agent asked.
+typed or an Environment skills install is approved for a change an agent asked.
 _Avoid_: confirm page, approval page
 
 **Elicitation mode**:
@@ -533,7 +516,7 @@ _Avoid_: gh token, PAT
 
 **Handle**:
 An opaque stand-in for a Model endpoint's credential (the model handle), given to one CLI agent process and good only at the Model relay, for that process's endpoints, while the process lives.
-_Avoid_: placeholder, fake token, Tool handle (that one is for the MCP relay)
+_Avoid_: placeholder, fake token
 
 **Safe mode**:
 The Environment DO's state where it does not start t3, and only the admin routes answer; entered by hand or after `SAFE_MODE_AFTER_FAILURES` boots in a row fail (three).

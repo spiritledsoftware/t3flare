@@ -1,5 +1,5 @@
-// The `mcp` extension (ADR-0028; with t3-mcp's approval rule): the MCP server set's tools as the Environment's MCP host
-// lists them (`McpView`), each a pi-durable tool `mcp__<server>__<tool>` that calls through `EnvironmentDO.mcpCall`.
+// The `mcp` extension (ADR-0028; with t3-mcp's approval rule): MCP servers listed through `GatewayMcpClient`
+// (`McpView`), each a pi-durable tool `mcp__<server>__<tool>` that calls through `EnvironmentDO.mcp`.
 // Exposure per server and tool: `direct` (offered), `deferred` (loaded with tool_search; scripts call it any time),
 // `codemode` (scripts only), `hidden` (not installed).
 //
@@ -22,7 +22,7 @@ import type { InteractionMode, RuntimeMode } from "@t3flare/session-protocol";
 import { cardText } from "./cardText.ts";
 import { type ApprovalStore, askOwner, cutOffResult, STARTED_MEMO } from "./permissions.ts";
 
-/** The MCP host's view, as the Environment answers `mcpView` (apps/environment/src/mcp/host.ts). */
+/** The MCP gateway view assembled by `SessionDO` (`gatewayMcpClient.ts`). */
 export interface McpView {
   readonly version: string;
   readonly servers: ReadonlyArray<{

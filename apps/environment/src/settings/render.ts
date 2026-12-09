@@ -129,7 +129,7 @@ export const toolsItems = (
       change.preset === undefined
         ? []
         : [
-            `This applies the ${change.preset} preset to every tool that is not hidden, t3's and MCP servers' included (an MCP server's code-mode-only tools excepted).`,
+            `This applies the ${change.preset} preset to every tool that is not hidden, t3's and the Settings server's included (code-mode-only tools excepted).`,
           ],
   };
 };

@@ -68,7 +68,14 @@ export const isHttpsWithoutCredentials = (text: string): boolean => {
   return url.protocol === "https:" && url.username === "" && url.password === "";
 };
 
-/** Whether `text` is t3flare's virtual internal URL for the built-in Settings MCP server (with optional query params). */
+/** Whether `text` targets t3flare's reserved virtual `.internal` host (`t3flare.internal` or `*.t3flare.internal`). */
+export const isInternalSettingsHost = (text: string): boolean => {
+  if (!URL.canParse(text)) return false;
+  const host = new URL(text).hostname.toLowerCase();
+  return host === "t3flare.internal" || host.endsWith(".t3flare.internal");
+};
+
+/** Whether `text` is t3flare's exact virtual internal URL for the built-in Settings MCP server (no query or hash). */
 export const isInternalSettingsUrl = (text: string): boolean => {
   if (!URL.canParse(text)) return false;
   const url = new URL(text);
@@ -77,6 +84,8 @@ export const isInternalSettingsUrl = (text: string): boolean => {
     url.protocol === expected.protocol &&
     url.host === expected.host &&
     url.pathname === expected.pathname &&
+    url.search === "" &&
+    url.hash === "" &&
     url.username === "" &&
     url.password === ""
   );
@@ -102,11 +111,14 @@ export const makeGatewayFetch =
       throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     }
     const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    if (!isHttpsWithoutCredentials(request.url) || isInternalSettingsUrl(request.url)) {
+    if (!isHttpsWithoutCredentials(request.url) || isInternalSettingsHost(request.url)) {
       throw new Error(`t3flare: MCP gateway requests go only to https URLs without credentials`);
     }
     return binding.fetch(request);
   };
+
+const isInternalServer = (server: ResolvedMcpServer): boolean =>
+  server.transport.type === "http" && isInternalSettingsHost(server.transport.url);
 
 /** Wraps `McpClientOAuth.layer` so every OAuth discovery, registration, token exchange, and refresh uses `gatewayFetch`. */
 export const layerCloudMcpClientOAuth = (gatewayFetch: typeof globalThis.fetch) =>
@@ -116,13 +128,31 @@ export const layerCloudMcpClientOAuth = (gatewayFetch: typeof globalThis.fetch) 
       const base = yield* McpClientOAuth.McpClientOAuth;
       const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         Effect.provideService(effect, FetchHttpClient.Fetch, gatewayFetch);
+      const internalSignInRefused = (server: ResolvedMcpServer) =>
+        Effect.fail(
+          new McpClientOAuth.McpClientOAuthError({
+            server: server.name,
+            detail: "t3flare's built-in Settings server does not use OAuth sign-in.",
+          }),
+        );
       return McpClientOAuth.McpClientOAuth.of({
-        start: (server) => run(base.start(server)),
-        complete: (server, callbackUrl) => run(base.complete(server, callbackUrl)),
-        status: (server) => run(base.status(server)),
-        accessToken: (server, refused) => run(base.accessToken(server, refused)),
-        holdsToken: (server) => run(base.holdsToken(server)),
-        signOut: (server) => run(base.signOut(server)),
+        start: (server) => (isInternalServer(server) ? internalSignInRefused(server) : run(base.start(server))),
+        complete: (server, callbackUrl) =>
+          isInternalServer(server) ? internalSignInRefused(server) : run(base.complete(server, callbackUrl)),
+        status: (server) => {
+          if (isInternalServer(server)) {
+            return Effect.succeed(
+              server.transport.type === "http" && isInternalSettingsUrl(server.transport.url)
+                ? ("noSignIn" as const)
+                : ("unreachable" as const),
+            );
+          }
+          return run(base.status(server));
+        },
+        accessToken: (server, refused) =>
+          isInternalServer(server) ? Effect.undefined : run(base.accessToken(server, refused)),
+        holdsToken: (server) => (isInternalServer(server) ? Effect.succeed(false) : run(base.holdsToken(server))),
+        signOut: (server) => (isInternalServer(server) ? Effect.void : run(base.signOut(server))),
       });
     }),
   ).pipe(Layer.provide(McpClientOAuth.layer));
@@ -135,7 +165,9 @@ export const layerCloudMcpServerIcons = (gatewayFetch: typeof globalThis.fetch) 
       const base = yield* McpServerIcons.McpServerIcons;
       return McpServerIcons.McpServerIcons.of({
         iconFor: (url, headers) =>
-          Effect.provideService(base.iconFor(url, headers), FetchHttpClient.Fetch, gatewayFetch),
+          isInternalSettingsHost(url)
+            ? Effect.undefined
+            : Effect.provideService(base.iconFor(url, headers), FetchHttpClient.Fetch, gatewayFetch),
       });
     }),
   ).pipe(Layer.provide(McpServerIcons.layer));
@@ -162,6 +194,7 @@ export class StaticHeaderMcpRoutes extends Context.Service<
   StaticHeaderMcpRoutes,
   {
     readonly upstream: (scope: McpThreadInvocationScope, name: string) => Effect.Effect<StaticHeaderRoute | undefined>;
+    readonly isInternalSettings: (threadId: ThreadId, credentialId: string, name: string) => Effect.Effect<boolean>;
   }
 >()("@t3flare/environment/t3/mcpGateway/StaticHeaderMcpRoutes") {}
 
@@ -343,7 +376,22 @@ export const layerCloudMcpGateway = Layer.effectContext(
       }),
     });
 
-    const staticRoutes = StaticHeaderMcpRoutes.of({ upstream: staticUpstream });
+    const isInternalSettingsRoute = Effect.fn("StaticHeaderMcpRoutes.isInternalSettings")(function* (
+      threadId: ThreadId,
+      credentialId: string,
+      name: string,
+    ) {
+      if (name !== SETTINGS_SERVER) return false;
+      const binding = (yield* Ref.get(bindings)).get(threadId);
+      if (binding === undefined || binding.credentialId !== credentialId) return false;
+      const target = binding.upstreams.get(name);
+      return target !== undefined && isInternalSettingsUrl(target.transport.url);
+    });
+
+    const staticRoutes = StaticHeaderMcpRoutes.of({
+      upstream: staticUpstream,
+      isInternalSettings: isInternalSettingsRoute,
+    });
     return Context.make(McpGateway.McpGateway, gateway).pipe(Context.add(StaticHeaderMcpRoutes, staticRoutes));
   }),
 ).pipe(Layer.provide(McpGateway.layer));
@@ -460,7 +508,7 @@ export const layerCloudMcpGatewayHttp = (
                 forwarded.set(header, Array.isArray(value) ? value.join(", ") : value);
               }
             }
-            const internalRequest = new Request(route.upstream.transport.url, {
+            const internalRequest = new Request(SETTINGS_MCP_INTERNAL_URL, {
               method,
               headers: forwarded,
               ...(body === undefined ? {} : { body: new Uint8Array(body) }),

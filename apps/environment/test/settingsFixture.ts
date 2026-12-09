@@ -167,11 +167,9 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
     ...(options.workspaces === undefined ? {} : { workspaces: options.workspaces }),
     ...(options.changeClosed === undefined ? {} : { changeClosed: options.changeClosed }),
   };
-  const durable = (thread = "thread-d", runtimeMode = "approval-required"): OwnCaller => {
-    if (!noted.includes(thread)) {
-      noteDurableModes(thread, { runtimeMode, interactionMode: "default" }, modesOwner);
-      noted.push(thread);
-    }
+  const durable = (thread = "thread-d", runtimeMode = "approval-required", interactionMode = "default"): OwnCaller => {
+    noteDurableModes(thread, { runtimeMode, interactionMode }, modesOwner);
+    if (!noted.includes(thread)) noted.push(thread);
     return { door: "own", thread, agent: DURABLE_AGENT };
   };
   const callRaw = (

@@ -402,10 +402,10 @@ const toolsRow = (resolved: ResolvedHarness, tools: ResolvedTools, entry: Extens
 };
 
 const PRESET_WORDS: Readonly<Record<OfferedPreset, string>> = {
-  core: "built-in and t3 tools direct, MCP servers' tools deferred",
+  core: "built-in and t3 tools direct, Settings server's tools deferred",
   "codemode-only":
     "every tool deferred, for code mode and tool search (t3's tools it asks for in every request stay direct unless you set them)",
-  everything: "every tool direct, MCP servers' included",
+  everything: "every tool direct, Settings server's included",
 };
 
 const toolsSection = (resolved: ResolvedHarness, t3: string): string => {
@@ -905,7 +905,7 @@ const ownerClientsBlock = (view: OwnerClientsView): string => {
       ? `<p class="empty-tools">The Owner-client endpoint is not deployed on this Environment.</p>`
       : `<p class="desc">To add an Owner client (Claude Code, pi, Cursor, Codex, OpenCode), give it <code>${escapeHtml(view.endpoint)}</code> as a remote MCP server over streamable HTTP and sign in with Access when it asks. Use the URL as it is: no query. The client appears here at its first request, in browser; pick its mode below.</p>`;
   const meanings = `<ul class="desc">${OWNER_MODES.map((mode) => `<li><strong>${mode}</strong>: ${escapeHtml(MODE_MEANINGS[mode])}</li>`).join("")}</ul>
-<p class="desc">A mode applies from the client's next request; a change it already asked keeps the mode it was asked in. The client must reconnect after a change to or from <strong>model</strong>: it learns of <code>resume</code> once, when it connects. A change that needs a secret, a sign-in or a skills install is approved on its page in every mode. <code>?elicitation_mode=</code> on the URL still overrides this, for clients that keep a query.</p>`;
+<p class="desc">A mode applies from the client's next request; a change it already asked keeps the mode it was asked in. The client must reconnect after a change to or from <strong>model</strong>: it learns of <code>resume</code> once, when it connects. A change that needs a secret or a skills install is approved on its page in every mode. <code>?elicitation_mode=</code> on the URL still overrides this, for clients that keep a query.</p>`;
   // No endpoint and no client kept: nothing to add and nothing to explain, so the "not deployed" line alone.
   if (view.endpoint === undefined && view.clients.length === 0)
     return `<details class="tools" open data-owner-clients><summary>${icon("chevron")}Owner clients <span>${plural(0, "client", "clients")}</span></summary>\n${add}</details>`;
@@ -940,11 +940,13 @@ const settingsServerCard = (row: McpRow, owner?: OwnerClientsView): string => {
   const facts = [["Tools", String(row.tools.length)]]
     .map(([term, value]) => `<div><dt>${term}</dt><dd>${value}</dd></div>`)
     .join("");
+  const defaultExposure = `<div class="row"><div><div class="row-title">Default exposure</div><p class="desc">How Pi Durable exposes tools of the Settings server that have no per-tool exposure below (<strong>hidden</strong> hides the server on both doors).</p></div><div>${exposureSelect(row, row.setting.exposure)}</div></div>`;
   return `<article class="group server" aria-labelledby="${id}">
 <div class="server-head"><div><div class="server-name"><h3 id="${id}">${name}</h3>${kindTag(row.setting.kind)}${statusPill(row)}</div><p class="server-url">t3flare's built-in settings MCP server, seeded in T3 Code's Settings → Tools and served in-process at <code>/mcp/up/settings</code>.</p></div>
 ${settingsAccess(row)}
 <dl class="facts">${facts}</dl></div>
 ${agentElicitationBlock(row)}
+${defaultExposure}
 ${toolsTable(row)}${settingsLimits(row)}${owner !== undefined ? ownerClientsBlock(owner) : ""}</article>`;
 };
 
@@ -1265,6 +1267,7 @@ const navItem = (id: string, label: string, name: IconName, after = "") =>
 /** The whole page. */
 export const renderPage = (input: PageInput): string => {
   const rows = input.mcp ?? [];
+  const settingsSection = settingsServerSection(rows, input.ownerClients);
   const revision = String(input.resolved.revision);
   const environment = input.environment ?? resolveEnvironment(EMPTY_ENVIRONMENT);
   return `<!doctype html>
@@ -1280,8 +1283,7 @@ ${brand()}
 <nav class="nav" aria-label="Sections">
 ${input.openChanges === undefined ? "" : `${navItem("changes", "Open changes", "alert", `<span class="count">${input.openChanges.length}</span>`)}\n`}${navItem("tools", "Tools", "extensions", `<span class="count">${BUILTIN_TOOLS.length}</span>`)}
 ${navItem("extensions", "Extensions", "extensions", `<span class="count">${SWITCHED.length}</span>`)}
-${navItem("settings-server", "Settings server", "server")}
-${input.endpoints === undefined ? "" : `${navItem("endpoints", "Model endpoints", "key", `<span class="count">${input.endpoints.endpoints.length}</span>`)}\n`}${navItem("environment", "Environment", "container")}
+${settingsSection === "" ? "" : `${navItem("settings-server", "Settings server", "server")}\n`}${input.endpoints === undefined ? "" : `${navItem("endpoints", "Model endpoints", "key", `<span class="count">${input.endpoints.endpoints.length}</span>`)}\n`}${navItem("environment", "Environment", "container")}
 ${input.workspaces === undefined ? "" : `${navItem("workspaces", "Workspaces", "folder", "error" in input.workspaces ? "" : `<span class="count">${input.workspaces.rows.reduce((sum, row) => sum + 1 + row.worktrees.length, 0)}</span>`)}\n`}${navItem("skills", "Skills", "skills")}
 ${navItem("status", "Status", "status")}
 ${navItem("audit", "Audit log", "audit", `<span class="count" data-audit-count>${input.audit.length}${input.auditBefore === undefined ? "" : "+"}</span>`)}
@@ -1293,7 +1295,7 @@ ${navItem("audit", "Audit log", "audit", `<span class="count" data-audit-count>$
 <div id="result" class="notice" role="status" aria-live="polite" hidden><span class="notice-ico-ok">${icon("check")}</span><span class="notice-ico-err">${icon("alert")}</span><p class="msg"></p><button type="button" class="btn btn-ghost btn-sm" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>
 ${input.openChanges === undefined ? "" : `${openChangesSection(input.openChanges)}\n`}${toolsSection(input.resolved, t3Card(input.resolved, input.t3Tools))}
 ${extensionsSection(input.resolved)}
-${settingsServerSection(rows, input.ownerClients)}
+${settingsSection}
 ${endpointsSection(escapeHtml, input.endpoints)}${environmentSection(environment, input.costs ?? containerCostTable(environment), input.running, { ...(input.testBuild === undefined ? {} : { record: input.testBuild }), canTest: input.canTest === true })}
 ${workspacesSection(escapeHtml, time, input.workspaces)}
 ${skillsSection(input.skills)}

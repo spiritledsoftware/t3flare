@@ -1,7 +1,9 @@
 // T-guards, T-endpoint, T-state (ADR-0035, plan D11): Owner-client endpoint HTTP security guards,
 // 2026 header/body binding, and 2025 signed-session verification against forgery/expiry/wrong-identity.
+import { applyMcpChange, SETTINGS_SERVER } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { capKeyOf } from "../src/settings/changes.ts";
 import { BODY_MAX, MODERN_VERSION, SUPPORTED_VERSIONS } from "../src/settings/endpoint.ts";
 import { signToken } from "../src/settings/tokens.ts";
 import {
@@ -146,19 +148,22 @@ describe("T-state: signed 2025 session verification", () => {
     const other = (await initialize(endpoint, "2025-11-25", BOTH, { kind: "owner", subject: "someone-else" })).session;
     const expired = await signToken(KEY, {
       kind: "session",
-      sub: SUB,
+      sub: capKeyOf("owner", SUB),
       exp: NOW - 1,
       protocolVersion: "2025-11-25",
       elicitation: { form: true, url: true },
     });
     const wrongKind = await signToken(KEY, {
       kind: "state",
-      sub: SUB,
+      sub: capKeyOf("owner", SUB),
       exp: NOW + 60_000,
       protocolVersion: "2025-11-25",
       elicitation: { form: true, url: true },
     });
-    for (const each of [forged, other, expired, wrongKind]) {
+    const crossDoor = (
+      await initialize(endpoint, "2025-11-25", BOTH, { kind: "agent", thread: SUB, agent: "pi-durable" })
+    ).session;
+    for (const each of [forged, other, expired, wrongKind, crossDoor]) {
       const response = await endpoint(
         legacy("tools/call", { name: "change_environment", arguments: ASKED }, { session: each }),
       );
@@ -168,5 +173,91 @@ describe("T-state: signed 2025 session verification", () => {
     const real = await endpoint(legacy("tools/call", { name: "change_environment", arguments: ASKED }, { session }));
     expect(real.headers.get("content-type")).toBe("text/event-stream");
     await real.text();
+  });
+
+  it("enforces agent elicitationMode against query override, includes requestId in Pause text, and enforces plan mode on native accept", async () => {
+    const f = world();
+    const endpoint = endpointOf(f);
+    const agentFor = (thread: string) => {
+      f.durable(thread, "full-access", "default");
+      return { kind: "agent", thread, agent: "pi-durable" } as const;
+    };
+
+    // Default agent elicitationMode (`model`) includes requestId in plain text so text-only MCP clients can resume.
+    const paused = await endpoint(
+      modern("tools/call", { name: "change_environment", arguments: ASKED }),
+      agentFor("thread-pause"),
+    );
+    const pausedBody = await bodyOf(paused);
+    const result = pausedBody.result as {
+      content: ReadonlyArray<{ text: string }>;
+      structuredContent: { status: string; requestId: string };
+    };
+    expect(result.structuredContent.status).toBe("approval-required");
+    expect(result.content[0]!.text).toContain(`requestId: ${result.structuredContent.requestId}`);
+
+    // When the Owner sets Agent elicitation mode to `browser`, `?elicitation_mode=model` cannot override it.
+    const toBrowser = applyMcpChange(f.store.load(), {
+      op: "server",
+      server: SETTINGS_SERVER,
+      elicitationMode: "browser",
+    });
+    if (!toBrowser.ok) throw new Error(toBrowser.error);
+    f.store.save(toBrowser.harness);
+    const overrideAttempt = await endpoint(
+      post(
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "change_environment", arguments: ASKED, _meta: modernMeta() },
+        },
+        {
+          query: "?elicitation_mode=model",
+          headers: {
+            "mcp-protocol-version": MODERN_VERSION,
+            "mcp-method": "tools/call",
+            "mcp-name": "change_environment",
+          },
+        },
+      ),
+      agentFor("thread-browser"),
+    );
+    expect((await bodyOf(overrideAttempt)).result).toMatchObject({
+      resultType: "input_required",
+      inputRequests: { change: { params: { mode: "url" } } },
+    });
+
+    // In `native` mode, switching the thread into `plan` mode blocks accepting the pending change via requestState.
+    const toNative = applyMcpChange(f.store.load(), {
+      op: "server",
+      server: SETTINGS_SERVER,
+      elicitationMode: "native",
+    });
+    if (!toNative.ok) throw new Error(toNative.error);
+    f.store.save(toNative.harness);
+    const nativeAgent = agentFor("thread-native");
+    const opened = await endpoint(
+      modern("tools/call", { name: "change_environment", arguments: ASKED }, { capabilities: BOTH }),
+      nativeAgent,
+    );
+    const openedResult = (await bodyOf(opened)).result as { resultType: string; requestState: string };
+    expect(openedResult.resultType).toBe("input_required");
+
+    f.durable("thread-native", "full-access", "plan");
+    const acceptedInPlan = await endpoint(
+      modern(
+        "tools/call",
+        {
+          name: "change_environment",
+          arguments: ASKED,
+          requestState: openedResult.requestState,
+          inputResponses: { change: { action: "accept" } },
+        },
+        { capabilities: BOTH },
+      ),
+      nativeAgent,
+    );
+    expect(await structuredOf(acceptedInPlan)).toMatchObject({ status: "refused" });
   });
 });

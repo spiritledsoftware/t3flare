@@ -256,7 +256,6 @@ for (const block of document.querySelectorAll("[data-base-test-block]")) {
 for (const button of document.querySelectorAll("button[data-mcp]")) {
   button.addEventListener("click", async () => {
     const change = JSON.parse(button.dataset.mcp);
-    if (change.op === "remove" && !confirm("Remove " + change.server + " and its sign-in? Agents lose its tools at their next turn.")) return;
     if (await post("/_t3flare/settings/api/mcp", change, button)) done();
   });
 }
@@ -283,7 +282,7 @@ for (const select of document.querySelectorAll("select[data-tool-exposure]")) {
 for (const button of document.querySelectorAll("button[data-tools-preset]")) {
   button.addEventListener("click", async () => {
     const preset = button.dataset.toolsPreset;
-    if (!confirm("Apply the " + preset + " preset? Every tool that is not hidden takes its Exposure, t3's and MCP servers' too; hidden tools, and an MCP server's code-mode-only ones, stay as they are.")) return;
+    if (!confirm("Apply the " + preset + " preset? Every tool that is not hidden takes its Exposure, t3's and the Settings server's too; hidden tools, and code-mode-only ones, stay as they are.")) return;
     if (await post("/_t3flare/settings/api/tools", { preset }, button)) done();
   });
 }
