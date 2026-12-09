@@ -6,6 +6,7 @@ import { WS_METHODS } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -613,6 +614,124 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
       vi.unstubAllGlobals();
       if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;
       else (globalThis as Record<string, unknown>).WebSocketPair = originalPair;
+      await made.http.shutdown();
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+    }
+  });
+
+  it("transfers the request scope to streaming responses so HttpClient.withScope streams finish and still abort on client disconnect", async () => {
+    const made = DoHttpServer.make(makeHub());
+    const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+    let closedScopes = 0;
+    let openAborted = false;
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const signal = init?.signal;
+      if (url.endsWith("/hang")) {
+        let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+        signal?.addEventListener("abort", () => {
+          openAborted = true;
+          try {
+            ctrl?.close();
+          } catch {
+            // Already closed.
+          }
+        });
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            ctrl = controller;
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+      signal?.addEventListener("abort", () => {
+        try {
+          ctrl?.close();
+        } catch {
+          // Already closed.
+        }
+      });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          ctrl = controller;
+        },
+        async pull(controller) {
+          await Promise.resolve();
+          if (signal?.aborted) return;
+          controller.enqueue(new TextEncoder().encode(payload));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json", "mcp-session-id": "sess-1" },
+      });
+    };
+
+    const proxyHandler = Effect.fn("proxyHandler")(
+      function* (upstreamUrl: string) {
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            closedScopes += 1;
+          }),
+        );
+        const client = yield* HttpClient.HttpClient;
+        const http = HttpClient.withScope(client);
+        const response = yield* http
+          .execute(HttpClientRequest.post(upstreamUrl))
+          .pipe(Effect.provideService(FetchHttpClient.Fetch, mockFetch));
+        return HttpServerResponse.stream(response.stream, {
+          status: response.status,
+          headers: { "mcp-session-id": response.headers["mcp-session-id"] ?? "" },
+          contentType: response.headers["content-type"] ?? "application/json",
+        });
+      },
+      (effect) => effect.pipe(Effect.provide(FetchHttpClient.layer)),
+    );
+
+    const routes = Layer.mergeAll(
+      HttpRouter.add("*", "/mcp/up/executor", proxyHandler("https://mcp.executor.sh/mcp")),
+      HttpRouter.add("GET", "/mcp/up/hang", proxyHandler("https://mcp.executor.sh/hang")),
+    );
+    const scope = Scope.makeUnsafe();
+    try {
+      await Effect.runPromise(
+        Layer.buildWithScope(
+          HttpRouter.serve(routes, { disableLogger: true, disableListenLog: true }).pipe(
+            Layer.provide(DoHttpServer.layer(made)),
+          ),
+          scope,
+        ),
+      );
+
+      // 1. Streaming response keeps the request scope alive until the body finishes, then closes it.
+      const res = await made.http.handle(new Request("https://env.example/mcp/up/executor", { method: "POST" }));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("mcp-session-id")).toBe("sess-1");
+      expect(closedScopes).toBe(0);
+      expect(await res.text()).toBe(payload);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(closedScopes).toBe(1);
+
+      // 2. HEAD omits the body, so its request scope closes immediately without leaking.
+      const head = await made.http.handle(new Request("https://env.example/mcp/up/executor", { method: "HEAD" }));
+      expect(head.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(closedScopes).toBe(2);
+
+      // 3. Client disconnect aborts the stream and closes its transferred request scope.
+      const abort = new AbortController();
+      const hang = await made.http.handle(
+        new Request("https://env.example/mcp/up/hang", { method: "GET", signal: abort.signal }),
+      );
+      expect(hang.status).toBe(200);
+      expect(openAborted).toBe(false);
+      abort.abort();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(openAborted).toBe(true);
+      expect(closedScopes).toBe(3);
+    } finally {
       await made.http.shutdown();
       await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
     }
