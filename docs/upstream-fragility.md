@@ -913,11 +913,12 @@ Linked work writes as the Owner's own thread does, so the server reads nothing o
 ### U72. The Owner-client endpoint: Access managed OAuth (beta) and the hand-written MCP versions (SPI-1200)
 
 - **Where**: `apps/environment/src/settings/endpointLayout.ts` (layout (B): `<host>/_t3flare/mcp`;
-  `OWNER_ENDPOINT_EXCLUDED_STAGES` keeps prod out of it until owner step 1 passes, and the t3 bump's `bump` for
-  good, ADR-0036), the `SettingsAccess` application in `apps/environment/alchemy.run.ts` (`oauthConfiguration`,
+  `OWNER_ENDPOINT_EXCLUDED_STAGES` keeps the t3 bump's `bump` out of it for good, ADR-0036; `prod` enabled on
+  2026-12-09), the `SettingsAccess` application in `apps/environment/alchemy.run.ts` (`oauthConfiguration`,
   `pathCookieAttribute` on it and on `AdminAccess`, passed `as never` to alchemy's `Cloudflare.Access.Application`; on
-  prod and `bump` neither), `worker.ts`'s branch for it (`verifySettingsRequest` against `T3FLARE_ACCESS_SETTINGS_AUD`;
-  unset on prod and `bump`, so 404 `not_configured`); the
+  `bump` neither), `worker.ts`'s branches for it (serving RFC 9728 `/.well-known/oauth-protected-resource/_t3flare/mcp`
+  pointing at `T3FLARE_ACCESS_TEAM_DOMAIN` without booting the DO when `T3FLARE_ACCESS_SETTINGS_AUD` is set, and
+  `verifySettingsRequest` against `T3FLARE_ACCESS_SETTINGS_AUD`; unset on `bump`, so 404 `not_configured`); the
   Access `sub` of the endpoint's assertion, which keys an Owner client's caps, Open changes and reads (`capKeyOf`,
   `owner:<sub>`) and decides who answers its Open changes on the Change page (`answererProblem` in
   `settings/openChanges.ts`: the page's `sub` must equal the asker's; P13, the same `sub` in an OAuth-derived and a
