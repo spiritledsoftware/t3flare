@@ -141,7 +141,7 @@ describe("the Owner-client endpoint's branch (worker.ts)", () => {
     expect(await w.call("/_t3flare/mcpx", settings)).toEqual({ status: 404, seen: [] });
   });
 
-  it("refuses everything when the endpoint's audience is not configured (prod until the owner turns it on, ADR-0036)", async () => {
+  it("refuses everything when the endpoint's audience is not configured (e.g. bump, ADR-0036)", async () => {
     const w = world({ T3FLARE_ACCESS_SETTINGS_AUD: undefined });
     expect(await w.call("/_t3flare/mcp", { "cf-access-jwt-assertion": await assertion(SETTINGS_AUD) })).toEqual({
       status: 404,
@@ -209,6 +209,51 @@ describe("the Owner-client endpoint's branch (worker.ts)", () => {
       status: 404,
       seen: [],
     });
+  });
+
+  it("serves RFC 9728 protected-resource metadata for /_t3flare/mcp without booting the DO or hijacking t3's root docs", async () => {
+    const w = world();
+    const get = await worker.fetch(
+      new Request(`https://${HOST}/.well-known/oauth-protected-resource/_t3flare/mcp`),
+      w.env,
+    );
+    expect(get.status).toBe(200);
+    expect(get.headers.get("content-type")).toBe("application/json");
+    expect(get.headers.get("cache-control")).toBe("no-store");
+    expect(await get.json()).toEqual({
+      resource: `https://${HOST}/_t3flare/mcp`,
+      authorization_servers: [`https://${TEAM}`],
+      bearer_methods_supported: ["header"],
+    });
+
+    const head = await worker.fetch(
+      new Request(`https://${HOST}/.well-known/oauth-protected-resource/_t3flare/mcp`, { method: "HEAD" }),
+      w.env,
+    );
+    expect([head.status, await head.text()]).toEqual([200, ""]);
+
+    // Non-GET/HEAD is refused; unconfigured stages (no settings audience or team domain) answer 404 without booting the DO.
+    expect(await w.call("/.well-known/oauth-protected-resource/_t3flare/mcp")).toEqual({ status: 405, seen: [] });
+    const unconfigured = world({ T3FLARE_ACCESS_SETTINGS_AUD: undefined });
+    const missingAud = await worker.fetch(
+      new Request(`https://${HOST}/.well-known/oauth-protected-resource/_t3flare/mcp`),
+      unconfigured.env,
+    );
+    expect(missingAud.status).toBe(404);
+    const missingTeam = await worker.fetch(
+      new Request(`https://${HOST}/.well-known/oauth-protected-resource/_t3flare/mcp`),
+      world({ T3FLARE_ACCESS_TEAM_DOMAIN: undefined }).env,
+    );
+    expect(missingTeam.status).toBe(404);
+
+    // t3's own root and /mcp well-known documents still go to the Environment DO untouched.
+    for (const path of [
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+      "/.well-known/oauth-authorization-server",
+    ]) {
+      expect((await w.call(path)).seen, path).toEqual([{ method: "fetch" }]);
+    }
   });
 });
 

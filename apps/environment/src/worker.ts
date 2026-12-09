@@ -8,7 +8,12 @@ import type { EnvironmentEnv } from "./environmentDO.ts";
 import type { AccessCaller } from "./access.ts";
 import { isSettingsPagePath } from "./harness/panel.ts";
 import { movedSettingsPagePath } from "./harness/paths.ts";
-import { isSettingsMcpPath, SETTINGS_MCP_PATH } from "./settings/endpointLayout.ts";
+import {
+  isSettingsMcpPath,
+  SETTINGS_MCP_PATH,
+  SETTINGS_PROTECTED_RESOURCE_PATH,
+  settingsProtectedResourceMetadata,
+} from "./settings/endpointLayout.ts";
 
 export { EnvironmentDO } from "./environmentDO.ts";
 // G11 (ADR-0031): Browser Run's `outboundByHost` target for the Container preview hosts; no public route reaches it.
@@ -67,6 +72,27 @@ export default {
     // The direct MCP servers' OAuth callback and client metadata document (ADR-0026, ADR-0010's refinement): public, GET
     // only, exact paths; the callback checks its single-use state.
     if (OAUTH_PUBLIC_PATHS.has(url.pathname)) return env.ENVIRONMENT.getByName(ENVIRONMENT_NAME).harnessPublic(request);
+    // RFC 9728 path-inserted protected-resource metadata for the Owner-client endpoint (ADR-0036): public, GET/HEAD,
+    // exact path, answered here without booting the DO. Root `/.well-known/oauth-*` documents stay t3's own.
+    if (url.pathname === SETTINGS_PROTECTED_RESOURCE_PATH) {
+      if (!env.T3FLARE_ACCESS_SETTINGS_AUD || !env.T3FLARE_ACCESS_TEAM_DOMAIN) {
+        return new Response("Not found\n", { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed\n", {
+          status: 405,
+          headers: { allow: "GET, HEAD", "cache-control": "no-store" },
+        });
+      }
+      const body =
+        request.method === "HEAD"
+          ? null
+          : JSON.stringify(settingsProtectedResourceMetadata(url.host, env.T3FLARE_ACCESS_TEAM_DOMAIN));
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
     // The Owner-client endpoint (ADR-0035, ADR-0036, plan D11, D13; layout (B), settings/endpointLayout.ts) at
     // `/_t3flare/mcp`, behind its own Access application with managed OAuth: verified against that application's
     // audience, never the panel's. That Access keeps one application's token from the other's paths was tested with a

@@ -125,3 +125,17 @@ mode is a setting on the Harness panel, per Access identity and client name
 ([ADR-0035](0035-agents-change-t3flares-settings-through-the-settings-server.md)'s refinement of the same date). The
 endpoint still honours `?elicitation_mode=` as an override, for scripts and for clients that keep a query, so the
 layout and every probe above are unchanged. `docs/upstream-fragility.md` U74 records the client behaviour.
+
+## Refinement: prod enabled and Worker-served path-inserted PRM (2026-12-09)
+
+1. **`prod` is enabled**: `"prod"` is removed from `OWNER_ENDPOINT_EXCLUDED_STAGES` in
+   `apps/environment/src/settings/endpointLayout.ts`, leaving `"bump"` alone.
+2. **The Worker answers `/.well-known/oauth-protected-resource/_t3flare/mcp`** (RFC 9728 path-inserted protected-resource
+   metadata) whenever `T3FLARE_ACCESS_SETTINGS_AUD` and `T3FLARE_ACCESS_TEAM_DOMAIN` are configured, without booting the
+   Environment DO, returning `resource: "https://<host>/_t3flare/mcp"`,
+   `authorization_servers: ["https://<teamDomain>"]`, and `bearer_methods_supported: ["header"]`. Stock T3 Code's
+   `McpClientOAuth.discover` (`pingdotgg/t3code#50594`) probes the path-inserted well-known URL, then the host's root
+   `/.well-known/oauth-protected-resource`, and stops with `No sign-in` when the root document names a different
+   resource (`/mcp`) before ever checking the `401` `WWW-Authenticate` `resource_metadata` challenge. Answering the
+   path-inserted URL lets stock T3 Code and any other RFC 9728 client discover Access managed OAuth directly while
+   keeping the root `/.well-known/oauth-*` documents t3's own.
