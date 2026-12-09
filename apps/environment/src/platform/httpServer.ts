@@ -189,14 +189,29 @@ export const make = (sockets: HibernatingSocketHub) => {
               const resolve = settlerOf(request);
               if (resolve === undefined) return;
               const withoutBody = request.method === "HEAD";
-              const webResponse = HttpServerResponse.toWeb(response, {
+              const omitsBody = HttpServerResponse.omitsBody(response, withoutBody);
+              // Transfer the request Scope to streaming bodies (matching `HttpEffect.toWebHandlerWith`) so
+              // request-scoped resources such as `HttpClient.withScope` stay alive until the stream finishes or aborts.
+              const scopedResponse = omitsBody ? response : HttpEffect.scopeTransferToStream(response);
+              const requestSignal =
+                typeof request.source === "object" &&
+                request.source !== null &&
+                "signal" in request.source &&
+                request.source.signal instanceof AbortSignal
+                  ? request.source.signal
+                  : undefined;
+              const streamSignal =
+                requestSignal === undefined
+                  ? shutdownController.signal
+                  : AbortSignal.any([shutdownController.signal, requestSignal]);
+              const webResponse = HttpServerResponse.toWeb(scopedResponse, {
                 withoutBody,
                 context,
-                signal: shutdownController.signal,
+                signal: streamSignal,
               });
               resolve(
-                !withoutBody && response.body._tag === "Stream"
-                  ? trackStreamingResponse(webResponse, shutdownController.signal)
+                !omitsBody && scopedResponse.body._tag === "Stream"
+                  ? trackStreamingResponse(webResponse, streamSignal)
                   : webResponse,
               );
             }),
