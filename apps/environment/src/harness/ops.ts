@@ -17,11 +17,7 @@ import {
   digestOf,
   type EnvironmentKey,
   type HarnessChange,
-  ignoredServersOf,
   type McpChange,
-  type McpServerSetting,
-  mcpServersOf,
-  ownEntry,
   resolveEnvironment,
   resolveHarness,
   settingOf,
@@ -34,27 +30,18 @@ import {
 } from "@t3flare/harness-registry";
 
 import type { ValueSealer } from "../credentials/sealed.ts";
-import { type McpHost, refusedCount } from "../mcp/host.ts";
 import { SKILLS_WRITE_ROUTES, skillsChange, type SkillsAnswer, type SkillsApiDeps } from "../skills/api.ts";
-import type { HarnessOAuth } from "./oauth.ts";
-import type { HarnessSecrets, SecretMark } from "./secrets.ts";
 import type { AuditActor, AuditEntry, HarnessStore } from "./store.ts";
 import { type Sealing, sealVariablesIn } from "./variableSeal.ts";
 
 /** What every Settings change runs over. */
 export interface OpsDeps {
   readonly store: HarnessStore;
-  /** The MCP host (ADR-0028): the servers' inventories and their test. */
-  readonly mcp?: Pick<McpHost, "servers" | "inventory" | "tools" | "list" | "forget">;
-  /** Direct servers' write-only secrets. */
-  readonly secrets?: HarnessSecrets;
   /**
    * Seals a secret Variable's value with the Stage's credentials key (ADR-0046). Without one (or without its key), a
    * change that sets a secret value is refused; one that keeps the stored values still applies.
    */
   readonly variableSealer?: ValueSealer;
-  /** OAuth sign-ins. */
-  readonly oauth?: Pick<HarnessOAuth, "begin" | "forget">;
   /** The Environment skills (SPI-1148): their store and GitHub reads. */
   readonly skills?: Omit<SkillsApiDeps, "caller" | "now" | "expectedRevision">;
   /**
@@ -119,21 +106,6 @@ const audit = (
   entry: Omit<AuditEntry, keyof AuditActor | "at"> & { readonly at?: number },
 ) => deps.store.audit({ ...actor, ...entry, at: entry.at ?? deps.now() });
 
-/**
- * A stored entry the set ignored (a Direct server named `settings` from before the name was reserved) is dropped from
- * storage by the next change to the set: its header value and OAuth sign-in go with it (SPI-1198 review), unless the
- * change itself added a Direct server under that name.
- */
-const dropIgnored = (deps: OpsDeps, before: StoredHarness, after: StoredHarness) => {
-  const kept = after.mcp?.servers ?? {};
-  for (const name of ignoredServersOf(before)) {
-    // A Direct server stored under the name now is one this change added (never the dropped one): its secrets stay.
-    if (ownEntry(kept, name)?.kind === "direct") continue;
-    deps.secrets?.remove(name, ["header"]);
-    deps.oauth?.forget(name);
-  }
-};
-
 /** One extension's switch or settings (ADR-0026): validated against its registry entry, it bumps the Harness revision. */
 export const changeExtension = (
   deps: OpsDeps,
@@ -171,8 +143,6 @@ export const changeTools = (
   const stale = moved("Harness", before.revision, options.expectedRevision);
   if (stale !== undefined) return stale;
   deps.store.save(applied.harness);
-  // A preset sets MCP servers' Exposures too, and drops an entry the set ignores as any change to the set does.
-  if (change.preset !== undefined) dropIgnored(deps, before, applied.harness);
   const named = [
     ...(change.preset === undefined ? [] : [`preset ${change.preset}`]),
     ...Object.keys(change.tools ?? {}),
@@ -241,65 +211,21 @@ export const changeEnvironment = async (
   return { ok: true, revision: applied.environment.revision, resolved };
 };
 
-/**
- * The panel's "test": lists the server now, from the MCP Worker. A read; never bumps a revision. Audited for the panel;
- * not through the Settings server (`audit: false`), whose reads must not evict the log of changes (SPI-1198 review).
- */
-export const testMcpServer = async (
-  deps: OpsDeps,
-  server: string,
-  options: Pick<OpOptions, "actor"> & { readonly audit?: boolean },
-): Promise<
-  Outcome<{ server: string; status: string; error: string | null; tools: number; refused: number; ms: number }>
-> => {
-  if (deps.mcp === undefined || ownEntry(deps.mcp.servers(), server) === undefined)
-    return refuse(404, "no such server");
-  const started = deps.now();
-  const inventory = await deps.mcp.list(server);
-  if (options.audit !== false)
-    audit(deps, options.actor, {
-      entity: "harness",
-      at: started,
-      action: "mcp.test",
-      target: server,
-      after: { status: inventory.status },
-    });
-  return {
-    ok: true,
-    server,
-    status: inventory.status,
-    error: inventory.error ?? null,
-    tools: Object.keys(inventory.definitions).length,
-    refused: refusedCount(inventory.refused),
-    ms: deps.now() - started,
-  };
-};
-
-/** A class or per-tool Exposure change is logged against its tool, anything else against its server. */
+/** A per-tool Exposure change is logged against its tool, anything else against the Settings server. */
 const auditTarget = (change: McpChange): string => {
-  if (change.op === "class") return `${change.server}/${change.tool}`;
   const tools =
-    change.op === "server" && change.toolExposure !== null && typeof change.toolExposure === "object"
-      ? Object.keys(change.toolExposure)
-      : [];
+    change.toolExposure !== null && typeof change.toolExposure === "object" ? Object.keys(change.toolExposure) : [];
   return tools.length === 1 ? `${change.server}/${tools[0]}` : change.server;
 };
 
-/** One change to the MCP server set (enable, Exposure, a tool's class, remove); a removed server's secrets go at once. */
+/** One change to the Settings server's entry (access switch, agent elicitation mode, Exposure, limits). */
 export const changeMcp = (deps: OpsDeps, change: McpChange, options: OpOptions): Outcome<{ revision: number }> => {
-  // A Direct server is added with its secret through its own op (`addMcpServer`); here only what holds no secret.
-  if (change.op === "add") return refuse(400, "add a server through /api/mcp/servers");
   const before = deps.store.load();
   const applied = applyMcpChange(before, change);
   if (!applied.ok) return refuse(400, applied.error);
   const stale = moved("Harness", before.revision, options.expectedRevision);
   if (stale !== undefined) return stale;
   deps.store.save(applied.harness);
-  dropIgnored(deps, before, applied.harness);
-  if (change.op === "remove") {
-    deps.secrets?.remove(change.server, ["header"]);
-    deps.oauth?.forget(change.server);
-  }
   audit(deps, options.actor, {
     entity: "harness",
     action: `mcp.${change.op}`,
@@ -308,117 +234,6 @@ export const changeMcp = (deps: OpsDeps, change: McpChange, options: OpOptions):
     after: applied.harness.mcp?.servers?.[change.server] ?? null,
   });
   return { ok: true, revision: applied.harness.revision };
-};
-
-/** A Direct server to add: its sign-in as sent, checked here. */
-export interface AddServer {
-  readonly server: string;
-  readonly url: string;
-  readonly auth: { readonly kind?: unknown; readonly header?: unknown };
-  /** A header sign-in's value: stored write-only, never answered or audited. */
-  readonly value?: string;
-}
-
-/**
- * Adds a Direct server: its name, URL and sign-in, and for a header sign-in the value, stored write-only. The answer and
- * the audit log carry `set`, `setAt` and a fingerprint, never the value.
- */
-export const addMcpServer = async (
-  deps: OpsDeps,
-  input: AddServer,
-  options: OpOptions,
-): Promise<Outcome<{ revision: number; secret?: SecretMark }>> => {
-  const { server, url, auth, value } = input;
-  if (auth.kind !== "none" && auth.kind !== "header" && auth.kind !== "oauth")
-    return refuse(400, "auth.kind is none, header or oauth");
-  if (auth.kind === "header" && typeof auth.header !== "string")
-    return refuse(400, "a header sign-in needs its header name");
-  if (auth.kind === "header" && (value === undefined || value === ""))
-    return refuse(400, "a header sign-in needs its value");
-  if (deps.secrets === undefined) return refuse(500, "no secret store");
-  const before = deps.store.load();
-  const applied = applyMcpChange(before, {
-    op: "add",
-    server,
-    url,
-    auth:
-      auth.kind === "header"
-        ? { kind: "header", header: String(auth.header) }
-        : auth.kind === "oauth"
-          ? { kind: "oauth" }
-          : { kind: "none" },
-  });
-  if (!applied.ok) return refuse(400, applied.error);
-  const stale = moved("Harness", before.revision, options.expectedRevision);
-  if (stale !== undefined) return stale;
-  const mark =
-    auth.kind === "header" && value !== undefined ? await deps.secrets.put(server, "header", value) : undefined;
-  deps.store.save(applied.harness);
-  // A name that held a server before starts fresh: no old tool list shown as available, no old session id sent.
-  deps.mcp?.forget(server);
-  dropIgnored(deps, before, applied.harness);
-  audit(deps, options.actor, {
-    entity: "harness",
-    action: "mcp.add",
-    target: server,
-    after: { ...applied.harness.mcp?.servers?.[server], ...(mark === undefined ? {} : { secret: mark }) },
-  });
-  return { ok: true, revision: applied.harness.revision, ...(mark === undefined ? {} : { secret: mark }) };
-};
-
-/**
- * Sets the header value of an existing header-auth Direct server (plan D1). The value goes to the secret store alone;
- * the answer and the audit entry (`mcp.secret.set`) carry its mark. No revision moves: the MCP host reads secrets per
- * call. `expectedRevision`, when given, is the Harness settings'.
- */
-export const setMcpHeader = async (
-  deps: OpsDeps,
-  input: { readonly server: string; readonly value: unknown },
-  options: OpOptions,
-): Promise<Outcome<{ revision: number; secret: SecretMark }>> => {
-  const stored = deps.store.load();
-  const setting = Object.hasOwn(mcpServersOf(stored), input.server) ? mcpServersOf(stored)[input.server] : undefined;
-  if (setting === undefined || setting.kind !== "direct") return refuse(404, "no such direct server");
-  if (setting.auth?.kind !== "header") return refuse(400, `${input.server} does not sign in with a header`);
-  if (typeof input.value !== "string" || input.value === "") return refuse(400, "a header sign-in needs its value");
-  if (deps.secrets === undefined) return refuse(500, "no secret store");
-  const stale = moved("Harness", stored.revision, options.expectedRevision);
-  if (stale !== undefined) return stale;
-  const mark = await deps.secrets.put(input.server, "header", input.value);
-  audit(deps, options.actor, {
-    entity: "harness",
-    action: "mcp.secret.set",
-    target: input.server,
-    after: { secret: mark },
-  });
-  return { ok: true, revision: stored.revision, secret: mark };
-};
-
-/**
- * Starts an OAuth sign-in for a Direct server added with `auth: oauth`: the URL the owner's browser opens. The server's
- * authorization server sends the browser back to the public callback (oauth.ts). No revision moves.
- */
-export const beginMcpSignIn = async (
-  deps: OpsDeps,
-  server: string,
-  options: OpOptions,
-): Promise<Outcome<{ authorizationUrl: string }>> => {
-  const setting = deps.mcp === undefined ? undefined : ownEntry(deps.mcp.servers(), server);
-  if (setting === undefined || setting.kind !== "direct" || setting.url === undefined)
-    return refuse(404, "no such direct server");
-  if (setting.auth?.kind !== "oauth") return refuse(400, `${server} does not sign in with OAuth`);
-  if (deps.oauth === undefined) return refuse(500, "no OAuth");
-  const stale = moved("Harness", deps.store.load().revision, options.expectedRevision);
-  if (stale !== undefined) return stale;
-  const begun = await deps.oauth.begin(server, setting.url);
-  if (!begun.ok) return refuse(502, `the sign-in could not start: ${begun.error}`);
-  audit(deps, options.actor, {
-    entity: "harness",
-    action: "mcp.oauth.start",
-    target: server,
-    after: { registration: begun.value.registration },
-  });
-  return { ok: true, authorizationUrl: begun.value.authorizationUrl };
 };
 
 /** The skills routes that change the Environment skills (the others, preview and check, only read GitHub). */
@@ -452,10 +267,6 @@ export const changeSkills = async (
     body,
   );
 };
-
-/** A Direct server's setting with its URL's query dropped (plan D14): what any reader but the panel is shown. */
-export const redactServer = (setting: McpServerSetting): McpServerSetting =>
-  setting.url === undefined ? setting : { ...setting, url: withoutQuery(setting.url) };
 
 /** `value` without any `fingerprint` property, at any depth (a secret's mark, whichever entity wrote it); with `urls`, every http(s) URL also loses its query. */
 const redactDeep = (value: unknown, urls: boolean): unknown => {

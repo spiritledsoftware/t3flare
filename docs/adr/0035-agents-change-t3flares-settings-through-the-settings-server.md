@@ -331,3 +331,25 @@ is logged with the change and the reason.
 
 A Decline on the question, and any answer to a change that has really closed or is gone, are unchanged: a closed change
 reports its outcome, and a gone change says it is no longer open.
+
+## Refinement (2026-12-09): own agents use `/mcp/up/settings` and configurable Executor-style elicitation modes
+
+Supersedes blocking owner-only approval cards on own-agent Settings writes (and retires Direct MCP tools
+`list_mcp_servers`, `test_mcp_server`, `change_mcp`, `start_mcp_sign_in`).
+
+1. **In-process Streamable HTTP via stock MCP gateway.** Own agents (Pi Durable and all CLI agents) reach the Settings
+   server through `/mcp/up/settings`, which `layerCloudMcpGatewayHttp` dispatches in-process to `handleSettingsMcp` with
+   `caller = { kind: "agent", thread, agent }` derived from the thread's T3 bearer token. Thread modes still fail closed
+   via `durableModes(thread) ?? cliThreadState(thread)`.
+2. **Configurable agent elicitation mode.** On `/_t3flare/settings`, under **Settings server**, the Owner selects the
+   elicitation method for t3flare's own agents (`elicitationMode`: `model` [default], `browser`, or `native`), matching
+   Executor's model:
+   - `model` (default): asked writes return a Pause result (`requestId` + change summary) and list `resume`, letting the
+     agent ask the Owner in chat and call `resume` on approval/decline. Open changes remain strictly scoped to the opening
+     thread (`door === "own" && key === thread`).
+   - `browser`: asked writes open an Open change and return its Change page URL (URL elicitation) for the Owner to review
+     and approve on `/_t3flare/settings/changes/<id>`.
+   - `native`: asked writes use MCP form elicitation.
+3. **Plan mode and external Owner clients unchanged.** Plan mode refuses all writes across every elicitation mode. The
+   external Owner-client door (`/_t3flare/mcp` behind Access, ADR-0036) and its per-client elicitation-mode table stay
+   intact.

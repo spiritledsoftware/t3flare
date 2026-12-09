@@ -233,5 +233,28 @@ agent kind in t3flare to stock `McpGateway` alongside t3flare's existing MCP hos
    codemode + `readOnlyHint`/`decideCall`).
 5. **Verbatim byte relay.** Stock `/mcp/up/<name>` is a verbatim byte proxy: unlike t3flare's `McpHost` (SPI-1079), it
    does not intercept Pausing-server `resume` shapes or server-initiated elicitations (Durable's `GatewayMcpClient`
-   declares `capabilities: {}`, matching `t3McpClient.ts`). Servers needing SPI-1079 elicitation or per-tool class /
-   exposure overrides stay on `/_t3flare/settings`.
+   declares `capabilities: {}`, matching `t3McpClient.ts`).
+
+## Refinement (2026-12-09): stock MCP gateway replaces the Direct MCP host and CLI relay; `settings` routes in-process
+
+Supersedes t3flare's Direct MCP servers, `McpHost`, the `computer.internal/t3flare/mcp/<server>` CLI MCP relay,
+`packages/mcp`, `McpEngine`, `McpOAuth`, and Patch 0007.
+
+1. **One MCP configuration surface.** Stock t3code's **Settings → Tools** (`mcpServers`) and **Settings → Labs → MCP
+   gateway** (`mcpGatewayEnabled`, defaulted `true` and unlocked in `T3FLARE_POLICY`) are now the single place the Owner
+   manages third-party MCP servers. The "MCP servers" section on `/_t3flare/settings` is removed, keeping only a
+   **Settings server** section for t3flare's built-in `settings` server and its external Owner-client door
+   (`/_t3flare/mcp`, ADR-0036).
+2. **`t3flare-mcp` runs `McpGatewayFetch` only.** `McpEngine` and `McpOAuth` are deleted; `t3flare-mcp` exports only
+   `McpGatewayFetch` (`MCP_GATEWAY`) with `global_fetch_strictly_public` and zero bindings.
+3. **Built-in `settings` seeded once in Settings → Tools and served in-process.** On first boot, t3flare seeds
+   `mcpServers.settings = { enabled: true, transport: { type: "http", url: "https://settings.t3flare.internal/mcp", headers: [] } }`
+   once (gated by DO KV `t3flare:settings-mcp-seeded`), so `settings` is enabled by default and permanently disable-able
+   or removable by the Owner. `layerCloudMcpGateway` routes `settings` at `SETTINGS_MCP_INTERNAL_URL` to
+   `/mcp/up/settings` even if `mcpGatewayEnabled` is toggled off; `layerCloudMcpGatewayHttp` dispatches `/mcp/up/settings`
+   in-process straight to `handleSettingsMcp` (never touching `MCP_GATEWAY`, which also refuses
+   `SETTINGS_MCP_INTERNAL_URL`). `RESERVED_SERVER_NAMES` drops `"settings"` so all agents (Codex, Claude Code, OpenCode,
+   Antigravity, Pi CLI, Pi Durable) receive `settings` through `/mcp/up/settings` alongside stock `t3-code` (non-disable-able).
+4. **Pi CLI and Patch 0007.** Pi CLI receives stock MCP gateway and public HTTPS servers (including `settings`) in its
+   per-process `mcp.json` using `${T3_MCP_BEARER_TOKEN}`. `T3FLARE_TOOL_HANDLE`, `T3FLARE_RELAY_SERVERS`, and Patch 0007
+   are retired.

@@ -6,8 +6,7 @@
 //
 // A card waits until the Owner answers it (SPI-1389): no timer closes it. After Park after the wrapper parks the turn,
 // and the card's ask resolves with `parked`, the text the held call is answered with.
-import { SETTINGS_SERVER } from "@t3flare/harness-registry";
-import { type ApprovalDecision, type McpAsker, type McpCardQuestion, PARKED_REASON } from "@t3flare/session-protocol";
+import type { ApprovalDecision, McpCardQuestion } from "@t3flare/session-protocol";
 
 import type { ParkedCall } from "./parked.ts";
 
@@ -132,56 +131,4 @@ export const approveCliTool = async (input: {
   } finally {
     withdrawals.delete(input.askId);
   }
-};
-
-/**
- * The cards of an MCP server's questions on `thread`'s live turn (SPI-1079): the MCP host makes each card, this raises it
- * as the relay's tool cards are raised, and hands back the owner's answer. No live turn: cancelled, nothing shown. A
- * parked turn (SPI-1389) is a cancel for `PARKED_REASON`.
- */
-export const cliQuestionAsker = (thread: string): McpAsker => {
-  return {
-    ask: async (card) => {
-      const asker = askers.get(thread);
-      if (asker === undefined) return { decision: "cancel", reason: `no live turn to ask on (thread ${thread})` };
-      const withdrawn = new AbortController();
-      withdrawals.set(card.id, withdrawn);
-      try {
-        const answer = await asker.ask(
-          {
-            askId: card.id,
-            title: card.title,
-            summary: card.prompt,
-            detail: "",
-            options: card.options ?? [],
-            requestKind: "mcp-elicitation",
-            ...(card.kind === "form" && card.questions !== undefined ? { questions: card.questions } : {}),
-            park:
-              card.server === SETTINGS_SERVER && card.changeId !== undefined
-                ? {
-                    kind: "change",
-                    server: card.server,
-                    changeId: card.changeId,
-                    ...(card.pagePrompt === undefined ? {} : { pagePrompt: card.pagePrompt }),
-                  }
-                : { kind: "question", server: card.server },
-          },
-          withdrawn.signal,
-        );
-        // The held call is answered with the parked text, whatever the server makes of the cancel (`relay.ts`).
-        if (answer.parked !== undefined) return { decision: "cancel", reason: PARKED_REASON, parked: answer.parked };
-        if (answer.reason === "withdrawn") return { decision: "cancel", reason: "withdrawn" };
-        // No decision from t3 means no owner answered (no live turn, the session ended): a cancel, never a decline.
-        const decision = answer.decision ?? (answer.approved ? "accept" : "cancel");
-        return {
-          decision,
-          ...(answer.answers === undefined ? {} : { answers: answer.answers }),
-          ...(answer.approved || answer.reason === undefined ? {} : { reason: answer.reason }),
-        };
-      } finally {
-        withdrawals.delete(card.id);
-      }
-    },
-    withdraw: (cardId) => cancelCliAsk(cardId),
-  };
 };

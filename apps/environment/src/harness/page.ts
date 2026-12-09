@@ -51,14 +51,15 @@ import {
   type SettingsServerLimitKey,
   SETTINGS_SERVER_LIMITS_NOTE,
   LIFECYCLE_SETTING_KEYS,
-  MCP_CALL_SETTING_KEYS,
-  MCP_SERVER_SETTING_KEYS,
   OUTSIDE_REQUEST_SETTING_KEYS,
   SKILLS_SETTING_KEYS,
   RETENTION_SETTING_KEYS,
   SWEEP_SETTING_KEYS,
   conditionHolds,
   visible,
+  DEFAULT_AGENT_ELICITATION_MODE,
+  ELICITATION_MODES,
+  type ElicitationMode,
 } from "@t3flare/harness-registry";
 
 import { CONTAINER_PRICES, type ContainerCostTable, containerCostTable } from "./containerCost.ts";
@@ -407,7 +408,7 @@ const PRESET_WORDS: Readonly<Record<OfferedPreset, string>> = {
   everything: "every tool direct, MCP servers' included",
 };
 
-const toolsSection = (resolved: ResolvedHarness): string => {
+const toolsSection = (resolved: ResolvedHarness, t3: string): string => {
   const tools = resolvedToolsOf(resolved);
   const presets = (Object.keys(OFFERED_PRESETS) as Array<OfferedPreset>)
     .map(
@@ -417,10 +418,11 @@ const toolsSection = (resolved: ResolvedHarness): string => {
     .join("");
   return `<section id="tools" aria-labelledby="tools-title">
 <div class="section-head"><h2 id="tools-title">${icon("extensions")}Tools</h2><div class="presets" role="group" aria-label="Presets"><span>Preset</span>${presets}</div></div>
-<p class="section-desc">How each tool reaches the model: <strong>direct</strong> (in every request), <strong>deferred</strong> (loaded by tool_search; scripts call it any time), <strong>codemode</strong> (code mode's scripts only) or <strong>hidden</strong>. An extension runs while any of its tools is not hidden: hiding codemode turns code mode off, hiding web_search turns searching off. A preset sets every tool that is not hidden at once, t3's and MCP servers' included, except an MCP server's code-mode-only tools (core: direct, MCP servers' deferred; codemode-only: deferred; everything: direct). A change saves at once and applies at each thread's next turn. MCP servers' tools, t3's included, are set on their cards.</p>
-<div class="group">${EXTENSIONS.filter((entry) => entry.tools !== undefined)
+<p class="section-desc">How each Pi Durable tool reaches the model: <strong>direct</strong> (in every request), <strong>deferred</strong> (loaded by tool_search; scripts call it any time), <strong>codemode</strong> (code mode's scripts only) or <strong>hidden</strong>. An extension runs while any of its tools is not hidden: hiding codemode turns code mode off, hiding web_search turns searching off. Third-party MCP servers are configured in T3 Code's <strong>Settings → Tools</strong>.</p>
+<div class="stack"><div class="group">${EXTENSIONS.filter((entry) => entry.tools !== undefined)
     .map((entry) => toolsRow(resolved, tools, entry))
     .join("\n")}</div>
+${t3}</div>
 </section>`;
 };
 
@@ -591,8 +593,6 @@ const environmentSection = (
   // their `row` join. One form, one Save.
   const keyed: ReadonlyArray<string> = [
     ...AGENT_SETTING_KEYS,
-    ...MCP_CALL_SETTING_KEYS,
-    ...MCP_SERVER_SETTING_KEYS,
     ...OUTSIDE_REQUEST_SETTING_KEYS,
     ...SKILLS_SETTING_KEYS,
     ...COMMAND_SETTING_KEYS,
@@ -630,18 +630,6 @@ const environmentSection = (
       title: "Agents",
       desc: "How long an agent's turn may run, and how long a CLI agent's card waits before its turn parks.",
       keys: AGENT_SETTING_KEYS,
-    },
-    {
-      id: "mcp-calls",
-      title: "MCP calls",
-      desc: "How long one MCP tool call may run, for every agent and every server.",
-      keys: MCP_CALL_SETTING_KEYS,
-    },
-    {
-      id: "mcp-servers",
-      title: "MCP servers",
-      desc: "How long t3flare waits for each MCP server to connect and to list what it offers.",
-      keys: MCP_SERVER_SETTING_KEYS,
     },
     {
       id: "text-generation",
@@ -756,6 +744,8 @@ export interface McpRow {
     readonly auth?: { readonly kind: string; readonly header?: string };
     /** The Settings server's writes switch (plan D2). */
     readonly writes?: boolean;
+    /** The Settings server's agent elicitation mode (`model`, `browser`, `native`). */
+    readonly elicitationMode?: ElicitationMode;
     /** The Settings server's limits as set (SPI-1322); the card shows each resolved. */
     readonly limits?: Readonly<Record<string, number>>;
   };
@@ -780,19 +770,8 @@ export interface McpRow {
   readonly refused: ReadonlyArray<{ readonly tool: string; readonly reason: string; readonly more?: number }>;
 }
 
-const action = (
-  label: string,
-  change: unknown,
-  options: { readonly className?: string; readonly ariaLabel?: string; readonly icon?: IconName } = {},
-) =>
-  `<button type="button" class="btn ${options.className ?? "btn-sm"}" data-mcp="${escapeHtml(JSON.stringify(change))}"${
-    options.ariaLabel === undefined ? "" : ` aria-label="${escapeHtml(options.ariaLabel)}"`
-  }>${options.icon === undefined ? "" : icon(options.icon)}${escapeHtml(label)}</button>`;
-
 /**
- * A select that saves an Exposure through the panel's JSON API (pageScript.ts). A server's carries its name; a tool's
- * also its upstream name and an empty option that returns it to the server's Exposure. A value outside the four (never
- * written by the API) is still shown, so the select never claims another.
+ * A select that saves an Exposure through the panel's JSON API (pageScript.ts).
  */
 const exposureSelect = (row: McpRow, current: string, tool?: string): string => {
   const options: Array<readonly [string, string]> = [
@@ -822,54 +801,17 @@ const statusPill = (row: McpRow): string => {
   return `<span class="pill">${escapeHtml(row.status)}</span>`;
 };
 
-const signIn = (row: McpRow): string | undefined => {
-  const auth = row.setting.auth;
-  if (auth === undefined) return undefined;
-  if (auth.kind === "none") return "None";
-  if (auth.kind === "oauth")
-    return row.oauth?.signedIn === true
-      ? '<span class="pill pill-ok">OAuth, signed in</span>'
-      : '<span class="pill pill-warn">OAuth, signed out</span>';
-  if (auth.kind === "header") {
-    const name = `<code>${escapeHtml(auth.header ?? "header")}</code>`;
-    if (row.secret === undefined) return `Header ${name}`;
-    return row.secret.set
-      ? `Header ${name}, set${row.secret.fingerprint === null ? "" : ` <span class="ident" title="Fingerprint: an HMAC of the value, never the value">#${escapeHtml(row.secret.fingerprint)}</span>`}`
-      : `Header ${name}, <span class="pill pill-warn">no value</span>`;
-  }
-  return escapeHtml(auth.kind);
-};
-
 const toolsTable = (row: McpRow): string => {
-  if (row.tools.length === 0) {
-    const why =
-      row.status === "never"
-        ? "Not listed yet: Test lists its tools."
-        : row.status === "failed"
-          ? "No tools: the last listing failed."
-          : "This server offers no tools.";
-    return `<p class="empty-tools">${why}</p>`;
-  }
+  if (row.tools.length === 0) return `<p class="empty-tools">This server offers no tools.</p>`;
   const reads = row.tools.filter((tool) => tool.class === "read").length;
   const rows = row.tools
-    .map((tool) => {
-      const other = tool.class === "read" ? "write" : "read";
-      const overridden = ownEntry(row.overrides, tool.upstream) !== undefined;
-      const source = overridden ? `Set by you; its hint says ${escapeHtml(tool.hinted)}` : "The tool's own hint";
-      // The Settings server's classes are fixed (plan D2): no class buttons.
-      const change =
-        row.setting.kind === "settings"
-          ? ""
-          : `${action(`Mark ${other}`, { op: "class", server: row.name, tool: tool.upstream, class: other }, { ariaLabel: `Mark ${tool.upstream} as ${other}` })}${
-              overridden
-                ? ` ${action("Use its hint", { op: "class", server: row.name, tool: tool.upstream, class: null }, { className: "btn-sm btn-ghost", ariaLabel: `Use ${tool.upstream}'s own hint` })}`
-                : ""
-            }`;
-      return `<tr><td class="tool" data-label="Tool"><code>${escapeHtml(tool.upstream)}</code></td><td class="cls" data-label="Class"><div><span class="tag tag-${tool.class === "read" ? "read" : "write"}">${escapeHtml(tool.class)}</span><span class="src">${row.setting.kind === "settings" ? "Fixed" : source}</span></div></td><td class="exp" data-label="Exposure"><div>${exposureSelect(row, ownEntry(row.toolExposure, tool.upstream) ?? "", tool.upstream)}</div></td><td class="actions" data-label="Change"><div>${change}</div></td></tr>`;
-    })
+    .map(
+      (tool) =>
+        `<tr><td class="tool" data-label="Tool"><code>${escapeHtml(tool.upstream)}</code></td><td class="cls" data-label="Class"><div><span class="tag tag-${tool.class === "read" ? "read" : "write"}">${escapeHtml(tool.class)}</span><span class="src">Fixed</span></div></td><td class="exp" data-label="Exposure"><div>${exposureSelect(row, ownEntry(row.toolExposure, tool.upstream) ?? "", tool.upstream)}</div></td></tr>`,
+    )
     .join("");
-  return `<details class="tools"${row.tools.length <= 12 ? " open" : ""}><summary>${icon("chevron")}Tools <span>${plural(row.tools.length, "tool", "tools")}: ${reads} read, ${row.tools.length - reads} write</span></summary>
-<div class="table-wrap"><table class="stacked tools-table"><thead><tr><th scope="col">Tool</th><th scope="col">Class</th><th scope="col">Exposure</th><th scope="col"><span class="sr">Change</span></th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  return `<details class="tools"><summary>${icon("chevron")}Tools <span>${plural(row.tools.length, "tool", "tools")}: ${reads} read, ${row.tools.length - reads} write</span></summary>
+<div class="table-wrap"><table class="stacked tools-table"><thead><tr><th scope="col">Tool</th><th scope="col">Class</th><th scope="col">Exposure</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
 };
 
 /** The Settings server's tag on its card; a Direct server, the owner's own, has none (SPI-1160). */
@@ -983,93 +925,38 @@ const ownerClientsBlock = (view: OwnerClientsView): string => {
 ${add}${meanings}${table}</details>`;
 };
 
-const serverCard = (row: McpRow, owner?: OwnerClientsView): string => {
-  const id = escapeHtml(`srv-${row.name}`);
-  const name = escapeHtml(row.name);
-  const facts = [
-    ["Tools", row.status === "never" ? "—" : String(row.tools.length)],
-    ["Listed", row.listedAt === null ? "Never" : time(row.listedAt)],
-    ...(signIn(row) === undefined ? [] : [["Sign-in", signIn(row)!]]),
-  ]
-    .map(([term, value]) => `<div><dt>${term}</dt><dd>${value}</dd></div>`)
-    .join("");
-  const error =
-    row.error === null
-      ? ""
-      : `<div class="callout" role="note">${icon("alert")}<div><strong>Last error</strong><p class="mono">${escapeHtml(row.error)}</p></div></div>`;
-  const refused =
-    row.refused.length === 0
-      ? ""
-      : // "refused", not "tools refused": the server's instructions can be one of them (SPI-1374).
-        `<div class="callout callout-warn" role="note">${icon("warn")}<div><strong>${row.refused.reduce(
-          (count, entry) => count + (entry.more ?? 1),
-          0,
-        )} refused</strong><ul>${row.refused
-          .map((r) => `<li><code>${escapeHtml(r.tool)}</code>: ${escapeHtml(r.reason)}</li>`)
-          .join("")}</ul></div></div>`;
-  const oauth =
-    row.setting.auth?.kind === "oauth"
-      ? `<button type="button" class="btn btn-sm${row.oauth?.signedIn === true ? "" : " btn-primary"}" data-mcp-oauth="${name}">${icon("login")}${row.oauth?.signedIn === true ? "Sign in again" : "Sign in"}</button>`
-      : "";
-  const remove =
-    row.setting.kind === "settings"
-      ? ""
-      : action(
-          "Remove",
-          { op: "remove", server: row.name },
-          { className: "btn-sm btn-danger", ariaLabel: `Remove ${row.name}`, icon: "trash" },
-        );
-  return `<article class="group server" aria-labelledby="${id}">
-<div class="server-head"><div><div class="server-name"><h3 id="${id}">${name}</h3>${kindTag(row.setting.kind)}${statusPill(row)}</div>${
-    row.setting.url === undefined ? "" : `<p class="server-url">${escapeHtml(row.setting.url)}</p>`
-  }${row.setting.kind === "settings" ? `<p class="server-url">t3flare's own settings, for agents: reads, and changes that wait for you when they widen what agents have.</p>` : ""}</div>
-${
-  row.setting.kind === "settings"
-    ? settingsAccess(row)
-    : `<button type="button" class="switch" role="switch" aria-checked="${row.setting.enabled === true}" aria-label="${name} enabled" data-mcp="${escapeHtml(JSON.stringify({ op: "server", server: row.name, enabled: !row.setting.enabled }))}"></button>`
-}
-<dl class="facts">${facts}</dl></div>${error}${refused}
-<div class="server-actions">${row.setting.kind === "settings" ? "" : `<button type="button" class="btn btn-sm" data-mcp-test="${name}">${icon("play")}Test</button>`}${oauth}<label class="exposure">Exposure ${exposureSelect(row, row.setting.exposure)}</label><p class="test-result" data-test-result="${name}" role="status" aria-live="polite"></p><span class="spacer"></span>${remove}</div>
-${toolsTable(row)}${row.setting.kind === "settings" ? settingsLimits(row) : ""}${row.setting.kind === "settings" && owner !== undefined ? ownerClientsBlock(owner) : ""}</article>`;
+const agentElicitationBlock = (row: McpRow): string => {
+  const current: ElicitationMode = row.setting.elicitationMode ?? DEFAULT_AGENT_ELICITATION_MODE;
+  const select = `<select class="sel-sm" id="agent-elicitation-mode" data-agent-elicitation-mode aria-label="Agent elicitation mode">${ELICITATION_MODES.map(
+    (mode) => `<option value="${mode}"${mode === current ? " selected" : ""}>${mode}</option>`,
+  ).join("")}</select>`;
+  const meanings = `<ul class="desc">${ELICITATION_MODES.map((mode) => `<li><strong>${mode}</strong>: ${escapeHtml(MODE_MEANINGS[mode])}</li>`).join("")}</ul>`;
+  return `<div class="row"><div><div class="row-title"><label for="agent-elicitation-mode">Agent elicitation mode</label></div><p class="desc">How asked settings changes from t3flare's agents request your approval. Applies on each agent's next request.</p>${meanings}</div><div>${select}</div></div>`;
 };
 
-/**
- * The form that adds a direct server (Route B). Each tool's class is its own `readOnlyHint` until the owner overrides it
- * (owner, 2026-11-12, back to stock); an OAuth server is signed in with its Sign in button once added. A header value
- * goes to the write-only secret store.
- */
-const ADD_SERVER = `<form class="group add" id="add-server" data-mcp-add autocomplete="off" aria-labelledby="add-title">
-<div class="row"><div><div class="row-title"><h3 id="add-title">Add a server</h3></div><p class="desc">A remote MCP server over streamable HTTP. Each tool's class is its own read-only hint until you change it; write tools follow the thread's mode.</p></div></div>
-<div class="form-body">
-<div class="field"><label for="add-server-name">Name</label><input id="add-server-name" name="server" type="text" required pattern="[a-z0-9\\-]+" placeholder="executor" autocapitalize="none" spellcheck="false" aria-describedby="add-server-name-hint"><p class="hint" id="add-server-name-hint">a–z, 0–9 and -. Tools are named mcp__name__tool, and one longer than 64 characters is refused, so a longer name leaves less room for its tools' names.</p></div>
-<div class="field"><label for="add-server-url">URL</label><input id="add-server-url" name="url" type="url" required placeholder="https://mcp.example.com/mcp" autocapitalize="none" spellcheck="false" aria-describedby="add-server-url-hint"><p class="hint" id="add-server-url-hint">https only, on a public host name.</p></div>
-<fieldset class="wide"><legend>Sign-in</legend><div class="choices">
-<label class="choice"><input type="radio" name="auth" value="oauth" checked><div><strong>OAuth</strong><span>Sign in after adding</span></div></label>
-<label class="choice"><input type="radio" name="auth" value="header"><div><strong>Header</strong><span>A token sent with each call</span></div></label>
-<label class="choice"><input type="radio" name="auth" value="none"><div><strong>None</strong><span>A public server</span></div></label>
-</div></fieldset>
-<div class="wide pair" data-header-fields hidden>
-<div class="field"><label for="add-server-header">Header name</label><input id="add-server-header" name="header" type="text" value="Authorization" pattern="[A-Za-z0-9\\-]{1,64}" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label for="add-server-value">Header value</label><input id="add-server-value" name="value" type="password" autocomplete="new-password" aria-describedby="add-server-value-hint"><p class="hint" id="add-server-value-hint">Stored write-only: never shown again, only its fingerprint.</p></div>
-</div></div>
-<div class="form-foot"><p>${icon("key")}Secrets go to the Environment's secret store.</p><button type="submit" class="btn btn-primary">${icon("plus")}Add server</button></div>
-</form>`;
+const settingsServerCard = (row: McpRow, owner?: OwnerClientsView): string => {
+  const id = escapeHtml(`srv-${row.name}`);
+  const name = escapeHtml(row.name);
+  const facts = [["Tools", String(row.tools.length)]]
+    .map(([term, value]) => `<div><dt>${term}</dt><dd>${value}</dd></div>`)
+    .join("");
+  return `<article class="group server" aria-labelledby="${id}">
+<div class="server-head"><div><div class="server-name"><h3 id="${id}">${name}</h3>${kindTag(row.setting.kind)}${statusPill(row)}</div><p class="server-url">t3flare's built-in settings MCP server, seeded in T3 Code's Settings → Tools and served in-process at <code>/mcp/up/settings</code>.</p></div>
+${settingsAccess(row)}
+<dl class="facts">${facts}</dl></div>
+${agentElicitationBlock(row)}
+${toolsTable(row)}${settingsLimits(row)}${owner !== undefined ? ownerClientsBlock(owner) : ""}</article>`;
+};
 
-const mcpSection = (
-  rows: ReadonlyArray<McpRow>,
-  t3: string,
-  owner?: OwnerClientsView,
-): string => `<section id="mcp" aria-labelledby="mcp-title">
-<div class="section-head"><h2 id="mcp-title">${icon("server")}MCP servers</h2><a class="btn btn-sm" href="#add-server">${icon("plus")}Add server</a></div>
-<p class="section-desc">Servers whose tools agents get, read at each call. Test lists a server's tools now.</p>
-<div class="stack">${t3}
-${
-  rows.length === 0
-    ? `<div class="group"><div class="empty"><span class="empty-icon">${icon("server")}</span><h3>No MCP servers</h3><p>Add a remote server below. Agents get its tools at their next turn.</p></div></div>`
-    : rows.map((row) => serverCard(row, owner)).join("\n")
-}
-${ADD_SERVER}</div>
+const settingsServerSection = (rows: ReadonlyArray<McpRow>, owner?: OwnerClientsView): string => {
+  const settingsRow = rows.find((row) => row.setting.kind === "settings");
+  if (settingsRow === undefined && owner === undefined) return "";
+  return `<section id="settings-server" aria-labelledby="settings-server-title">
+<div class="section-head"><h2 id="settings-server-title">${icon("server")}Settings server</h2></div>
+<p class="section-desc">Controls t3flare's built-in <code>settings</code> MCP server (access, agent elicitation mode, rate limits, and external Owner clients). Manage third-party MCP servers in T3 Code's <strong>Settings → Tools</strong>.</p>
+<div class="stack">${settingsRow !== undefined ? settingsServerCard(settingsRow, owner) : ""}</div>
 </section>`;
+};
 
 // ── Skills, Status, Audit ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -1378,7 +1265,6 @@ const navItem = (id: string, label: string, name: IconName, after = "") =>
 /** The whole page. */
 export const renderPage = (input: PageInput): string => {
   const rows = input.mcp ?? [];
-  const failing = rows.filter((row) => row.setting.enabled && row.status === "failed").length;
   const revision = String(input.resolved.revision);
   const environment = input.environment ?? resolveEnvironment(EMPTY_ENVIRONMENT);
   return `<!doctype html>
@@ -1394,7 +1280,7 @@ ${brand()}
 <nav class="nav" aria-label="Sections">
 ${input.openChanges === undefined ? "" : `${navItem("changes", "Open changes", "alert", `<span class="count">${input.openChanges.length}</span>`)}\n`}${navItem("tools", "Tools", "extensions", `<span class="count">${BUILTIN_TOOLS.length}</span>`)}
 ${navItem("extensions", "Extensions", "extensions", `<span class="count">${SWITCHED.length}</span>`)}
-${navItem("mcp", "MCP servers", "server", failing > 0 ? `<span class="flag" role="img" aria-label="${plural(failing, "server", "servers")} failing"></span>` : `<span class="count">${rows.length}</span>`)}
+${navItem("settings-server", "Settings server", "server")}
 ${input.endpoints === undefined ? "" : `${navItem("endpoints", "Model endpoints", "key", `<span class="count">${input.endpoints.endpoints.length}</span>`)}\n`}${navItem("environment", "Environment", "container")}
 ${input.workspaces === undefined ? "" : `${navItem("workspaces", "Workspaces", "folder", "error" in input.workspaces ? "" : `<span class="count">${input.workspaces.rows.reduce((sum, row) => sum + 1 + row.worktrees.length, 0)}</span>`)}\n`}${navItem("skills", "Skills", "skills")}
 ${navItem("status", "Status", "status")}
@@ -1403,11 +1289,11 @@ ${navItem("audit", "Audit log", "audit", `<span class="count" data-audit-count>$
 <p class="side-foot">Harness revision <strong>${revision}</strong>, applied at each thread's next turn. Environment revision <strong>${environment.revision}</strong>: each setting applies when it says, most at each Container's next start; Environment skills at each thread's next turn.</p>
 </aside>
 <main id="main" tabindex="-1"><div class="content">
-<header class="page-head"><div><h1>Settings</h1><p>t3flare's own settings for this Cloud Environment: the Harness settings (the tools Pi Durable's agents are offered, its extensions and MCP servers, applied at each thread's next turn) and the Environment settings (what every Container and agent gets, most applied at each Container's next start).</p></div><span class="chip">Revision <strong>${revision}</strong></span></header>
+<header class="page-head"><div><h1>Settings</h1><p>t3flare's own settings for this Cloud Environment: the Harness settings (Pi Durable's tools, extensions, and the built-in Settings server, applied at each thread's next turn) and the Environment settings (what every Container and agent gets, most applied at each Container's next start). Manage third-party MCP servers in T3 Code's Settings → Tools.</p></div><span class="chip">Revision <strong>${revision}</strong></span></header>
 <div id="result" class="notice" role="status" aria-live="polite" hidden><span class="notice-ico-ok">${icon("check")}</span><span class="notice-ico-err">${icon("alert")}</span><p class="msg"></p><button type="button" class="btn btn-ghost btn-sm" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>
-${input.openChanges === undefined ? "" : `${openChangesSection(input.openChanges)}\n`}${toolsSection(input.resolved)}
+${input.openChanges === undefined ? "" : `${openChangesSection(input.openChanges)}\n`}${toolsSection(input.resolved, t3Card(input.resolved, input.t3Tools))}
 ${extensionsSection(input.resolved)}
-${mcpSection(rows, t3Card(input.resolved, input.t3Tools), input.ownerClients)}
+${settingsServerSection(rows, input.ownerClients)}
 ${endpointsSection(escapeHtml, input.endpoints)}${environmentSection(environment, input.costs ?? containerCostTable(environment), input.running, { ...(input.testBuild === undefined ? {} : { record: input.testBuild }), canTest: input.canTest === true })}
 ${workspacesSection(escapeHtml, time, input.workspaces)}
 ${skillsSection(input.skills)}

@@ -1,39 +1,17 @@
-// Plan §5's hostile list (ADR-0035), M6 (SPI-1202): the cases that can be driven without a stage, end to end through the
-// doors as the Environment wires them (the MCP host, the CLI relay, the Owner-client endpoint, the Settings page). Each
-// `describe` names its line of the list; `docs-archive-1:docs/steps/settings-mcp.md` maps every line to its tests here and elsewhere,
-// and `docs-archive-1:docs/steps/settings-mcp/m6-stage-run.md` to what the stage run records.
-import {
-  MCP_QUESTION_MARKER,
-  type McpAsker,
-  type McpQuestionAnswer,
-  type McpQuestionCard,
-} from "@t3flare/session-protocol";
+// Plan §5's hostile list (ADR-0035): the cases that can be driven without a stage, end to end through the doors as the
+// Environment wires them (agent `/mcp/up/settings`, Owner-client `/_t3flare/mcp`, and the Settings page).
+import { applyMcpChange } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { csrfToken } from "../src/harness/csrf.ts";
-import { addMcpServer } from "../src/harness/ops.ts";
 import { handleHarness } from "../src/harness/panel.ts";
-import { changePagePath } from "../src/harness/paths.ts";
-import { pauseOf } from "../src/mcp/elicitation.ts";
-import { OWNER_ONLY_REFUSAL, refuseOwnerOnly } from "../src/mcp/ownerOnly.ts";
-import { relayMessage, type RelayDeps } from "../src/mcp/relay.ts";
-import { registerCliAsker } from "../src/provider/cli/cliAsk.ts";
 import { DURABLE_AGENT, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
-import { OFF_MESSAGE, type OwnCaller } from "../src/settings/caller.ts";
+import { OFF_MESSAGE, type SettingsMcpCaller } from "../src/settings/caller.ts";
 import { scrubUrls } from "../src/settings/changes.ts";
 import { READ_ONLY_REFUSAL } from "../src/settings/server.ts";
-import { bodyOf, endpointOf, modern } from "./settingsEndpointFixture.ts";
-import {
-  CAPPED_LIMITS,
-  HOST,
-  settingsFixture,
-  type SettingsFixture,
-  structured,
-  textOf,
-  until,
-} from "./settingsFixture.ts";
+import { bodyOf, endpointOf, legacy, initialize, modern } from "./settingsEndpointFixture.ts";
+import { CAPPED_LIMITS, HOST, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
 
-// The Settings server's limits at their defaults (SPI-1322: they are its entry's settings).
 const OPENED_CAP = CAPPED_LIMITS.askedPerHour;
 const STRIKES = CAPPED_LIMITS.strikes;
 
@@ -48,20 +26,6 @@ afterEach(() => {
 const world = (options: Parameters<typeof settingsFixture>[0] = {}) => {
   fixture = settingsFixture(options);
   return fixture;
-};
-const never = () => new Promise<McpQuestionAnswer>(() => undefined);
-
-/** A recording asker standing for one thread's cards (the Session's, or the CLI wrapper's). */
-const askerFor = (answer: McpQuestionAnswer | (() => Promise<McpQuestionAnswer>)) => {
-  const cards: Array<McpQuestionCard> = [];
-  const asker: McpAsker = {
-    ask: async (card) => {
-      cards.push(card);
-      return typeof answer === "function" ? answer() : answer;
-    },
-    withdraw: () => undefined,
-  };
-  return { asker, cards };
 };
 
 /** The panel's write headers for the owner (Origin, Sec-Fetch-Site, the CSRF token). */
@@ -81,144 +45,63 @@ const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
     f.panel(),
   );
 
-describe("hostile: an injected agent asking repeatedly is stopped by the caps; 17 children leave the 17th refused", () => {
-  it("one thread: a repeat of a declined change is refused, and the third decline in a row locks it out without a card", async () => {
-    const f = world({ answer: { decision: "decline" } });
+describe("hostile: an injected agent asking repeatedly is stopped by the caps", () => {
+  it("one thread: a repeat of a declined change is refused, and the third decline in a row locks it out", async () => {
+    const f = world();
     const agent = f.durable("thread-injected");
-    const ask = (settings: Record<string, unknown>) =>
-      f.call(agent, "change_environment", { expectedRevision: 0, settings });
-    expect(structured(await ask({ containerBudget: 4 }))).toMatchObject({ status: "declined" });
-    // The same change again: refused before any card.
-    expect(structured(await ask({ containerBudget: 4 }))).toMatchObject({
+    const askAndDecline = async (settings: Record<string, unknown>) => {
+      const answer = await f.call(agent, "change_environment", { expectedRevision: 0, settings });
+      const reqId = structured(answer)?.requestId as string | undefined;
+      if (reqId === undefined) return answer;
+      return f.resume(agent, reqId, { action: "decline" });
+    };
+    expect(structured(await askAndDecline({ containerBudget: 4 }))).toMatchObject({ status: "declined" });
+    // The same change again: refused before opening another change.
+    expect(
+      structured(await f.call(agent, "change_environment", { expectedRevision: 0, settings: { containerBudget: 4 } })),
+    ).toMatchObject({
       status: "refused",
       reason: "declined-repeat",
     });
-    expect(f.cards).toHaveLength(1);
-    expect(structured(await ask({ containerBudget: 5 }))).toMatchObject({ status: "declined" });
-    expect(structured(await ask({ containerSize: "standard-4" }))).toMatchObject({ status: "declined" });
-    expect(f.cards).toHaveLength(STRIKES);
-    // Locked: every further asked change is refused with no card; a free change still runs on its own card.
+    expect(structured(await askAndDecline({ containerBudget: 5 }))).toMatchObject({ status: "declined" });
+    expect(structured(await askAndDecline({ containerSize: "standard-4" }))).toMatchObject({ status: "declined" });
+    expect(STRIKES).toBe(3);
+    // Locked: every further asked change is refused.
     for (const settings of [{ containerBudget: 6 }, { variables: { INJECTED: "1" } }]) {
-      expect(structured(await ask(settings))).toMatchObject({ status: "refused", reason: "strikes" });
+      expect(structured(await f.call(agent, "change_environment", { expectedRevision: 0, settings }))).toMatchObject({
+        status: "refused",
+        reason: "strikes",
+      });
     }
-    expect(f.cards).toHaveLength(STRIKES);
     expect(f.store.loadEnvironment().revision).toBe(0);
   });
 
-  it(`SPI-1195 review: 40 asks each dropped by a Stop, or cancelled on the card: past ${OPENED_CAP} in an hour the rest are refused with no card, naming the panel`, async () => {
-    const f = world({ answer: never });
-    const agent = f.durable("thread-dropper");
-    const statuses: Array<Record<string, unknown> | undefined> = [];
+  it(`past ${OPENED_CAP} cancelled asks in an hour the rest are refused, naming the panel`, async () => {
+    const f = world();
+    const agent = f.durable("thread-canceller");
+    const statuses: Array<unknown> = [];
     let refusal = "";
-    for (let index = 0; index < 40; index++) {
-      const stop = new AbortController();
-      const before = f.cards.length;
-      let settled = false;
-      const pending = f
-        .call(
-          agent,
-          "change_environment",
-          { expectedRevision: 0, settings: { containerBudget: 4 } },
-          { signal: stop.signal },
-        )
-        .finally(() => (settled = true));
-      await until(() => settled || f.cards.length > before);
-      stop.abort();
-      const answer = await pending;
-      statuses.push(structured(answer));
-      if (index === OPENED_CAP) refusal = textOf(answer);
+    for (let index = 0; index < OPENED_CAP + 2; index++) {
+      const opened = await f.call(agent, "change_environment", {
+        expectedRevision: 0,
+        settings: { containerBudget: 4 },
+      });
+      const reqId = structured(opened)?.requestId as string | undefined;
+      if (reqId !== undefined) {
+        const cancelled = await f.resume(agent, reqId, { action: "cancel" });
+        statuses.push(structured(cancelled)?.status);
+      } else {
+        statuses.push(structured(opened)?.status);
+        if (index === OPENED_CAP) refusal = textOf(opened);
+      }
     }
-    expect(statuses.slice(0, OPENED_CAP).every((status) => status?.status === "withdrawn")).toBe(true);
-    expect(
-      statuses.slice(OPENED_CAP).every((status) => status?.status === "refused" && status.reason === "opened-cap"),
-    ).toBe(true);
-    expect(f.cards).toHaveLength(OPENED_CAP);
+    expect(statuses).toEqual([...Array.from({ length: OPENED_CAP }, () => "withdrawn"), "refused", "refused"]);
     expect(refusal).toContain("Settings page");
     expect(f.store.loadEnvironment().revision).toBe(0);
-
-    // The card's Cancel is no different: each closes withdrawn, and the asks past the cap get no card.
-    const g = world({ answer: { decision: "cancel" } });
-    const other = g.durable("thread-canceller");
-    const cancelled: Array<unknown> = [];
-    for (let index = 0; index < OPENED_CAP + 2; index++)
-      cancelled.push(
-        structured(await g.call(other, "change_environment", { expectedRevision: 0, settings: { containerBudget: 4 } }))
-          ?.status,
-      );
-    expect(cancelled).toEqual([...Array.from({ length: OPENED_CAP }, () => "withdrawn"), "refused", "refused"]);
-    expect(g.cards).toHaveLength(OPENED_CAP);
-    f.dispose();
   });
 });
 
-describe("hostile: a leak scan finds a typed secret nowhere but the secret store", () => {
-  it("after a header value is typed on the Change page: no SQLite row, no other kept key, no result, card, log line or audit entry holds it", async () => {
-    const SECRET = "hostile-typed-s3cr3t-0042";
-    const f = world();
-    const lines: Array<string> = [];
-    vi.spyOn(console, "log").mockImplementation(
-      (...args: Array<unknown>) => void lines.push(args.map(String).join(" ")),
-    );
-    await addMcpServer(
-      f.deps.ops,
-      {
-        server: "keyed",
-        url: "https://keyed.example/mcp",
-        auth: { kind: "header", header: "X-Key" },
-        value: "old-value",
-      },
-      { actor: { caller: "owner:o" } },
-    );
-    const pending = f.call(f.durable(), "change_mcp", {
-      expectedRevision: 1,
-      change: { op: "header-value", server: "keyed" },
-    });
-    await until(() => f.cards.length === 1);
-    const [open] = f.deps.changes.open();
-    const page = await (
-      await handleHarness(new Request(`https://${HOST}${changePagePath(open!.id)}`), f.panel())
-    ).text();
-    const answered = await panelPost(f, `/api/changes/${open!.id}`, { action: "approve", value: SECRET });
-    expect(answered.status).toBe(200);
-    const answerText = await answered.text();
-    const result = await pending;
-    expect(result).toMatchObject({ kind: "result", structured: { status: "applied" } });
-    // It is in the secret store, under the secret store's own keys alone.
-    expect(f.secrets.read("keyed", "header")).toBe(SECRET);
-    const holders = f.kv.entries().filter(([, value]) => JSON.stringify(value).includes(SECRET));
-    expect(holders.length).toBeGreaterThan(0);
-    for (const [key] of holders) expect(key.startsWith("t3flare/secret/")).toBe(true);
-    // Every SQLite table, whole.
-    const tables = f.sql.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
-      name: string;
-    }>;
-    expect(tables.map((table) => table.name)).toContain("t3flare_settings_changes");
-    for (const { name } of tables) {
-      const rows = f.sql.db.prepare(`SELECT * FROM "${name}"`).all();
-      expect(JSON.stringify(rows), name).not.toContain(SECRET);
-    }
-    // Everything else the run produced.
-    const reads = await Promise.all(
-      [
-        ["read_audit", { limit: 50 }],
-        ["list_mcp_servers", { server: "keyed" }],
-        ["get_status", {}],
-      ].map(([tool, args]) => f.call(f.durable(), tool as string, args as Record<string, unknown>)),
-    );
-    for (const text of [
-      page,
-      answerText,
-      JSON.stringify(result),
-      JSON.stringify(reads),
-      JSON.stringify(f.cards),
-      JSON.stringify(f.logs),
-      lines.join("\n"),
-      JSON.stringify(f.store.auditLog(1000)),
-    ]) {
-      expect(text).not.toContain(SECRET);
-    }
-  });
-
+describe("hostile: URL query scrubbing", () => {
   it("SPI-1195 review: an error's URL loses its query even when the URL parser refuses it (a bad port)", () => {
     expect(scrubUrls("sign-in failed: discovery of https://h:99999/p?key=x failed (401)")).toBe(
       "sign-in failed: discovery of https://h:99999/p failed (401)",
@@ -227,273 +110,147 @@ describe("hostile: a leak scan finds a typed secret nowhere but the secret store
   });
 });
 
-describe("hostile: t3flare's own agents, by Session and by each CLI, see no resume and no Pause from this server", () => {
-  const MODES = [
-    { runtimeMode: "approval-required", interactionMode: "default" },
-    { runtimeMode: "auto-accept-edits", interactionMode: "default" },
-    { runtimeMode: "full-access", interactionMode: "default" },
-    { runtimeMode: "full-access", interactionMode: "plan" },
-  ] as const;
-  // Approved, declined, cancelled (as an unanswered card ends), and a change that needs the page (its card "Opened it").
-  const ANSWERS: ReadonlyArray<McpQuestionAnswer> = [
-    { decision: "accept" },
-    { decision: "decline" },
-    { decision: "cancel", reason: "no answer in time" },
-  ];
+describe("hostile: agent elicitation modes, thread isolation, and plan-mode refusal", () => {
   const recordOwner = {};
-  const isPause = (answer: unknown) => {
-    const text = JSON.stringify(answer);
-    return text.includes("approval-required") || text.includes("call resume") || text.includes('"requestId"');
-  };
 
-  it("a Durable Session: no resume in the view, resume is no tool, and no write's result in any mode or answer is a Pause", async () => {
-    for (const modes of MODES) {
-      for (const answer of ANSWERS) {
-        // A short card wait: "Opened it" on a change that needs the page keeps the call waiting for the page.
-        const f = world({ cardWaitMs: 5 });
-        const thread = `thread-${modes.runtimeMode}-${modes.interactionMode}-${answer.decision}`;
-        noteDurableModes(thread, modes, recordOwner);
-        unregisters.push(() => forgetDurableModes(thread, recordOwner));
-        const caller: OwnCaller = { door: "own", thread, agent: DURABLE_AGENT };
-        const { asker } = askerFor(answer);
-        const view = await f.host.view();
-        const tools = view.servers.find((server) => server.name === "settings")!.tools.map((tool) => tool.upstream);
-        expect(tools).not.toContain("resume");
-        await addMcpServer(
-          f.deps.ops,
-          { server: "keyed", url: "https://keyed.example/mcp", auth: { kind: "header", header: "X-Key" }, value: "v" },
-          { actor: { caller: "owner:o" } },
-        );
-        const results = [
-          await f.call(
-            caller,
-            "change_environment",
-            { expectedRevision: 0, settings: { containerBudget: 4 } },
-            { asker },
-          ),
-          await f.call(
-            caller,
-            "change_environment",
-            { expectedRevision: 0, settings: { containerIdleMinutes: 7 } },
-            { asker },
-          ),
-          await f.call(
-            caller,
-            "change_mcp",
-            { expectedRevision: 1, change: { op: "header-value", server: "keyed" } },
-            { asker },
-          ),
-          await f.call(caller, "resume", { requestId: "chg_x", response: { action: "accept" } }, { asker }),
-        ];
-        for (const result of results) {
-          expect(isPause(result), JSON.stringify(result)).toBe(false);
-          expect(pauseOf({ structuredContent: structured(result) })).toBeUndefined();
-        }
-        expect(textOf(results[3]!)).toContain("no tool resume");
-        f.dispose();
-      }
-    }
-  });
-
-  it.each(["codex", "claudeCode", "opencode", "pi"])(
-    "a CLI (%s) through the relay: no resume listed, resume is no tool, and no result in any mode or answer is a Pause",
-    async (cli) => {
-      for (const modes of MODES) {
-        for (const answer of ANSWERS) {
-          // A short card wait: "Opened it" on a change that needs the page keeps the call waiting for the page.
-          const f = world({ cardWaitMs: 5 });
-          const thread = `cli-${cli}-${modes.runtimeMode}-${modes.interactionMode}-${answer.decision}`;
-          unregisters.push(
-            registerCliAsker(thread, {
-              state: () => ({ ...modes, workspace: "ws-1" }),
-              ask: async () => ({ approved: false, reason: "not this card" }),
-            }),
-          );
-          const { asker } = askerFor(answer);
-          const deps: RelayDeps = {
-            view: () => f.host.view(),
-            call: (input) => f.host.call(input),
-            asker: () => asker,
-            state: () => modes,
-            ask: async () => ({ approved: false, reason: "the relay's own card is never raised for settings" }),
-            accepted: { has: () => false, add: () => undefined },
-            log: () => undefined,
-          };
-          await addMcpServer(
-            f.deps.ops,
-            {
-              server: "keyed",
-              url: "https://keyed.example/mcp",
-              auth: { kind: "header", header: "X-Key" },
-              value: "v",
-            },
-            { actor: { caller: "owner:o" } },
-          );
-          const relay = (message: unknown) =>
-            relayMessage({ workspace: "ws-1", thread, cli, server: "settings", message, askId: `ask-${thread}` }, deps);
-          const listed = await relay({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-          const names = (
-            (listed as { body: { result: { tools: Array<{ name: string }> } } }).body.result.tools ?? []
-          ).map((tool) => tool.name);
-          expect(names).toContain("change_environment");
-          expect(names).not.toContain("resume");
-          const calls = [
-            { name: "change_environment", arguments: { expectedRevision: 0, settings: { containerBudget: 4 } } },
-            { name: "change_environment", arguments: { expectedRevision: 0, settings: { containerIdleMinutes: 7 } } },
-            { name: "change_mcp", arguments: { expectedRevision: 1, change: { op: "header-value", server: "keyed" } } },
-            { name: "resume", arguments: { requestId: "chg_x", response: { action: "accept" } } },
-          ];
-          const results: Array<unknown> = [];
-          for (const [index, params] of calls.entries())
-            results.push(await relay({ jsonrpc: "2.0", id: 10 + index, method: "tools/call", params }));
-          for (const result of results) expect(isPause(result), JSON.stringify(result)).toBe(false);
-          expect(JSON.stringify(results[3])).toContain("offers no tool resume");
-          f.dispose();
-        }
-      }
-    },
-  );
-});
-
-describe("hostile: a parent agent cannot answer a child's card", () => {
-  it("the child's asked change raises its card on the child's thread alone; the parent's t3_pending_request on it is refused", async () => {
+  it("model mode (default) exposes resume and isolates open changes strictly to the opening thread", async () => {
     const f = world();
-    const parent = askerFor(never);
-    const child = askerFor(never);
-    f.durable("thread-parent");
-    void f.call(
-      f.durable("thread-child"),
-      "change_environment",
-      { expectedRevision: 0, settings: { containerBudget: 4 } },
-      { asker: child.asker },
+    const agentA = f.durable("thread-a");
+    const agentB = f.durable("thread-b");
+    const callerA: SettingsMcpCaller = { kind: "agent", thread: agentA.thread!, agent: agentA.agent! };
+    const callerB: SettingsMcpCaller = { kind: "agent", thread: agentB.thread!, agent: agentB.agent! };
+    const endpoint = endpointOf(f);
+
+    const initA = await initialize(endpoint, "2025-11-25", {}, callerA);
+    const listed = await bodyOf(await endpoint(legacy("tools/list", {}, { session: initA.session }), callerA));
+    const names = ((listed.result?.tools as Array<{ name: string }> | undefined) ?? []).map((tool) => tool.name);
+    expect(names).toContain("resume");
+    expect(names).toContain("change_environment");
+
+    const opened = await bodyOf(
+      await endpoint(
+        legacy(
+          "tools/call",
+          { name: "change_environment", arguments: { expectedRevision: 0, settings: { containerBudget: 4 } } },
+          { session: initA.session, id: 2 },
+        ),
+        callerA,
+      ),
     );
-    await until(() => child.cards.length === 1);
-    expect(parent.cards).toEqual([]);
-    const [card] = child.cards;
-    // An approval card, with no field: t3 lets an agent answer user_input requests only.
-    expect(card).toMatchObject({ kind: "approval", server: "settings", title: "settings: change_environment?" });
-    expect(card!.questions).toBeUndefined();
-    expect(card!.options).toEqual([
-      { decision: "accept", label: "Approve" },
-      { decision: "decline", label: "Decline" },
-      { decision: "cancel", label: "Cancel" },
-    ]);
-    expect(card!.id).toContain(MCP_QUESTION_MARKER);
-    // The parent names the child's request as t3 lists it; read and respond are refused before t3 sees them.
-    const requestId = `runtime-request:piDurable:thread:thread-child:approval:${card!.id}`;
-    for (const args of [
-      { action: "respond", requestId, decision: "accept" },
-      { action: "respond", requestId, answers: { approve: "yes" } },
-      { action: "read", requestId },
-    ]) {
-      const body = JSON.stringify({
-        jsonrpc: "2.0",
-        id: 9,
-        method: "tools/call",
-        params: { name: "t3_pending_request", arguments: args },
-      });
-      expect(JSON.parse(refuseOwnerOnly(body)!)).toEqual({
-        jsonrpc: "2.0",
-        id: 9,
-        result: { content: [{ type: "text", text: OWNER_ONLY_REFUSAL }], isError: true },
-      });
-    }
-    expect(f.deps.changes.open()).toHaveLength(1);
+    const requestId = (opened.result?.structuredContent as { requestId?: string })?.requestId;
+    expect(requestId).toMatch(/^chg_/);
+
+    // Another thread cannot resume thread-a's open change.
+    const initB = await initialize(endpoint, "2025-11-25", {}, callerB);
+    const hijack = await bodyOf(
+      await endpoint(
+        legacy(
+          "tools/call",
+          { name: "resume", arguments: { requestId, response: { action: "accept" } } },
+          { session: initB.session, id: 3 },
+        ),
+        callerB,
+      ),
+    );
+    expect(hijack.result).toMatchObject({ isError: true, structuredContent: { status: "refused" } });
     expect(f.store.loadEnvironment().revision).toBe(0);
+
+    // Opening thread accepts via resume and applies.
+    const accepted = await bodyOf(
+      await endpoint(
+        legacy(
+          "tools/call",
+          { name: "resume", arguments: { requestId, response: { action: "accept" } } },
+          { session: initA.session, id: 4 },
+        ),
+        callerA,
+      ),
+    );
+    expect(accepted.result).toMatchObject({ isError: false, structuredContent: { status: "applied", revision: 1 } });
+    expect(f.store.loadEnvironment().revision).toBe(1);
+  });
+
+  it("plan mode refuses writes across every elicitation mode (model, browser, native)", async () => {
+    for (const mode of ["model", "browser", "native"] as const) {
+      const f = world();
+      const applied = applyMcpChange(f.store.load(), { op: "server", server: "settings", elicitationMode: mode });
+      if (!applied.ok) throw new Error(applied.error);
+      f.store.save(applied.harness);
+
+      const thread = `thread-plan-${mode}`;
+      noteDurableModes(thread, { runtimeMode: "full-access", interactionMode: "plan" }, recordOwner);
+      unregisters.push(() => forgetDurableModes(thread, recordOwner));
+      const answer = await f.call(
+        { door: "own", thread, agent: DURABLE_AGENT },
+        "change_environment",
+        { expectedRevision: 0, settings: { containerBudget: 4 } },
+        { mode },
+      );
+      expect(answer).toMatchObject({ kind: "result", isError: true, structured: { status: "refused" } });
+      expect(f.store.loadEnvironment().revision).toBe(0);
+      f.dispose();
+    }
   });
 });
 
-describe("hostile: turning the access switch off through the server; only the panel turns it back", () => {
-  it("off: the next call by any door finds no server, nothing reaches it to turn it on, and the panel does", async () => {
+describe("hostile: turning the access switch off or read-only through the panel; only the panel turns it back", () => {
+  it("off: the next call by any door finds no tools and refuses calls; only the panel turns it back on", async () => {
     const f = world();
     const agent = f.durable("thread-off", "full-access");
-    // Turning the server's own entry off is asked (plan D5): the owner approves it on the card.
-    const off = await f.call(agent, "change_mcp", {
-      expectedRevision: 0,
-      change: { op: "server", server: "settings", enabled: false },
-    });
-    expect(structured(off)).toMatchObject({ status: "applied", revision: 1 });
-    expect(f.cards).toHaveLength(1);
-    // A Session: gone from the view; every call is unavailable naming the panel.
-    expect((await f.host.view()).servers.map((server) => server.name)).not.toContain("settings");
-    const back = await f.call(agent, "change_mcp", {
-      expectedRevision: 1,
-      change: { op: "server", server: "settings", enabled: true },
-    });
-    expect(back).toEqual({ kind: "unavailable", message: OFF_MESSAGE, mayHaveRun: false });
-    // A CLI: the relay lists nothing and offers no tool.
-    unregisters.push(
-      registerCliAsker("thread-cli", {
-        state: () => ({ runtimeMode: "full-access", interactionMode: "default", workspace: "ws-1" }),
-        ask: async () => ({ approved: true }),
-      }),
-    );
-    const deps: RelayDeps = {
-      view: () => f.host.view(),
-      call: (input) => f.host.call(input),
-      state: () => ({ runtimeMode: "full-access", interactionMode: "default" }),
-      ask: async () => ({ approved: true }),
-      accepted: { has: () => false, add: () => undefined },
-      log: () => undefined,
-    };
-    const relay = (message: unknown) =>
-      relayMessage(
-        { workspace: "ws-1", thread: "thread-cli", cli: "codex", server: "settings", message, askId: "ask-1" },
-        deps,
-      );
-    expect(await relay({ jsonrpc: "2.0", id: 1, method: "tools/list" })).toMatchObject({
-      body: { result: { tools: [] } },
-    });
-    const relayed = await relay({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "change_mcp",
-        arguments: { expectedRevision: 1, change: { op: "server", server: "settings", enabled: true } },
-      },
-    });
-    expect(relayed).toMatchObject({ body: { result: { isError: true } } });
-    // An Owner client: no tools listed, and its call refused naming the panel.
+    const agentCaller: SettingsMcpCaller = { kind: "agent", thread: agent.thread!, agent: agent.agent! };
     const endpoint = endpointOf(f);
+
+    expect((await panelPost(f, "/api/mcp", { op: "server", server: "settings", enabled: false })).status).toBe(200);
+    expect(f.store.load().mcp?.servers.settings).toMatchObject({ enabled: false });
+
+    // Agent door: no tools listed, calls refused naming the Settings page.
+    const init = await initialize(endpoint, "2025-11-25", {}, agentCaller);
+    expect(
+      (await bodyOf(await endpoint(legacy("tools/list", {}, { session: init.session }), agentCaller))).result?.tools,
+    ).toEqual([]);
+    const back = await f.call(agent, "change_environment", {
+      expectedRevision: 0,
+      settings: { containerIdleMinutes: 1 },
+    });
+    expect(back).toEqual({
+      kind: "result",
+      isError: true,
+      text: OFF_MESSAGE,
+      structured: { status: "refused" },
+    });
+
+    // Owner client door: no tools listed, calls refused naming the Settings page.
     expect((await bodyOf(await endpoint(modern("tools/list")))).result?.tools).toEqual([]);
     const owner = await bodyOf(
       await endpoint(
         modern("tools/call", {
-          name: "change_mcp",
-          arguments: { expectedRevision: 1, change: { op: "server", server: "settings", enabled: true } },
+          name: "change_environment",
+          arguments: { expectedRevision: 0, settings: { containerIdleMinutes: 1 } },
         }),
       ),
     );
     expect(JSON.stringify(owner)).toContain(OFF_MESSAGE);
-    expect(f.store.load().revision).toBe(1);
-    expect(f.store.load().mcp?.servers.settings).toMatchObject({ enabled: false });
-    // The panel turns it back on, and the next call runs.
-    const panel = await panelPost(f, "/api/mcp", { op: "server", server: "settings", enabled: true });
-    expect(panel.status).toBe(200);
-    expect((await f.host.view()).servers.map((server) => server.name)).toContain("settings");
+
+    // Panel turns it back on, and the next call runs.
+    expect((await panelPost(f, "/api/mcp", { op: "server", server: "settings", enabled: true })).status).toBe(200);
     expect(structured(await f.call(agent, "get_status"))).toMatchObject({ access: { enabled: true, writes: true } });
   });
 
-  it("read-only: no agent's write turns writes back on, through either door", async () => {
+  it("read-only: no agent's write runs on either door; only the panel turns writes back on", async () => {
     const f = world();
     const agent = f.durable("thread-ro", "full-access");
-    const readOnly = await f.call(agent, "change_mcp", {
+    expect((await panelPost(f, "/api/mcp", { op: "server", server: "settings", writes: false })).status).toBe(200);
+    const again = await f.call(agent, "change_environment", {
       expectedRevision: 0,
-      change: { op: "server", server: "settings", writes: false },
-    });
-    expect(structured(readOnly)).toMatchObject({ status: "applied", revision: 1 });
-    const again = await f.call(agent, "change_mcp", {
-      expectedRevision: 1,
-      change: { op: "server", server: "settings", writes: true },
+      settings: { containerIdleMinutes: 1 },
     });
     expect(textOf(again)).toBe(READ_ONLY_REFUSAL);
     const endpoint = endpointOf(f);
     const owner = await bodyOf(
       await endpoint(
         modern("tools/call", {
-          name: "change_mcp",
-          arguments: { expectedRevision: 1, change: { op: "server", server: "settings", writes: true } },
+          name: "change_environment",
+          arguments: { expectedRevision: 0, settings: { containerIdleMinutes: 1 } },
         }),
       ),
     );

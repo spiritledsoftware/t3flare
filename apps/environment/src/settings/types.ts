@@ -11,6 +11,16 @@ import type { WorkspaceStatus } from "../agents/workspaceView.ts";
  */
 export type PageReason = NeedsPage | "oversize";
 
+/** A tool call's answer from the Settings MCP server (same shape as Streamable HTTP tool results). */
+export type SettingsCallAnswer =
+  | {
+      readonly kind: "result";
+      readonly isError: boolean;
+      readonly text: string;
+      readonly structured?: Readonly<Record<string, unknown>>;
+    }
+  | { readonly kind: "unavailable"; readonly message: string; readonly mayHaveRun: boolean };
+
 /** One skill an install or update would keep, as previewed at its commit (plan D8, D10). */
 export interface ShownSkill {
   readonly name: string;

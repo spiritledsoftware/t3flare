@@ -351,33 +351,19 @@ judged exactly as a direct one.
 _Avoid_: scripting, eval
 
 **MCP server**:
-An MCP endpoint whose tools t3flare's agents may call: a Direct server, the Settings server, or an HTTP server
-configured in stock t3's **Settings → Tools** and reached through the MCP gateway.
-
-**Direct server**:
-A remote MCP server added to the MCP server set by the Owner on the Settings page, or at an agent's asking, with its
-own sign-in kept by t3flare.
-_Avoid_: custom server, Route B (the plan's word)
-
-**MCP server set**:
-Every MCP server the Environment offers, with each one's switches (enabled, Exposure) and the Owner's Tool class
-overrides.
-
-**MCP host**:
-The Environment DO's part that holds the MCP server set, its inventory and credentials, and makes every MCP call through
-the MCP engine.
-_Avoid_: MCP proxy
+An MCP endpoint whose tools t3flare's agents may call: stock `t3-code` (non-disable-able), the built-in Settings server
+(seeded in **Settings → Tools** by default, disable-able), or any HTTP server configured in stock t3's **Settings →
+Tools** and reached through the MCP gateway.
 
 **MCP gateway**:
-Stock t3's `/mcp/up/<name>` verbatim HTTP relay (turned on in **Settings → Labs → MCP gateway**), mounted in the
-Environment DO with every outbound MCP, OAuth, and icon request routed through `t3flare-mcp`'s `McpGatewayFetch`
-entrypoint (`MCP_GATEWAY`). Proxies both OAuth-signed-in and static-header HTTPS servers behind the thread's T3 bearer
-so third-party credentials never enter a Container (ADR-0028's 2026-12-07 refinement).
+Stock t3's `/mcp/up/<name>` verbatim HTTP relay (default on in **Settings → Labs → MCP gateway**, unlocked), mounted in
+the Environment DO with every outbound MCP, OAuth, and icon request routed through `t3flare-mcp`'s `McpGatewayFetch`
+entrypoint (`MCP_GATEWAY`). Proxies OAuth-signed-in and static-header HTTPS servers behind the thread's T3 bearer so
+third-party credentials never enter a Container, and dispatches `/mcp/up/settings` in-process to `handleSettingsMcp`
+(ADR-0028's 2026-12-09 refinement).
 
-**MCP relay**:
-The `computer.internal/t3flare/mcp/<server>` routes through which CLI agents call Direct servers' tools, with a
-Tool handle. t3's own tools reach a CLI as stock t3 hands them, with t3's bearer.
-_Avoid_: MCP proxy, bridge
+_Retired (2026-12-09)_: **Direct server**, **MCP host**, **MCP relay**, **Tool handle** — replaced by stock t3's MCP
+gateway and in-process `/mcp/up/settings`.
 
 **Exposure**:
 How a Durable agent is offered a tool: `direct` (in its tool list), `deferred` (found by a search), `codemode`
@@ -411,14 +397,15 @@ client in the `model` Elicitation mode.
 
 **Settings server**:
 t3flare's own MCP server for the Harness settings, the Environment settings and the Environment skills, and for asking
-to purge a Workspace. t3flare's agents reach it as a member of the MCP server set; Owner clients reach it at its own
-endpoint. Its limits on asking, changing and reading are its entry's settings.
+to purge a Workspace. t3flare's agents reach it through `/mcp/up/settings` (seeded enabled in **Settings → Tools**,
+disable-able); Owner clients reach it at `/_t3flare/mcp` behind Access (ADR-0036). Its access switch, agent Elicitation
+mode (`model`, `browser`, `native`), and limits are configured on `/_t3flare/settings`.
 _Avoid_: admin MCP, builtin MCP, config server, Harness server
 
 **Door**:
-One of the Settings server's two ways in, over one implementation: the own agents' door (t3flare's own agents, in-process
-through the MCP host, Owner-only cards) and the Owner-client door (Owner clients, at its endpoint behind Access). A
-change records the door it came through.
+One of the Settings server's two ways in, over one implementation (`handleSettingsMcp`): the own agents' door (t3flare's
+own agents, in-process through `/mcp/up/settings`) and the Owner-client door (Owner clients, at `/_t3flare/mcp` behind
+Access). A change records the door it came through.
 _Avoid_: entrypoint, channel (a Process channel is another thing), transport
 
 **Owner client**:
@@ -449,10 +436,10 @@ typed or a Direct server's sign-in is started for a change an agent asked.
 _Avoid_: confirm page, approval page
 
 **Elicitation mode**:
-How an Owner client's asked change is answered: `browser` (the Owner, on the Change page), `native` (a form in the
-client) or `model` (the client's agent, by calling `resume`). Executor's names and meanings. Set per Owner client on the
-Settings page (`browser` until the Owner changes it); `?elicitation_mode=` on the URL overrides it, for clients that keep
-a query. t3flare's own agents have none: theirs is always a Server question.
+How an asked Settings change is answered: `model` (the agent asks the Owner in chat and calls `resume`), `browser` (the
+Owner, on the Change page), or `native` (a form in the client). Executor's names and meanings. Set on `/_t3flare/settings`
+for t3flare's own agents (default `model`) and per Owner client (default `browser`); `?elicitation_mode=` on the URL
+overrides it for clients that keep a query.
 _Avoid_: approval mode, form mode, URL mode (an elicitation is a form or a page)
 
 **Guardian**:

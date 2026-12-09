@@ -236,12 +236,8 @@ export const renderChangePage = (
   const items = (view?.items ?? []).map((item) => itemBlock(item, open && needsSecret)).join("");
   const answer = open
     ? `<form class="group change-answer" id="change-answer" data-change="${escapeHtml(record.id)}" autocomplete="off" novalidate><button type="button" class="btn btn-primary" data-action="approve">${
-        record.needsPage === "sign-in"
-          ? "Approve and sign in"
-          : view?.entity === "workspaces"
-            ? "Approve and purge"
-            : "Approve"
-      }</button><button type="button" class="btn" data-action="decline">Decline</button><p class="desc">The first answer wins: the card on the thread and this page answer the same change.</p></form>`
+        view?.entity === "workspaces" ? "Approve and purge" : "Approve"
+      }</button><button type="button" class="btn" data-action="decline">Decline</button><p class="desc">The first answer wins.</p></form>`
     : "";
   return `${head(title, input.csrf)}<body><main class="change-main" id="main">${brandLink}
 <header class="page-head"><div><h1>${visibleHtml(title)}</h1><p>${visibleHtml(view?.appliesAt ?? "")}</p></div><a class="chip" href="${OPEN_CHANGES_PATH}">Open changes</a></header>

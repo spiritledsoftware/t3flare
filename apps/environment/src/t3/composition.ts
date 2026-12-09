@@ -236,6 +236,7 @@ import { cloudCapabilities } from "./capabilities.ts";
 import * as CloudSelfUpdate from "../updates/selfUpdate.ts";
 import { layerManagedPolicy } from "./managedPolicy.ts";
 import {
+  type InternalSettingsMcpHandler,
   layerCloudMcpClientOAuth,
   layerCloudMcpGateway,
   layerCloudMcpGatewayHttp,
@@ -243,6 +244,7 @@ import {
   makeGatewayFetch,
   type McpGatewayFetchBinding,
 } from "./mcpGateway.ts";
+import { SETTINGS_MCP_INTERNAL_URL, SETTINGS_SERVER } from "@t3flare/harness-registry/mcp";
 import { layerPeerLinksWithoutCause } from "./peerLinks.ts";
 import * as ConnectService from "../connect/service.ts";
 import { CONNECT_PUBLISH_LOG_KEPT, TRACE_BATCH_WINDOW_MS, TRACE_FILES, TRACE_KIB } from "@t3flare/harness-registry";
@@ -273,7 +275,12 @@ export interface CompositionOptions {
   readonly connect: ConnectService.ConnectPolicy;
   /** ADR-0028: bindings-free `t3flare-mcp` Worker entrypoint for t3's MCP gateway, OAuth client, and icon lookups. */
   readonly mcpGatewayFetch?: McpGatewayFetchBinding | undefined;
+  /** ADR-0028 / ADR-0035: in-process Streamable HTTP handler for `/mcp/up/settings`. */
+  readonly settingsMcp?: InternalSettingsMcpHandler | undefined;
 }
+
+/** One-time seed marker so `mcpServers.settings` is seeded once and respects later disables/deletes. */
+const SETTINGS_MCP_SEEDED_KEY = "t3flare:settings-mcp-seeded";
 
 /** Where the publish recorder keeps its last events (step 3+). */
 const PUBLISHES_KEY = "t3flare:connect-publishes";
@@ -929,9 +936,29 @@ export const make = (options: CompositionOptions) => {
       // As t3's `server.ts` (since v0.1.15): serves audio chunks for cloud Read Aloud (`GET /api/voice/synthesis/audio`).
       SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
     ),
-    // t3flare (ADR-0028): t3's `/mcp/up/*` gateway plus static-header relay, with every outbound request executed in
-    // the bindings-free, `global_fetch_strictly_public` `t3flare-mcp` Worker (`gatewayFetch`).
-    layerCloudMcpGatewayHttp(gatewayFetch).pipe(
+    // t3flare (ADR-0028 / ADR-0035): seed the built-in `settings` MCP server once in stock Settings → Tools so every
+    // agent gets it by default while allowing the Owner to disable or remove it permanently.
+    Layer.effectDiscard(
+      Effect.gen(function* () {
+        if (options.storage.kv.get(SETTINGS_MCP_SEEDED_KEY) === true) return;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const current = yield* serverSettings.getSettings;
+        if (!Object.hasOwn(current.mcpServers, SETTINGS_SERVER)) {
+          yield* serverSettings.updateSettings({
+            mcpServers: {
+              [SETTINGS_SERVER]: {
+                enabled: true,
+                transport: { type: "http", url: SETTINGS_MCP_INTERNAL_URL, headers: [] },
+              },
+            },
+          });
+        }
+        options.storage.kv.put(SETTINGS_MCP_SEEDED_KEY, true);
+      }).pipe(Effect.ignore),
+    ).pipe(Layer.provide(layerServerSettings)),
+    // t3flare (ADR-0028): t3's `/mcp/up/*` gateway plus static-header relay and in-process `/mcp/up/settings`, with
+    // every external outbound request executed in the bindings-free `t3flare-mcp` Worker (`gatewayFetch`).
+    layerCloudMcpGatewayHttp(gatewayFetch, options.settingsMcp).pipe(
       Layer.provide(
         Layer.mergeAll(
           ProjectionStoreV2.layer,

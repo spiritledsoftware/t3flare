@@ -864,30 +864,14 @@ refuse Linked work's writes and fail closed on a thread it could not place. Sinc
 Linked work writes as the Owner's own thread does, so the server reads nothing of the projection and the read is gone.
 `linkedWorkOf` (`provider/adapter.ts`) still reads `$.linkOrigin` for the push gate (U2 and U5).
 
-### U71. pi's built-in MCP for the relay, and Patch 0007 (SPI-1076)
+### U71. pi's built-in MCP (`mcp.json`); Patch 0007 retired (2026-12-09)
 
-- **Where**: `apps/environment/src/agents/cliProfiles.ts` `piMcpJson` writes `$PI_CODING_AGENT_DIR/mcp.json`, pi 1.5.2's
-  user-level file: one `mcpServers.<server>` per relayed server with `url` (`relayUrl`), `headers.Authorization: "Bearer
-  ${T3FLARE_TOOL_HANDLE}"` (pi expands `${VAR}` in a header from the process's environment; the handle is in no file),
-  `timeout` 900 (pi's per-request timeout, which progress notifications reset) and `exposure: "deferred"` (found through
-  pi's `tool_search`). It rests on pi's behaviour as M0's P16 found it (`steps-evidence-1:docs/steps/settings-mcp/m0-pi.json`, spike
-  branch `settings-mcp-m0-spike`): `PI_OFFLINE=1` does not stop MCP connects; `--mode rpc` loads the built-in MCP;
-  `--no-extensions` (t3's fork launch, which gets no `mcp.json`) turns it off; a project's `.pi/mcp.json` is read only
-  under project trust, which `PI_SETTINGS`' `defaultProjectTrust: "never"` and `--no-approve` keep off.
-  `patches/0007-pi-relay-tools-are-judged-by-the-relay.patch` adds `isRelayedMcpTool` to the `tool_call` hook of t3's pi
-  extension (`t3code/packages/provider-pi/src/server/mcpExtensionSource.ts`, beside `isReadOnlyMcpTool`): outside full
-  access a tool named `mcp__<server>__…` whose server is one the profile names in `T3FLARE_RELAY_SERVERS`
-  (`RELAY_SERVERS_ENV`, comma-separated, set by `piLaunch` beside the handle, the same list as `mcp.json`; SPI-1199
-  review) and whose `pi.getAllTools()` entry (one per name, the one pi runs) has `sourceInfo.path === "builtin:mcp"` is
-  not asked, because the relay judges it and asks on the thread; without the Patch a relay read would ask once and a
-  write twice. Every other tool is asked as stock t3 asks, including pi's resource tools (`read_mcp_resource`, also from
-  `builtin:mcp`), a tool of another extension under an `mcp__` name, and a `builtin:mcp` tool of a server the relay does
-  not serve this process. A relayed server matches as pi names its tools: `mcp__<server>__` with every character but
-  letters, digits and `_` replaced by `_` (pi 1.5.2 `docs/mcp.md`; the code is `createMcpToolName` in
-  `@earendil-works/pi-mcp`'s `src/naming.ts`, bundled into pi, `.replace(/[^A-Za-z0-9_]/g, "_")`), so `my-docs` is
-  `mcp__my_docs__…` (SPI-1200 review; server names are `[a-z0-9-]+`, `SERVER_NAME`). After the prefix, a name whose
-  rest starts with `_` or holds `__` is asked: it may be the tool of a server whose name only starts like a relayed one
-  (`settings--x` and `settings__x` give `mcp__settings__x__…`, `settings-` gives `mcp__settings___…`; SPI-1201 review).
+- **Where**: `apps/environment/src/agents/cliProfiles.ts` `piMcpJson` writes `$PI_CODING_AGENT_DIR/mcp.json`, pi's
+  user-level file: one `mcpServers.<server>` per stock MCP gateway or headerless public HTTPS server with `url`,
+  `headers.Authorization: "Bearer ${T3_MCP_BEARER_TOKEN}"` (for gateway-routed servers; pi expands `${VAR}` in headers
+  from the process's environment, keeping the token out of `mcp.json`), `timeout`, and `exposure: "deferred"`.
+  `patches/0007-pi-relay-tools-are-judged-by-the-relay.patch`, `T3FLARE_RELAY_SERVERS`, and `T3FLARE_TOOL_HANDLE` were
+  retired with the Direct MCP relay (ADR-0028's 2026-12-09 refinement).
 - **Breaks when**: pi renames `mcp.json` or its keys, drops `${VAR}` expansion in headers, changes the `builtin:mcp`
   source path or `getAllTools`' `sourceInfo`, lets `PI_OFFLINE` stop MCP, stops turning MCP off with `--no-extensions`,
   or reads a project's `mcp.json` without trust; pi changes how it names a server's tool (`mcp__<server>__<tool>`, the

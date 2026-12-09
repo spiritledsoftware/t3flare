@@ -11,12 +11,7 @@
     "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error src test vitest.config.ts",
     "test": "vitest run"
   },
-  "dependencies": {
-    "@t3flare/mcp": "workspace:*",
-    "@t3flare/sandbox-image": "workspace:*",
-    "effect": "catalog:",
-    "typebox": "1.4.4"
-  },
+  "dependencies": {},
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261104.1",
     "@types/node": "catalog:",

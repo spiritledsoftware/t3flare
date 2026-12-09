@@ -8,6 +8,7 @@
 // 2. No third-party secret enters a Container (ADR-0016): stock `McpGateway` only routes servers with a T3-held OAuth
 //    grant; this layer also routes static-header HTTP servers through `/mcp/up/<name>` behind the thread's T3 bearer so
 //    API keys and static Bearer tokens stay in the Environment DO.
+import { SETTINGS_MCP_INTERNAL_URL, SETTINGS_SERVER } from "@t3flare/harness-registry/mcp";
 import {
   mcpServerVariableRecord,
   type ProviderInstanceId,
@@ -67,9 +68,29 @@ export const isHttpsWithoutCredentials = (text: string): boolean => {
   return url.protocol === "https:" && url.username === "" && url.password === "";
 };
 
+/** Whether `text` is t3flare's virtual internal URL for the built-in Settings MCP server (with optional query params). */
+export const isInternalSettingsUrl = (text: string): boolean => {
+  if (!URL.canParse(text)) return false;
+  const url = new URL(text);
+  const expected = new URL(SETTINGS_MCP_INTERNAL_URL);
+  return (
+    url.protocol === expected.protocol &&
+    url.host === expected.host &&
+    url.pathname === expected.pathname &&
+    url.username === "" &&
+    url.password === ""
+  );
+};
+
+/** In-process handler for `/mcp/up/settings` (backed by `handleSettingsMcp`). */
+export type InternalSettingsMcpHandler = (
+  request: Request,
+  caller: { readonly kind: "agent"; readonly thread: string; readonly agent: string },
+) => Promise<Response>;
+
 /**
  * A `FetchHttpClient.Fetch` backed exclusively by the bindings-free `t3flare-mcp` Worker (`MCP_GATEWAY`).
- * Fails closed when unbound or given a non-HTTPS / credentialed URL; never falls back to `globalThis.fetch`.
+ * Fails closed when unbound or given a non-HTTPS / credentialed / internal settings URL; never falls back to `globalThis.fetch`.
  */
 export const makeGatewayFetch =
   (binding: McpGatewayFetchBinding | undefined): typeof globalThis.fetch =>
@@ -81,7 +102,7 @@ export const makeGatewayFetch =
       throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     }
     const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    if (!isHttpsWithoutCredentials(request.url)) {
+    if (!isHttpsWithoutCredentials(request.url) || isInternalSettingsUrl(request.url)) {
       throw new Error(`t3flare: MCP gateway requests go only to https URLs without credentials`);
     }
     return binding.fetch(request);
@@ -195,10 +216,6 @@ export const layerCloudMcpGateway = Layer.effectContext(
 
     const route = Effect.fn("CloudMcpGateway.route")(function* (input: McpGateway.McpGatewayRouteInput) {
       const baseRouted = yield* base.route(input);
-      if (!input.enabled) {
-        yield* removeWhere((threadId) => threadId === input.threadId);
-        return baseRouted;
-      }
       // Keep unstripped input transports by name: stock `base.route` strips `oauth.clientSecret` from un-routed
       // servers, which would cause `gatewayStillAllows` to reject static-header servers that also configure an OAuth
       // client secret.
@@ -207,12 +224,17 @@ export const layerCloudMcpGateway = Layer.effectContext(
       const upstreams = new Map<string, McpGateway.McpGatewayUpstream>();
       const servers: Array<ResolvedMcpServer> = [];
       for (const server of baseRouted.servers) {
-        if (
+        const isInternalSettings =
+          server.name === SETTINGS_SERVER &&
+          server.transport.type === "http" &&
+          isInternalSettingsUrl(server.transport.url);
+        const isStaticHeader =
+          input.enabled &&
           server.transport.type === "http" &&
           !server.transport.url.startsWith(gatewayPrefix) &&
           server.transport.headers.length > 0 &&
-          isHttpsWithoutCredentials(server.transport.url)
-        ) {
+          isHttpsWithoutCredentials(server.transport.url);
+        if (isInternalSettings || isStaticHeader) {
           const original = inputByName.get(server.name);
           const upstreamTransport =
             original !== undefined && original.transport.type === "http" ? original.transport : server.transport;
@@ -364,7 +386,10 @@ const refuse = (status: number, error: string, message: string) =>
  * 2. Requests targeting a static-header server tracked by `StaticHeaderMcpRoutes` are relayed directly with their
  *    configured headers injected on the last hop.
  */
-export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) =>
+export const layerCloudMcpGatewayHttp = (
+  gatewayFetch: typeof globalThis.fetch,
+  settingsMcp?: InternalSettingsMcpHandler,
+) =>
   McpGatewayHttp.layer.pipe(
     Layer.provide(
       Layer.effect(
@@ -379,14 +404,98 @@ export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) 
           const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
           const client = yield* HttpClient.HttpClient;
 
-          const stillAllowed = (threadId: ThreadId, upstream: McpGateway.McpGatewayUpstream) =>
+          const stillAllowed = (
+            threadId: ThreadId,
+            upstream: McpGateway.McpGatewayUpstream,
+            ignoreGatewayToggle = false,
+          ) =>
             Effect.gen(function* () {
+              const current = yield* settings.getSettings;
               return gatewayStillAllows(
-                yield* settings.getSettings,
+                ignoreGatewayToggle ? { ...current, mcpGatewayEnabled: true } : current,
                 yield* projections.getThreadShell(threadId),
                 upstream,
               );
             }).pipe(Effect.orElseSucceed(() => false));
+
+          const handleInternalSettingsRoute = Effect.fn("CloudMcpGatewayHttp.handleInternalSettingsRoute")(function* (
+            request: HttpServerRequest.HttpServerRequest,
+            method: "GET" | "POST" | "DELETE",
+            bearer: string,
+            scope: McpThreadInvocationScope,
+            route: StaticHeaderRoute,
+          ) {
+            if (settingsMcp === undefined) {
+              return refuse(502, "mcp_upstream_unreachable", "The built-in Settings MCP server is unavailable.");
+            }
+            if (!(yield* stillAllowed(scope.thread.threadId, route.upstream, true)) || !(yield* route.active)) {
+              return HttpServerResponse.empty({ status: 404 });
+            }
+            const resolved = yield* registry.resolve(bearer);
+            if (
+              resolved === undefined ||
+              resolved.thread.threadId !== scope.thread.threadId ||
+              resolved.thread.providerSessionId !== scope.thread.providerSessionId
+            ) {
+              return HttpServerResponse.empty({ status: 404 });
+            }
+            let body: Uint8Array | undefined;
+            if (method === "POST") {
+              const declared = Number(request.headers["content-length"] ?? "0");
+              if (declared > MAX_REQUEST_BYTES) return HttpServerResponse.empty({ status: 413 });
+              const read = yield* readBounded(request).pipe(Effect.catchTag("RequestTooLarge", () => Effect.undefined));
+              if (read === undefined) return HttpServerResponse.empty({ status: 413 });
+              body = read;
+            }
+            const forwarded = new Headers();
+            for (const [header, value] of Object.entries(request.headers)) {
+              const lower = header.toLowerCase();
+              if (
+                value !== undefined &&
+                (lower === "accept" ||
+                  lower === "content-type" ||
+                  lower === "last-event-id" ||
+                  lower.startsWith("mcp-"))
+              ) {
+                forwarded.set(header, Array.isArray(value) ? value.join(", ") : value);
+              }
+            }
+            const internalRequest = new Request(route.upstream.transport.url, {
+              method,
+              headers: forwarded,
+              ...(body === undefined ? {} : { body: new Uint8Array(body) }),
+            });
+            const response = yield* Effect.promise(() =>
+              settingsMcp(internalRequest, {
+                kind: "agent",
+                thread: scope.thread.threadId,
+                agent: scope.thread.providerInstanceId,
+              }).catch(
+                () =>
+                  new Response(JSON.stringify({ error: "settings_mcp_failed" }), {
+                    status: 502,
+                    headers: { "content-type": "application/json" },
+                  }),
+              ),
+            );
+            const headers: Record<string, string> = { "cache-control": "no-store, no-transform" };
+            response.headers.forEach((value, header) => {
+              const lower = header.toLowerCase();
+              if (isForwardedResponseHeader(lower) || lower === "allow") headers[lower] = value;
+            });
+            if (response.body !== null) {
+              const stream = Stream.fromReadableStream({
+                evaluate: () => response.body!,
+                onError: (cause) => cause,
+              }).pipe(Stream.interruptWhen(route.ended));
+              return HttpServerResponse.stream(stream, {
+                status: response.status,
+                headers,
+                ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+              });
+            }
+            return HttpServerResponse.empty({ status: response.status, headers });
+          });
 
           const handleStaticRoute = Effect.fn("CloudMcpGatewayHttp.handleStaticRoute")(function* (
             request: HttpServerRequest.HttpServerRequest,
@@ -512,8 +621,13 @@ export const layerCloudMcpGatewayHttp = (gatewayFetch: typeof globalThis.fetch) 
                         const oauthRoute = yield* gateway.upstream(scope, name);
                         if (oauthRoute === undefined) {
                           const route = yield* staticRoutes.upstream(scope, name);
-                          if (route !== undefined && !(yield* oauth.holdsToken(route.upstream))) {
-                            return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
+                          if (route !== undefined) {
+                            if (name === SETTINGS_SERVER && isInternalSettingsUrl(route.upstream.transport.url)) {
+                              return yield* handleInternalSettingsRoute(request, reqMethod, bearer, scope, route);
+                            }
+                            if (!(yield* oauth.holdsToken(route.upstream))) {
+                              return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
+                            }
                           }
                         }
                       }

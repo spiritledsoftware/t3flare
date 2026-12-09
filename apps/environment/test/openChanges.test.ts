@@ -8,7 +8,7 @@ import { type AnswerDeps, answerOpenChange } from "../src/settings/openChanges.t
 import { changesApiOf } from "../src/settings/server.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 import { bodyOf, endpointOf, modern, structuredOf, SUB } from "./settingsEndpointFixture.ts";
-import { CAPPED_LIMITS, flush, NOW, settingsFixture, type SettingsFixture, until } from "./settingsFixture.ts";
+import { CAPPED_LIMITS, flush, NOW, settingsFixture, type SettingsFixture } from "./settingsFixture.ts";
 import { skillMd } from "./skillRepo.fixture.ts";
 
 const OPEN_PER_OWNER = CAPPED_LIMITS.openPerOwner;
@@ -186,20 +186,17 @@ describe("skill digest pinning and cross-door caller isolation", () => {
   afterEach(() => fixture?.dispose());
 
   it("refuses a skill install whose digest changed between ask and apply, keeping nothing", async () => {
-    let release: (() => void) | undefined;
-    fixture = settingsFixture({
-      answer: () => new Promise((resolve) => (release = () => resolve({ decision: "accept" }))),
-    });
+    fixture = settingsFixture();
     const run = fixture;
     const commit = run.github.push("o/r", { "skills/a/SKILL.md": skillMd("a", "Do <b>a</b>."), "skills/a/x.md": "x" });
-    const pending = run.call(run.durable(), "change_skills", {
+    const paused = await run.call(run.durable(), "change_skills", {
       expectedRevision: 0,
       op: "install",
       source: "o/r",
       commit,
       folders: ["skills/a"],
     });
-    await until(() => run.cards.length === 1);
+    expect(paused).toMatchObject({ kind: "result", isError: false, structured: { status: "paused" } });
     const [record] = run.deps.changes.open();
     const item = record!.shown!.items[0]!;
     if (item.kind !== "skills") throw new Error("not a skills item");
@@ -208,24 +205,21 @@ describe("skill digest pinning and cross-door caller isolation", () => {
       shown: { ...record!.shown!, items: [{ ...item, skills: [{ ...item.skills[0]!, digest: "0".repeat(64) }] }] },
     };
     expect(run.deps.changes.replace(record!.id, ["open"], tampered)).toBe(true);
-    release!();
-    await changesApiOf(run.deps).answer(record!.id, {
+    const answered = await changesApiOf(run.deps).answer(record!.id, {
       answerer: { kind: "owner", subject: "owner-sub" },
       action: "approve",
     });
-    const answer = await pending;
-    expect(answer).toMatchObject({ kind: "result", isError: true, structured: { status: "refused" } });
-    expect(answer.kind === "result" ? answer.text : "").toContain("differ from what the owner was shown");
+    expect(answered).toMatchObject({ ok: true, outcome: { state: "failed" } });
+    if (answered.ok) expect(answered.outcome.error).toContain("differ from what the owner was shown");
     expect(run.skills.store.list()).toEqual([]);
     expect(run.deps.changes.get(record!.id)?.state).toBe("failed");
   });
 
   it("a thread whose id equals the owner's sub is another caller: its change is not the Owner client's to see, resume or count", async () => {
-    fixture = settingsFixture({ answer: () => new Promise(() => undefined) });
+    fixture = settingsFixture();
     const run = fixture;
     const endpoint = endpointOf(run);
-    void run.call(run.durable(SUB), "change_environment", { expectedRevision: 0, settings: { containerBudget: 4 } });
-    await until(() => run.cards.length === 1);
+    await run.call(run.durable(SUB), "change_environment", { expectedRevision: 0, settings: { containerBudget: 4 } });
     const [own] = run.deps.changes.open();
     expect(own!.caller).toMatchObject({ door: "own", key: SUB });
     expect(

@@ -44,7 +44,7 @@ import * as path from "node:path";
 
 import { sandboxImageContext } from "@t3flare/sandbox-image";
 
-import { MCP_WORKER_COMPATIBILITY } from "../mcp-worker/src/engine/compatibility.ts";
+import { MCP_WORKER_COMPATIBILITY } from "../mcp-worker/src/compatibility.ts";
 
 import { COMPATIBILITY } from "./build.ts";
 import { type DeploymentSettingName, optionalSetting, requiredSetting } from "./scripts/lib/deploymentSettings.ts";
@@ -268,9 +268,9 @@ export default Alchemy.Stack(
       observability: { enabled: true, logs: { enabled: true, invocationLogs: true } },
     } as never);
 
-    // The MCP Worker (ADR-0028): the MCP SDK's engine, kept out of the agents and Environment
-    // isolates. No bindings (review M3), `global_fetch_strictly_public` (review M5), no URL: only the Environment's
-    // `MCP_ENGINE` binding reaches it. Bundled by alchemy (ADR-0020's refinement: nothing of t3).
+    // The MCP Worker (ADR-0028): runs every outbound HTTP request for stock t3's MCP gateway, `McpClientOAuth`, and
+    // `McpServerIcons`. No bindings, `global_fetch_strictly_public`, no URL: only the Environment's `MCP_GATEWAY`
+    // binding reaches it. Bundled by alchemy (ADR-0020's refinement: nothing of t3).
     const mcpWorker = yield* Cloudflare.Worker("McpWorker", {
       name: mcpName,
       main: path.join(here, "../mcp-worker/src/worker.ts"),
@@ -366,8 +366,6 @@ export default Alchemy.Stack(
         T3FLARE_HOST: host,
         T3FLARE_OWNER_EMAIL: ownerEmail,
         T3FLARE_ACCESS_SERVICE_CLIENT_ID: serviceToken.clientId,
-        MCP_ENGINE: Cloudflare.WorkerEntrypoint(mcpWorker as never, "McpEngine"),
-        MCP_OAUTH: Cloudflare.WorkerEntrypoint(mcpWorker as never, "McpOAuth"),
         MCP_GATEWAY: Cloudflare.WorkerEntrypoint(mcpWorker as never, "McpGatewayFetch"),
         // G11 (ADR-0031): Browser Run, t3's server browser and HTML renders. No recording, no Live View (src/preview).
         BROWSER: Cloudflare.Browser(),
@@ -401,18 +399,7 @@ export default Alchemy.Stack(
         directory: path.join(here, "dist/web"),
         notFoundHandling: "single-page-application",
         // t3's server paths (DEV_PROXIED_PATH_PREFIXES) reach the Worker before the assets.
-        // `/t3flare/oauth/*`: the direct MCP servers' OAuth callback and client document (public; ADR-0026, ADR-0010).
-        runWorkerFirst: [
-          "/api/*",
-          "/ws",
-          "/oauth/*",
-          "/.well-known/*",
-          "/mcp",
-          "/mcp/*",
-          "/_t3flare",
-          "/_t3flare/*",
-          "/t3flare/oauth/*",
-        ],
+        runWorkerFirst: ["/api/*", "/ws", "/oauth/*", "/.well-known/*", "/mcp", "/mcp/*", "/_t3flare", "/_t3flare/*"],
       },
       observability: { enabled: true, logs: { enabled: true, invocationLogs: true } },
     });

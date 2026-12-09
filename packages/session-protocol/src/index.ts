@@ -574,11 +574,14 @@ export interface PendingQuestion {
 // question a server asks during an agent's call, and the caller (the Session, or the CLI relay) only shows it and hands
 // back the owner's answer. Never the agent's to answer.
 
-/** The marker in every MCP question card's request id: the Environment refuses `t3_pending_request` on such ids. */
+/**
+ * The marker in legacy MCP question card request ids: kept so `ownerOnly.ts` still refuses `t3_pending_request`
+ * on any historical id carrying this marker.
+ */
 export const MCP_QUESTION_MARKER = "t3flare-elicit";
 
 /**
- * The marker in every parked card's question id (SPI-1389): only the Owner answers one, as an MCP question's card; the
+ * The marker in every parked card's question id (SPI-1389): only the Owner answers one; the
  * Environment refuses `t3_pending_request` on such ids, so no agent mints an allowance or approves an Open change.
  */
 export const PARK_QUESTION_MARKER = "t3flare-park";
@@ -594,51 +597,11 @@ export interface McpCardQuestion {
   readonly required?: boolean;
 }
 
-/** A card for an MCP server's question: an `mcp-elicitation` approval card, or a `user_input` form card. */
-export interface McpQuestionCard {
-  /** The card's id, `t3flare-elicit-…`: the Session's request id, and part of a CLI card's runtime request id. */
-  readonly id: string;
-  readonly kind: "approval" | "form";
-  readonly server: string;
-  readonly title: string;
-  /** The whole text the owner reads, through `cardText`. */
-  readonly prompt: string;
-  readonly options?: ReadonlyArray<{ readonly decision: ApprovalDecision; readonly label: string }>;
-  readonly questions?: ReadonlyArray<McpCardQuestion>;
-  /** The Settings server's card for an Open change (SPI-1389): the change's id, which a parked card's record keeps. */
-  readonly changeId?: string;
-  /**
-   * The Settings server's card for an Open change approved on its Change page only (SPI-1435): its text as a parked
-   * question shows it, naming the page and why, without the card's "Opened it" button's line.
-   */
-  readonly pagePrompt?: string;
-}
-
 /**
  * The reason of a card's cancel when its CLI agent's turn parked (SPI-1389): the card stays up as a question, and the
- * Owner's answer comes to the thread as a message. An Open change stays open on its Change page.
+ * Owner's answer comes to the thread as a message.
  */
 export const PARKED_REASON = "parked";
-
-/** The owner's answer to a card: a decision, and a form's answers by question id. */
-export interface McpQuestionAnswer {
-  readonly decision: ApprovalDecision;
-  readonly answers?: Readonly<Record<string, unknown>>;
-  /** Why no owner answered (no live turn, withdrawn, parked: `PARKED_REASON`). */
-  readonly reason?: string;
-  /**
-   * The card's CLI turn parked (SPI-1389): the complete tool result the held call is answered with, naming the limit,
-   * in place of whatever the server answers the cancel with.
-   */
-  readonly parked?: string;
-}
-
-/** The caller's side of an MCP call's questions, passed with the call (Workers RPC carries the functions). */
-export interface McpAsker {
-  readonly ask: (card: McpQuestionCard) => Promise<McpQuestionAnswer>;
-  /** The server stopped waiting: the card closes. */
-  readonly withdraw: (cardId: string) => void | Promise<void>;
-}
 
 export interface SessionState {
   readonly sessionId: string;

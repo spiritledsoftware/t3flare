@@ -4,8 +4,6 @@
 //
 // - the git credential helper's token request (`CREDENTIAL_PATH`, ADR-0013), passed to the Workspace DO as a bodiless GET
 //   (there is no `/t3flare/model-key` route: it answers 404 as any unknown path);
-// - the CLI agents' MCP relay (`/t3flare/mcp/<server>`, ADR-0028): one MCP message per request, with the process's
-//   tool handle, to the Workspace DO and on to the Environment DO;
 // - the CLI agents' model relay (`/t3flare/model/<endpointId>/…`, SPI-1167): the Workspace DO checks the process's model
 //   handle and gets the endpoint's target from the Environment DO; the request is streamed from here to the endpoint
 //   and its answer back, so no Durable Object holds a long stream. Each answer's class goes back to the Workspace DO as
@@ -16,7 +14,6 @@ import { WorkspaceProxy as ComputerWorkspaceProxy } from "@cloudflare/computer";
 import { isRelayTargetId, MODEL_RELAY_PREFIX, MODEL_ROUTED_ID } from "@t3flare/models/relay";
 
 import { type EnvironmentDO, environmentStub, limitsSender, usageSender } from "./environment.ts";
-import { handleRelayRequest, isRelayPath } from "./workspace/mcpRelay.ts";
 import { handleModelRelay, isModelRelayPath, workspaceRelayDeps } from "./workspace/modelRelay.ts";
 import { CREDENTIAL_PATH, type WorkspaceDO } from "./workspace/WorkspaceDO.ts";
 
@@ -29,9 +26,8 @@ interface ProxyEnv {
 export class WorkspaceProxy extends ComputerWorkspaceProxy {
   override async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
-    const relay = isRelayPath(pathname);
     const modelRelay = isModelRelayPath(pathname);
-    if (pathname !== CREDENTIAL_PATH && !relay && !modelRelay) return super.fetch(request);
+    if (pathname !== CREDENTIAL_PATH && !modelRelay) return super.fetch(request);
     const { binding, id, name } = this.ctx.props;
     // SAFETY: computer types the proxy's `env` as `unknown`; it is this Worker's env, which `ProxyEnv` describes.
     const env = this.env as ProxyEnv;
@@ -68,16 +64,6 @@ export class WorkspaceProxy extends ComputerWorkspaceProxy {
           }),
         );
         return new Response("t3flare: the model relay failed\n", { status: 502 });
-      });
-    }
-    if (relay) {
-      return handleRelayRequest(request, {
-        relay: (input) => workspace.mcpRelay(input),
-        cancel: (askId) => void workspace.cancelMcpAsk({ askId }).catch(() => undefined),
-        newId: () => crypto.randomUUID(),
-      }).catch((error: unknown) => {
-        console.warn(JSON.stringify({ t3flare: "mcp-relay-failed", error: String(error) }));
-        return new Response("t3flare: the MCP relay failed\n", { status: 502 });
       });
     }
     return workspace.fetch(new Request(request.url, { method: "GET" }));

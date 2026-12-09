@@ -4,11 +4,10 @@
 import { describe, expect, it } from "vitest";
 
 import { harnessStore } from "../src/harness/store.ts";
-import { McpHost } from "../src/mcp/host.ts";
 import { DURABLE_AGENT, durableModes, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
-import { settingsChanges } from "../src/settings/changes.ts";
 import type { OwnCaller } from "../src/settings/caller.ts";
-import { NO_MODES_REFUSAL, settingsCall } from "../src/settings/server.ts";
+import { settingsChanges } from "../src/settings/changes.ts";
+import { NO_MODES_REFUSAL, settingsOwnerCall } from "../src/settings/server.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
 describe("Settings server caller mode isolation and fail-closed writes", () => {
@@ -31,31 +30,28 @@ describe("Settings server caller mode isolation and fail-closed writes", () => {
       delete: (key: string) => map.delete(key),
     };
     const store = harnessStore(kv);
-    const host: McpHost = new McpHost({
-      kv,
-      engine: undefined,
-      settings: () => store.load(),
-      settingsServer: (input) =>
-        settingsCall(
-          {
-            ops: { store, mcp: host, now: () => 0 },
-            modes: (caller) => (caller.thread === undefined ? undefined : durableModes(caller.thread)),
-            changes: settingsChanges(nodeSqlStorage(), { now: () => 0 }),
-            origin: () => undefined,
-          },
-          input,
-        ),
-    });
+    const deps = {
+      ops: { store, now: () => 0 },
+      modes: (caller: OwnCaller) => (caller.thread === undefined ? undefined : durableModes(caller.thread)),
+      changes: settingsChanges(nodeSqlStorage(), { now: () => 0 }),
+      origin: () => undefined,
+    };
     const call = (tool: string, args: Record<string, unknown>) =>
-      host.call({
-        server: "settings",
+      settingsOwnerCall(deps, {
+        caller: { door: "own", kind: "agent", key: "own", thread: "own", agent: DURABLE_AGENT },
         tool,
         args,
-        caller: { door: "own", thread: "own", agent: DURABLE_AGENT } as OwnCaller,
+        mode: "model",
       });
-    expect(await call("get_settings", { entity: "environment" })).toMatchObject({ kind: "result", isError: false });
+    expect(await call("get_settings", { entity: "environment" })).toMatchObject({
+      kind: "result",
+      answer: { kind: "result", isError: false },
+    });
     const refused = await call("change_environment", { expectedRevision: 0, settings: { containerIdleMinutes: 1 } });
-    expect(refused.kind === "result" ? refused.text : refused.message).toBe(NO_MODES_REFUSAL);
+    expect(refused).toMatchObject({
+      kind: "result",
+      answer: { kind: "result", isError: true, text: NO_MODES_REFUSAL },
+    });
     const owner = {};
     noteDurableModes("own", { runtimeMode: "full-access", interactionMode: "default" }, owner);
     try {
@@ -63,7 +59,7 @@ describe("Settings server caller mode isolation and fail-closed writes", () => {
         await call("change_environment", { expectedRevision: 0, settings: { containerIdleMinutes: 1 } }),
       ).toMatchObject({
         kind: "result",
-        isError: false,
+        answer: { kind: "result", isError: false },
       });
     } finally {
       forgetDurableModes("own", owner);

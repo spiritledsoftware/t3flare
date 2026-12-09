@@ -287,6 +287,14 @@ for (const button of document.querySelectorAll("button[data-tools-preset]")) {
     if (await post("/_t3flare/settings/api/tools", { preset }, button)) done();
   });
 }
+// Agent elicitation mode for the built-in Settings server (model, browser, native).
+for (const select of document.querySelectorAll("select[data-agent-elicitation-mode]")) {
+  select.addEventListener("change", async () => {
+    const body = { op: "server", server: "settings", elicitationMode: select.value };
+    if (await post("/_t3flare/settings/api/mcp", body, select)) done();
+    else select.value = select.querySelector("option[selected]").value;
+  });
+}
 // The Owner clients' modes (ADR-0035's 2026-11-15 refinement): set here alone, at the client's next request.
 for (const select of document.querySelectorAll("select[data-client-mode]")) {
   select.addEventListener("change", async () => {
@@ -299,62 +307,6 @@ for (const button of document.querySelectorAll("button[data-client-remove]")) {
   button.addEventListener("click", async () => {
     if (!confirm("Forget the client " + button.dataset.clientName + "? It is listed again, in browser, at its next request.")) return;
     if (await post("/_t3flare/settings/api/mcp/clients", { key: button.dataset.clientKey, clientName: button.dataset.clientName, remove: true }, button)) done();
-  });
-}
-for (const button of document.querySelectorAll("button[data-mcp-test]")) {
-  button.addEventListener("click", async () => {
-    const server = button.dataset.mcpTest;
-    const out = document.querySelector('[data-test-result="' + CSS.escape(server) + '"]');
-    out.dataset.tone = "";
-    out.textContent = "Testing…";
-    const response = await post("/_t3flare/settings/api/mcp/test", { server }, button);
-    busy(button, false);
-    if (response === undefined) { out.textContent = ""; return; }
-    const answer = await response.json();
-    if (answer.status === "ok") {
-      out.dataset.tone = "ok";
-      out.textContent = "Listed " + answer.tools + (answer.tools === 1 ? " tool" : " tools") + (answer.refused > 0 ? " (" + answer.refused + " refused)" : "") + " in " + answer.ms + " ms. Reload to see them.";
-    } else {
-      out.dataset.tone = "err";
-      out.textContent = "Failed: " + (answer.error || answer.status);
-    }
-  });
-}
-for (const button of document.querySelectorAll("button[data-mcp-oauth]")) {
-  button.addEventListener("click", async () => {
-    const response = await post("/_t3flare/settings/api/mcp/oauth", { server: button.dataset.mcpOauth }, button);
-    busy(button, false);
-    if (response === undefined) return;
-    const answer = await response.json();
-    const target = new URL(answer.authorizationUrl);
-    if (target.protocol !== "https:") { notify("err", "The sign-in URL is not https; not opened."); return; }
-    window.open(target.toString(), "_blank", "noopener,noreferrer");
-    notify("ok", "Finish signing in to " + button.dataset.mcpOauth + " in the new tab, then reload this page.");
-  });
-}
-const adding = document.querySelector("form[data-mcp-add]");
-if (adding !== null) {
-  const kinds = adding.querySelectorAll("[name=auth]");
-  const headerFields = adding.querySelector("[data-header-fields]");
-  const kind = () => adding.querySelector("[name=auth]:checked").value;
-  const showHeader = () => {
-    const on = kind() === "header";
-    headerFields.hidden = !on;
-    for (const input of headerFields.querySelectorAll("input")) input.disabled = !on;
-  };
-  for (const input of kinds) input.addEventListener("change", showHeader);
-  showHeader();
-  adding.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const field = (name) => adding.querySelector("[name=" + name + "]").value.trim();
-    const body = { server: field("server"), url: field("url"), auth: { kind: kind() } };
-    if (body.auth.kind === "header") {
-      body.auth.header = field("header");
-      body.value = adding.querySelector("[name=value]").value;
-    }
-    const response = await post("/_t3flare/settings/api/mcp/servers", body, adding.querySelector("[type=submit]"));
-    adding.querySelector("[name=value]").value = "";
-    if (response !== undefined) done();
   });
 }
 // A Variables list's rows as [{ name, value, secret }]; a row with neither a name nor a value is skipped. A stored

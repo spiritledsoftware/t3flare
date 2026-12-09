@@ -32,18 +32,19 @@ import {
   describeGlobalMise,
   ENVIRONMENT_SETTINGS,
   EXTENSIONS,
-  ignoredServersOf,
+  mcpServersOf,
+  mcpToolName,
+  ownEntry,
   PAGE_TOKEN_HOURS,
   readStoredEnvironment,
   resolveHarness,
+  SETTINGS_SERVER,
   type ToolsChange,
 } from "@t3flare/harness-registry";
 
 import type { AccessCaller } from "../access.ts";
 import type { ValueSealer } from "../credentials/sealed.ts";
-import type { McpHost } from "../mcp/host.ts";
-import type { HarnessOAuth } from "./oauth.ts";
-import type { HarnessSecrets } from "./secrets.ts";
+import { SETTINGS_TOOLS } from "../settings/tools.ts";
 import { resolvedForRead } from "./variableSeal.ts";
 
 import { decodeHarnessChange, decodeMcpChange } from "./changeBodies.ts";
@@ -67,10 +68,7 @@ import {
 import { containerCostTable } from "./containerCost.ts";
 import { csrfToken, csrfValid } from "./csrf.ts";
 import {
-  type AddServer,
-  addMcpServer,
   auditPage,
-  beginMcpSignIn,
   changeEnvironment,
   changeExtension,
   changeTools,
@@ -79,8 +77,6 @@ import {
   type OpOptions,
   type OpsDeps,
   type Outcome,
-  setMcpHeader,
-  testMcpServer,
 } from "./ops.ts";
 import { purgeNow, restore, stop, type ActionOutcome, type WorkspacesApi } from "../agents/workspaceActions.ts";
 import { confirmNameOf, sweepPreview, workspacesView } from "../agents/workspaceView.ts";
@@ -108,14 +104,8 @@ export interface HarnessDeps {
   /** The t3 host as configured (`T3FLARE_HOST`): what `Origin` must name. */
   readonly host: string;
   readonly store: HarnessStore;
-  /** The MCP host (ADR-0028): the servers' inventories and their test. */
-  readonly mcp?: Pick<McpHost, "servers" | "inventory" | "tools" | "list" | "forget">;
-  /** Direct servers' write-only secrets (part 4). */
-  readonly secrets?: HarnessSecrets;
   /** Seals a secret Variable's value with the Stage's credentials key (ADR-0046). */
   readonly variableSealer?: ValueSealer;
-  /** OAuth sign-ins (review M4). */
-  readonly oauth?: Pick<HarnessOAuth, "begin" | "status" | "forget">;
   readonly now?: () => number;
   /** The Container budget DO's state (ADR-0032): its leases, each with the Workspace that holds it when known. */
   readonly budget?: () => Promise<{
@@ -192,32 +182,27 @@ export const runningContainers = async (
   }
 };
 
-/** The MCP server set as the panel shows it: settings (no secret), inventory state, tools with classes. */
+/** The built-in Settings MCP server as the panel shows it. */
 export const mcpOverview = async (deps: HarnessDeps) => {
-  if (deps.mcp === undefined) return [];
-  const rows = [];
-  for (const [name, server] of Object.entries(deps.mcp.servers())) {
-    const inventory = deps.mcp.inventory(name);
-    const { tools, refused } = await deps.mcp.tools(name, server, inventory);
-    rows.push({
-      name,
+  const server = mcpServersOf(deps.store.load())[SETTINGS_SERVER]!;
+  return [
+    {
+      name: SETTINGS_SERVER,
       setting: server,
-      ...(server.auth?.kind === "header" && deps.secrets !== undefined
-        ? { secret: deps.secrets.mark(name, "header") }
-        : {}),
-      ...(server.auth?.kind === "oauth" && deps.oauth !== undefined ? { oauth: deps.oauth.status(name) } : {}),
-      status: inventory.status,
-      listedAt: inventory.listedAt > 0 ? inventory.listedAt : null,
-      error: inventory.error ?? null,
-      tools: tools.map(({ inputSchema: _schema, ...tool }) => tool),
-      overrides: Object.fromEntries(
-        Object.entries(server.classes ?? {}).filter(([, value]) => value === "read" || value === "write"),
-      ),
+      status: "ok",
+      listedAt: null,
+      error: null,
+      tools: SETTINGS_TOOLS.map((tool) => ({
+        name: mcpToolName(SETTINGS_SERVER, tool.name),
+        upstream: tool.name,
+        class: tool.class,
+        hinted: tool.class,
+        exposure: ownEntry(server.toolExposure, tool.name) ?? server.exposure,
+      })),
       toolExposure: server.toolExposure ?? {},
-      refused,
-    });
-  }
-  return rows;
+      refused: [],
+    },
+  ];
 };
 
 export const isSettingsPagePath = (pathname: string) =>
@@ -242,7 +227,6 @@ const callerName = (caller: AccessCaller) => (caller.kind === "owner" ? `owner:$
 /** The panel's Status (the Settings server's `get_status` reads it too). */
 export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills">) => {
   const stored = deps.store.load();
-  const ignored = ignoredServersOf(stored);
   const read = deps.store.lastRead();
   const environmentRead = deps.store.lastEnvironmentRead();
   const globalMise = deps.store.lastGlobalMise();
@@ -264,12 +248,6 @@ export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills">) => {
     "Base snapshot": baseBuild === undefined ? null : describeBaseBuild(baseBuild),
     Skills: skillsStatus(deps),
     "last Environment skill set refused": latestRefusal(deps) ?? null,
-    // A server stored under the Settings server's reserved name or kind (plan D2): ignored until the next MCP change drops it.
-    ...(ignored.length === 0
-      ? {}
-      : {
-          "ignored MCP servers": `${ignored.join(", ")}: stored under a name or kind reserved for the Settings server; add again under another name`,
-        }),
   };
 };
 
@@ -477,10 +455,6 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     `${SETTINGS_PAGE_PATH}/api/tools`,
     `${SETTINGS_PAGE_PATH}/api/environment`,
     `${SETTINGS_PAGE_PATH}/api/mcp`,
-    `${SETTINGS_PAGE_PATH}/api/mcp/test`,
-    `${SETTINGS_PAGE_PATH}/api/mcp/servers`,
-    `${SETTINGS_PAGE_PATH}/api/mcp/oauth`,
-    `${SETTINGS_PAGE_PATH}/api/mcp/secret`,
   ];
   const skillsRoute = SKILLS_WRITE_ROUTES.find((route) => path === `${SETTINGS_PAGE_PATH}/api/skills${route}`);
   const endpointsRoute =
@@ -610,13 +584,6 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       ),
     );
   }
-  if (path === `${SETTINGS_PAGE_PATH}/api/mcp/test`) {
-    // The test's answer has no `ok`, as before the ops moved out.
-    const tested = await testMcpServer(ops, typeof body?.server === "string" ? body.server : "", options);
-    if (!tested.ok) return refused(tested.status, tested.error);
-    const { ok: _ok, ...shown } = tested;
-    return json(shown);
-  }
   if (path === `${SETTINGS_PAGE_PATH}/api/mcp`) {
     if (body === undefined || typeof body.op !== "string" || typeof body.server !== "string")
       return refused(400, "the body is one change: { op, server, … }");
@@ -624,30 +591,6 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     if (!decoded.ok) return refused(400, `the body is one change: { op, server, … }: ${decoded.error}`);
     return answer(changeMcp(ops, decoded.change, options));
   }
-  if (path === `${SETTINGS_PAGE_PATH}/api/mcp/servers`) {
-    return answer(
-      await addMcpServer(
-        ops,
-        {
-          server: typeof body?.server === "string" ? body.server : "",
-          url: typeof body?.url === "string" ? body.url : "",
-          auth: (body?.auth ?? { kind: "none" }) as AddServer["auth"],
-          ...(typeof body?.value === "string" ? { value: body.value } : {}),
-        },
-        options,
-      ),
-    );
-  }
-  if (path === `${SETTINGS_PAGE_PATH}/api/mcp/oauth`)
-    return answer(await beginMcpSignIn(ops, typeof body?.server === "string" ? body.server : "", options));
-  if (path === `${SETTINGS_PAGE_PATH}/api/mcp/secret`)
-    return answer(
-      await setMcpHeader(
-        ops,
-        { server: typeof body?.server === "string" ? body.server : "", value: body?.value },
-        options,
-      ),
-    );
   if (body === undefined || typeof body.extension !== "string")
     return refused(400, "the body is one change: { extension, enabled?, settings? }");
   const decoded = decodeHarnessChange(changeOf(body));
@@ -820,10 +763,7 @@ const changeOf = (body: Record<string, unknown>): Record<string, unknown> => {
 const opsOf = (deps: HarnessDeps): OpsDeps => ({
   store: deps.store,
   now: () => deps.now?.() ?? Date.now(),
-  ...(deps.mcp === undefined ? {} : { mcp: deps.mcp }),
-  ...(deps.secrets === undefined ? {} : { secrets: deps.secrets }),
   ...(deps.variableSealer === undefined ? {} : { variableSealer: deps.variableSealer }),
-  ...(deps.oauth === undefined ? {} : { oauth: deps.oauth }),
   ...(deps.skills === undefined ? {} : { skills: deps.skills }),
   ...(deps.sweepSettingsChanged === undefined ? {} : { sweepSettingsChanged: deps.sweepSettingsChanged }),
   ...(deps.baseInputsChanged === undefined ? {} : { baseInputsChanged: deps.baseInputsChanged }),

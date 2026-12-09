@@ -30,13 +30,17 @@
 //     stream, held until the response POST, the stream's end (which withdraws the change) or the change's expiry.
 //   - `model` (M5b): the result is Executor's Pause at once (every version), and `resume`, listed in this mode alone,
 //     answers it. A change that needs the page gets the link, never a Pause.
-import { DO_VALUE_BYTES, MAX_OPEN_PER_CALLER, withoutHidden } from "@t3flare/harness-registry";
+import {
+  DO_VALUE_BYTES,
+  MAX_OPEN_PER_CALLER,
+  settingsServerElicitationModeOf,
+  withoutHidden,
+} from "@t3flare/harness-registry";
 import { sha256Hex } from "@t3flare/skills";
 
-import type { AccessCaller } from "../access.ts";
 import { canonicalJson } from "../mcp/canonical.ts";
-import type { McpCallAnswer } from "../mcp/host.ts";
-import { OFF_MESSAGE, type OwnerCaller } from "./caller.ts";
+import { type EndpointCaller, OFF_MESSAGE, type SettingsMcpCaller } from "./caller.ts";
+import type { SettingsCallAnswer } from "./types.ts";
 import { type ChangeRecord, isChangeId, isOpen, OWNER_MODES, type OwnerMode } from "./changes.ts";
 import { CLIENT_NAME_MAX, clientNameOf, type OwnerClients } from "./clients.ts";
 import { type ChangeOutcome, closeOrSettle, outcomeOf, waitForChange } from "./openChanges.ts";
@@ -276,7 +280,7 @@ const readBody = async (request: Request): Promise<{ readonly text: string } | u
 };
 
 /** A `tools/call` result from the server's answer (plan D11: text and `structuredContent`). */
-const toolResult = (answer: McpCallAnswer): Json =>
+const toolResult = (answer: SettingsCallAnswer): Json =>
   answer.kind === "result"
     ? {
         content: [{ type: "text", text: answer.text }],
@@ -285,7 +289,7 @@ const toolResult = (answer: McpCallAnswer): Json =>
       }
     : { content: [{ type: "text", text: answer.message }], structuredContent: { status: "refused" }, isError: true };
 
-const refusedResult = (text: string): McpCallAnswer => ({
+const refusedResult = (text: string): SettingsCallAnswer => ({
   kind: "result",
   isError: true,
   text,
@@ -342,15 +346,22 @@ const headerMismatch = (headers: Headers, version: unknown, method: string, name
  */
 export const handleSettingsMcp = async (
   request: Request,
-  caller: AccessCaller,
+  caller: SettingsMcpCaller,
   deps: EndpointDeps,
 ): Promise<Response> => {
   const server = deps.server;
   const holds = deps.holds ?? ISOLATE_HOLDS;
   const now = deps.now ?? server.ops.now;
-  const key = caller.kind === "owner" ? caller.subject : "service-token";
+  const door = caller.kind === "agent" ? "own" : "owner";
+  const key = caller.kind === "agent" ? caller.thread : caller.kind === "owner" ? caller.subject : "service-token";
   const log = (event: Record<string, unknown>) =>
-    server.log?.({ via: "mcp", door: "owner", principal: caller.kind, ...event });
+    server.log?.({
+      via: "mcp",
+      door,
+      principal: caller.kind,
+      ...(caller.kind === "agent" ? { thread: caller.thread, agent: caller.agent } : {}),
+      ...event,
+    });
   const refuse = (status: number, reason: string, response: Response) => {
     log({ t3flare: "settings-refused", reason, status });
     return response;
@@ -381,10 +392,11 @@ export const handleSettingsMcp = async (
     );
   }
   /**
-   * The request's Elicitation mode (plan D12): the query's, else the panel's for this key and client name, else
-   * `browser`. Records the client as seen either way.
+   * The request's Elicitation mode (plan D12): the query's, else for own agents the Settings server's elicitationMode
+   * (default `model`), else for external Owner clients the panel's per-client mode (default `browser`).
    */
   const modeOf = (clientInfoName: unknown): OwnerMode => {
+    if (caller.kind === "agent") return explicit ?? settingsServerElicitationModeOf(server.ops.store.load());
     const clientName = clientNameOf(clientInfoName);
     const kept = clientName === undefined ? undefined : deps.clients?.seen(key, clientName);
     return explicit ?? kept ?? "browser";
@@ -420,12 +432,7 @@ export const handleSettingsMcp = async (
     const change = verdict.payload.change;
     const record = typeof change === "string" && isChangeId(change) ? server.changes.get(change) : undefined;
     const action = objectOf(message.result)?.action;
-    if (
-      record !== undefined &&
-      record.caller.door === "owner" &&
-      record.caller.key === key &&
-      record.mode === "native"
-    ) {
+    if (record !== undefined && record.caller.door === door && record.caller.key === key && record.mode === "native") {
       // `native` (plan D12): the form's answer. `accept` applies the change (by `client`), `decline` declines it, `cancel`
       // withdraws it; the held call then writes its result. A response in another mode than the change's is refused:
       // the mode is this request's (its session's client name), so a client the owner moved off `native` since cannot
@@ -459,8 +466,13 @@ export const handleSettingsMcp = async (
         log({ t3flare: "settings-refused", reason: "no-live-stream", change: record.id });
         return new Response(null, { status: 202, headers: NO_STORE });
       }
-      if (action === "accept" || action === "decline")
-        await answerOwnerChange(server, record, { kind: caller.kind, key }, "client", action);
+      if (action === "accept" || action === "decline") {
+        const answerCaller: EndpointCaller =
+          caller.kind === "agent"
+            ? { door: "own", kind: "agent", key, thread: caller.thread, agent: caller.agent }
+            : { door: "owner", kind: caller.kind, key };
+        await answerOwnerChange(server, record, answerCaller, "client", action);
+      }
       // `cancel`, or a JSON-RPC error in place of a result (the client could not ask): withdrawn, so the held call ends.
       else if (action === "cancel" || "error" in message) await withdrawOwnerChange(server, record.id);
       return new Response(null, { status: 202, headers: NO_STORE });
@@ -468,7 +480,7 @@ export const handleSettingsMcp = async (
     // In `browser`, `accept` means only "opened it"; `decline` and `cancel` withdraw the change if it is still open.
     if (
       record !== undefined &&
-      record.caller.door === "owner" &&
+      record.caller.door === door &&
       record.caller.key === key &&
       record.mode === "browser" &&
       (action === "decline" || action === "cancel")
@@ -662,12 +674,22 @@ export const handleSettingsMcp = async (
     return json(rpcError(id, -32602, `Unknown tool: ${typeof name === "string" ? name : "(none)"}`));
   const args = params.arguments === undefined ? {} : objectOf(params.arguments);
   if (args === undefined) return json(rpcError(id, -32602, "arguments is an object"));
-  const owner: OwnerCaller = {
-    door: "owner",
-    kind: caller.kind,
-    key,
-    ...(context.client === undefined ? {} : { client: context.client }),
-  };
+  const owner: EndpointCaller =
+    caller.kind === "agent"
+      ? {
+          door: "own",
+          kind: "agent",
+          key,
+          thread: caller.thread,
+          agent: caller.agent,
+          ...(context.client === undefined ? {} : { client: context.client }),
+        }
+      : {
+          door: "owner",
+          kind: caller.kind,
+          key,
+          ...(context.client === undefined ? {} : { client: context.client }),
+        };
   if (isResume) return reply(toolResult(await ownerResume(server, { args, caller: owner })));
   // The mode this request opens a change in (plan D12's fallbacks): `native` with no form elicitation declared is
   // `browser` for this request; a change that needs the page is `browser` whatever was asked (the server decides that).
@@ -731,7 +753,7 @@ export const handleSettingsMcp = async (
     readonly question: Json;
     readonly waiting: { readonly progress: string; readonly comment: string };
     readonly totalMs: number;
-    readonly finish: (outcome: ChangeOutcome | undefined) => McpCallAnswer | Promise<McpCallAnswer>;
+    readonly finish: (outcome: ChangeOutcome | undefined) => SettingsCallAnswer | Promise<SettingsCallAnswer>;
     readonly onCut?: () => Promise<void>;
   }): Response => {
     const releaseWork = deps.work?.() ?? (() => undefined);
@@ -961,7 +983,7 @@ export const handleSettingsMcp = async (
         : undefined;
     const problem =
       stateProblem ??
-      (record === undefined || record.caller.door !== "owner" || record.caller.key !== key
+      (record === undefined || record.caller.door !== door || record.caller.key !== key
         ? ("gone" as const)
         : undefined);
     if (problem !== undefined || record === undefined) {

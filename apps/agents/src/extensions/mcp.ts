@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { CodemodeNamespace } from "@earendil-works/pi-durable/codemode";
 import { decideCall, serverInstructionsBlock, type ToolClass } from "@t3flare/harness-registry/mcp";
-import type { InteractionMode, McpAsker, RuntimeMode } from "@t3flare/session-protocol";
+import type { InteractionMode, RuntimeMode } from "@t3flare/session-protocol";
 
 import { cardText } from "./cardText.ts";
 import { type ApprovalStore, askOwner, cutOffResult, STARTED_MEMO } from "./permissions.ts";
@@ -62,14 +62,7 @@ export interface McpHostOfSession {
     readonly tool: string;
     readonly args: Readonly<Record<string, unknown>>;
     readonly judged: ToolClass;
-    readonly asker?: McpAsker;
-    /** The tool call's id, by which `stop` names it (the Settings server's calls, ADR-0035 plan D9). */
-    readonly callId?: string;
   }) => Promise<McpCallAnswer>;
-  /** The call `callId` was stopped (Stop): the Environment withdraws the Settings server's Open change it holds (plan D9). */
-  readonly stop?: (callId: string) => void;
-  /** The cards for the server's questions during this call (SPI-1079); closed when the call is stopped. */
-  readonly asker?: (callId: string, signal: AbortSignal | undefined) => McpAsker;
 }
 
 const result = (text: string, isError: boolean, details: Record<string, string>) => ({
@@ -100,8 +93,8 @@ const toolOf = (
       });
       if (verdict.kind === "refuse") return result(verdict.reason, true, details);
       if (tool.class === "write" && (await api.memo<boolean>(STARTED_MEMO, context)) === true) return cutOffResult();
-      // The Settings server judges its own writes and asks with one card of its own (ADR-0035, plan D7): this tool keeps
-      // only plan mode's refusal for it, and raises no card.
+      // The Settings server judges its own writes using its configured elicitation mode (model / browser / native):
+      // this tool keeps only plan mode's refusal for it and raises no blocking approval card.
       if (verdict.kind === "ask" && server.kind !== "settings") {
         const declined = await askOwner(
           host.store,
@@ -119,26 +112,12 @@ const toolOf = (
         if (declined !== undefined) return declined;
       }
       if (tool.class === "write") await api.memo(STARTED_MEMO, true, context);
-      // A server's question during the call is shown to the owner as a card; only the owner's answer goes back (SPI-1079).
-      const asker = host.asker?.(api.callId, context.abortSignal);
-      // The Settings server holds its call for the owner's answer (plan D9): a Stop reaches it by the call's id, since
-      // the call is an RPC that carries no cancellation, and withdraws its Open change.
-      const stoppable = server.kind === "settings" && host.stop !== undefined;
-      const onStop = () => host.stop?.(api.callId);
-      if (stoppable) context.abortSignal?.addEventListener("abort", onStop, { once: true });
-      let answer: McpCallAnswer;
-      try {
-        answer = await host.call({
-          server: server.name,
-          tool: tool.upstream,
-          args,
-          judged: tool.class,
-          ...(asker === undefined ? {} : { asker }),
-          ...(stoppable ? { callId: api.callId } : {}),
-        });
-      } finally {
-        if (stoppable) context.abortSignal?.removeEventListener("abort", onStop);
-      }
+      const answer = await host.call({
+        server: server.name,
+        tool: tool.upstream,
+        args,
+        judged: tool.class,
+      });
       if (answer.kind === "unavailable") return result(answer.message, true, details);
       return result(answer.text, answer.isError, details);
     },

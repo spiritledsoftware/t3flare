@@ -75,7 +75,6 @@ import { EMPTY_ENDPOINTS, type ModelEndpoints } from "@t3flare/models/endpoints"
 import type { UsageEntry } from "@t3flare/models/usage";
 import { jsonTextBytes } from "@t3flare/session-protocol";
 import { CliSpawn, CliTurn, type CliSessions, wrapCliAdapter } from "./wrapper.ts";
-import { relayUrl } from "../../agents/cliProfiles.ts";
 import { workersLog } from "../../platform/workersLog.ts";
 
 export type AcpCliDriverEnv =
@@ -114,20 +113,17 @@ const isHttpMcpServer = (
   "type" in server && server.type === "http";
 
 /**
- * Merges t3flare's MCP relay servers with HTTP MCP servers from t3's ACP adapter (`t3-code` and MCP gateway servers).
- * Drops stdio/ACP bridge entries (never run in a Container) and prevents gateway entries from shadowing relay servers.
+ * Merges HTTP MCP servers from t3's ACP adapter (`t3-code` and MCP gateway servers, including `settings`).
+ * Drops stdio/ACP bridge entries (never run in a Container) and reserved server names that cannot shadow `t3-code`.
  */
 export const mergeAcpMcpActivation = (
-  relayServers: ReadonlyArray<EffectAcpSchema.McpServer>,
   t3Own: ReadonlyArray<EffectAcpSchema.McpServer>,
   activationHttpMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
 ): AcpSessionRuntime.AcpSessionActivationOptions => {
-  const blockedNames = new Set([...RESERVED_SERVER_NAMES, ...relayServers.map((server) => server.name)]);
   const httpServers = (activationHttpMcpServers ?? []).filter(isHttpMcpServer);
   const t3FromActivation = httpServers.find((server) => server.name === "t3-code");
-  const gatewayHttpServers = httpServers.filter((server) => !blockedNames.has(server.name));
+  const gatewayHttpServers = httpServers.filter((server) => !RESERVED_SERVER_NAMES.has(server.name));
   const merged: ReadonlyArray<EffectAcpSchema.McpServer> = [
-    ...relayServers,
     ...(t3FromActivation === undefined ? t3Own : [t3FromActivation]),
     ...gatewayHttpServers,
   ];
@@ -138,8 +134,8 @@ export const mergeAcpMcpActivation = (
 const spawnRuntime = (cli: AcpCli) => (input: AcpAdapterV2RuntimeInput) =>
   Effect.gen(function* () {
     // t3's environment and policy are not passed on: the profile decides the environment (4a §4.6) and the flavor applies
-    // the policy. Stdio/ACP MCP bridges are dropped (never run in a Container), while HTTP MCP servers (`t3-code`,
-    // t3flare's relay servers, and MCP gateway upstreams) are kept.
+    // the policy. Stdio/ACP MCP bridges are dropped (never run in a Container), while HTTP MCP servers (`t3-code` and
+    // MCP gateway upstreams) are kept.
     const {
       processEnvironment,
       runtimePolicy: _policy,
@@ -163,24 +159,7 @@ const spawnRuntime = (cli: AcpCli) => (input: AcpAdapterV2RuntimeInput) =>
             } as EffectAcpSchema.McpServer,
           ]
         : [];
-    // ADR-0028: the MCP relay's third-party servers, with this session's process's tool handle (per process, review H2),
-    // on every session/new, load, resume and fork.
-    const session = yield* CliSpawn;
-    const relayServers: ReadonlyArray<EffectAcpSchema.McpServer> =
-      session === undefined
-        ? []
-        : environmentServices()
-            .relayServers()
-            .map(
-              (name) =>
-                ({
-                  type: "http" as const,
-                  name,
-                  url: relayUrl(name),
-                  headers: [{ name: "Authorization", value: `Bearer ${session.toolHandle}` }],
-                }) as EffectAcpSchema.McpServer,
-            );
-    const initialActivation = mergeAcpMcpActivation(relayServers, t3Own, inputHttpMcpServers);
+    const initialActivation = mergeAcpMcpActivation(t3Own, inputHttpMcpServers);
     const context = yield* Layer.build(
       AcpSessionRuntime.layer({
         ...options,
@@ -211,7 +190,7 @@ const spawnRuntime = (cli: AcpCli) => (input: AcpAdapterV2RuntimeInput) =>
     const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));
     const withActivation = (activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined) => ({
       ...activation,
-      ...mergeAcpMcpActivation(relayServers, t3Own, activation?.httpMcpServers ?? inputHttpMcpServers),
+      ...mergeAcpMcpActivation(t3Own, activation?.httpMcpServers ?? inputHttpMcpServers),
     });
     return {
       ...runtime,
@@ -523,11 +502,7 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
   const sessions: CliSessions = new Map();
   // t3's own tools with t3's per-thread bearer, as stock t3 hands them, at t3's public `/mcp` (owner, 2026-11-12, back
   // to stock; relayedMcp.ts).
-  const relayed = t3McpForCli(
-    realMcpSessions,
-    () => environmentServices().t3McpUrl(),
-    () => environmentServices().relayServers(),
-  );
+  const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const host = yield* ProviderHost.ProviderHost;
   const fileSystem = yield* FileSystem.FileSystem;

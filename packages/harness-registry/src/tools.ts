@@ -292,7 +292,7 @@ const withPresetServers = (stored: StoredHarness, preset: OfferedPreset): Stored
   const offered = OFFERED_PRESETS[preset];
   const servers = new Map<string, McpServerSetting>();
   for (const [name, server] of Object.entries(stored.mcp?.servers ?? {})) {
-    const kept = name === SETTINGS_SERVER ? server.kind === "settings" : server.kind === "direct";
+    const kept = name === SETTINGS_SERVER && server.kind === "settings";
     if (kept) servers.set(name, presetServer(offered, name, server));
   }
   if (servers.get(SETTINGS_SERVER)?.kind !== "settings") {

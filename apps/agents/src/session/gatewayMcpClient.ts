@@ -2,7 +2,7 @@
 // reached through `EnvironmentDO.mcp` over Workers RPC (ADR-0028). Reuses the same lightweight Streamable HTTP
 // JSON-RPC protocol as `t3McpClient.ts` so the MCP SDK never enters the agents Worker.
 // @effect-diagnostics globalConsole:off globalDate:off
-import { classOf, toolNamesOf } from "@t3flare/harness-registry/mcp";
+import { classOf, SETTINGS_SERVER, toolNamesOf } from "@t3flare/harness-registry/mcp";
 import type {
   McpRpcAnswer,
   McpRpcRequest,
@@ -204,7 +204,7 @@ export class GatewayMcpClient {
     }
     return {
       name: server.name,
-      kind: "gateway",
+      kind: server.name === SETTINGS_SERVER && server.kind === "gateway" ? "settings" : "gateway",
       state: "available",
       listedAt: Date.now(),
       exposure: "deferred",

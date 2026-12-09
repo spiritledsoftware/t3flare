@@ -33,9 +33,11 @@ export const T3FLARE_POLICY = {
     automaticGitFetchInterval: { value: 0, locked: false },
     // The preview tunnel is not mounted (fragility U4, `previewTunnelSetting`).
     enablePreviewTunnel: off,
-    // `mcpGatewayEnabled` and `mcpServers` are unlocked: t3's MCP gateway (`/mcp/up/*`), OAuth client, and icon
-    // lookups run through the bindings-free `t3flare-mcp` Worker (`t3/mcpGateway.ts`), and `relayedMcp.ts` drops
-    // stdio servers and un-routed headers before anything reaches a Container (ADR-0016, ADR-0024, ADR-0028).
+    // Stock MCP gateway is on by default, unlocked: agents reach configured HTTP MCP servers through `/mcp/up/*` via
+    // the bindings-free `t3flare-mcp` Worker (`t3/mcpGateway.ts`), keeping secrets out of Containers (ADR-0016,
+    // ADR-0028). `mcpServers` is unlocked; the built-in `settings` entry is seeded once at boot (`composition.ts`) so
+    // the Owner can disable or remove it in Settings → Tools.
+    mcpGatewayEnabled: { value: true, locked: false },
   },
   limits: {
     // t3's product analytics (PostHog, `ingest.t3.codes`) is off in the Cloud Environment (owner decision D1, SPI-995).

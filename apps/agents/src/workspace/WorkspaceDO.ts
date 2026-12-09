@@ -72,7 +72,6 @@ import {
   FIRST_PROMPT_SECONDS,
   fitVariableEnv,
   GIT_READS_KEPT,
-  type McpRelayAnswer,
   PORT_PROBE_MS,
   RECLAIM_PROTECTION_SECONDS,
   type ResolvedEnvironment,
@@ -3293,46 +3292,6 @@ export class WorkspaceDO extends ContainerHost {
 
   #rememberId(id: string | undefined): void {
     if (id !== undefined && id !== "") this.ctx.storage.kv.put(WORKSPACE_ID_KEY, id);
-  }
-
-  /**
-   * The CLI relay (ADR-0028), from `WorkspaceProxy`: one MCP message of a CLI process, by its tool handle. The handle
-   * names a live process of this Workspace (revoked at its exit); the Environment DO decides by that process's thread's
-   * own mode and calls. Never logs the handle.
-   */
-  async mcpRelay(input: {
-    readonly handle: string | null;
-    readonly server: string;
-    readonly message: unknown;
-    readonly askId: string;
-  }): Promise<McpRelayAnswer> {
-    const caller = this.#processes.toolCaller(input.handle);
-    const workspace = this.#workspaceId() ?? null;
-    if (caller === null || caller.thread === null || workspace === null) {
-      console.warn(
-        JSON.stringify({
-          t3flare: "mcp-relay-refused",
-          workspace,
-          server: input.server,
-          why: caller === null ? "unknown or revoked handle" : "no thread",
-        }),
-      );
-      return { kind: "refused", status: 401, message: "unknown tool handle (a handle ends with its process)" };
-    }
-    return environmentStub(this.env.ENVIRONMENT).mcpRelay({
-      workspace,
-      thread: caller.thread,
-      cli: caller.cli,
-      process: caller.key,
-      server: input.server,
-      message: input.message,
-      askId: input.askId,
-    });
-  }
-
-  /** The relay's CLI went away while its call was asked: the card is withdrawn. */
-  async cancelMcpAsk(input: { readonly askId: string }): Promise<void> {
-    await environmentStub(this.env.ENVIRONMENT).cancelAsk({ askId: input.askId });
   }
 
   /**

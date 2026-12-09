@@ -4,7 +4,6 @@
 import {
   DEFAULT_CHECKPOINT_MS,
   DEFAULT_CLONE_MS,
-  DEFAULT_MCP_CALL_MS,
   DEFAULT_PARK_AFTER_MS,
   DEFAULT_TURN_LIMIT_MS,
   EMPTY_ENVIRONMENT,
@@ -89,11 +88,6 @@ export interface EnvironmentServices {
    */
   readonly recheckParkedChange?: (changeId: string) => Promise<void>;
   /**
-   * The MCP call time limit (SPI-1359, `mcpCallSeconds`) in ms, as stored now: read at each CLI spawn for the CLI's own
-   * tool timeout (`cliToolTimeoutSec`). Absent (a test's services): the default.
-   */
-  readonly mcpCallMs?: () => number;
-  /**
    * The Environment settings as stored now (SPI-1366), resolved: for a setting read at its own next use (`environmentNow`).
    * Absent (a test's services): the defaults.
    */
@@ -108,8 +102,6 @@ export interface EnvironmentServices {
   readonly processes: ProcessChannel;
   /** Test stages: stage-only probes and faults answer. */
   readonly faults: boolean;
-  /** The MCP servers a CLI process gets relay entries for (ADR-0028), at its spawn; a linked thread's are M13's. */
-  readonly relayServers: () => ReadonlyArray<string>;
   /** SPI-1147: the Harness `skills` switch, as the stored settings resolve it now. */
   readonly skillsEnabled: () => boolean;
   /** SPI-1148: the Environment skills kept here (their rows, the enabled set's hash). */
@@ -197,19 +189,6 @@ export const previewPortsNow = (): ReadonlyArray<number> => {
     return current?.previewPorts?.() ?? [];
   } catch {
     return [];
-  }
-};
-
-/**
- * The MCP call time limit now, in ms (SPI-1359): the stored setting, or its default when the services or the store
- * cannot be read, so a CLI's tool timeout always covers a call; 0 when it is off (the default, SPI-1386), which
- * `cliToolTimeoutSec` counts as the off deadline.
- */
-export const mcpCallMsNow = (): number => {
-  try {
-    return current?.mcpCallMs?.() ?? DEFAULT_MCP_CALL_MS;
-  } catch {
-    return DEFAULT_MCP_CALL_MS;
   }
 };
 

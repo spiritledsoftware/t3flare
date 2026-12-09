@@ -51,7 +51,6 @@ const context: ProfileContext = {
   antigravity: { authMethod: "gemini-api-key", relayTargetId: `ag-${"a".repeat(32)}` },
   readStateFile: (path) => (path === PI_EXTENSION ? "// t3's extension" : path === SCHEMA ? "{}" : undefined),
   piExtensionSource: "// t3's extension",
-  relay: { handle: "handle", servers: ["executor"], toolTimeoutSec: 1500, startTimeoutSec: 20 },
 };
 
 /**
@@ -118,7 +117,7 @@ const derived = (): ReadonlyArray<string> => [
     ...launchNames(),
     ...codexShellNames(),
     // SPI-1168: on the model relay, every alias Claude Code resolves is pinned too.
-    ...Object.keys(claudeManagedSettings(claudeModeOf(CLAUDE_RELAY), [], spawnSettingsOf({})).env),
+    ...Object.keys(claudeManagedSettings(claudeModeOf(CLAUDE_RELAY), spawnSettingsOf({})).env),
     ...Object.keys(TERMINAL_BASE_ENV),
     ...terminalRcNames(),
     // SPI-1167: the Workspace DO puts the model handle in a CLI process's environment.
@@ -141,7 +140,6 @@ describe("the names t3flare sets itself", () => {
         "MISE_GLOBAL_CONFIG_FILE",
         "BASH_ENV",
         "CODEX_HOME",
-        "T3FLARE_TOOL_HANDLE",
         "T3FLARE_MODEL_HANDLE",
         "T3FLARE_EXEC",
         "TERM",
