@@ -17,7 +17,6 @@
   },
   "dependencies": {
     "@cloudflare/playwright": "1.4.0",
-    "@t3flare/mcp": "workspace:*",
     "@effect/platform-node": "catalog:",
     "@effect/sql-sqlite-do": "catalog:",
     "@t3flare/github-app": "workspace:*",

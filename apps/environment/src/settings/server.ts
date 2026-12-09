@@ -26,16 +26,12 @@ import {
   OFFERED_PRESETS,
   type ToolsChange,
   applyEnvironmentChange,
-  applyMcpChange,
   CARD_TEXT_MAX,
   cardText,
-  classOf,
   ENVIRONMENT_SETTINGS,
   EXTENSIONS,
   fitVariables,
   type HarnessChange,
-  ignoredServersOf,
-  type McpChange,
   mcpServersOf,
   ownEntry,
   PLAN_REFUSAL,
@@ -43,11 +39,9 @@ import {
   resolveHarness,
   SETTINGS_SERVER,
   type SettingsServerLimits,
+  settingsServerElicitationModeOf,
   settingsServerLimitsOf,
-  MCP_CALL_SETTING_KEYS,
-  MCP_SERVER_SETTING_KEYS,
   NEXT_USE_SETTING_KEYS,
-  OUTSIDE_REQUEST_MS,
   SWEEP_SETTING_KEYS,
   t3AsksForDirect,
   type TierVerdict,
@@ -55,14 +49,12 @@ import {
   type ToolClass,
   visible,
   withheldFromCommands,
-  withoutQuery,
   disclosureReport,
   type EnvironmentKey,
   limitHit,
   SETTINGS_SERVER_LIMIT_KEYS,
   SETTINGS_SERVER_LIMITS,
 } from "@t3flare/harness-registry";
-import { type McpAsker, type McpQuestionAnswer, type McpQuestionCard, PARKED_REASON } from "@t3flare/session-protocol";
 
 import { planPurge, purgeNow, type WorkspaceActionsDeps } from "../agents/workspaceActions.ts";
 import { workspacesView } from "../agents/workspaceView.ts";
@@ -71,28 +63,21 @@ import type { ParkedChangeAnswer } from "../provider/cli/parked.ts";
 import { containerCostTable } from "../harness/containerCost.ts";
 import { changePagePath, OPEN_CHANGES_PATH } from "../harness/paths.ts";
 import {
-  addMcpServer,
-  beginMcpSignIn,
   changeEnvironment,
   changeExtension,
   changeTools,
-  changeMcp,
   changeSkills,
   type OpOptions,
   type OpsDeps,
   readAudit,
-  setMcpHeader,
-  testMcpServer,
 } from "../harness/ops.ts";
 import type { AuditActor } from "../harness/store.ts";
 import { resolvedForRead, sealVariablesIn } from "../harness/variableSeal.ts";
 import { canonicalJson } from "../mcp/canonical.ts";
 import { sha256Hex } from "@t3flare/skills";
-import { newCardId } from "../mcp/elicitation.ts";
-import type { McpCallAnswer, McpHost } from "../mcp/host.ts";
 import { previewAtCommit, viewSkill } from "../skills/api.ts";
 import { parseSkillSource } from "../skills/source.ts";
-import { OFF_MESSAGE, type OwnCaller, type OwnerCaller, type ThreadModes } from "./caller.ts";
+import { type EndpointCaller, OFF_MESSAGE, type OwnCaller, type ThreadModes } from "./caller.ts";
 import {
   type AnsweredBy,
   APPLIED_WINDOW_MS,
@@ -122,32 +107,23 @@ import {
   type ChangesApi,
   closeOrSettle,
   openChangeSummary,
-  ownApplyingWaitMs,
   outcomeOf,
-  waitForChange,
 } from "./openChanges.ts";
 import {
   askedByText,
   changeText,
   environmentItems,
   extensionItems,
-  mcpItems,
   PAGE_REASON,
   shownCallArgs,
   shownSkills,
   toolsItems,
 } from "./render.ts";
 import { settingsToolOf } from "./tools.ts";
-import type { ChangeEntity, ChangeItem, ChangeView, PageReason } from "./types.ts";
+import type { ChangeEntity, ChangeItem, ChangeView, PageReason, SettingsCallAnswer } from "./types.ts";
 
 export interface SettingsServerDeps {
-  readonly ops: OpsDeps & { readonly mcp: Pick<McpHost, "servers" | "inventory" | "tools" | "list"> };
-  /** An OAuth server's sign-in state (never a token). */
-  readonly oauthStatus?: (server: string) => {
-    readonly signedIn: boolean;
-    readonly expiresAt: number | null;
-    readonly refreshable: boolean;
-  };
+  readonly ops: OpsDeps;
   /** The thread's modes: the adapter's record for a Durable agent, `cliThreadState` for a CLI agent. */
   readonly modes: (caller: OwnCaller) => ThreadModes | undefined;
   readonly changes: SettingsChanges;
@@ -171,22 +147,11 @@ export interface SettingsServerDeps {
    * on it in line (`parkedChanges.ts`). Fire-and-forget: it never changes or delays the close.
    */
   readonly changeClosed?: AnswerDeps["changeClosed"];
-  readonly cardWaitMs?: number;
   /**
    * The Workspaces (ADR-0044 §5): `list_workspaces` reads them and `purge_workspace` purges one through
    * `workspaceActions.ts`, as the Settings page does. Without it both answer that they are not available here.
    */
   readonly workspaces?: WorkspaceActionsDeps;
-}
-
-export interface SettingsCallInput {
-  readonly tool: string;
-  readonly args: Readonly<Record<string, unknown>>;
-  /** The arguments as a card prints them, when they differ (a secret Variable shown as set, `shownCallArgs`). */
-  readonly shownArgs?: unknown;
-  readonly caller: OwnCaller;
-  readonly asker?: McpAsker;
-  readonly signal?: AbortSignal;
 }
 
 /** The status every write's result carries (plan D11's `structuredContent`; `waiting` is an Owner client's, M5). */
@@ -218,11 +183,6 @@ export const APPLIES_AT = {
     "Applies at the next prune of the usage records (at most once an hour, as usage is recorded) and to usage recorded from then on.",
   /** How long pi's and Claude Code's sessions are kept (SPI-1323, SPI-1367): read at each spawn, never by a Container. */
   piSessionRetention: "Applies at each Pi or Claude Code start.",
-  /** The MCP calls' time limit (SPI-1359): read at each call, and at each CLI spawn. */
-  mcpCall: "Applies at the next MCP call; a CLI agent's own tool timeout at its next start.",
-  /** The MCP servers' connect and listing time limits (SPI-1363): read as each call's target is made. */
-  mcpServer:
-    "The connect time limit applies at the next connection to an MCP server, the listing time limit at the next discovery of an MCP server.",
   /**
    * The settings read at their own next use (SPI-1366, and SPI-1365's outside requests): never a Container start. Each
    * setting's description says which use.
@@ -240,39 +200,23 @@ export const APPLIES_AT = {
 const json = (value: unknown) => JSON.stringify(value, null, 2);
 
 /**
- * `value` with every string scrubbed and every `fingerprint` dropped, at any depth (plan D14): for what describes the
- * MCP server set (a Direct server's URL may hold a key in its query), and only that (SPI-1198 review).
- */
-const scrub = (value: unknown): unknown => {
-  if (typeof value === "string") return scrubUrls(value);
-  if (Array.isArray(value)) return value.map(scrub);
-  if (value !== null && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([key]) => key !== "fingerprint")
-        .map(([key, inner]) => [key, scrub(inner)]),
-    );
-  return value;
-};
-
-/**
  * A read's answer, as the page shows it (plan D14): Variables' values, the Global mise config and a SKILL.md appear as
  * they are, so a read-then-write of them round-trips unchanged (SPI-1198 review).
  */
-const read = (value: Readonly<Record<string, unknown>>): McpCallAnswer => ({
+const read = (value: Readonly<Record<string, unknown>>): SettingsCallAnswer => ({
   kind: "result",
   isError: false,
   text: json(value),
   structured: value,
 });
 
-/** A read of the MCP server set: every URL without its query, no secret's fingerprint (plan D14). */
-const readMcp = (value: Readonly<Record<string, unknown>>): McpCallAnswer =>
-  read(scrub(value) as Readonly<Record<string, unknown>>);
+const readError = (text: string): SettingsCallAnswer => ({ kind: "result", isError: true, text: scrubUrls(text) });
 
-const readError = (text: string): McpCallAnswer => ({ kind: "result", isError: true, text: scrubUrls(text) });
-
-const written = (status: WriteStatus, text: string, extra: Readonly<Record<string, unknown>> = {}): McpCallAnswer => ({
+const written = (
+  status: WriteStatus,
+  text: string,
+  extra: Readonly<Record<string, unknown>> = {},
+): SettingsCallAnswer => ({
   kind: "result",
   isError: status !== "applied" && status !== "unchanged" && status !== "waiting",
   text,
@@ -314,7 +258,7 @@ const accessBar = (
 };
 
 /** A cap's refusal as a write's result (plan D16): its text, its reason, and the open change it names. */
-const refusal = (capped: CapRefusal, extra: Readonly<Record<string, unknown>> = {}): McpCallAnswer =>
+const refusal = (capped: CapRefusal, extra: Readonly<Record<string, unknown>> = {}): SettingsCallAnswer =>
   written("refused", capped.text, {
     tier: "asked",
     reason: capped.reason,
@@ -333,10 +277,11 @@ const objectArg = (value: unknown): Readonly<Record<string, unknown>> | undefine
 const getSettings = async (
   deps: SettingsServerDeps,
   args: Readonly<Record<string, unknown>>,
-): Promise<McpCallAnswer> => {
+): Promise<SettingsCallAnswer> => {
   if (args.entity === "harness") {
     const stored = deps.ops.store.load();
     const resolved = resolveHarness(stored);
+    const settingsEntry = mcpServersOf(stored)[SETTINGS_SERVER];
     return read({
       entity: "harness",
       revision: stored.revision,
@@ -374,8 +319,13 @@ const getSettings = async (
           ...disclosureReport({ extension: entry.id, key }),
         })),
       })),
+      settingsServer: {
+        enabled: settingsEntry?.enabled ?? true,
+        writes: settingsEntry?.writes ?? true,
+        elicitationMode: settingsServerElicitationModeOf(stored),
+      },
       // The Settings server's own limits (SPI-1322): its entry's settings, every change to them asked, each with where the
-      // page shows it (list_mcp_servers lists them with the server too).
+      // page shows it.
       settingsServerLimits: SETTINGS_SERVER_LIMIT_KEYS.map((key) => ({
         key,
         title: SETTINGS_SERVER_LIMITS[key].title,
@@ -410,69 +360,7 @@ const getSettings = async (
   return readError("entity is harness or environment");
 };
 
-const listMcpServers = async (
-  deps: SettingsServerDeps,
-  args: Readonly<Record<string, unknown>>,
-): Promise<McpCallAnswer> => {
-  const stored = deps.ops.store.load();
-  const servers = mcpServersOf(stored);
-  const named = stringArg(args, "server");
-  if (named !== undefined && !Object.hasOwn(servers, named)) return readError(`No MCP server is named ${named}.`);
-  const rows = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (named !== undefined && name !== named) continue;
-    const inventory = deps.ops.mcp.inventory(name);
-    const { tools, refused } = await deps.ops.mcp.tools(name, server, inventory);
-    const secret = server.auth?.kind === "header" ? deps.ops.secrets?.mark(name, "header") : undefined;
-    rows.push({
-      name,
-      kind: server.kind,
-      enabled: server.enabled,
-      exposure: server.exposure,
-      ...(server.kind === SETTINGS_SERVER
-        ? {
-            writes: server.writes ?? true,
-            limits: settingsServerLimitsOf(stored),
-            // Each limit's place on the Settings page (ADR-0049 §6): every one is under its card's Advanced.
-            limitsDisclosure: Object.fromEntries(
-              SETTINGS_SERVER_LIMIT_KEYS.map((key) => [key, disclosureReport({ settingsServer: key })]),
-            ),
-          }
-        : {}),
-      ...(server.url === undefined ? {} : { url: withoutQuery(server.url) }),
-      ...(server.auth === undefined ? {} : { auth: server.auth }),
-      ...(secret === undefined ? {} : { secret: { set: secret.set, setAt: secret.setAt } }),
-      ...(server.auth?.kind === "oauth" && deps.oauthStatus !== undefined ? { oauth: deps.oauthStatus(name) } : {}),
-      status: inventory.status,
-      listedAt: inventory.listedAt > 0 ? inventory.listedAt : null,
-      tools:
-        named === undefined
-          ? tools.length
-          : tools.map((tool) => ({
-              name: tool.upstream,
-              class: tool.class,
-              hint: tool.hinted,
-              exposure: tool.exposure,
-              description: tool.description,
-            })),
-      ...(named === undefined || refused.length === 0 ? {} : { refused }),
-    });
-  }
-  const ignored = ignoredServersOf(stored);
-  return readMcp({
-    revision: stored.revision,
-    servers: rows,
-    ...(ignored.length === 0
-      ? {}
-      : {
-          ignored: ignored.map(
-            (name) => `${name}: stored under a name or kind reserved for the Settings server, and ignored`,
-          ),
-        }),
-  });
-};
-
-const listSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): McpCallAnswer => {
+const listSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): SettingsCallAnswer => {
   if (deps.ops.skills === undefined) return readError("The Environment skills are not available here.");
   const revision = deps.ops.store.loadEnvironment().revision;
   const name = stringArg(args, "name");
@@ -486,7 +374,7 @@ const skillsRead = async (
   route: "/preview" | "/check",
   body: Record<string, unknown>,
   actor: AuditActor,
-): Promise<McpCallAnswer> => {
+): Promise<SettingsCallAnswer> => {
   const answer = await changeSkills(deps.ops, route, body, { actor });
   return "json" in answer && answer.status === 200
     ? read(answer.json as Record<string, unknown>)
@@ -514,7 +402,6 @@ interface Target {
 
 const TARGET = {
   extension: { entity: "harness", subject: "the Harness settings", appliesAt: APPLIES_AT.harness },
-  mcp: { entity: "harness", subject: "the MCP server set (Harness settings)", appliesAt: APPLIES_AT.harness },
   tools: { entity: "harness", subject: "the tools' Exposures (Harness settings)", appliesAt: APPLIES_AT.harness },
   environment: { entity: "environment", subject: "the Environment settings", appliesAt: APPLIES_AT.environment },
   skills: { entity: "environment", subject: "the Environment skills", appliesAt: APPLIES_AT.skills },
@@ -559,15 +446,6 @@ const fromOutcome = (outcome: {
         error: outcome.error ?? "refused",
         ...(outcome.status === 409 && outcome.revision !== undefined ? { moved: outcome.revision } : {}),
       };
-
-const hintedClass =
-  (deps: SettingsServerDeps) =>
-  (server: string, tool: string): ToolClass | undefined => {
-    const definition = ownEntry(deps.ops.mcp.inventory(server).definitions, tool);
-    if (definition === undefined) return undefined;
-    const annotations = definition.annotations as { readonly readOnlyHint?: unknown } | undefined;
-    return classOf(annotations === undefined ? {} : { annotations }, undefined);
-  };
 
 const planExtension = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
   const extension = stringArg(args, "extension");
@@ -629,139 +507,6 @@ const planTools = (deps: SettingsServerDeps, args: Readonly<Record<string, unkno
   };
 };
 
-type McpOp = McpChange["op"];
-type McpOf<Op extends McpOp> = Extract<McpChange, { readonly op: Op }>;
-
-/** The optional fields each op takes besides `op` and `server` (what `normalizedMcp` keeps). */
-const SERVER_FIELDS = ["enabled", "exposure", "toolExposure", "writes", "limits"] as const satisfies ReadonlyArray<
-  keyof McpOf<"server">
->;
-const CLASS_FIELDS = ["tool", "class"] as const satisfies ReadonlyArray<keyof McpOf<"class">>;
-
-/**
- * An MCP change with only the fields its op takes (SPI-1199 review): what the registry applies, the tier judges and the
- * declined-repeat hash covers. Anything else the call carried is dropped, so it cannot make a declined change look new.
- * The values are still the caller's: each branch's cast names the shape `applyMcpChange` then validates.
- */
-const normalizedMcp = (
-  change: Readonly<Record<string, unknown>> & { readonly op: McpOp; readonly server: string },
-): McpChange => {
-  const pick = (keys: ReadonlyArray<string>) =>
-    Object.fromEntries(keys.filter((key) => change[key] !== undefined).map((key) => [key, change[key]]));
-  const { op, server } = change;
-  switch (op) {
-    case "server":
-      return { op, server, ...pick(SERVER_FIELDS) } as McpOf<"server">;
-    case "class":
-      return { op, server, ...pick(CLASS_FIELDS) } as McpOf<"class">;
-    case "add": {
-      const auth = objectArg(change.auth) ?? {};
-      return {
-        op,
-        server,
-        url: change.url,
-        auth: { kind: auth.kind, ...(auth.kind === "header" ? { header: auth.header } : {}) },
-      } as McpOf<"add">;
-    }
-    case "remove":
-      return { op, server };
-    default: {
-      const unknown: never = op;
-      throw new Error(`no such MCP change: ${String(unknown)}`);
-    }
-  }
-};
-
-const planMcp = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const change = objectArg(args.change);
-  if (change === undefined || typeof change.op !== "string" || typeof change.server !== "string")
-    return { refused: "change is { op, server, … }" };
-  const stored = deps.ops.store.load();
-  const server = change.server;
-  const secretSet = (name: string) => deps.ops.secrets?.mark(name, "header").set === true;
-  if (change.op === "header-value") {
-    const setting = ownEntry(mcpServersOf(stored), server);
-    if (setting === undefined || setting.kind !== "direct") return { refused: `No Direct server is named ${server}.` };
-    if (setting.auth?.kind !== "header") return { refused: `${server} does not sign in with a header.` };
-    const tierChange = { op: "header-value", server } as const;
-    // Its value is typed on the Change page alone (plan D6): it reaches `run` from there, never from a tool.
-    return {
-      ...TARGET.mcp,
-      verdict: tierOf({ entity: "mcp", stored, change: tierChange }),
-      normalized: tierChange,
-      describe: async () => mcpItems(stored, tierChange, secretSet),
-      run: async (options, extra) =>
-        fromOutcome(await setMcpHeader(deps.ops, { server, value: extra?.secret }, options)),
-    };
-  }
-  if (change.op !== "server" && change.op !== "class" && change.op !== "add" && change.op !== "remove")
-    return { refused: "op is server, class, add, remove or header-value" };
-  if (change.op === "add") {
-    const auth = objectArg(change.auth);
-    if (auth === undefined || (auth.kind !== "none" && auth.kind !== "header" && auth.kind !== "oauth"))
-      return { refused: "auth.kind is none, header or oauth" };
-    if (auth.kind === "header" && typeof auth.header !== "string")
-      return { refused: "a header sign-in names its header" };
-    if (typeof change.url !== "string") return { refused: "add needs the server's url" };
-  }
-  const mcpChange = normalizedMcp({ ...change, op: change.op, server });
-  const applied = applyMcpChange(stored, mcpChange);
-  if (!applied.ok) return { refused: applied.error };
-  const verdict = tierOf({ entity: "mcp", stored, change: mcpChange, hintedClass: hintedClass(deps) });
-  const describe = async () => mcpItems(stored, mcpChange, secretSet);
-  if (mcpChange.op === "add") {
-    // A header add takes its value on the Change page (plan D6): `run` gets it from there.
-    const add = mcpChange;
-    return {
-      ...TARGET.mcp,
-      verdict,
-      // The URL as a URL parser spells it (host case, default port, escapes), so a respelling is the same change.
-      normalized: { ...add, url: canonicalUrl(add.url) },
-      describe,
-      run: async (options, extra) =>
-        fromOutcome(
-          await addMcpServer(
-            deps.ops,
-            {
-              server: add.server,
-              url: add.url,
-              auth: add.auth,
-              ...(extra?.secret === undefined ? {} : { value: extra.secret }),
-            },
-            options,
-          ),
-        ),
-    };
-  }
-  return {
-    ...TARGET.mcp,
-    verdict,
-    normalized: mcpChange,
-    describe,
-    run: async (options) => fromOutcome(changeMcp(deps.ops, mcpChange, options)),
-  };
-};
-
-const planSignIn = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const server = stringArg(args, "server") ?? "";
-  const stored = deps.ops.store.load();
-  const setting = ownEntry(mcpServersOf(stored), server);
-  if (setting === undefined || setting.kind !== "direct") return { refused: `No Direct server is named ${server}.` };
-  if (setting.auth?.kind !== "oauth") return { refused: `${server} does not sign in with OAuth.` };
-  const change = { op: "sign-in", server } as const;
-  // The sign-in starts in the owner's browser on the Change page (plan D6, O8): its authorization URL goes to the page alone.
-  return {
-    ...TARGET.mcp,
-    verdict: tierOf({ entity: "mcp", stored, change }),
-    normalized: change,
-    describe: async () => mcpItems(stored, change, () => false),
-    run: async (options) => {
-      const begun = await beginMcpSignIn(deps.ops, server, options);
-      return begun.ok ? { ok: true, authorizationUrl: begun.authorizationUrl } : fromOutcome(begun);
-    },
-  };
-};
-
 /** When an Environment change applies (ADR-0043 §2): the Grace at the next Sweep, the rest at a Container start; both when it moves both. */
 const environmentAppliesAt = (keys: ReadonlyArray<string>): string => {
   const among = (group: ReadonlyArray<string>) => keys.filter((key) => group.includes(key));
@@ -769,8 +514,6 @@ const environmentAppliesAt = (keys: ReadonlyArray<string>): string => {
     { keys: among(SWEEP_SETTING_KEYS), text: APPLIES_AT.sweep },
     { keys: among(["usageRetentionDays"]), text: APPLIES_AT.usageRetention },
     { keys: among(["piSessionRetentionDays"]), text: APPLIES_AT.piSessionRetention },
-    { keys: among(MCP_CALL_SETTING_KEYS), text: APPLIES_AT.mcpCall },
-    { keys: among(MCP_SERVER_SETTING_KEYS), text: APPLIES_AT.mcpServer },
     { keys: among(NEXT_USE_SETTING_KEYS), text: APPLIES_AT.nextUse },
   ].filter((group) => group.keys.length > 0);
   const rest = keys.length - own.reduce((sum, group) => sum + group.keys.length, 0);
@@ -817,19 +560,6 @@ const planEnvironment = (deps: SettingsServerDeps, args: Readonly<Record<string,
     // The door sealed these arguments (`sealedArgs`), or an Open change kept them so.
     run: async (options) => fromOutcome(await changeEnvironment(deps.ops, settings, options, { sealedAtDoor: true })),
   };
-};
-
-/** `url` as a URL parser serializes it, or as given when it is not one (the registry refuses it then). */
-const canonicalUrl = (url: string): string => {
-  try {
-    const parsed = new URL(url);
-    // A fragment never reaches the server, and an empty query is no query (SPI-1201 review): both spell the same URL.
-    parsed.hash = "";
-    if (parsed.search === "") parsed.search = "";
-    return parsed.href;
-  } catch {
-    return url;
-  }
 };
 
 /**
@@ -1135,10 +865,6 @@ const planWrite = async (
       return planExtension(deps, args);
     case "change_tools":
       return planTools(deps, args);
-    case "change_mcp":
-      return planMcp(deps, args);
-    case "start_mcp_sign_in":
-      return planSignIn(deps, args);
     case "change_environment":
       return planEnvironment(deps, args);
     case "change_skills":
@@ -1168,68 +894,9 @@ const openListOf = (deps: Pick<SettingsServerDeps, "origin">): string | undefine
   return origin === undefined ? undefined : `${origin}${OPEN_CHANGES_PATH}`;
 };
 
-/** The calling thread and agent, as a card or page names them. */
-const askedBy = (caller: OwnCaller): string => `Asked by ${askedByText(caller)}.`;
-
-/** The agent's call, as a card shows it last: a secret Variable as set or changed, never its value (`shownCallArgs`). */
-const callText = (input: Pick<SettingsCallInput, "tool" | "args" | "shownArgs">): string =>
-  `The agent's call: settings: ${input.tool}\n${JSON.stringify(input.shownArgs ?? input.args, null, 2)}`;
-
-const APPROVAL_OPTIONS: NonNullable<McpQuestionCard["options"]> = [
-  { decision: "accept", label: "Approve" },
-  { decision: "decline", label: "Decline" },
-  { decision: "cancel", label: "Cancel" },
-];
-
-/** A change answered on the page (plan D9): "Opened it" only keeps the call waiting for the page. */
-const PAGE_OPTIONS: NonNullable<McpQuestionCard["options"]> = [
-  { decision: "accept", label: "Opened it" },
-  { decision: "decline", label: "Decline" },
-  { decision: "cancel", label: "Cancel" },
-];
-
-/** The owner-only approval card for a free write the thread's mode asks about (plan D7). */
-const freeCard = (input: SettingsCallInput, planned: Planned, revision: number): McpQuestionCard => {
-  const prompt = [
-    planned.asks ??
-      (planned.entity === "base"
-        ? `An agent asks to rebuild ${planned.subject}:`
-        : `An agent asks to change ${planned.subject} (revision ${revision}):`),
-    ...planned.verdict.reasons.map((reason) => `- ${reason}`),
-    "",
-    planned.appliesAt,
-    `${askedBy(input.caller)} This change is free (it narrows what agents have); this thread's mode asks for every write.`,
-    "",
-    callText(input),
-  ].join("\n");
-  return {
-    id: newCardId(),
-    kind: "approval",
-    server: SETTINGS_SERVER,
-    title: cardText(`settings: ${input.tool}?`, 200),
-    prompt: cardText(prompt),
-    options: APPROVAL_OPTIONS,
-  };
-};
-
-/**
- * The asked change's card text in full (plan D9): the change as the server resolved it, why it is asked, the fixed
- * lines, when it applies, who asked, the Change page's link, and the agent's call last.
- */
-const askedText = (view: ChangeView, input: SettingsCallInput, url: string | undefined): string =>
-  [
-    changeText(view),
-    "",
-    askedBy(input.caller),
-    ...(url === undefined ? [] : [`The Change page: ${url}`]),
-    "",
-    callText(input),
-  ].join("\n");
-
 /**
  * Why a change approved on its Change page only can't be approved elsewhere (SPI-1435): its page, with the link, and
- * the reason. A parked change's question names it, from the first ask (`McpQuestionCard.pagePrompt`) and after an
- * Approve.
+ * the reason.
  */
 export const pageOnlyText = (needsPage: PageReason, url: string | undefined): string =>
   `It is approved on its Change page only. ${PAGE_REASON[needsPage](
@@ -1237,88 +904,6 @@ export const pageOnlyText = (needsPage: PageReason, url: string | undefined): st
       ? "its Change page (its link is on the Settings page's Open changes list)"
       : `its Change page: ${url}`,
   )}`;
-
-/** The owner-only approval card for an asked change (plan D9); never a field, so no agent can answer it. */
-export const askedCard = (
-  view: ChangeView,
-  input: SettingsCallInput,
-  url: string | undefined,
-  needsPage: PageReason | undefined,
-): McpQuestionCard => {
-  const full = askedText(view, input, url);
-  const where =
-    url === undefined
-      ? "the Change page (its link is on the Settings page's Open changes list)"
-      : `the Change page: ${url}`;
-  const headline =
-    view.entity === "workspaces"
-      ? `An agent asks for a Purge of ${view.subject}.`
-      : `An agent asks to change ${view.subject} (revision ${view.revision}).`;
-  const prompt =
-    needsPage === "oversize"
-      ? [
-          `${headline} ${PAGE_REASON.oversize(where)}`,
-          "",
-          askedBy(input.caller),
-          `"Opened it" keeps the call waiting for the page; Decline and Cancel close it.`,
-        ].join("\n")
-      : needsPage === undefined
-        ? full
-        : [full, "", `${PAGE_REASON[needsPage](where)} "Opened it" keeps the call waiting for the page.`].join("\n");
-  // SPI-1435: a park question offers no "Opened it", so it reads the change and its page without that button's line.
-  // The page's link and reason are kept whole, last: only the change's text before them is cut to fit.
-  const pageText = needsPage === undefined ? undefined : visible(pageOnlyText(needsPage, url));
-  const pagePrompt =
-    needsPage === undefined || pageText === undefined
-      ? undefined
-      : `${cardText(
-          (needsPage === "oversize" ? [headline, "", askedBy(input.caller)] : [full]).join("\n"),
-          Math.max(0, CARD_TEXT_MAX - pageText.length - 2),
-        )}\n\n${pageText}`;
-  return {
-    id: newCardId(),
-    kind: "approval",
-    server: SETTINGS_SERVER,
-    title: cardText(`settings: ${input.tool}?`, 200),
-    prompt: cardText(prompt),
-    options: needsPage === undefined ? APPROVAL_OPTIONS : PAGE_OPTIONS,
-    ...(pagePrompt === undefined ? {} : { pagePrompt }),
-  };
-};
-
-/** The owner's answer on `card`, or a cancel when it is not answered in time or the call is stopped; the card is then withdrawn. */
-const askOnCard = async (
-  deps: SettingsServerDeps,
-  asker: McpAsker,
-  card: McpQuestionCard,
-  signal: AbortSignal | undefined,
-): Promise<McpQuestionAnswer> => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  const closed = new Promise<McpQuestionAnswer>((resolve) => {
-    timer = setTimeout(
-      () => resolve({ decision: "cancel", reason: "no answer in time" }),
-      deps.cardWaitMs ?? deps.changes.cardWaitMs(),
-    );
-    if (signal !== undefined) {
-      onAbort = () => resolve({ decision: "cancel", reason: "the call was stopped" });
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    }
-  });
-  let answer: McpQuestionAnswer;
-  try {
-    answer = await Promise.race([asker.ask(card), closed]);
-  } catch (error) {
-    answer = { decision: "cancel", reason: `the card could not be shown: ${String(error)}` };
-  } finally {
-    clearTimeout(timer);
-    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
-  }
-  if (answer.reason === "no answer in time" || answer.reason === "the call was stopped")
-    await Promise.resolve(asker.withdraw(card.id)).catch(() => undefined);
-  return answer;
-};
 
 /** The deps `answerOpenChange` runs over: the table, and the apply through the ops. */
 export const answerDepsOf = (deps: SettingsServerDeps): AnswerDeps => ({
@@ -1425,15 +1010,12 @@ export const answerParkedChange = async (
   return { kind: "outcome", text: (result.kind === "result" ? result.text : result.message).trim() };
 };
 
-/** How long an own agent's close waits for an applying answer (`closeOrSettle`), at the Outside request time limit. */
-const OWN_WAIT: { readonly waitMs: number } = { waitMs: ownApplyingWaitMs(OUTSIDE_REQUEST_MS) };
-
-/** A closed change's answer to the agent (plan D11's statuses). */
+/** A closed change's answer to the caller (plan D11's statuses). */
 const resultOf = (
   outcome: ChangeOutcome,
   record: Pick<ChangeRecord, "id" | "entity" | "shown" | "createdAt" | "expiresAt">,
   planned: Pick<Planned, "appliesAt">,
-): McpCallAnswer => {
+): SettingsCallAnswer => {
   const where =
     outcome.by === "page"
       ? " on the Change page"
@@ -1459,6 +1041,11 @@ const resultOf = (
           `Purged: ${approved}. ${(record.shown?.reasons ?? []).join("; ")}. It cannot be undone.`,
           { changeId: record.id },
         );
+      if (record.entity === "base")
+        return written("applied", `Asked: ${approved}. ${planned.appliesAt}`, {
+          appliesAt: planned.appliesAt,
+          changeId: record.id,
+        });
       return written(
         "applied",
         `Applied: ${approved}. The ${name} settings are at revision ${outcome.revision ?? "?"}. ${planned.appliesAt}`,
@@ -1516,7 +1103,7 @@ const resultOf = (
 /** A write's checks after who may write: its plan, or the result that ends the call (invalid, moved or unchanged). */
 type Prepared =
   | { readonly kind: "planned"; readonly planned: Planned; readonly expected: number; readonly current: number }
-  | { readonly kind: "result"; readonly answer: McpCallAnswer };
+  | { readonly kind: "result"; readonly answer: SettingsCallAnswer };
 
 /** The log of one write: its outcome (`applied` and `unchanged` are `settings-change` lines, the rest `settings-refused`). */
 type WriteLog = (outcome: string, extra?: Readonly<Record<string, unknown>>) => void;
@@ -1589,7 +1176,7 @@ const applyFree = async (
     /** More for the `applied` log line. */
     readonly applied?: Readonly<Record<string, unknown>>;
   },
-): Promise<McpCallAnswer> => {
+): Promise<SettingsCallAnswer> => {
   const { planned, log } = input;
   const now = deps.ops.now();
   // Its record is one row (SPI-1365): a change too large to keep is refused before it applies, never after.
@@ -1642,7 +1229,7 @@ const applyFree = async (
  */
 export type OpenOrResult =
   | { readonly kind: "open"; readonly record: ChangeRecord }
-  | { readonly kind: "result"; readonly answer: McpCallAnswer };
+  | { readonly kind: "result"; readonly answer: SettingsCallAnswer };
 
 interface AskedInput {
   readonly caller: ChangeCaller;
@@ -1651,14 +1238,14 @@ interface AskedInput {
   readonly planned: Planned;
   readonly expected: number;
   readonly reader: Reader;
-  /** The change's mode, given what it needs (a change that needs the page is an Owner client's `browser`). */
+  /** The change's mode, given what it needs (a change that needs the page is `browser`). */
   readonly modeOf: (needsPage: PageReason | undefined) => ChangeMode;
   /** The text a question would show whole, whose length decides `oversize` (plan D6). */
   readonly fullText: (view: ChangeView, url: string | undefined) => string;
-  /** The caller's own open change this call stands for (an Owner client's repeat), checked before and at the insert. */
+  /** The caller's own open change this call stands for (a repeat), checked before and at the insert. */
   readonly reuse?: (hash: string) => ChangeRecord | undefined;
   /** A cap's refusal; `refusal` by default. */
-  readonly capped?: (capped: CapRefusal) => McpCallAnswer;
+  readonly capped?: (capped: CapRefusal) => SettingsCallAnswer;
   /** What every log line of it names besides the tool. */
   readonly log: Readonly<Record<string, unknown>>;
 }
@@ -1673,7 +1260,7 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   const hash = await changeHash(tool, planned.normalized);
   const log = (event: string, extra: Readonly<Record<string, unknown>>) =>
     deps.log?.({ t3flare: event, via: "mcp", ...input.log, tool, ...extra });
-  const refused = (reason: string, answer: McpCallAnswer): OpenOrResult => {
+  const refused = (reason: string, answer: SettingsCallAnswer): OpenOrResult => {
     log("settings-refused", { outcome: "refused", reason });
     return { kind: "result", answer };
   };
@@ -1739,170 +1326,7 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   return { kind: "open", record };
 };
 
-/**
- * An own agent's asked change (plan D8, D9): opened as an Open change, shown on one owner-only approval card on the
- * calling thread, and answered by the card or the Change page, whichever comes first. It waits until it is answered
- * (SPI-1389); a Stop withdraws it, and a parked CLI agent's turn leaves it open.
- */
-const ask = async (
-  deps: SettingsServerDeps,
-  input: SettingsCallInput,
-  planned: Planned,
-  expected: number,
-  key: string,
-): Promise<McpCallAnswer> => {
-  const { caller, tool, args } = input;
-  const opened = await openAskedChange(deps, {
-    caller: { door: "own", key, principal: "agent", thread: key, agent: caller.agent },
-    tool,
-    args,
-    planned,
-    expected,
-    reader: ownReader(deps, caller),
-    modeOf: () => "card",
-    fullText: (view, url) => askedText(view, input, url),
-    log: { door: "own", agent: caller.agent, thread: key },
-  });
-  if (opened.kind === "result") return opened.answer;
-  const { record } = opened;
-  const { id, needsPage, createdAt } = record;
-  const url = changeUrlOf(deps, id);
-  const answers = answerDepsOf(deps);
-  // SPI-1389: the change's id goes with its card, so a parked card's record names the change it stands for.
-  const card = { ...askedCard(record.shown!, input, url, needsPage), changeId: id };
-  const waiter = waitForChange(id);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  type Event =
-    | { readonly kind: "card"; readonly answer: McpQuestionAnswer }
-    | { readonly kind: "closed"; readonly outcome: ChangeOutcome }
-    | { readonly kind: "timeout" }
-    | { readonly kind: "stop" };
-  const ended = new Promise<Event>((resolve) => {
-    timer = setTimeout(
-      () => resolve({ kind: "timeout" }),
-      Math.max(0, deps.cardWaitMs ?? record.expiresAt! - createdAt),
-    );
-    if (input.signal !== undefined) {
-      onAbort = () => resolve({ kind: "stop" });
-      if (input.signal.aborted) onAbort();
-      else input.signal.addEventListener("abort", onAbort, { once: true });
-    }
-  });
-  const closed = waiter.closed.then((outcome): Event => ({ kind: "closed", outcome }));
-  let cardOpen = input.asker !== undefined;
-  const cardAnswer: Promise<Event> =
-    input.asker === undefined
-      ? new Promise<Event>(() => undefined)
-      : Promise.resolve()
-          .then(() => input.asker!.ask(card))
-          .then(
-            (answer): Event => ({ kind: "card", answer }),
-            (error: unknown): Event => ({
-              kind: "card",
-              answer: { decision: "cancel", reason: `the card could not be shown: ${String(error)}` },
-            }),
-          );
-  const withdrawCard = async () => {
-    if (!cardOpen || input.asker === undefined) return;
-    cardOpen = false;
-    await Promise.resolve(input.asker.withdraw(card.id)).catch(() => undefined);
-  };
-  /** The change's outcome now: `outcome` when this call closed it, else whatever closed it first. */
-  const finalOf = (outcome: ChangeOutcome | undefined): ChangeOutcome =>
-    outcome ?? outcomeOf(deps.changes.get(id) ?? { ...record, state: "failed" });
-  /** The card's answer came second: the outcome of the answer that came first, waiting for it while it applies. */
-  const settled = async (): Promise<ChangeOutcome> => {
-    const current = deps.changes.get(id);
-    if (current !== undefined && !isOpen(current)) return outcomeOf(current);
-    const event = await Promise.race([closed, ended]);
-    if (event.kind === "closed") return event.outcome;
-    return finalOf(
-      await closeOrSettle(
-        answers,
-        id,
-        event.kind === "stop" ? "withdrawn" : "expired",
-        event.kind === "stop" ? "stop" : undefined,
-        OWN_WAIT,
-      ),
-    );
-  };
-  try {
-    let waitingFor: Array<Promise<Event>> = [cardAnswer, closed, ended];
-    for (;;) {
-      const event = await Promise.race(waitingFor);
-      if (event.kind === "closed") {
-        // Answered elsewhere first (the Change page): the card closes as cancelled, the path a timeout takes.
-        await withdrawCard();
-        return resultOf(event.outcome, record, planned);
-      }
-      if (event.kind === "timeout" || event.kind === "stop") {
-        // The change closes first (an answer applying meanwhile is waited for), then the card: a card withdrawn first
-        // could be answered "cancel" by the asker before the change knows it was a Stop (SPI-1200 review).
-        const outcome = await closeOrSettle(
-          answers,
-          id,
-          event.kind === "stop" ? "withdrawn" : "expired",
-          event.kind === "stop" ? "stop" : undefined,
-          OWN_WAIT,
-        );
-        await withdrawCard();
-        return resultOf(finalOf(outcome), record, planned);
-      }
-      cardOpen = false;
-      const { decision, reason } = event.answer;
-      if (decision === "accept" || decision === "acceptForSession") {
-        // "Opened it" on a change answered on the page: the call keeps waiting for the page.
-        if (needsPage !== undefined) {
-          waitingFor = [closed, ended];
-          continue;
-        }
-        const answered = await answerOpenChange(answers, id, {
-          by: "card",
-          answerer: { kind: "card" },
-          action: "approve",
-        });
-        return resultOf(answered.ok ? answered.outcome : await settled(), record, planned);
-      }
-      if (decision === "decline") {
-        const answered = await answerOpenChange(answers, id, {
-          by: "card",
-          answerer: { kind: "card" },
-          action: "decline",
-        });
-        return resultOf(answered.ok ? answered.outcome : await settled(), record, planned);
-      }
-      // SPI-1389: the CLI agent's turn parked. The change stays open, on its Change page and as the parked question; the
-      // agent is told its outcome when the Owner answers.
-      if (reason === PARKED_REASON) {
-        deps.log?.({ t3flare: "settings-change", via: "mcp", door: "own", tool, outcome: "parked", change: id });
-        return written(
-          "waiting",
-          parkedChangeText(event.answer.parked ?? "Parked: the owner has not answered yet.", url),
-          { changeId: id },
-        );
-      }
-      // A cancel: the owner's on the card; the card withdrawn by the caller's Stop, turn end or going away (`stop`); or the
-      // card closing otherwise (no live turn).
-      const closer =
-        reason === undefined ? "card" : reason === "withdrawn" || reason === "the turn ended" ? "stop" : undefined;
-      const withdrawn = await closeOrSettle(
-        answers,
-        id,
-        reason === "no answer in time" ? "expired" : "withdrawn",
-        closer,
-        OWN_WAIT,
-      );
-      return resultOf(finalOf(withdrawn), record, planned);
-    }
-  } finally {
-    clearTimeout(timer);
-    if (onAbort !== undefined) input.signal?.removeEventListener("abort", onAbort);
-    waiter.cancel();
-  }
-};
-
-/** Why `caller` may not write now (plan D2, D3, D7's order up to the change itself), or undefined. */
+/** Why an own-agent caller may not write now (plan D2, D3, D7), or undefined. */
 const mayNotWrite = (
   deps: SettingsServerDeps,
   caller: OwnCaller,
@@ -1924,13 +1348,6 @@ interface Reader {
   readonly mayNotWrite: () => { readonly reason: string; readonly text: string } | undefined;
 }
 
-const ownReader = (deps: SettingsServerDeps, caller: OwnCaller): Reader => ({
-  key: capKeyOf("own", caller.thread ?? "unknown"),
-  who: "this thread",
-  log: { door: caller.door, agent: caller.agent, thread: caller.thread ?? null },
-  mayNotWrite: () => mayNotWrite(deps, caller),
-});
-
 /**
  * An asked change whose description reads GitHub (a skill's preview at a commit) spends a network read as
  * `preview_skills` does (SPI-1199 review): why not, past the cap, else undefined, and the read is counted. With the cap
@@ -1941,7 +1358,7 @@ const networkSpent = (deps: SettingsServerDeps, reader: Reader, limits: Settings
   if (cap === 0) return undefined;
   const now = deps.ops.now();
   if (deps.changes.readsSince(reader.key, "network", now - READ_WINDOW_MS) >= cap) {
-    return `${limitHit(`Not changed: ${reader.who} made ${cap} reads that reach GitHub or an MCP server in the last hour, the limit of ${cap} an hour, and this change must preview its skills on GitHub`, { settingsServer: "networkReadsPerHour" })} Try again later.`;
+    return `${limitHit(`Not changed: ${reader.who} made ${cap} reads that reach GitHub in the last hour, the limit of ${cap} an hour, and this change must preview its skills on GitHub`, { settingsServer: "networkReadsPerHour" })} Try again later.`;
   }
   deps.changes.noteRead(reader.key, "network", now);
   return undefined;
@@ -1949,13 +1366,9 @@ const networkSpent = (deps: SettingsServerDeps, reader: Reader, limits: Settings
 
 /**
  * The read caps (SPI-1198 review, D16-style): every read counts toward `readsPerHour` per caller (`capKeyOf`) per hour,
- * and a read that reaches GitHub or an MCP server (`NETWORK_READS`) toward `networkReadsPerHour` as well (the Settings
- * server's limits as stored now, SPI-1322). `preview_skills`
- * mints a GitHub App token for any installed repository, so only a caller that may write may preview (the owner's
- * decision). Undefined: the read runs, and is counted. A cap that is off (0, SPI-1386) is never hit and its count is
- * not read; with both off the read is not counted either.
+ * and a read that reaches GitHub (`NETWORK_READS`) toward `networkReadsPerHour` as well.
  */
-const readLimit = (deps: SettingsServerDeps, reader: Reader, tool: string): McpCallAnswer | undefined => {
+const readLimit = (deps: SettingsServerDeps, reader: Reader, tool: string): SettingsCallAnswer | undefined => {
   const refused = (reason: string, text: string) => {
     deps.log?.({ t3flare: "settings-refused", via: "mcp", ...reader.log, tool, outcome: "refused", reason });
     return readError(text);
@@ -1982,86 +1395,11 @@ const readLimit = (deps: SettingsServerDeps, reader: Reader, tool: string): McpC
   ) {
     return refused(
       "network-read-cap",
-      `${limitHit(`Not read: ${reader.who} made ${limits.networkReadsPerHour} reads that reach GitHub or an MCP server in the last hour, the limit of ${limits.networkReadsPerHour} an hour`, { settingsServer: "networkReadsPerHour" })} Try again later.`,
+      `${limitHit(`Not read: ${reader.who} made ${limits.networkReadsPerHour} reads that reach GitHub in the last hour, the limit of ${limits.networkReadsPerHour} an hour`, { settingsServer: "networkReadsPerHour" })} Try again later.`,
     );
   }
   deps.changes.noteRead(key, network ? "network" : "read", now);
   return undefined;
-};
-
-const write = async (deps: SettingsServerDeps, input: SettingsCallInput): Promise<McpCallAnswer> => {
-  const { caller, tool, args } = input;
-  const log: WriteLog = (outcome, extra = {}) =>
-    deps.log?.({
-      t3flare: outcome === "applied" || outcome === "unchanged" ? "settings-change" : "settings-refused",
-      via: "mcp",
-      door: caller.door,
-      agent: caller.agent,
-      thread: caller.thread ?? null,
-      tool,
-      outcome,
-      ...extra,
-    });
-  const refuse = (reason: string, why: string) => {
-    log("refused", { reason });
-    return written("refused", why);
-  };
-  const barred = mayNotWrite(deps, caller);
-  if (barred !== undefined) return refuse(barred.reason, barred.text);
-  const modes = deps.modes(caller)!;
-  const prepared = await prepareWrite(deps, tool, args, log);
-  if (prepared.kind === "result") return prepared.answer;
-  const { planned, expected, current } = prepared;
-  const key = caller.thread!;
-  // An asked change always asks, in every mode (plan D7): an Open change, answered on the card or the Change page.
-  if (planned.verdict.tier !== "free") return ask(deps, input, planned, expected, key);
-  // Off (0, the default, SPI-1386): never hit, and not counted.
-  const applied = deps.changes.limits().appliedPerHour;
-  if (applied !== 0 && deps.changes.appliedSince(capKeyOf("own", key), deps.ops.now() - APPLIED_WINDOW_MS) >= applied)
-    return refuse(
-      "applied-cap",
-      `Not changed: this thread made ${applied} settings changes in the last hour, the most t3flare allows. Try again later, or ask the owner.`,
-    );
-  // The thread's mode (plan D7): full access runs a free change; any other mode asks the owner on one card.
-  const onCard = modes.runtimeMode !== "full-access";
-  if (onCard) {
-    if (input.asker === undefined)
-      return refuse(
-        "no-asker",
-        "Not changed: this thread's mode asks the owner for every write, and this call has no way to ask him.",
-      );
-    const answer = await askOnCard(deps, input.asker, freeCard(input, planned, current), input.signal);
-    if (answer.decision === "decline") {
-      log("declined");
-      return written("declined", "Not changed: the owner declined it.");
-    }
-    if (answer.decision !== "accept" && answer.decision !== "acceptForSession") {
-      log("withdrawn", { reason: answer.reason ?? null });
-      return written("withdrawn", `Not changed: the owner did not answer (${answer.reason ?? "cancelled"}).`);
-    }
-    // The card waited: the owner may have switched the server off or read-only, or the thread's mode moved, meanwhile
-    // (SPI-1198 review). The revision is checked by the op itself.
-    const since = mayNotWrite(deps, caller);
-    if (since !== undefined) return refuse(since.reason, `Not changed: ${since.text}`);
-  }
-  return applyFree(deps, {
-    caller: { door: "own", key, principal: "agent", thread: key, agent: caller.agent },
-    tool,
-    args,
-    planned,
-    expected,
-    // A card-approved free change records how it was answered (ADR-0035 §11).
-    actor: {
-      caller: `agent:${key}`,
-      via: "mcp",
-      thread: key,
-      agent: caller.agent,
-      tier: "free",
-      ...(onCard ? { mode: "card" as const, answeredBy: "card" as const } : {}),
-    },
-    log,
-    applied: { asked: onCard },
-  });
 };
 
 /** One read tool's answer, for either door: `openKey` is the caller's cap key (`capKeyOf`), whose Open changes `get_status` lists: its own door's alone. */
@@ -2071,12 +1409,10 @@ const runRead = async (
   args: Readonly<Record<string, unknown>>,
   actor: AuditActor,
   openKey: string | undefined,
-): Promise<McpCallAnswer> => {
+): Promise<SettingsCallAnswer> => {
   switch (name) {
     case "get_settings":
       return getSettings(deps, args);
-    case "list_mcp_servers":
-      return listMcpServers(deps, args);
     case "list_skills":
       return listSkills(deps, args);
     case "list_workspaces": {
@@ -2111,14 +1447,6 @@ const runRead = async (
         readAudit(deps.ops, { ...(limit === undefined ? {} : { limit }), ...(before === undefined ? {} : { before }) }),
       );
     }
-    case "test_mcp_server": {
-      // No audit entry: a read through the server must not evict the log of changes (SPI-1198 review); the read cap
-      // bounds it.
-      const tested = await testMcpServer(deps.ops, stringArg(args, "server") ?? "", { actor, audit: false });
-      if (!tested.ok) return readError(tested.error);
-      const { ok: _ok, ...shown } = tested;
-      return readMcp(shown);
-    }
     case "preview_skills":
       return skillsRead(deps, "/preview", { source: stringArg(args, "source") ?? "" }, actor);
     case "check_skill_updates":
@@ -2130,7 +1458,7 @@ const runRead = async (
 
 /**
  * A write's arguments with a `change_environment`'s secret Variables sealed (ADR-0046 §4), before anything logs, shows,
- * hashes, keeps or plans them: the card, the Change page, an Open change's stored arguments and the audit entry hold a
+ * hashes, keeps or plans them: the Change page, an Open change's stored arguments and the audit entry hold a
  * secret's fingerprint, never its value. Every other write's arguments as given.
  */
 const sealedArgs = async (
@@ -2150,88 +1478,58 @@ const sealedArgs = async (
   return { ok: true, args: sealedArgs, shownArgs: shownCallArgs(tool, sealedArgs, stored) };
 };
 
-/**
- * One call of the Settings server by t3flare's own agent (the MCP host's branch for kind `settings`). Its answer is the
- * host's: a result for the agent, or unavailable when the server is off.
- */
-export const settingsCall = async (deps: SettingsServerDeps, input: SettingsCallInput): Promise<McpCallAnswer> => {
-  if (accessSwitchOf(deps) === "off") return { kind: "unavailable", message: OFF_MESSAGE, mayHaveRun: false };
-  const tool = settingsToolOf(input.tool);
-  if (tool === undefined)
-    return { kind: "unavailable", message: `The Settings server has no tool ${input.tool}.`, mayHaveRun: false };
-  if (tool.class === "write") {
-    const sealed = await sealedArgs(deps, tool.name, input.args);
-    if (!sealed.ok) {
-      deps.log?.({
-        t3flare: "settings-refused",
-        via: "mcp",
-        door: input.caller.door,
-        agent: input.caller.agent,
-        thread: input.caller.thread ?? null,
-        tool: input.tool,
-        outcome: "refused",
-        reason: "invalid",
-      });
-      return written("refused", `Not changed: ${sealed.error}`);
-    }
-    return write(deps, {
-      ...input,
-      args: sealed.args,
-      ...(sealed.shownArgs === undefined ? {} : { shownArgs: sealed.shownArgs }),
-    });
-  }
-  const limited = readLimit(deps, ownReader(deps, input.caller), tool.name);
-  if (limited !== undefined) return limited;
-  const actor: AuditActor = {
-    caller: input.caller.thread === undefined ? "agent" : `agent:${input.caller.thread}`,
-    via: "mcp",
-    ...(input.caller.thread === undefined ? {} : { thread: input.caller.thread }),
-    agent: input.caller.agent,
-  };
-  return runRead(
-    deps,
-    tool.name,
-    input.args,
-    actor,
-    input.caller.thread === undefined ? undefined : capKeyOf("own", input.caller.thread),
-  );
-};
-
-// ── The Owner-client door (plan D11, D12; M5a, SPI-1200) ─────────────────────────────────────────────────────────
-//
-// The endpoint (endpoint.ts) reaches the same reads and the same planned writes as the own agents' door, through these
-// entry points. An Owner client has no thread and no runtime mode (plan D7's last column): a read runs, a
-// free change runs, and an asked change becomes an Open change in the client's Elicitation mode, which the endpoint
-// then delivers in the change's mode (D12: a page elicitation or the link, a form, or a Pause) and which the Change
-// page answers in every mode.
+// ── Streamable HTTP MCP doors (`/_t3flare/mcp` for Owner clients and `/mcp/up/settings` for own agents) ───────────
 
 export interface OwnerCallInput {
   readonly tool: string;
   readonly args: Readonly<Record<string, unknown>>;
-  readonly caller: OwnerCaller;
+  readonly caller: EndpointCaller;
   /** The Open change's mode: the request's Elicitation mode, after D12's fallbacks. */
   readonly mode: OwnerMode;
 }
 
-const ownerReader = (deps: SettingsServerDeps, caller: OwnerCaller): Reader => ({
-  key: capKeyOf("owner", caller.key),
-  who: "you",
-  log: { door: "owner", principal: caller.kind },
-  mayNotWrite: () => accessBar(deps),
+const callerLog = (caller: EndpointCaller): Readonly<Record<string, unknown>> =>
+  caller.door === "own"
+    ? { door: "own", principal: "agent", agent: caller.agent, thread: caller.thread }
+    : { door: "owner", principal: caller.kind };
+
+export const callerWriteBar = (
+  deps: SettingsServerDeps,
+  caller: EndpointCaller,
+): { readonly reason: string; readonly text: string } | undefined =>
+  caller.door === "own"
+    ? mayNotWrite(deps, { door: "own", thread: caller.thread, agent: caller.agent })
+    : accessBar(deps);
+
+const ownerReader = (deps: SettingsServerDeps, caller: EndpointCaller): Reader => ({
+  key: capKeyOf(caller.door, caller.key),
+  who: caller.door === "own" ? "this thread" : "you",
+  log: callerLog(caller),
+  mayNotWrite: () => callerWriteBar(deps, caller),
 });
 
-const ownerChangeCaller = (caller: OwnerCaller): ChangeCaller => ({
-  door: "owner",
-  key: caller.key,
-  principal: caller.kind === "owner" ? "owner" : "service-token",
-  ...(caller.client === undefined ? {} : { client: caller.client }),
-});
+const ownerChangeCaller = (caller: EndpointCaller): ChangeCaller =>
+  caller.door === "own"
+    ? {
+        door: "own",
+        key: caller.key,
+        principal: "agent",
+        thread: caller.thread,
+        agent: caller.agent,
+        ...(caller.client === undefined ? {} : { client: caller.client }),
+      }
+    : {
+        door: "owner",
+        key: caller.key,
+        principal: caller.kind === "owner" ? "owner" : "service-token",
+        ...(caller.client === undefined ? {} : { client: caller.client }),
+      };
 
-/** The audit's caller for an Owner client (plan D15): `owner:<sub>`, or `service-token`. */
-const ownerAuditCaller = (caller: OwnerCaller): string =>
-  caller.kind === "owner" ? `owner:${caller.key}` : "service-token";
+/** The audit's caller for either HTTP door: `agent:<thread>`, `owner:<sub>`, or `service-token`. */
+const ownerAuditCaller = (caller: EndpointCaller): string =>
+  caller.door === "own" ? `agent:${caller.thread}` : caller.kind === "owner" ? `owner:${caller.key}` : "service-token";
 
-/** How an Owner client's change is answered, by its mode: the last line of its message `M`. */
+/** How an Open change is answered, by its mode: the last line of its message `M`. */
 const ANSWERED_HOW: Readonly<Record<OwnerMode, (url: string | undefined) => string>> = {
   browser: () => "Approve or decline it on the Change page.",
   native: (url) =>
@@ -2246,24 +1544,14 @@ const ANSWERED_HOW: Readonly<Record<OwnerMode, (url: string | undefined) => stri
  */
 export const ownerMessage = (
   view: ChangeView,
-  caller: Pick<OwnerCaller, "kind" | "client">,
+  caller: EndpointCaller,
   mode: OwnerMode = "browser",
   url?: string,
 ): string => cardText(ownerMessageText(view, caller, mode, url));
 
-/** `ownerMessage` whole, before `cardText`: what decides `oversize` for an Owner client (plan D6; SPI-1201 review). */
-const ownerMessageText = (
-  view: ChangeView,
-  caller: Pick<OwnerCaller, "kind" | "client">,
-  mode: OwnerMode,
-  url: string | undefined,
-): string =>
-  [
-    changeText(view),
-    "",
-    `Asked by ${askedByText({ door: "owner", principal: caller.kind === "owner" ? "owner" : "service-token", ...(caller.client === undefined ? {} : { client: caller.client }) })}.`,
-    ANSWERED_HOW[mode](url),
-  ].join("\n");
+/** `ownerMessage` whole, before `cardText`: what decides `oversize` (plan D6; SPI-1201 review). */
+const ownerMessageText = (view: ChangeView, caller: EndpointCaller, mode: OwnerMode, url: string | undefined): string =>
+  [changeText(view), "", `Asked by ${askedByText(ownerChangeCaller(caller))}.`, ANSWERED_HOW[mode](url)].join("\n");
 
 /** The schema of D12's `native` form and `model` Pause: none, so the answer is the action alone (M0: shown as Accept / Decline). */
 export const EMPTY_SCHEMA = { type: "object", properties: {} } as const;
@@ -2273,16 +1561,15 @@ export const PAUSE_LINE =
   "This change waits for approval. Show it to the user, then call resume with requestId and their answer.";
 
 /**
- * `model`'s Pause (plan D12): Executor's shape exactly, as `pauseOf` and `isPausingServer` read it, so a host with
- * ADR-0028's pausing rule hides this server's `resume` and asks its own owner.
+ * `model`'s Pause (plan D12): Executor's shape.
  */
 export const ownerPause = (
   record: Pick<ChangeRecord, "id" | "expiresAt" | "createdAt">,
   message: string,
-): McpCallAnswer => ({
+): SettingsCallAnswer => ({
   kind: "result",
   isError: false,
-  text: `${message}\n\n${PAUSE_LINE}`,
+  text: `${message}\n\nrequestId: ${record.id}\n${PAUSE_LINE}`,
   structured: {
     status: "approval-required",
     requestId: record.id,
@@ -2296,7 +1583,7 @@ export const ownerWaiting = (
   record: Pick<ChangeRecord, "id">,
   url: string | undefined,
   note?: string,
-): McpCallAnswer => {
+): SettingsCallAnswer => {
   const where = url ?? "the Change page (its link is on the Settings page's Open changes list)";
   return written(
     "waiting",
@@ -2305,13 +1592,12 @@ export const ownerWaiting = (
   );
 };
 
-/** A closed Open change's result for an Owner client (plan D11's statuses). */
-export const ownerOutcome = (outcome: ChangeOutcome, record: ChangeRecord): McpCallAnswer =>
+/** A closed Open change's result (plan D11's statuses). */
+export const ownerOutcome = (outcome: ChangeOutcome, record: ChangeRecord): SettingsCallAnswer =>
   resultOf(outcome, record, { appliesAt: record.shown?.appliesAt ?? "" });
 
 /**
- * Withdraws an Owner client's Open change (a `decline` or `cancel` in its client's answer to the page elicitation, plan
- * D12): answers the change's outcome, which is the earlier one when something answered it first.
+ * Withdraws an Open change: answers the change's outcome, which is the earlier one when something answered it first.
  */
 export const withdrawOwnerChange = (
   deps: SettingsServerDeps,
@@ -2322,21 +1608,39 @@ export const withdrawOwnerChange = (
   closeOrSettle(answerDepsOf(deps), id, "withdrawn", by, cut === undefined ? {} : { cut });
 
 /**
- * Answers an Owner client's Open change `record` from the client (plan D8): `client` is `native`'s form, `agent` is
- * `model`'s `resume`. `answerOpenChange` checks the change's mode, the same identity and that it does not need the page.
- * Answers the call's result: the change's outcome (the earlier one when something answered it first), or why nothing
- * changed.
+ * Answers an Open change `record` from the client (`native` form) or agent (`model` `resume`).
  */
 export const answerOwnerChange = async (
   deps: SettingsServerDeps,
   record: ChangeRecord,
-  caller: Pick<OwnerCaller, "kind" | "key">,
+  caller: EndpointCaller,
   by: "client" | "agent",
   action: "accept" | "decline",
-): Promise<McpCallAnswer> => {
+): Promise<SettingsCallAnswer> => {
+  if (caller.door === "own" && action === "accept") {
+    const barred = callerWriteBar(deps, caller);
+    if (barred !== undefined) {
+      deps.log?.({
+        t3flare: "settings-refused",
+        via: "mcp",
+        ...callerLog(caller),
+        tool: record.tool,
+        change: record.id,
+        by,
+        outcome: "refused",
+        reason: barred.reason,
+      });
+      return written("refused", barred.text, { changeId: record.id });
+    }
+  }
   const answered = await answerOpenChange(answerDepsOf(deps), record.id, {
     by,
-    answerer: caller.kind === "owner" ? { kind: "owner", subject: caller.key } : { kind: "service-token" },
+    answerer:
+      caller.door === "own"
+        ? { kind: "agent", thread: caller.thread }
+        : caller.kind === "owner"
+          ? { kind: "owner", subject: caller.key }
+          : { kind: "service-token" },
     action: action === "accept" ? "approve" : "decline",
   });
   if (answered.ok) return ownerOutcome(answered.outcome, record);
@@ -2350,8 +1654,7 @@ export const answerOwnerChange = async (
   deps.log?.({
     t3flare: "settings-refused",
     via: "mcp",
-    door: "owner",
-    principal: caller.kind,
+    ...callerLog(caller),
     tool: record.tool,
     change: record.id,
     by,
@@ -2365,7 +1668,7 @@ export const answerOwnerChange = async (
 export const modeFor = (asked: OwnerMode, needsPage: PageReason | undefined): OwnerMode =>
   needsPage === undefined ? asked : "browser";
 
-/** An asked change from an Owner client (plan D8, D16): opened in `mode`, or the caller's same change already open. */
+/** An asked change (plan D8, D16): opened in `mode`, or the caller's same change already open. */
 const ownerAsk = async (
   deps: SettingsServerDeps,
   input: OwnerCallInput,
@@ -2373,6 +1676,7 @@ const ownerAsk = async (
   expected: number,
 ): Promise<OpenOrResult> => {
   const { caller, tool, args } = input;
+  const capKey = capKeyOf(caller.door, caller.key);
   return openAskedChange(deps, {
     caller: ownerChangeCaller(caller),
     tool,
@@ -2382,13 +1686,13 @@ const ownerAsk = async (
     reader: ownerReader(deps, caller),
     // Its mode is the request's, or `browser` when the change needs the page (plan D12's fallbacks).
     modeOf: (needsPage) => modeFor(input.mode, needsPage),
-    // The message the client is sent in the requested mode, whole (its Change page's URL included): a change whose
+    // The message the caller is sent in the requested mode, whole (its Change page's URL included): a change whose
     // message a question would cut is answered on the page (plan D6), judged on what is actually sent (SPI-1201 review).
     fullText: (view, url) => ownerMessageText(view, caller, input.mode, url),
-    // A repeated call (a client that retried, or an agent that did not read `W`) finds its own change, not a second one.
+    // A repeated call finds its own change, not a second one.
     reuse: (hash) =>
       deps.changes
-        .openBy(capKeyOf("owner", caller.key))
+        .openBy(capKey)
         .find(
           (record) =>
             record.state === "open" &&
@@ -2399,10 +1703,8 @@ const ownerAsk = async (
     // In `model` a refusal for "already open" names the `requestId` of a model-mode change to resume (plan D16).
     capped: (capped) => {
       const open =
-        input.mode === "model" && capped.reason === "open-owner"
-          ? deps.changes
-              .openBy(capKeyOf("owner", caller.key))
-              .filter((record) => record.mode === "model" && record.state === "open")
+        input.mode === "model" && (capped.reason === "open-owner" || capped.reason === "open-thread")
+          ? deps.changes.openBy(capKey).filter((record) => record.mode === "model" && record.state === "open")
           : [];
       const resumable = open.find((record) => record.id === capped.changeId) ?? open[0];
       return resumable === undefined
@@ -2415,20 +1717,19 @@ const ownerAsk = async (
             { requestId: resumable.id },
           );
     },
-    log: { door: "owner", principal: caller.kind },
+    log: callerLog(caller),
   });
 };
 
-/** An Owner client's write (plan D7's last column): the access switch, validation, the revision, the tier, the caps. */
+/** A write from either Streamable HTTP door: access switch, modes (own agents), validation, revision, tier, caps. */
 const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Promise<OpenOrResult> => {
   const { caller, tool, args } = input;
-  const result = (answer: McpCallAnswer): OpenOrResult => ({ kind: "result", answer });
+  const result = (answer: SettingsCallAnswer): OpenOrResult => ({ kind: "result", answer });
   const log: WriteLog = (outcome, extra = {}) =>
     deps.log?.({
       t3flare: outcome === "applied" || outcome === "unchanged" ? "settings-change" : "settings-refused",
       via: "mcp",
-      door: "owner",
-      principal: caller.kind,
+      ...callerLog(caller),
       tool,
       outcome,
       ...extra,
@@ -2437,21 +1738,23 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
     log("refused", { reason });
     return result(written("refused", why));
   };
-  const barred = accessBar(deps);
+  const barred = callerWriteBar(deps, caller);
   if (barred !== undefined) return refuse(barred.reason, barred.text);
   const prepared = await prepareWrite(deps, tool, args, log);
   if (prepared.kind === "result") return result(prepared.answer);
   const { planned, expected } = prepared;
-  if (planned.verdict.tier !== "free") return ownerAsk(deps, input, planned, expected);
+  // Own agents outside `full-access` elicit even `free` writes via the configured elicitation mode (never a blocking card).
+  const ownModes =
+    caller.door === "own" ? deps.modes({ door: "own", thread: caller.thread, agent: caller.agent }) : undefined;
+  const mustAsk = planned.verdict.tier !== "free" || (caller.door === "own" && ownModes?.runtimeMode !== "full-access");
+  if (mustAsk) return ownerAsk(deps, input, planned, expected);
   // Off (0, the default, SPI-1386): never hit, and not counted.
   const applied = deps.changes.limits().appliedPerHour;
-  if (
-    applied !== 0 &&
-    deps.changes.appliedSince(capKeyOf("owner", caller.key), deps.ops.now() - APPLIED_WINDOW_MS) >= applied
-  )
+  const capKey = capKeyOf(caller.door, caller.key);
+  if (applied !== 0 && deps.changes.appliedSince(capKey, deps.ops.now() - APPLIED_WINDOW_MS) >= applied)
     return refuse(
       "applied-cap",
-      `Not changed: you made ${applied} settings changes in the last hour, the most t3flare allows. Try again later.`,
+      `Not changed: ${caller.door === "own" ? "this thread" : "you"} made ${applied} settings changes in the last hour, the most t3flare allows. Try again later.`,
     );
   return result(
     await applyFree(deps, {
@@ -2463,6 +1766,7 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
       actor: {
         caller: ownerAuditCaller(caller),
         via: "mcp",
+        ...(caller.door === "own" ? { thread: caller.thread, agent: caller.agent } : {}),
         ...(caller.client === undefined ? {} : { client: caller.client }),
         tier: "free",
       },
@@ -2472,16 +1776,14 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
 };
 
 /**
- * One call of the Settings server by an Owner client (the Owner-client endpoint, plan D11). The endpoint has checked the
- * tool exists. Off answers every call refused, naming the panel; read-only refuses every write.
+ * One call of the Settings server over Streamable HTTP (`/_t3flare/mcp` or `/mcp/up/settings`).
  */
 export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCallInput): Promise<OpenOrResult> => {
   if (accessSwitchOf(deps) === "off") {
     deps.log?.({
       t3flare: "settings-refused",
       via: "mcp",
-      door: "owner",
-      principal: input.caller.kind,
+      ...callerLog(input.caller),
       tool: input.tool,
       outcome: "refused",
       reason: "off",
@@ -2491,13 +1793,12 @@ export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCa
   const tool = settingsToolOf(input.tool);
   if (tool === undefined)
     return { kind: "result", answer: readError(`The Settings server has no tool ${input.tool}.`) };
-  // A tool the owner hid on the Settings server's entry is hidden from this door as from the own door (McpHost.call).
+  // A tool the owner hid on the Settings server's entry is hidden from both doors.
   if (hiddenTools(deps)(tool.name)) {
     deps.log?.({
       t3flare: "settings-refused",
       via: "mcp",
-      door: "owner",
-      principal: input.caller.kind,
+      ...callerLog(input.caller),
       tool: input.tool,
       outcome: "refused",
       reason: "hidden",
@@ -2510,8 +1811,7 @@ export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCa
       deps.log?.({
         t3flare: "settings-refused",
         via: "mcp",
-        door: "owner",
-        principal: input.caller.kind,
+        ...callerLog(input.caller),
         tool: input.tool,
         outcome: "refused",
         reason: "invalid",
@@ -2525,32 +1825,29 @@ export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCa
   const actor: AuditActor = {
     caller: ownerAuditCaller(input.caller),
     via: "mcp",
+    ...(input.caller.door === "own" ? { thread: input.caller.thread, agent: input.caller.agent } : {}),
     ...(input.caller.client === undefined ? {} : { client: input.caller.client }),
   };
   return {
     kind: "result",
-    answer: await runRead(deps, tool.name, input.args, actor, capKeyOf("owner", input.caller.key)),
+    answer: await runRead(deps, tool.name, input.args, actor, capKeyOf(input.caller.door, input.caller.key)),
   };
 };
 
 /**
- * `resume` (plan D12's `model`): the client's agent answers its own model-mode Open change. Listed and called only on the
- * Owner-client endpoint for a client in the `model` mode (set on the panel, or `?elicitation_mode=model`); the in-process
- * server never has it. It is a write: the access
- * switch refuses it as it refuses every write. `accept` applies (answered by `agent`), `decline` closes it declined,
- * `cancel` withdraws it (closed by `agent`: model-mode resume is the only `agent` closer, SPI-1199 review).
+ * `resume` (plan D12's `model`): the agent answers its own model-mode Open change after asking the user in chat.
+ * Listed and called when the caller is in `model` elicitation mode.
  */
 export const ownerResume = async (
   deps: SettingsServerDeps,
-  input: { readonly args: Readonly<Record<string, unknown>>; readonly caller: OwnerCaller },
-): Promise<McpCallAnswer> => {
+  input: { readonly args: Readonly<Record<string, unknown>>; readonly caller: EndpointCaller },
+): Promise<SettingsCallAnswer> => {
   const { args, caller } = input;
   const log = (outcome: string, extra: Record<string, unknown> = {}) =>
     deps.log?.({
       t3flare: "settings-refused",
       via: "mcp",
-      door: "owner",
-      principal: caller.kind,
+      ...callerLog(caller),
       tool: "resume",
       outcome,
       ...extra,
@@ -2559,7 +1856,7 @@ export const ownerResume = async (
     log("refused", { reason });
     return written("refused", text, extra);
   };
-  const barred = accessBar(deps);
+  const barred = callerWriteBar(deps, caller);
   if (barred !== undefined) return refuse(barred.reason, barred.text);
   const requestId = args.requestId;
   const action = objectArg(args.response)?.action;
@@ -2574,7 +1871,7 @@ export const ownerResume = async (
   if (
     record === undefined ||
     record.tier !== "asked" ||
-    record.caller.door !== "owner" ||
+    record.caller.door !== caller.door ||
     record.caller.key !== caller.key
   ) {
     return refuse(

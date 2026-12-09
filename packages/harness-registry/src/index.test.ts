@@ -24,15 +24,17 @@ describe("Harness security & storage invariants", () => {
       applyMcpChange(EMPTY_HARNESS, { op: "server", server: SETTINGS_SERVER, limits: JSON.parse('{"__proto__":1}') }),
     ).toMatchObject({ ok: false });
 
-    const withDirect: StoredHarness = {
+    const withLegacyDirect = {
       ...EMPTY_HARNESS,
       mcp: {
-        servers: { fixture: { kind: "direct", url: "https://x.example/mcp", enabled: true, exposure: "deferred" } },
+        servers: { fixture: { kind: "direct", enabled: true, exposure: "deferred" } },
       },
-    };
-    expect(applyMcpChange(withDirect, { op: "server", server: "fixture", limits: { strikes: 2 } })).toMatchObject({
-      ok: false,
-    });
+    } as unknown as StoredHarness;
+    expect(applyMcpChange(withLegacyDirect, { op: "server", server: "fixture", limits: { strikes: 2 } })).toMatchObject(
+      {
+        ok: false,
+      },
+    );
 
     const applied = applyToolsChange(EMPTY_HARNESS, { t3: { tools: JSON.parse('{"__proto__":"hidden"}') } });
     if (!applied.ok) throw new Error(applied.error);

@@ -2,9 +2,9 @@
 // t3's spawns of a CLI agent (step 4a): `codex app-server` and `pi --mode rpc …` in a Workspace run there, through the
 // process channel, as a streaming `ChildProcessHandle`. Fail closed: only the argv our drivers send, only in a
 // Workspace, only through a CLI profile (cliProfiles.ts) that fixes the binary, the environment and the home.
-import { CLI_MCP_START_SECONDS, cliToolTimeoutSec, DEFAULT_PI_SESSION_RETENTION_DAYS } from "@t3flare/harness-registry";
+import { DEFAULT_PI_SESSION_RETENTION_DAYS } from "@t3flare/harness-registry";
 import { endpointsOfApi } from "@t3flare/models/relay";
-import { newHandle, toWorkspace } from "@t3flare/workspace-client";
+import { toWorkspace } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
@@ -13,7 +13,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as ChildProcess from "effect/process/ChildProcess";
 
-import { environmentServices, mcpCallMsNow, parkAfterMsNow } from "./bindings.ts";
+import { environmentServices, parkAfterMsNow } from "./bindings.ts";
 import { traceProtocol } from "./processRouter.ts";
 import { scratchProjectOf } from "./scratch.ts";
 import { type ChannelProcess, type ChannelStart, ProcessRefused } from "./processChannel.ts";
@@ -230,10 +230,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
           ? antigravityBase
           : { ...antigravityBase, authFiles: antigravityBundle.files };
     // SPI-1176: a CLI with no endpoint for its API is refused by its profile, saying so.
-    // ADR-0028: the process's tool handle for the relay's third-party servers (the session's; pi spawns outside the
-    // session's fiber and gets one of its own).
-    const toolHandle = session?.toolHandle ?? newHandle();
-    // SPI-1389: Park after at the spawn sets the process's MCP tool timeout, and parks its turns for its life.
+    // SPI-1389: Park after at the spawn parks this process's turns for its life.
     const parkAfterMs = parkAfterMsNow();
     const launch = profileLaunch(
       {
@@ -252,12 +249,6 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
             : undefined;
         },
         piExtensionSource: PI_T3_MCP_EXTENSION_SOURCE,
-        relay: {
-          handle: toolHandle,
-          servers: services.relayServers(),
-          toolTimeoutSec: cliToolTimeoutSec(parkAfterMs, mcpCallMsNow()),
-          startTimeoutSec: CLI_MCP_START_SECONDS,
-        },
         endpoints: responsesEndpoints,
         ...(session?.model === undefined ? {} : { model: session.model }),
         ...(claudeRelay === undefined ? {} : { claudeRelay }),
@@ -319,7 +310,6 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
         : launch.thread !== undefined
           ? { thread: launch.thread }
           : {}),
-      toolHandle,
       ...(launch.modelRelay === undefined ? {} : { modelRelay: launch.modelRelay }),
       ...(launch.authFiles === undefined ? {} : { authFiles: launch.authFiles }),
       // SPI-1389: its turns park as soon as its MCP tool timeout allows, for its life.

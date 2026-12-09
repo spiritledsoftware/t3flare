@@ -84,7 +84,6 @@ import { mcpExtension, mcpNamespaces, type McpView } from "../extensions/mcp.ts"
 import { codingTools } from "../extensions/coding-tools.ts";
 import { fileTools } from "../extensions/files.ts";
 import { answerText, ASK_USER_EXTENSION, askUser, QuestionStore } from "../extensions/ask-user.ts";
-import { McpQuestions } from "../extensions/mcpQuestions.ts";
 import { ApprovalStore, interactionModeSection, permissions, toToolPath } from "../extensions/permissions.ts";
 import { projectContext } from "../extensions/project-context.ts";
 import { proposePlan } from "../extensions/plan.ts";
@@ -209,6 +208,26 @@ const CONVERSATION_KEY = "t3flare:conversation";
 /** The fork this Session was seeded from (G6), so a repeated fork is answered, not seeded twice. */
 const FORK_KEY = "t3flare:fork";
 
+/** Applies the built-in Settings server's Harness exposure and per-tool exposure onto Pi Durable's `McpView`. */
+const withSettingsExposure = (view: McpView, harness: ResolvedHarness): McpView => {
+  const settingsServer = harness.settingsServer;
+  if (settingsServer === undefined) return view;
+  let changed = false;
+  const servers = view.servers.map((server) => {
+    if (server.kind !== "settings") return server;
+    changed = true;
+    return {
+      ...server,
+      exposure: settingsServer.exposure,
+      tools: server.tools.map((tool) => ({
+        ...tool,
+        exposure: ownEntry(settingsServer.toolExposure, tool.upstream) ?? settingsServer.exposure,
+      })),
+    };
+  });
+  return changed ? { ...view, servers } : view;
+};
+
 interface Meta {
   readonly threadId: string;
   readonly workspaceId: string | null;
@@ -248,8 +267,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
   readonly #approvals: ApprovalStore;
   /** The agent's questions to the owner (`ask_user`, step 3). */
   readonly #questions: QuestionStore;
-  /** MCP servers' questions during the Session's calls (SPI-1079): in memory, never stored. */
-  readonly #mcpQuestions: McpQuestions;
   /** Every model request's fetch: the answers recorded, a test fault answered (`modelLimits.ts`). */
   readonly #modelFetch: typeof fetch;
   /** How a failed model answer is classified and recorded: by generation's hook and by compaction's models. */
@@ -275,7 +292,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
     this.#turns = new TurnStore(ctx.storage.kv);
     this.#approvals = new ApprovalStore(ctx.storage.kv, () => this.#schedulePush(0));
     this.#questions = new QuestionStore(ctx.storage.kv, () => this.#schedulePush(0));
-    this.#mcpQuestions = new McpQuestions(() => this.#schedulePush(0));
     const recorder = recordingFetch({
       fetch: (input, init) => fetch(input, init),
       fault: () => ctx.storage.kv.get<Fault>(FAULT_KEY),
@@ -329,8 +345,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
     if (catalog !== undefined) registry.install(this.#t3Extension(catalog));
     // The MCP tools the last turn had, then code mode and tool search as the settings last taken say (defaults before the
     // first), after every tool they reach.
-    const mcp = this.#mcpBuild();
-    if (mcp !== undefined) registry.install(this.#mcpExtension(mcp));
     this.#installHarness(ctx.storage.kv.get<ResolvedHarness>(HARNESS_KEY) ?? resolveHarness(EMPTY_HARNESS));
     this.#registry = registry;
     this.#models = compactionLimits(sessionModels(), this.#limits);
@@ -597,14 +611,16 @@ export class SessionDO extends DurableObject<SessionEnv> {
     } else {
       registry.uninstall({ name: CONTEXT_EXTENSION });
     }
+    const rawMcpView = this.#mcpBuild();
+    const effectiveMcpView = rawMcpView === undefined ? undefined : withSettingsExposure(rawMcpView, harness);
+    if (effectiveMcpView !== undefined) registry.install(this.#mcpExtension(effectiveMcpView));
     const sandbox = this.env.CODEMODE_SANDBOX;
     const sessionName = this.ctx.id.name ?? this.ctx.id.toString();
     if (harness.codemode.enabled && sandbox !== undefined) {
-      const view = this.#mcpBuild();
       registry.install(
         codemodeExtension(remoteSandbox(sandbox, sessionName, harness.codemode.interruptBudget), {
           inlineBudget: harness.codemode.inlineBudget,
-          namespaces: [...namespaces, ...(view === undefined ? [] : mcpNamespaces(view))],
+          namespaces: [...namespaces, ...(effectiveMcpView === undefined ? [] : mcpNamespaces(effectiveMcpView))],
         }),
       );
     } else {
@@ -681,47 +697,25 @@ export class SessionDO extends DurableObject<SessionEnv> {
   // MCP tools (ADR-0028)
 
   #mcpExtension(view: McpView) {
-    const gatewayNames = new Set(
-      view.servers.filter((server) => server.kind === "gateway").map((server) => server.name),
-    );
     return mcpExtension(view, {
       store: this.#approvals,
       mode: () => runtimeModeOf(this.#meta()?.runtimeMode),
       interaction: () => interactionModeOf(this.#meta()?.interactionMode),
       turn: () => this.#turns.liveTurn(),
-      // The thread it was opened with (plan D3): the Environment derives everything else about the caller itself.
-      call: ({ callId, ...input }) => {
-        if (gatewayNames.has(input.server)) {
-          const target = this.ctx.storage.kv
-            .get<T3McpCredential>(T3_MCP_KEY)
-            ?.gatewayServers?.find((server) => server.name === input.server);
-          if (target === undefined) {
-            return Promise.resolve({
-              kind: "unavailable" as const,
-              message: `MCP server "${input.server}" is no longer enabled for this thread.`,
-              mayHaveRun: false,
-            });
-          }
-          return this.#gatewayMcp.callTool(target, input.tool, input.args);
+      call: (input) => {
+        const target = this.ctx.storage.kv
+          .get<T3McpCredential>(T3_MCP_KEY)
+          ?.gatewayServers?.find((server) => server.name === input.server);
+        if (target === undefined) {
+          return Promise.resolve({
+            kind: "unavailable" as const,
+            message: `MCP server "${input.server}" is no longer enabled for this thread.`,
+            mayHaveRun: false,
+          });
         }
-        return environmentStub(this.env.ENVIRONMENT).mcpCall({
-          ...input,
-          thread: this.#meta()?.threadId ?? "",
-          ...(callId === undefined ? {} : { stopId: this.#mcpStopId(callId) }),
-        });
+        return this.#gatewayMcp.callTool(target, input.tool, input.args);
       },
-      // A Stop of a Settings server call (plan D9): the Environment withdraws the Open change the call holds.
-      stop: (callId) =>
-        void environmentStub(this.env.ENVIRONMENT)
-          .cancelAsk({ askId: this.#mcpStopId(callId) })
-          .catch(() => undefined),
-      asker: (callId, signal) => this.#mcpQuestions.asker(this.#turns.liveTurn(), callId, signal),
     });
-  }
-
-  /** The Environment's id for one MCP call of this Session: unique across the Sessions it serves. */
-  #mcpStopId(callId: string): string {
-    return `session:${this.ctx.id.toString()}:${callId}`;
   }
 
   /** The MCP view the Session last installed, from its chunks. */
@@ -745,22 +739,11 @@ export class SessionDO extends DurableObject<SessionEnv> {
    */
   async #takeMcp(readMs: number): Promise<void> {
     try {
-      const hostView = await readWithin(environmentStub(this.env.ENVIRONMENT).mcpView(), readMs);
       const gatewayConfigured = this.ctx.storage.kv.get<T3McpCredential>(T3_MCP_KEY)?.gatewayServers ?? [];
-      if (hostView === undefined && gatewayConfigured.length === 0) {
-        return console.warn(JSON.stringify({ t3flare: "mcp-view-timeout" }));
-      }
       const previous = this.#mcpBuild();
-      // Preserve previously installed host servers (`settings` and direct relay servers) when `mcpView()` times out so
-      // a transient timeout never drops them or allows a same-named gateway server to shadow them.
-      const hostServers = hostView?.servers ?? (previous?.servers ?? []).filter((server) => server.kind !== "gateway");
-      const hostVersion = hostView?.version ?? previous?.version.split("|gw:")[0] ?? "none";
-      const blockedNames = new Set([...RESERVED_SERVER_NAMES, ...hostServers.map((server) => server.name)]);
-      const previousGatewayByName = new Map(
-        (previous?.servers ?? []).filter((server) => server.kind === "gateway").map((server) => [server.name, server]),
-      );
-      const pendingGateway = gatewayConfigured.filter((server) => !blockedNames.has(server.name));
-      const gatewayViews: Array<McpView["servers"][number]> =
+      const previousByName = new Map((previous?.servers ?? []).map((server) => [server.name, server]));
+      const pendingGateway = gatewayConfigured.filter((server) => !RESERVED_SERVER_NAMES.has(server.name));
+      const servers: Array<McpView["servers"][number]> =
         pendingGateway.length === 0
           ? []
           : await Promise.all(
@@ -770,11 +753,11 @@ export class SessionDO extends DurableObject<SessionEnv> {
                   readMs,
                 );
                 if (listed !== undefined) return listed;
-                const prior = previousGatewayByName.get(server.name);
+                const prior = previousByName.get(server.name);
                 if (prior !== undefined && prior.tools.length > 0) return { ...prior, state: "stale" };
                 return {
                   name: server.name,
-                  kind: "gateway",
+                  kind: server.kind === "settings" ? "settings" : "gateway",
                   state: "unavailable",
                   listedAt: null,
                   exposure: "deferred",
@@ -782,12 +765,8 @@ export class SessionDO extends DurableObject<SessionEnv> {
                 };
               }),
             );
-      const version =
-        gatewayViews.length === 0 ? hostVersion : `${hostVersion}|gw:${await gatewayServersVersion(gatewayViews)}`;
-      const view: McpView = {
-        version,
-        servers: [...hostServers, ...gatewayViews],
-      };
+      const version = servers.length === 0 ? "none" : await gatewayServersVersion(servers);
+      const view: McpView = { version, servers };
       const kv = this.ctx.storage.kv;
       if (kv.get<{ version: string }>(MCP_BUILD_KEY)?.version === view.version) return;
       const text = JSON.stringify(view);
@@ -795,7 +774,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
       for (let index = 0; index < chunks; index++)
         kv.put(`${MCP_BUILD_KEY}:${index}`, text.slice(index * MCP_CHUNK_CHARS, (index + 1) * MCP_CHUNK_CHARS));
       kv.put(MCP_BUILD_KEY, { version: view.version, chunks });
-      this.#registryWriter.install(this.#mcpExtension(view));
       this.#installHarness(kv.get<ResolvedHarness>(HARNESS_KEY) ?? resolveHarness(EMPTY_HARNESS));
       console.log(
         JSON.stringify({
@@ -1140,20 +1118,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
 
   /** Answers a pending approval (the waiting call runs or returns the decline) or question (step 3: its answer is the result). */
   answer(input: AnswerInput): Promise<{ readonly applied: boolean }> {
-    if (this.#mcpQuestions.has(input.requestId)) {
-      const applied = this.#mcpQuestions.answer(input);
-      // The decision only: an MCP form's answers are never logged or kept (SPI-1079).
-      console.log(
-        JSON.stringify({
-          t3flare: "mcp-question-answer",
-          requestId: input.requestId,
-          decision: input.decision,
-          answered: input.answers !== undefined,
-          applied,
-        }),
-      );
-      return Promise.resolve({ applied });
-    }
     if (this.#questions.pending().some((question) => question.requestId === input.requestId)) {
       const given = Object.values(input.answers ?? {})
         .map(answerText)
@@ -1462,7 +1426,6 @@ export class SessionDO extends DurableObject<SessionEnv> {
     const live = new Set(this.#turns.live().map(([id]) => id));
     this.#approvals.dropAbandoned(live);
     this.#questions.dropAbandoned(live);
-    this.#mcpQuestions.dropAbandoned(live);
   }
 
   // -------------------------------------------------------------------------------------------------------------------
@@ -1510,8 +1473,8 @@ export class SessionDO extends DurableObject<SessionEnv> {
       usage:
         usageOf((view?.docs["pi.usage"] as { total?: unknown } | undefined)?.total ?? view?.docs["pi.usage"]) ?? null,
       inbox: { pending: inbox.items?.length ?? 0 },
-      approvals: [...this.#approvals.shown(), ...this.#mcpQuestions.approvals()],
-      questions: [...this.#questions.pending(), ...this.#mcpQuestions.questions()],
+      approvals: [...this.#approvals.shown()],
+      questions: [...this.#questions.pending()],
       todo: await this.#todo(conversation),
       turns,
       lastEntry,

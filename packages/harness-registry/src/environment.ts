@@ -470,24 +470,6 @@ export const MAX_RETENTION_DAYS = MAX_GRACE_DAYS;
 export const RETENTION_SETTING_KEYS = ["usageRetentionDays", "piSessionRetentionDays"] as const;
 
 /**
- * The MCP call time limit's default, in seconds (`mcpCallSeconds`, SPI-1359): how long the MCP host lets one tool call
- * run. 0, off (SPI-1386: local parity): t3flare ends no call, and the server's own timeout still applies. The engine
- * still needs a deadline, so an off limit gives it `OFF_DEADLINE_MS`.
- */
-export const DEFAULT_MCP_CALL_SECONDS = 0;
-
-/**
- * How long an MCP server's requests other than a tool call (a resource read, a prompt, a listing page, a completion, a
- * subscription, a task's poll) may take while the call time limit is off: 270 s, the call time limit's default before
- * SPI-1386, which bounded them with it. Only a tool call is the Owner's to leave unbounded; these guard t3flare's own
- * reads of a server. With the call time limit set, they take it, as before.
- */
-export const MCP_REQUEST_OFF_MS = 270_000;
-
-/** The MCP call time limit's default in ms (0, off): used where no setting reaches (a test's host, a call with none). */
-export const DEFAULT_MCP_CALL_MS = DEFAULT_MCP_CALL_SECONDS * 1000;
-
-/**
  * How long t3flare waits for one answer from GitHub, a sign-in's vendor, T3 Connect or a Model endpoint, in seconds
  * (SPI-1365; SPI-1387 raised it from 15, past which a slow vendor's answer failed a sign-in renewal or an Update). A value
  * only t3flare's machinery uses.
@@ -528,27 +510,10 @@ export const outsideTimeoutClause = (error: unknown, ms: number = OUTSIDE_REQUES
   isTimeout(error) ? ` (it ${outsideRequestTimedOut(ms)})` : "";
 
 /**
- * The most of one MCP tool result t3flare takes, in KiB of UTF-8 (SPI-1359, SPI-1387). A memory-safety bound, from an
- * estimate: the Environment DO's 128 MB isolate also runs t3's server, and the MCP host holds a result about six times over while it
- * reads it (`readStream` and `resultText` in apps/environment/src/mcp/host.ts: the chunks, the joined bytes, the decoded
- * text, the parsed JSON, then the text and structured content encoded again to be cut). Raise it only after a
- * measurement of the isolate's peak.
+ * The most of one MCP tool result t3flare takes, in KiB of UTF-8 (SPI-1359, SPI-1387). A memory-safety bound for
+ * `EnvironmentDO.mcp` (the Environment DO's 128 MB isolate also runs t3's server).
  */
 export const MCP_RESULT_KIB = 1024;
-
-/**
- * The MCP calls' settings (SPI-1359): how long one tool call may run. It bounds every agent's MCP calls through the MCP
- * host, Pi Durable's and the CLI relay's, at the next call, never a Container start, so the Settings page shows it in an
- * MCP calls row of its own.
- */
-export const MCP_CALL_SETTING_KEYS = ["mcpCallSeconds"] as const;
-
-/**
- * The MCP servers' settings (SPI-1363): how long a connection may take to start and one listing. Read as each call's
- * target is made, never at a Container start, so the Settings page shows them in an MCP servers row of their own, after
- * the MCP calls row.
- */
-export const MCP_SERVER_SETTING_KEYS = ["mcpConnectSeconds", "mcpListSeconds"] as const;
 
 /**
  * The outside requests' setting (SPI-1365): how long a Model endpoint's text generation may take. It bounds the
@@ -645,45 +610,6 @@ export const CLIENTS_PER_KEY = 50;
  * each publish. A value only t3flare's machinery uses.
  */
 export const CONNECT_PUBLISH_LOG_KEPT = 100;
-
-/**
- * Answers to one MCP call's pauses (SPI-1366, SPI-1387): a loop guard against a server that pauses forever. A value only
- * t3flare's machinery uses.
- */
-export const MCP_PAUSES_PER_CALL = 16;
-
-/**
- * How long Codex waits for each of t3flare's MCP relay servers to start, in seconds (SPI-1366, SPI-1387); past it Codex
- * starts without that relay and says so. A value only t3flare's machinery uses.
- */
-export const CLI_MCP_START_SECONDS = 20;
-
-/**
- * How long a connection to an MCP server may take to start, by default (`mcpConnectSeconds`, SPI-1363): 30 s (SPI-1386),
- * since a cold-starting server can take longer than the 15 s before it to initialize.
- */
-export const DEFAULT_MCP_CONNECT_SECONDS = 30;
-
-/** How long one listing of an MCP server may take, every page, by default (`mcpListSeconds`, SPI-1363): today's 120 s. */
-export const DEFAULT_MCP_LIST_SECONDS = 120;
-
-/**
- * How many of a call's last server logs (warning and above) are kept (SPI-1363, SPI-1387): each is held, up to 128 KiB,
- * in the MCP Worker's memory until the call ends. A value only t3flare's machinery uses.
- */
-export const MCP_LOG_ENTRIES = 50;
-
-/**
- * How many progress notices an MCP call passes on to the thread a second (SPI-1368, SPI-1387): each is a request to the
- * thread's Session, and a flood would slow its other requests, a Stop among them. A value only t3flare's machinery uses.
- */
-export const MCP_PROGRESS_PER_SECOND = 10;
-
-/**
- * How long a server found to speak Legacy MCP is taken as Legacy before it is probed again, in hours (SPI-1368,
- * SPI-1387). A value only t3flare's machinery uses.
- */
-export const MCP_LEGACY_RECHECK_HOURS = 24;
 
 /**
  * How long an MCP server's OAuth sign-in may take, from its start to the server's redirect back, in minutes; each started
@@ -1183,35 +1109,10 @@ export const ENVIRONMENT_SETTINGS = {
     tier: "up-free",
     disclosure: "advanced",
   },
-  mcpCallSeconds: {
-    title: "MCP call time limit (seconds)",
-    description: `How long one MCP tool call may run before t3flare ends it and the agent is told it failed; it may have run on the server. Empty or 0 is off: t3flare ends a call only after a week, and the server's own timeout still applies. Time spent waiting for your answer to the server's question does not count. A CLI agent's own tool timeout grows with it. At most ${MAX_TIMED_SECONDS} (a week). Applies at the next call; a CLI agent's timeout at its next start.`,
-    // The MCP engine times the call with its own timer (packages/mcp/src/connection.ts), no platform limit: the shared
-    // sanity maximum applies (ADR-0048 §2); off gives it `OFF_DEADLINE_MS`.
-    schema: { type: "integer", minimum: 0, maximum: MAX_TIMED_SECONDS, default: DEFAULT_MCP_CALL_SECONDS, off: true },
-    tier: "down-free",
-    disclosure: "advanced",
-  },
   repoSkillsListed: {
     title: "Repo skills listed",
     description: `How many of a repository's skills (.pi/skills, .agents/skills, .claude/skills) are listed in a Pi Durable agent's prompt and offered in t3's composer, nearest first; the rest are counted as not listed. Each listed skill's name and description is in front of the model on every turn. At most ${MAX_REPO_SKILLS_LISTED}. Applies at each Workspace's next Container start.`,
     schema: { type: "integer", minimum: 0, maximum: MAX_REPO_SKILLS_LISTED, default: 100 },
-    tier: "down-free",
-    disclosure: "advanced",
-  },
-  mcpConnectSeconds: {
-    title: "MCP server connect time limit (seconds)",
-    description: `How long t3flare waits for an MCP server to answer the first requests of each connection (its probe and its initialize), for a call, a discovery or a test. Past it the server is reported unreachable; a longer limit holds a dead server's calls and discovery that long. At most ${MAX_TIMED_SECONDS} (a week). Applies at the next connection to an MCP server.`,
-    // The MCP engine times it with the SDK's own timer, no platform limit: the shared sanity maximum applies (ADR-0048 §2).
-    schema: { type: "integer", minimum: 1, maximum: MAX_TIMED_SECONDS, default: DEFAULT_MCP_CONNECT_SECONDS },
-    tier: "down-free",
-    disclosure: "advanced",
-  },
-  mcpListSeconds: {
-    title: "MCP server listing time limit (seconds)",
-    description: `How long t3flare lets one listing of an MCP server's tools, prompts or resources take, all its pages together. Past it that discovery fails and the server's agents get none of what it lists; a longer limit holds a slow or endless listing that long, its pages in memory. At most ${MAX_TIMED_SECONDS} (a week). Applies at the next discovery of an MCP server.`,
-    // The MCP engine times it with its own timer, no platform limit: the shared sanity maximum applies (ADR-0048 §2).
-    schema: { type: "integer", minimum: 1, maximum: MAX_TIMED_SECONDS, default: DEFAULT_MCP_LIST_SECONDS },
     tier: "down-free",
     disclosure: "advanced",
   },

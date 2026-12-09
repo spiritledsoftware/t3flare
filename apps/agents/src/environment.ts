@@ -3,14 +3,12 @@
 export { ENVIRONMENT_NAME } from "@t3flare/session-protocol";
 import { ENVIRONMENT_NAME } from "@t3flare/session-protocol";
 
-import type { McpAsker, McpRpcAnswer, McpRpcRequest, SessionPush, SessionPushAnswer } from "@t3flare/session-protocol";
+import type { McpRpcAnswer, McpRpcRequest, SessionPush, SessionPushAnswer } from "@t3flare/session-protocol";
 import type { TerminalPush, TerminalPushAnswer } from "@t3flare/workspace-client";
 import type {
   BaseBuildRecord,
   ContainerSetupReport,
   GlobalMiseReport,
-  McpRelayAnswer,
-  McpRelayInput,
   ResolvedEnvironment,
   ResolvedHarness,
   T3ToolListing,
@@ -20,7 +18,6 @@ import type { EndpointCredential, EndpointCredentialRequest, ModelEndpoints } fr
 import type { LimitReading } from "@t3flare/models/limits";
 import type { ModelRelayTarget } from "@t3flare/models/relay";
 import type { UsageEntry } from "@t3flare/models/usage";
-import type { McpCallAnswer, McpView } from "./extensions/mcp.ts";
 
 export interface EnvironmentRpc {
   agentsPing(message: string): Promise<{ readonly environment: string; readonly message: string }>;
@@ -35,12 +32,7 @@ export interface EnvironmentRpc {
     readonly expiresAt?: number;
     readonly repo?: { readonly owner: string; readonly name: string };
   }>;
-  /**
-   * The CLI relay's card for a call whose CLI went away (ADR-0028) is withdrawn; a Settings server call held under the
-   * id (a relayed one, or a Session's `mcpCall` with this `stopId`) withdraws its Open change (plan D9).
-   */
-  cancelAsk(input: { readonly askId: string }): Promise<void>;
-  /** A Session's call of t3's `/mcp` (step 3, ADR-0022): t3's HTTP app answers it, never over the public host. */
+  /** A Session's call of t3's `/mcp` or an MCP gateway upstream (`/mcp/up/*` or public HTTPS). */
   mcp(input: McpRpcRequest): Promise<McpRpcAnswer>;
   /**
    * This boot's epoch (the process channel's): a Workspace's alarm asks it while a git run t3 can cancel is open, and
@@ -87,22 +79,6 @@ export interface EnvironmentRpc {
   noteContainerSetup(report: ContainerSetupReport): Promise<{ readonly kept: boolean }>;
   /** t3's tools as a Session listed them: the panel's t3-code card lists them for their Exposures. Never boots t3. */
   noteT3Tools(listing: T3ToolListing): Promise<{ readonly kept: boolean }>;
-  /** The MCP tools this Session may install (ADR-0028). */
-  mcpView(): Promise<McpView>;
-  /** An MCP call the Session's tool has judged (`decideCall`); the server's questions come back through `asker` (SPI-1079). */
-  mcpCall(input: {
-    readonly server: string;
-    readonly tool: string;
-    readonly args: Readonly<Record<string, unknown>>;
-    readonly judged: "read" | "write";
-    readonly asker?: McpAsker;
-    /** The Session's thread: the Environment derives the caller from it (the Settings server, plan D3). */
-    readonly thread: string;
-    /** The id a Stop names in `cancelAsk` (the Settings server's calls, plan D9). */
-    readonly stopId?: string;
-  }): Promise<McpCallAnswer>;
-  /** A CLI process's MCP message through the relay (ADR-0028), its caller resolved by the Workspace DO. */
-  mcpRelay(input: McpRelayInput): Promise<McpRelayAnswer>;
 }
 
 /**

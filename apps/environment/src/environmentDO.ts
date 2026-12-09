@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket as CfWebSocket } from "@cloudflare/workers-types/index.ts";
 
-import type { McpAsker, McpRpcAnswer, McpRpcRequest, SessionPush, SessionPushAnswer } from "@t3flare/session-protocol";
+import type { McpRpcAnswer, McpRpcRequest, SessionPush, SessionPushAnswer } from "@t3flare/session-protocol";
 import type { TerminalPush, TerminalPushAnswer } from "@t3flare/workspace-client";
 import type { SkillSet } from "@t3flare/skills";
 import {
@@ -16,14 +16,7 @@ import {
   CLIENTS_PER_KEY,
   extensionOf,
   GITHUB_RETRY_SECONDS,
-  MCP_LEGACY_RECHECK_HOURS,
-  MCP_LOG_ENTRIES,
-  MCP_PAUSES_PER_CALL,
-  MCP_PROGRESS_PER_SECOND,
   MCP_RESULT_KIB,
-  MCP_SIGN_IN_MINUTES,
-  type McpRelayAnswer,
-  type McpRelayInput,
   OUTSIDE_REQUEST_MS,
   parkAfterMsOf,
   REMOTE_RETRY_MINUTES,
@@ -38,7 +31,7 @@ import {
 } from "@t3flare/harness-registry";
 
 import { bindEnvironmentServices, environmentServices } from "./agents/bindings.ts";
-import { type ParkedCall, type ParkedCards, parkedCards } from "./provider/cli/parked.ts";
+import { type ParkedCards, parkedCards } from "./provider/cli/parked.ts";
 import { noteChangeClosed, parkedChangeRecheck } from "./provider/cli/parkedChanges.ts";
 import { graceMoved, ownerSweep, SweepWake } from "./agents/sweepWake.ts";
 import { GitHubTokens } from "./agents/github.ts";
@@ -63,7 +56,6 @@ import { HibernatingSocketHub } from "./platform/hibernatingSockets.ts";
 import { resetLocks } from "./shims/proper-lockfile.ts";
 import { readSecretText } from "./platform/secretStore.ts";
 import type { AccessCaller } from "./access.ts";
-import { harnessSecrets } from "./harness/secrets.ts";
 import { openVariables } from "./harness/variableSeal.ts";
 import { auditWorkspace, harnessStore } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
@@ -82,15 +74,13 @@ import { endpointStore, type EndpointStore } from "./endpoints/store.ts";
 import type { EndpointCredential, EndpointCredentialRequest, ModelEndpoints } from "@t3flare/models/endpoints";
 import { isAntigravityRelayTargetId, type ModelRelayTarget, relayTargetOf } from "@t3flare/models/relay";
 import type { SkillsApiDeps } from "./skills/api.ts";
+import type { SettingsMcpCaller } from "./settings/caller.ts";
 import type { OwnerClients } from "./settings/clients.ts";
 import type { ChangeState } from "./settings/changes.ts";
 import type { SettingsServerDeps } from "./settings/server.ts";
 import { githubReader, readAccessFor } from "./skills/contents.ts";
 import { type SkillStore, skillStore } from "./skills/store.ts";
-import { HarnessOAuth, type McpOAuthBinding, OAUTH_CALLBACK_PATH, OAUTH_CLIENT_PATH } from "./harness/oauth.ts";
-import { type McpCallAnswer, McpHost, type McpEngineBinding, type McpHostDeps, type McpView } from "./mcp/host.ts";
-import { makeGatewayFetch, type McpGatewayFetchBinding } from "./t3/mcpGateway.ts";
-import { DURABLE_AGENT } from "./provider/threadCaller.ts";
+import { isInternalSettingsHost, makeGatewayFetch, type McpGatewayFetchBinding } from "./t3/mcpGateway.ts";
 import { currentTerminals, resetTerminals } from "./terminal/current.ts";
 import { runRuntimeCleanups } from "./host/memoryCleanup.ts";
 import type { Runtime } from "./runtime.ts";
@@ -137,11 +127,6 @@ export interface EnvironmentEnv extends AgentsBindings {
   readonly T3FLARE_UPDATE_REPO?: string;
   /** The t3 host as deployed (alchemy.run.ts): the panel's Origin, the OAuth redirect's host, the CLIs' `/mcp`. */
   readonly T3FLARE_HOST?: string;
-  /** The Settings page's admin host (ADR-0026): what a change's `Origin` must name. */
-  /** The MCP Worker's engine (ADR-0028): every MCP list and call goes through it. */
-  readonly MCP_ENGINE?: McpEngineBinding;
-  /** The MCP Worker's OAuth entrypoint (review M4, M5): every sign-in and refresh request is made there. */
-  readonly MCP_OAUTH?: McpOAuthBinding;
   /** The MCP Worker's gateway fetch entrypoint (ADR-0028): every outbound MCP gateway, OAuth, and icon request runs there. */
   readonly MCP_GATEWAY?: McpGatewayFetchBinding;
   /** G11 (ADR-0031): Browser Run, t3's server browser and HTML renders. */
@@ -349,8 +334,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         return answerParkedChange(await this.#settingsDeps(), changeId, approve);
       },
       recheckParkedChange: (changeId) => this.#recheckParkedChange(changeId),
-      // Read at each CLI spawn (SPI-1359): the CLI's tool timeout covers the MCP call time limit as stored then.
-      mcpCallMs: () => this.#environmentNow().mcpCallSeconds * 1000,
       // Read at each use (SPI-1366): the settings read at their own next use, not at a Container start.
       environment: () => this.#environmentNow(),
       // The deletion wake's Layer (`t3/deletionWake.ts`, ADR-0043 §5) asks for a Sweep here.
@@ -362,11 +345,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       },
       processes: this.#processes,
       faults: env.T3FLARE_FAULTS === "1",
-      relayServers: () =>
-        Object.entries(this.mcpHost.servers())
-          .filter(([, server]) => server.enabled)
-          .map(([name]) => name)
-          .sort(),
       skillsEnabled: () => extensionOf(resolveHarness(harnessStore(ctx.storage.kv).load()), "skills").enabled,
       environmentSkills: () => this.skills,
       // t3's own `/mcp` as a Container reaches it (public, behind t3's bearer, ADR-0010): what a CLI is given in place of
@@ -521,6 +499,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       };
 
       if (input.target?.kind === "public") {
+        if (isInternalSettingsHost(input.target.url)) {
+          return { status: 404, contentType: "application/json", body: "" };
+        }
         // Headerless public HTTPS MCP server: executed exclusively through the bindings-free `MCP_GATEWAY` Worker.
         const gatewayFetch = makeGatewayFetch(this.env.MCP_GATEWAY);
         try {
@@ -658,20 +639,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   /**
-   * RPC from a Workspace DO (the relay's CLI went away, ADR-0028) or a Session (its call was stopped, plan D9): the card
-   * the call raised is withdrawn, and a Settings server call held under the id withdraws its Open change.
-   */
-  async cancelAsk(input: { readonly askId: string }): Promise<void> {
-    const [{ cancelCliAsk }, { stopCall }] = await Promise.all([
-      import("./provider/cli/cliAsk.ts"),
-      import("./mcp/callStops.ts"),
-    ]);
-    cancelCliAsk(input.askId);
-    // A Settings server call held under this id (a CLI's relayed call, or a Session's call stopped): plan D9.
-    stopCall(input.askId);
-  }
-
-  /**
    * This boot's epoch, the process channel's (SPI-1382): a Workspace's alarm asks it while a git run t3 can cancel is
    * open, and ends the runs sent under an older one. Never boots t3, and is not activity (ADR-0003).
    */
@@ -710,10 +677,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       caller,
       host: this.#configuredHost(),
       store: harnessStore(this.ctx.storage.kv),
-      mcp: this.mcpHost,
-      secrets: harnessSecrets(this.ctx.storage.kv),
       variableSealer: this.#variableSealer(),
-      oauth: this.harnessOAuth,
       sweepSettingsChanged: () => this.#sweepSettingsChanged(),
       baseInputsChanged: (reason) => this.#pokeBuilder(reason),
       ...(this.env.WORKSPACES === undefined
@@ -942,6 +906,14 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * application (D13). Never boots t3. Open work while it runs, and while a held stream is open (plan D17).
    */
   async settingsMcp(request: Request, caller: AccessCaller): Promise<Response> {
+    return this.#handleSettingsMcp(request, caller);
+  }
+
+  /**
+   * Handles Streamable HTTP MCP requests to the Settings server, either from the external Owner-client door
+   * (`/_t3flare/mcp`, behind Access) or from an in-process agent via stock t3's MCP gateway (`/mcp/up/settings`).
+   */
+  async #handleSettingsMcp(request: Request, caller: SettingsMcpCaller): Promise<Response> {
     this.#ensureInitialized();
     Idle.requestStarted();
     try {
@@ -1022,23 +994,15 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     return {
       ops: {
         store,
-        mcp: this.mcpHost,
-        secrets: harnessSecrets(this.ctx.storage.kv),
         variableSealer: this.#variableSealer(),
-        oauth: this.harnessOAuth,
         skills,
         sweepSettingsChanged: () => this.#sweepSettingsChanged(),
         baseInputsChanged: (reason) => this.#pokeBuilder(reason),
         now: () => Date.now(),
       },
-      oauthStatus: (server) => this.harnessOAuth.status(server),
       // A Durable thread's modes are the adapter's record; a CLI thread's are its live session's (plan D3).
       modes: (caller) =>
-        caller.thread === undefined
-          ? undefined
-          : caller.agent === DURABLE_AGENT
-            ? durableModes(caller.thread)
-            : cliThreadState(caller.thread),
+        caller.thread === undefined ? undefined : (durableModes(caller.thread) ?? cliThreadState(caller.thread)),
       changes: settingsChanges(this.ctx.storage.sql, {
         log: (event) => console.log(JSON.stringify(event)),
         // SPI-1322: the Settings server's limits as stored now, which a closed row's keeping covers.
@@ -1144,177 +1108,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       }
     });
     return this.#parkedChangesCleared;
-  }
-
-  /** The Settings server's call: t3flare's own agent, as the MCP host passes it with the caller this object derived. */
-  async #settingsCall(input: Parameters<NonNullable<McpHostDeps["settingsServer"]>>[0]): Promise<McpCallAnswer> {
-    const { settingsCall } = await import("./settings/server.ts");
-    return settingsCall(await this.#settingsDeps(), input);
-  }
-
-  /**
-   * The t3 host's public OAuth paths (review M4: the callback and the client metadata document, outside `/_t3flare`),
-   * RPC from the Worker. Nothing else is answered here.
-   */
-  async harnessPublic(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    if (request.method !== "GET") return new Response("Method not allowed\n", { status: 405 });
-    if (url.pathname === OAUTH_CLIENT_PATH) return this.harnessOAuth.clientDocument();
-    if (url.pathname === OAUTH_CALLBACK_PATH) return this.harnessOAuth.callback(url);
-    return new Response("Not found\n", { status: 404 });
-  }
-
-  #harnessOAuth: HarnessOAuth | undefined;
-  get harnessOAuth(): HarnessOAuth {
-    const store = harnessStore(this.ctx.storage.kv);
-    this.#harnessOAuth ??= new HarnessOAuth({
-      kv: this.ctx.storage.kv,
-      secrets: harnessSecrets(this.ctx.storage.kv),
-      engine: this.env.MCP_OAUTH,
-      host: () => this.#configuredHost(),
-      audit: (entry) => store.audit({ at: Date.now(), entity: "harness", caller: "oauth", ...entry }),
-      // SPI-1366, SPI-1387: a fixed window.
-      stateTtlMs: () => MCP_SIGN_IN_MINUTES * 60_000,
-      // Read at each call (SPI-1363): each request of a sign-in or refresh, in the MCP Worker.
-      requestMs: () => this.#outsideRequestMs(),
-    });
-    return this.#harnessOAuth;
-  }
-
-  /** The MCP host (ADR-0028), over this object's storage and the MCP Worker's engine. */
-  #mcpHost: McpHost | undefined;
-  get mcpHost(): McpHost {
-    this.#mcpHost ??= new McpHost({
-      kv: this.ctx.storage.kv,
-      engine: this.env.MCP_ENGINE,
-      settings: () => harnessStore(this.ctx.storage.kv).load(),
-      secret: async (server, field) => harnessSecrets(this.ctx.storage.kv).read(server, field),
-      oauthToken: (server, stale) => this.harnessOAuth.accessToken(server, stale),
-      background: (work) => this.ctx.waitUntil(work),
-      ownHost: () => this.env.T3FLARE_HOST ?? this.#host,
-      settingsServer: (input) => this.#settingsCall(input),
-      // Read at each call (SPI-1359): a change applies at the next call.
-      callTimeoutMs: () => this.#environmentNow().mcpCallSeconds * 1000,
-      resultBytes: () => MCP_RESULT_KIB * 1024,
-      // Read as each call's target is made (SPI-1363, SPI-1368).
-      limits: () => {
-        const now = this.#environmentNow();
-        return {
-          connectTimeoutMs: now.mcpConnectSeconds * 1000,
-          listTimeoutMs: now.mcpListSeconds * 1000,
-          logEntries: MCP_LOG_ENTRIES,
-          progressPerSecond: MCP_PROGRESS_PER_SECOND,
-          legacyEraTtlMs: MCP_LEGACY_RECHECK_HOURS * 3_600_000,
-        };
-      },
-      // SPI-1366, SPI-1387: a fixed count.
-      pausesPerCall: () => MCP_PAUSES_PER_CALL,
-    });
-    return this.#mcpHost;
-  }
-
-  /**
-   * The MCP servers' secrets, for the leak checks only (`/_t3flare/check/peer-leak`, which answers names, never values):
-   * each direct server's header value, OAuth access and refresh tokens and registered client secret.
-   */
-  mcpLeakSecrets(): Array<{ readonly name: string; readonly value: string }> {
-    const secrets = harnessSecrets(this.ctx.storage.kv);
-    const found: Array<{ name: string; value: string }> = [];
-    const parsed = (text: string | undefined): Record<string, unknown> => {
-      try {
-        return text === undefined ? {} : (JSON.parse(text) as Record<string, unknown>);
-      } catch {
-        return {};
-      }
-    };
-    for (const server of Object.keys(this.mcpHost.servers())) {
-      const header = secrets.read(server, "header");
-      if (header !== undefined) found.push({ name: `mcp-header:${server}`, value: header });
-      const tokens = parsed(secrets.read(server, "oauth-tokens"));
-      for (const field of ["access", "refresh"])
-        if (typeof tokens[field] === "string")
-          found.push({ name: `mcp-oauth-${field}:${server}`, value: tokens[field] });
-      const client = parsed(secrets.read(server, "oauth-client"));
-      if (typeof client.client_secret === "string")
-        found.push({ name: `mcp-oauth-client-secret:${server}`, value: client.client_secret });
-    }
-    return found;
-  }
-
-  /** The MCP tools a Session may install (ADR-0028), from kept inventories. Never boots t3. */
-  async mcpView(): Promise<McpView> {
-    return this.mcpHost.view();
-  }
-
-  /**
-   * A Session's MCP call, already judged by `decideCall` in its tool. Open work while it runs (the idle reset waits). The
-   * Session's `asker` (Workers RPC carries its functions) shows the server's questions as cards (SPI-1079).
-   */
-  async mcpCall(input: {
-    readonly server: string;
-    readonly tool: string;
-    readonly args: Readonly<Record<string, unknown>>;
-    readonly judged?: "read" | "write";
-    readonly asker?: McpAsker;
-    /** The Session's thread (plan D3); absent from a Session before SPI-1198, which has no modes record and writes nothing. */
-    readonly thread?: string;
-    /** The id the Session's Stop names in `cancelAsk` (plan D9): a Settings server call is stopped by it. */
-    readonly stopId?: string;
-  }): Promise<McpCallAnswer> {
-    this.#ensureInitialized();
-    Idle.requestStarted();
-    try {
-      const { sessionMcpCall } = await import("./mcp/callStops.ts");
-      // Only Sessions call this, so the agent is a Durable one; everything else about it is derived from the thread. The
-      // Settings server's call alone is stopped by the Session's Stop (plan D9); other servers' calls run as before.
-      return await sessionMcpCall(this.mcpHost, input, DURABLE_AGENT);
-    } finally {
-      Idle.requestEnded();
-    }
-  }
-
-  /** The CLI relay's "accept for the session" answers, by thread (memory: a restart asks again). */
-  readonly #relayAccepted = new Map<string, Set<string>>();
-
-  /**
-   * RPC from a Workspace DO: one MCP message of a CLI process through the relay (ADR-0028), its caller resolved from
-   * the process's tool handle. Open work while it runs (a held call keeps the idle reset away, review M9).
-   */
-  async mcpRelay(input: McpRelayInput): Promise<McpRelayAnswer> {
-    this.#ensureInitialized();
-    Idle.requestStarted();
-    try {
-      const [{ relayMessage }, { approveCliTool, cliQuestionAsker, cliThreadState }, { stoppableCall }] =
-        await Promise.all([import("./mcp/relay.ts"), import("./provider/cli/cliAsk.ts"), import("./mcp/callStops.ts")]);
-      const accepted = this.#relayAccepted;
-      const parked = environmentServices().parked;
-      return await relayMessage(input, {
-        view: () => this.mcpHost.view(),
-        call: stoppableCall(this.mcpHost),
-        readAppResource: (read) => this.mcpHost.readAppResource(read),
-        state: cliThreadState,
-        ask: (ask) => approveCliTool(ask),
-        asker: (thread) => cliQuestionAsker(thread),
-        // SPI-1389: the call a parked card's answer allowed runs once without another card.
-        ...(parked === undefined
-          ? {}
-          : {
-              allowance: (thread: string, call: ParkedCall) => parked.take(thread, "tool", call),
-            }),
-        openPerThread: () => settingsServerLimitsOf(harnessStore(this.ctx.storage.kv).load()).openPerThread,
-        accepted: {
-          has: (thread: string, key: string) => accepted.get(thread)?.has(key) === true,
-          add: (thread: string, key: string) => {
-            const set = accepted.get(thread) ?? new Set<string>();
-            set.add(key);
-            accepted.set(thread, set);
-          },
-        },
-        log: (event: Record<string, unknown>) => console.log(JSON.stringify(event)),
-      });
-    } finally {
-      Idle.requestEnded();
-    }
   }
 
   /** The harness settings for a Session's turn (ADR-0026), resolved and secret-free. Never boots t3. */
@@ -1571,6 +1364,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
           requestMs: () => this.#outsideRequestMs(),
         },
         mcpGatewayFetch: this.env.MCP_GATEWAY,
+        settingsMcp: (req, caller) => this.#handleSettingsMcp(req, caller),
       });
       await BootState.bootSucceeded(kv, new Date());
       // If `stopRuntime()` superseded this boot while it was starting, return immediately so
@@ -1631,7 +1425,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     const runtime = this.#runtime;
     this.#runtime = undefined;
     this.#stopIdleChecks();
-    this.#relayAccepted.clear();
     if (!options.preserveSockets) this.#sockets.closeAllLiveSockets("Environment restarting");
     if (runtime === undefined) {
       runRuntimeCleanups();

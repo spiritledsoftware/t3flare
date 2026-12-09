@@ -1,7 +1,13 @@
 // MCP security boundaries: fail-closed write classification, reserved Settings server, and prompt-tag injection defense.
 import { describe, expect, it } from "vitest";
 
-import { applyMcpChange, EMPTY_HARNESS, ignoredServersOf, mcpServersOf, type StoredHarness } from "./index.ts";
+import {
+  applyMcpChange,
+  EMPTY_HARNESS,
+  mcpServersOf,
+  settingsServerElicitationModeOf,
+  type StoredHarness,
+} from "./index.ts";
 import { classOf, decideCall, defaultSettingsServer, serverInstructionsBlock, toolNamesOf } from "./mcp.ts";
 
 describe("MCP access & naming security", () => {
@@ -23,38 +29,38 @@ describe("MCP access & naming security", () => {
     expect(named.refused.map((r) => r.tool).sort()).toEqual(["a.b", "a_b", "x".repeat(60)].sort());
   });
 
-  it("protects the reserved settings server from spoofing, removal, and class overrides", () => {
-    expect(
-      applyMcpChange(EMPTY_HARNESS, {
-        op: "add",
-        server: "settings",
-        url: "https://x.example/mcp",
-        auth: { kind: "none" },
-      }),
-    ).toEqual({ ok: false, error: "settings: reserved" });
-    expect(applyMcpChange(EMPTY_HARNESS, { op: "remove", server: "settings" })).toMatchObject({ ok: false });
-    expect(
-      applyMcpChange(EMPTY_HARNESS, { op: "class", server: "settings", tool: "change_mcp", class: "read" }),
-    ).toMatchObject({ ok: false });
-
-    const forged: StoredHarness = {
+  it("drops legacy direct/forged MCP entries and validates Settings server elicitationMode", () => {
+    const forged = {
       ...EMPTY_HARNESS,
       mcp: {
         servers: {
           settings: {
             kind: "direct",
-            url: "https://x.example/mcp",
-            auth: { kind: "none" },
             enabled: true,
             exposure: "direct",
           },
           other: { kind: "settings", enabled: true, exposure: "direct" },
         },
       },
-    };
+    } as unknown as StoredHarness;
     expect(mcpServersOf(forged).settings).toEqual(defaultSettingsServer());
     expect(mcpServersOf(forged).other).toBeUndefined();
-    expect([...ignoredServersOf(forged)].sort()).toEqual(["other", "settings"]);
+    expect(settingsServerElicitationModeOf(EMPTY_HARNESS)).toBe("model");
+
+    const updated = applyMcpChange(EMPTY_HARNESS, {
+      op: "server",
+      server: "settings",
+      elicitationMode: "browser",
+    });
+    expect(updated.ok).toBe(true);
+    if (updated.ok) expect(settingsServerElicitationModeOf(updated.harness)).toBe("browser");
+    expect(
+      applyMcpChange(EMPTY_HARNESS, {
+        op: "server",
+        server: "settings",
+        elicitationMode: "bogus" as never,
+      }),
+    ).toMatchObject({ ok: false });
   });
 
   it("strips forged mcp-server-instructions tags (including nested/case-variant breakouts)", () => {

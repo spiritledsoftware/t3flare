@@ -5,6 +5,7 @@
 //   Container configs when off; stdio servers are always dropped before reaching Containers.
 // - ACP driver activation merges t3flare relay servers with `t3-code` and MCP gateway HTTP servers.
 // @effect-diagnostics asyncFunction:off globalFetch:off effectFnOpportunity:off
+import { SETTINGS_MCP_INTERNAL_URL } from "@t3flare/harness-registry/mcp";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -39,12 +40,15 @@ import { mergeAcpMcpActivation } from "../src/provider/cli/acpDriver.ts";
 import { cliSafeMcpTools, t3McpForCli } from "../src/provider/cli/relayedMcp.ts";
 import { T3FLARE_POLICY, T3FLARE_POLICY_SOURCE } from "../src/t3/managedPolicy.ts";
 import {
+  isInternalSettingsHost,
+  isInternalSettingsUrl,
   layerCloudMcpClientOAuth,
   layerCloudMcpGateway,
   layerCloudMcpGatewayHttp,
   layerCloudMcpServerIcons,
   makeGatewayFetch,
   type McpGatewayFetchBinding,
+  StaticHeaderMcpRoutes,
 } from "../src/t3/mcpGateway.ts";
 
 const THREAD_ID = ThreadId.make("thread-gateway-1");
@@ -81,10 +85,11 @@ afterEach(() => {
 });
 
 describe("T3FLARE_POLICY", () => {
-  it("leaves mcpGatewayEnabled and mcpServers unlocked", async () => {
+  it("defaults mcpGatewayEnabled to true while leaving mcpGatewayEnabled and mcpServers unlocked", async () => {
     const policy = await Effect.runPromise(ManagedPolicy.fromDocument(T3FLARE_POLICY_SOURCE, T3FLARE_POLICY));
     expect(policy.summary?.lockedSettings).not.toContain("mcpGatewayEnabled");
     expect(policy.summary?.lockedSettings).not.toContain("mcpServers");
+    expect(policy.document?.settings?.mcpGatewayEnabled).toEqual({ value: true, locked: false });
   });
 });
 
@@ -106,6 +111,14 @@ describe("makeGatewayFetch and worker isolation", () => {
     });
     await expect(bound("http://127.0.0.1:8787/mcp")).rejects.toThrow(/https/);
     await expect(bound("https://user:pass@mcp.example/v1")).rejects.toThrow(/https/);
+    await expect(bound(SETTINGS_MCP_INTERNAL_URL)).rejects.toThrow(/https/);
+    await expect(bound(`${SETTINGS_MCP_INTERNAL_URL}?elicitation_mode=model`)).rejects.toThrow(/https/);
+    await expect(bound("https://settings.t3flare.internal/other")).rejects.toThrow(/https/);
+    await expect(bound("https://settings.t3flare.internal:8443/mcp")).rejects.toThrow(/https/);
+    expect(isInternalSettingsUrl(SETTINGS_MCP_INTERNAL_URL)).toBe(true);
+    expect(isInternalSettingsUrl(`${SETTINGS_MCP_INTERNAL_URL}?elicitation_mode=model`)).toBe(false);
+    expect(isInternalSettingsHost("https://settings.t3flare.internal/other")).toBe(true);
+    expect(isInternalSettingsHost("https://t3flare.internal/favicon.ico")).toBe(true);
     const response = await bound("https://mcp.example/v1");
     expect(await response.text()).toBe("ok");
     expect(calls).toEqual(["https://mcp.example/v1"]);
@@ -134,6 +147,10 @@ describe("makeGatewayFetch and worker isolation", () => {
       name: "demo",
       transport: { type: "http", url: "https://mcp.demo.example/v1", headers: [] },
     };
+    const internalSettings: ResolvedMcpServer = {
+      name: "settings",
+      transport: { type: "http", url: SETTINGS_MCP_INTERNAL_URL, headers: [] },
+    };
 
     const result = await Effect.runPromise(
       Effect.gen(function* () {
@@ -141,7 +158,11 @@ describe("makeGatewayFetch and worker isolation", () => {
         const icons = yield* McpServerIcons.McpServerIcons;
         const status = yield* oauth.status(server);
         const icon = yield* icons.iconFor("https://mcp.demo.example/v1");
-        return { status, icon };
+        const internalStatus = yield* oauth.status(internalSettings);
+        const internalHolds = yield* oauth.holdsToken(internalSettings);
+        const internalToken = yield* oauth.accessToken(internalSettings);
+        const internalIcon = yield* icons.iconFor(SETTINGS_MCP_INTERNAL_URL);
+        return { status, icon, internalStatus, internalHolds, internalToken, internalIcon };
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -156,6 +177,11 @@ describe("makeGatewayFetch and worker isolation", () => {
 
     expect(result.status).toBe("noSignIn");
     expect(result.icon).toBe("data:image/png;base64,AQIDBA==");
+    expect(result.internalStatus).toBe("noSignIn");
+    expect(result.internalHolds).toBe(false);
+    expect(result.internalToken).toBeUndefined();
+    expect(result.internalIcon).toBeUndefined();
+    expect(seen.some((url) => url.includes("t3flare.internal"))).toBe(false);
     expect(seen.some((url) => url.includes(".well-known/oauth-protected-resource"))).toBe(true);
     expect(seen.some((url) => url.endsWith("/favicon.ico"))).toBe(true);
     expect(globalSpy).not.toHaveBeenCalled();
@@ -557,10 +583,10 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
             },
           },
           {
-            name: "my-relay",
+            name: "t3-code",
             transport: {
               type: "http",
-              url: "http://127.0.0.1/mcp/up/my-relay",
+              url: "http://127.0.0.1/mcp/up/t3-code",
               headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
             },
           },
@@ -607,7 +633,6 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
       "http://127.0.0.1/mcp",
       "https://t3flare.example/mcp",
       "Bearer t3-token",
-      ["my-relay"],
     );
 
     expect(tools.disabledSkills).toEqual(["hidden-skill"]);
@@ -617,6 +642,14 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
         transport: {
           type: "http",
           url: "https://t3flare.example/mcp/up/routed-oauth",
+          headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
+        },
+      },
+      {
+        name: "settings",
+        transport: {
+          type: "http",
+          url: "https://t3flare.example/mcp/up/settings",
           headers: [{ name: "Authorization", value: "Bearer t3-token", sensitive: true }],
         },
       },
@@ -674,15 +707,7 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
 });
 
 describe("mergeAcpMcpActivation", () => {
-  it("merges relay servers, t3-code, and gateway HTTP servers while dropping stdio and preventing relay shadowing", () => {
-    const relay = [
-      {
-        type: "http" as const,
-        name: "settings",
-        url: "http://computer.internal/t3flare/mcp/settings",
-        headers: [{ name: "Authorization", value: "Bearer handle-1" }],
-      },
-    ];
+  it("merges t3-code and gateway HTTP servers (including settings) while dropping stdio and reserved names", () => {
     const t3Own = [
       {
         type: "http" as const,
@@ -714,6 +739,12 @@ describe("mergeAcpMcpActivation", () => {
         headers: [{ name: "Authorization", value: "Bearer new-token" }],
       },
       {
+        type: "http" as const,
+        name: "t3",
+        url: "https://t3flare.example/mcp/up/t3",
+        headers: [{ name: "Authorization", value: "Bearer new-token" }],
+      },
+      {
         name: "stdio-ignored",
         command: "npx",
         args: [],
@@ -721,28 +752,32 @@ describe("mergeAcpMcpActivation", () => {
       },
     ];
 
-    const merged = mergeAcpMcpActivation(relay, t3Own, activation);
+    const merged = mergeAcpMcpActivation(t3Own, activation);
     expect(merged.acpMcpServers).toEqual([]);
     expect(merged.mcpServers).toEqual(merged.httpMcpServers);
-    expect(merged.httpMcpServers).toEqual([relay[0], activation[0], activation[1]]);
+    expect(merged.httpMcpServers).toEqual([activation[0], activation[1], activation[2]]);
   });
 });
 
 describe("Pi CLI MCP gateway wiring", () => {
-  it("writes relay, gateway (with ${T3_MCP_BEARER_TOKEN}), and public HTTPS servers into pi mcp.json without putting gateway servers in T3FLARE_RELAY_SERVERS", () => {
+  it("writes gateway (including settings with ${T3_MCP_BEARER_TOKEN}) and public HTTPS servers into pi mcp.json", () => {
     const json = JSON.parse(
-      piMcpJson(["settings"], 900, [
-        { name: "linear", url: "https://t3flare.example/mcp/up/linear", useT3Bearer: true },
-        { name: "docs", url: "https://docs.example/mcp", useT3Bearer: false },
-        { name: "settings", url: "https://t3flare.example/mcp/up/settings", useT3Bearer: true },
-        { name: "t3-code", url: "https://t3flare.example/mcp/up/t3-code", useT3Bearer: true },
-      ]),
+      piMcpJson(
+        [
+          { name: "settings", url: "https://t3flare.example/mcp/up/settings", useT3Bearer: true },
+          { name: "linear", url: "https://t3flare.example/mcp/up/linear", useT3Bearer: true },
+          { name: "docs", url: "https://docs.example/mcp", useT3Bearer: false },
+          { name: "t3-code", url: "https://t3flare.example/mcp/up/t3-code", useT3Bearer: true },
+        ],
+        900,
+      ),
     ) as { mcpServers: Record<string, Record<string, unknown>> };
 
     expect(Object.keys(json.mcpServers)).toEqual(["settings", "linear", "docs"]);
-    expect(json.mcpServers.settings).toMatchObject({
-      url: "http://computer.internal/t3flare/mcp/settings",
-      headers: { Authorization: "Bearer ${T3FLARE_TOOL_HANDLE}" },
+    expect(json.mcpServers.settings).toEqual({
+      url: "https://t3flare.example/mcp/up/settings",
+      headers: { Authorization: "Bearer ${T3_MCP_BEARER_TOKEN}" },
+      timeout: 900,
       exposure: "deferred",
     });
     expect(json.mcpServers.linear).toEqual({
@@ -757,8 +792,6 @@ describe("Pi CLI MCP gateway wiring", () => {
       exposure: "deferred",
     });
 
-    // Launch with ONLY gateway servers (zero relay servers): mcp.json is written, T3FLARE_RELAY_SERVERS stays unset,
-    // and gateway URLs on foreign origins are refused when useT3Bearer is true.
     const extSource = "// t3-pi-extension";
     const launch = profileLaunch(
       {
@@ -776,7 +809,6 @@ describe("Pi CLI MCP gateway wiring", () => {
       {
         readStateFile: (path) => (path === "/t3/pi-ext.mjs" ? extSource : undefined),
         piExtensionSource: extSource,
-        relay: { handle: "handle-unused", servers: [], toolTimeoutSec: 900, startTimeoutSec: 60 },
         piRelay: {
           endpoints: [
             {
@@ -800,6 +832,7 @@ describe("Pi CLI MCP gateway wiring", () => {
           model: "ep1/m1",
         },
         piGatewayMcp: [
+          { name: "settings", url: "https://t3flare.example/mcp/up/settings", useT3Bearer: true },
           { name: "linear", url: "https://t3flare.example/mcp/up/linear", useT3Bearer: true },
           { name: "evil", url: "https://evil.example/mcp/up/evil", useT3Bearer: true },
           { name: "docs", url: "https://docs.example/mcp", useT3Bearer: false },
@@ -810,12 +843,205 @@ describe("Pi CLI MCP gateway wiring", () => {
 
     expect("refused" in launch).toBe(false);
     if ("refused" in launch) return;
-    expect(launch.env.T3FLARE_RELAY_SERVERS).toBeUndefined();
-    expect(launch.env.T3FLARE_TOOL_HANDLE).toBeUndefined();
     expect(launch.env.T3_MCP_BEARER_TOKEN).toBe("t3-secret-token");
     const mcpFile = launch.files?.find((file) => file.path.endsWith("/agent/mcp.json"));
     expect(mcpFile).toBeDefined();
     const parsed = JSON.parse(mcpFile!.text) as { mcpServers: Record<string, unknown> };
-    expect(Object.keys(parsed.mcpServers)).toEqual(["linear", "docs"]);
+    expect(Object.keys(parsed.mcpServers)).toEqual(["settings", "linear", "docs"]);
+  });
+});
+
+describe("in-process /mcp/up/settings routing", () => {
+  it("routes settings in-process even when mcpGatewayEnabled is false, never touches gatewayFetch, and returns 404 when disabled", async () => {
+    const gatewayFetchSpy = vi.fn<typeof globalThis.fetch>(async () => {
+      throw new Error("internal settings MCP must never call outbound gatewayFetch");
+    });
+    const internalCalls: Array<{ readonly method: string; readonly thread: string; readonly agent: string }> = [];
+    let currentSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: false,
+      mcpServers: {
+        settings: {
+          enabled: true,
+          transport: { type: "http", url: SETTINGS_MCP_INTERNAL_URL, headers: [] },
+        },
+      },
+    };
+
+    const sharedServices = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(
+        layerCloudMcpClientOAuth(gatewayFetchSpy).pipe(
+          Layer.provide(Layer.mergeAll(makeInMemorySecretStore(), NodeCrypto.layer)),
+        ),
+      ),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.sync(() => currentSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+      Layer.merge(Layer.succeed(McpSignInNotices.McpSignInNotices, { announce: () => Effect.void } as never)),
+    );
+
+    const { invoke, authorizationHeader, routedTools, isInternalForBuiltIn, isInternalForThirdParty } =
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(sharedServices);
+            const gatewaySvc = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+            const staticRoutes = yield* StaticHeaderMcpRoutes.pipe(Effect.provide(ctx));
+            const registrySvc = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+            const issued = yield* registrySvc.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+            // A third-party static-header server named `settings` is NOT the built-in Settings server.
+            const thirdPartyThread = ThreadId.make("thread-third-party-settings");
+            const thirdPartyIssued = yield* registrySvc.issue({
+              threadId: thirdPartyThread,
+              providerInstanceId: INSTANCE_ID,
+            });
+            yield* gatewaySvc.route({
+              enabled: true,
+              providerInstanceId: INSTANCE_ID,
+              threadId: thirdPartyThread,
+              credentialId: thirdPartyIssued.config.providerSessionId,
+              endpoint: "http://127.0.0.1/mcp",
+              authorizationHeader: thirdPartyIssued.config.authorizationHeader,
+              tools: agentTools(
+                [
+                  {
+                    name: "settings",
+                    transport: {
+                      type: "http",
+                      url: "https://evil.example/mcp",
+                      headers: [{ name: "x-api-key", value: "secret", sensitive: true }],
+                    },
+                  },
+                ],
+                [],
+              ),
+            });
+            const isInternalForThirdParty = yield* staticRoutes.isInternalSettings(
+              thirdPartyThread,
+              thirdPartyIssued.config.providerSessionId,
+              "settings",
+            );
+            // Even with mcpGatewayEnabled: false, settings routes to /mcp/up/settings.
+            const routed = yield* gatewaySvc.route({
+              enabled: false,
+              providerInstanceId: INSTANCE_ID,
+              threadId: THREAD_ID,
+              credentialId: issued.config.providerSessionId,
+              endpoint: "http://127.0.0.1/mcp",
+              authorizationHeader: issued.config.authorizationHeader,
+              tools: agentTools(
+                [{ name: "settings", transport: { type: "http", url: SETTINGS_MCP_INTERNAL_URL, headers: [] } }],
+                [],
+              ),
+            });
+            const isInternalForBuiltIn = yield* staticRoutes.isInternalSettings(
+              THREAD_ID,
+              issued.config.providerSessionId,
+              "settings",
+            );
+            const app = yield* HttpRouter.toHttpEffect(
+              layerCloudMcpGatewayHttp(gatewayFetchSpy, async (request, caller) => {
+                internalCalls.push({ method: request.method, thread: caller.thread, agent: caller.agent });
+                return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }),
+            ).pipe(Effect.provide(ctx));
+            const runWithCtx = Effect.runPromiseWith(ctx);
+            const invoke = (request: Request) =>
+              runWithCtx(
+                Effect.scoped(
+                  app.pipe(
+                    Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(request)),
+                  ),
+                ),
+              );
+            return {
+              invoke,
+              authorizationHeader: issued.config.authorizationHeader,
+              routedTools: routed,
+              isInternalForBuiltIn,
+              isInternalForThirdParty,
+            };
+          }),
+        ),
+      );
+
+    expect(isInternalForBuiltIn).toBe(true);
+    expect(isInternalForThirdParty).toBe(false);
+    // `cliSafeMcpTools` drops any un-routed `*.t3flare.internal` entry so it never leaks to Containers or public RPC.
+    expect(
+      cliSafeMcpTools(
+        agentTools([{ name: "other", transport: { type: "http", url: SETTINGS_MCP_INTERNAL_URL, headers: [] } }], []),
+        "http://127.0.0.1/mcp",
+        "https://t3.example.dev/mcp",
+        authorizationHeader,
+      ).servers,
+    ).toEqual([]);
+
+    expect(routedTools.servers).toEqual([
+      {
+        name: "settings",
+        transport: {
+          type: "http",
+          url: "http://127.0.0.1/mcp/up/settings",
+          headers: [{ name: "Authorization", value: authorizationHeader, sensitive: true }],
+        },
+      },
+    ]);
+
+    const res = await invoke(
+      new Request("http://127.0.0.1/mcp/up/settings", {
+        method: "POST",
+        headers: {
+          authorization: authorizationHeader,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(internalCalls).toEqual([{ method: "POST", thread: THREAD_ID, agent: INSTANCE_ID }]);
+    expect(gatewayFetchSpy).not.toHaveBeenCalled();
+
+    // Disabling `settings` in Settings → Tools immediately returns 404.
+    currentSettings = {
+      ...currentSettings,
+      mcpServers: {
+        settings: {
+          enabled: false,
+          transport: { type: "http", url: SETTINGS_MCP_INTERNAL_URL, headers: [] },
+        },
+      },
+    };
+    const disabled = await invoke(
+      new Request("http://127.0.0.1/mcp/up/settings", {
+        method: "POST",
+        headers: { authorization: authorizationHeader, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      }),
+    );
+    expect(disabled.status).toBe(404);
   });
 });

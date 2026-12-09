@@ -120,10 +120,9 @@ describe("ProcessHost security & protocol invariants", () => {
     expect(h.killed).toContainEqual(["proc-b"]);
   });
 
-  it("isolates tool and model handles, prevents env spoofing, and revokes handles on exit", async () => {
+  it("isolates model handles, prevents env spoofing, and revokes handles on exit", async () => {
     const h = harness();
-    const TOOL = "c".repeat(64);
-    await h.host.start(start("proc-a", { modelRelay: ["openai"], toolHandle: TOOL }));
+    await h.host.start(start("proc-a", { modelRelay: ["openai"] }));
     const modelHandle = h.spawned[0]!.env.T3FLARE_MODEL_HANDLE!;
     expect(modelHandle).toMatch(/^[0-9a-f]{64}$/);
     expect(h.spawned[0]!.argv.join(" ")).not.toContain(modelHandle);
@@ -133,9 +132,7 @@ describe("ProcessHost security & protocol invariants", () => {
       thread: "thread-1",
       endpoints: new Set(["openai"]),
     });
-    expect(h.host.toolCaller(TOOL)).toEqual({ key: "proc-a", cli: "codex", thread: "thread-1" });
-    expect(h.host.modelCaller(TOOL)).toBeNull();
-    expect(h.host.toolCaller(modelHandle)).toBeNull();
+    expect(h.host.modelCaller("c".repeat(64))).toBeNull();
 
     // Profile env cannot spoof T3FLARE_MODEL_HANDLE.
     await h.host.start(start("proc-spoof", { env: { T3FLARE_MODEL_HANDLE: "f".repeat(64) } }));
@@ -145,7 +142,6 @@ describe("ProcessHost security & protocol invariants", () => {
     h.procs[0]!.exit(0);
     await tick();
     expect(h.host.modelCaller(modelHandle)).toBeNull();
-    expect(h.host.toolCaller(TOOL)).toBeNull();
   });
 
   it("validates marker/authFiles traversal before staging, keeps secrets out of argv/markers, and cleans up on crash or spawn failure", async () => {

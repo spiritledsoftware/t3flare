@@ -1,30 +1,29 @@
 // @effect-diagnostics globalTimers:off
-// One Environment's Settings server for M4's tests (SPI-1199): the stores in memory and Node's SQLite, the MCP host with
-// its settings branch, a fake GitHub for skills, a fake OAuth, an asker that records cards, and the Settings page's deps
-// with the Change page's API, all over the same storage as the Environment DO wires them.
+// One Environment's Settings server for tests (ADR-0035): the stores in memory and Node's SQLite, a fake GitHub for
+// skills, the unified `settingsOwnerCall` / `ownerResume` entrypoints, and the Settings page's deps with the Change
+// page's API, all over the same storage as the Environment DO wires them.
 import {
   CARD_WAIT_MS,
+  type ElicitationMode,
   EMPTY_HARNESS,
   type SettingsServerLimits,
+  settingsServerElicitationModeOf,
   settingsServerLimitsOf,
   type StoredEnvironment,
   type StoredHarness,
 } from "@t3flare/harness-registry";
-import type { McpAsker, McpQuestionAnswer, McpQuestionCard } from "@t3flare/session-protocol";
 
 import type { AccessCaller } from "../src/access.ts";
 import { valueSealer } from "../src/credentials/sealed.ts";
-import type { HarnessDeps } from "../src/harness/panel.ts";
-import { harnessSecrets } from "../src/harness/secrets.ts";
-import { harnessStatus } from "../src/harness/panel.ts";
+import { type HarnessDeps, harnessStatus } from "../src/harness/panel.ts";
 import { harnessStore } from "../src/harness/store.ts";
-import { type McpCallAnswer, type McpEngineBinding, McpHost } from "../src/mcp/host.ts";
 import { cliThreadState } from "../src/provider/cli/cliAsk.ts";
 import { DURABLE_AGENT, durableModes, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
+import type { AgentEndpointCaller, OwnCaller } from "../src/settings/caller.ts";
 import { settingsChanges } from "../src/settings/changes.ts";
 import { ownerClients } from "../src/settings/clients.ts";
-import type { OwnCaller } from "../src/settings/caller.ts";
-import { changesApiOf, settingsCall, type SettingsServerDeps } from "../src/settings/server.ts";
+import { changesApiOf, ownerResume, type SettingsServerDeps, settingsOwnerCall } from "../src/settings/server.ts";
+import type { SettingsCallAnswer } from "../src/settings/types.ts";
 import { skillStore } from "../src/skills/store.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 import { fakeGithub } from "./skillRepo.fixture.ts";
@@ -32,7 +31,6 @@ import { fakeGithub } from "./skillRepo.fixture.ts";
 export const NOW = Date.UTC(2026, 10, 14, 12, 0);
 export const HOST = "t3.example.dev";
 export const PANEL = `https://${HOST}/_t3flare/settings`;
-export const AUTHORIZATION_URL = "https://auth.example/authorize?state=s3cr3t-state";
 /** The Stage's credentials key a secret Variable is sealed with (ADR-0046). */
 export const CREDENTIALS_KEY = "c".repeat(64);
 
@@ -48,14 +46,14 @@ export const memory = () => {
 };
 
 /**
- * A Settings call's structured result, or `{ unavailable }` with the host's message when the call reached no tool (the
- * server off, a hidden tool, no caller).
+ * A Settings call's structured result, or `{ unavailable }` with the message when the call reached no tool (the server
+ * off, a hidden tool, no caller).
  */
-export const structured = (answer: McpCallAnswer): Record<string, any> =>
+export const structured = (answer: SettingsCallAnswer): Record<string, any> =>
   answer.kind === "result" ? (answer.structured as Record<string, any>) : { unavailable: answer.message };
 
-/** A Settings call's text: its result's, or the host's message. */
-export const textOf = (answer: McpCallAnswer): string => (answer.kind === "result" ? answer.text : answer.message);
+/** A Settings call's text: its result's, or the unavailability message. */
+export const textOf = (answer: SettingsCallAnswer): string => (answer.kind === "result" ? answer.text : answer.message);
 
 /**
  * The Settings server's limits an Owner set (SPI-1386 turned each off by default): the values they had before, which
@@ -89,24 +87,43 @@ export const CAPPED_HARNESS: StoredHarness = {
 export const BUDGETED_ENVIRONMENT: StoredEnvironment = { revision: 0, settings: { containerBudget: 3 } };
 
 export interface FixtureOptions {
-  /** The owner's answer on each card: a value, or a function of the card (a never-settling promise leaves it open). */
-  readonly answer?: McpQuestionAnswer | ((card: McpQuestionCard) => Promise<McpQuestionAnswer>);
   /** The Harness settings stored; `CAPPED_HARNESS` by default. */
   readonly harness?: StoredHarness;
   /** The Environment settings stored; `BUDGETED_ENVIRONMENT` by default. */
   readonly environment?: StoredEnvironment;
-  readonly cardWaitMs?: number;
   /** How long an asked change waits, as the changes table reads it; `CARD_WAIT_MS` (SPI-1389) without it. */
   readonly changeWaitMs?: () => number;
   /** The Workspaces `list_workspaces` and `purge_workspace` act on (ADR-0044 §5). */
   readonly workspaces?: SettingsServerDeps["workspaces"];
   /** `get_status` reads the panel's Status, as the Environment DO wires it, rather than the revision alone. */
   readonly panelStatus?: boolean;
-  /** The MCP engine the host lists and calls through (none by default: a list or call answers that it is not bound). */
-  readonly engine?: McpEngineBinding;
   /** Told each Open change's close, as the Environment DO is (SPI-1404). */
   readonly changeClosed?: SettingsServerDeps["changeClosed"];
 }
+
+export const agentEndpointCallerOf = (caller: OwnCaller): AgentEndpointCaller => {
+  const thread = caller.thread ?? "";
+  const agent = caller.agent ?? "";
+  return {
+    door: "own",
+    kind: "agent",
+    key: thread,
+    thread,
+    agent,
+  };
+};
+
+type OwnerCallResult = Awaited<ReturnType<typeof settingsOwnerCall>>;
+
+const answerOfOwnerCall = (result: OwnerCallResult): SettingsCallAnswer =>
+  result.kind === "result"
+    ? result.answer
+    : {
+        kind: "result",
+        isError: false,
+        text: `Paused for approval (${result.record.id}).`,
+        structured: { status: "paused", requestId: result.record.id, changeId: result.record.id },
+      };
 
 export const settingsFixture = (options: FixtureOptions = {}) => {
   let now = NOW;
@@ -115,28 +132,7 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
   const store = harnessStore(kv);
   store.save(options.harness ?? CAPPED_HARNESS);
   store.saveEnvironment(options.environment ?? BUDGETED_ENVIRONMENT);
-  const secrets = harnessSecrets(kv, () => now);
   const variableSealer = valueSealer(CREDENTIALS_KEY);
-  const cards: Array<McpQuestionCard> = [];
-  const withdrawn: Array<string> = [];
-  const asker: McpAsker = {
-    ask: async (card) => {
-      cards.push(card);
-      const answer = options.answer ?? { decision: "accept" };
-      return typeof answer === "function" ? answer(card) : answer;
-    },
-    withdraw: (id) => void withdrawn.push(id),
-  };
-  const begun: Array<string> = [];
-  const oauth = {
-    begin: async (server: string) => {
-      begun.push(server);
-      return { ok: true as const, value: { authorizationUrl: AUTHORIZATION_URL, registration: "dynamic" } };
-    },
-    status: () => ({ signedIn: false, expiresAt: null, refreshable: false }),
-    forget: () => undefined,
-    accessToken: async () => undefined,
-  };
   const github = fakeGithub();
   const skills = {
     store: skillStore({ sql, transactionSync: (closure) => closure(), harness: store, kv }),
@@ -146,15 +142,6 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
   const logs: Array<Record<string, unknown>> = [];
   const modesOwner = {};
   const noted: Array<string> = [];
-  let deps: SettingsServerDeps;
-  const host: McpHost = new McpHost({
-    kv,
-    engine: options.engine,
-    secret: async (server, field) => secrets.read(server, field),
-    settings: () => store.load(),
-    now: () => now,
-    settingsServer: (input) => settingsCall(deps, input),
-  });
   /** A new table over the same SQLite: an Environment reset between the ask and the answer. */
   const changes = () =>
     settingsChanges(sql, {
@@ -166,46 +153,54 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
     });
   /** The Owner clients' modes, over the same SQLite (the panel sets them; the endpoint reads them). */
   const clients = ownerClients(sql, () => now);
-  deps = {
-    ops: { store, mcp: host, secrets, variableSealer, oauth, skills, now: () => now },
-    oauthStatus: oauth.status,
+  let deps: SettingsServerDeps = {
+    ops: { store, variableSealer, skills, now: () => now },
     // As the Environment DO wires it: a Durable thread's modes are the adapter's record, a CLI's its live session's.
     modes: (caller) =>
-      caller.thread === undefined
-        ? undefined
-        : caller.agent === DURABLE_AGENT
-          ? durableModes(caller.thread)
-          : cliThreadState(caller.thread),
+      caller.thread === undefined ? undefined : (durableModes(caller.thread) ?? cliThreadState(caller.thread)),
     changes: changes(),
     origin: () => `https://${HOST}`,
     status: () =>
       options.panelStatus === true ? harnessStatus({ store }) : { "settings revision": store.load().revision },
     running: async () => ({ count: 0, holders: [] }),
     log: (event) => void logs.push(event),
-    ...(options.cardWaitMs === undefined ? {} : { cardWaitMs: options.cardWaitMs }),
     ...(options.workspaces === undefined ? {} : { workspaces: options.workspaces }),
     ...(options.changeClosed === undefined ? {} : { changeClosed: options.changeClosed }),
   };
-  const durable = (thread = "thread-d", runtimeMode = "approval-required"): OwnCaller => {
-    if (!noted.includes(thread)) {
-      noteDurableModes(thread, { runtimeMode, interactionMode: "default" }, modesOwner);
-      noted.push(thread);
-    }
+  const durable = (thread = "thread-d", runtimeMode = "approval-required", interactionMode = "default"): OwnCaller => {
+    noteDurableModes(thread, { runtimeMode, interactionMode }, modesOwner);
+    if (!noted.includes(thread)) noted.push(thread);
     return { door: "own", thread, agent: DURABLE_AGENT };
   };
-  const call = (
+  const callRaw = (
     caller: OwnCaller,
     tool: string,
     args: Record<string, unknown> = {},
-    extra: { readonly signal?: AbortSignal; readonly asker?: McpAsker } = {},
+    extra: { readonly mode?: ElicitationMode } = {},
   ) =>
-    host.call({
-      server: "settings",
+    settingsOwnerCall(deps, {
+      caller: agentEndpointCallerOf(caller),
       tool,
       args,
-      caller,
-      asker: extra.asker ?? asker,
-      ...(extra.signal === undefined ? {} : { signal: extra.signal }),
+      mode: extra.mode ?? settingsServerElicitationModeOf(store.load()),
+    });
+  const call = async (
+    caller: OwnCaller,
+    tool: string,
+    args: Record<string, unknown> = {},
+    extra: { readonly mode?: ElicitationMode } = {},
+  ): Promise<SettingsCallAnswer> => answerOfOwnerCall(await callRaw(caller, tool, args, extra));
+  const resume = (
+    caller: OwnCaller,
+    requestId: string,
+    response: {
+      readonly action: "accept" | "decline" | "cancel";
+      readonly content?: Readonly<Record<string, unknown>>;
+    },
+  ) =>
+    ownerResume(deps, {
+      caller: agentEndpointCallerOf(caller),
+      args: { requestId, response },
     });
   /** The panel's deps; `ownerEndpoint: false` is a stage without the Owner-client endpoint (no `ownerEndpoint`). */
   const panel = (
@@ -215,10 +210,7 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
     caller,
     host: HOST,
     store,
-    mcp: host,
-    secrets,
     variableSealer,
-    oauth,
     now: () => now,
     skills,
     changes: changesApiOf(deps),
@@ -229,12 +221,8 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
     kv,
     sql,
     store,
-    secrets,
-    oauth,
-    begun,
     github,
     skills,
-    host,
     clients,
     get deps() {
       return deps;
@@ -244,10 +232,10 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
       deps = { ...deps, changes: changes() };
     },
     call,
+    callRaw,
+    resume,
     durable,
     panel,
-    cards,
-    withdrawn,
     logs,
     now: () => now,
     advance: (ms: number) => (now += ms),
@@ -265,8 +253,8 @@ export const flush = async (times = 20) => {
 };
 
 /**
- * Waits until `check` holds (a held call reached its card): first by draining the microtask queue, which is all most
- * flows need, and only then by yielding to timers (a held stream's or a real fetch's work), up to `tries` times.
+ * Waits until `check` holds: first by draining the microtask queue, which is all most flows need, and only then by
+ * yielding to timers (a held stream's or a real fetch's work), up to `tries` times.
  */
 export const until = async (check: () => boolean, tries = 200) => {
   for (let index = 0; index < tries; index++) {

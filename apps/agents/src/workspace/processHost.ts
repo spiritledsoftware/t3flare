@@ -150,15 +150,13 @@ interface Proc {
   readonly reclaimAfterMs: number;
   exited: boolean;
   killing: boolean;
-  /** The process's tool handle (ADR-0028), in memory only: gone with the process or this object. */
-  readonly toolHandle: string | undefined;
   /** The process's model handle (SPI-1167), made here, in memory only: gone with the process or this object. */
   readonly modelHandle: string | undefined;
   /** The Model endpoints its model handle is for (its profile's). */
   readonly modelEndpoints: ReadonlySet<string>;
 }
 
-/** Who a tool handle or a model handle speaks for: a live CLI process of this Workspace (its key is the handle's id in logs). */
+/** Who a model handle speaks for: a live CLI process of this Workspace (its key is the handle's id in logs). */
 export interface HandleCaller {
   readonly key: string;
   readonly cli: string;
@@ -205,18 +203,8 @@ export class ProcessHost {
     return [...this.#procs.keys()];
   }
 
-  /** The live process `handle` was issued to, or null (unknown, or its process exited: revoked with it). */
-  toolCaller(handle: string | null): HandleCaller | null {
-    if (handle === null || !HANDLE.test(handle)) return null;
-    for (const proc of this.#procs.values()) {
-      if (proc.exited || proc.toolHandle === undefined || !sameHandle(proc.toolHandle, handle)) continue;
-      return { key: proc.key, cli: proc.cli, thread: proc.marker.thread ?? null };
-    }
-    return null;
-  }
-
   /**
-   * The live process model handle `handle` was issued to, or null: unknown (another Workspace's, a tool handle, made up)
+   * The live process model handle `handle` was issued to, or null: unknown (another Workspace's, made up)
    * or revoked (its process exited), with the endpoints the handle is for. The model relay's check (SPI-1167).
    */
   modelCaller(handle: string | null): (HandleCaller & { readonly endpoints: ReadonlySet<string> }) | null {
@@ -387,7 +375,6 @@ export class ProcessHost {
       reclaimAfterMs: CLI_RECLAIM_SECONDS * 1000,
       exited: false,
       killing: false,
-      toolHandle: input.toolHandle !== undefined && HANDLE.test(input.toolHandle) ? input.toolHandle : undefined,
       modelHandle: (input.modelRelay ?? []).length > 0 ? newHandle() : undefined,
       modelEndpoints: new Set(input.modelRelay ?? []),
     };

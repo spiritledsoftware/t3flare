@@ -36,7 +36,7 @@ const sha256Hex = async (text: string): Promise<string> => {
 };
 
 const targetOf = (server: T3McpGatewayServer): McpRpcTarget =>
-  server.kind === "gateway" ? { kind: "gateway", server: server.name } : { kind: "public", url: server.url };
+  server.kind === "public" ? { kind: "public", url: server.url } : { kind: "gateway", server: server.name };
 
 const errorMessageOf = (body: string): string | undefined => {
   try {
@@ -56,9 +56,11 @@ export const gatewayServersVersion = async (servers: ReadonlyArray<McpView["serv
     JSON.stringify(
       servers.map((server) => ({
         name: server.name,
+        kind: server.kind,
         state: server.state,
+        exposure: server.exposure,
         instructions: server.instructions,
-        tools: server.tools.map((tool) => [tool.name, tool.hash, tool.class]),
+        tools: server.tools.map((tool) => [tool.name, tool.hash, tool.class, tool.exposure]),
       })),
     ),
   );
@@ -129,7 +131,7 @@ export class GatewayMcpClient {
   ): Promise<{ readonly answer: McpRpcAnswer; readonly instructions?: string } | undefined> {
     const target = targetOf(server);
     const credential = this.#credential();
-    if (server.kind === "gateway" && credential === undefined) return undefined;
+    if (server.kind !== "public" && credential === undefined) return undefined;
     const authorization = credential?.authorization ?? "";
     const key = this.#sessionKey(server, authorization);
 
@@ -204,7 +206,7 @@ export class GatewayMcpClient {
     }
     return {
       name: server.name,
-      kind: "gateway",
+      kind: server.kind === "settings" ? "settings" : "gateway",
       state: "available",
       listedAt: Date.now(),
       exposure: "deferred",

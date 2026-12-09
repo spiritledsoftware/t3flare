@@ -421,13 +421,8 @@ export interface ProcessStartInput {
    * `cleanupPeriodDays`) can see them.
    */
   readonly keep?: { readonly dirs: ReadonlyArray<string>; readonly sessions: ReadonlyArray<string> };
-  /** t3's thread, for the MCP relay and the logs. */
+  /** t3's thread, for the model relay and the logs. */
   readonly thread?: string;
-  /**
-   * The process's tool handle (ADR-0028): what the CLI sends the MCP relay (`/t3flare/mcp/*`) as its bearer. Kept only
-   * while the process lives; never logged.
-   */
-  readonly toolHandle?: string;
   /**
    * The Model endpoints the process reaches through the model relay (SPI-1167), by id: with any, the Workspace DO makes
    * it a model handle, puts it in the process's environment (`MODEL_HANDLE_ENV`) and redeems it at the relay

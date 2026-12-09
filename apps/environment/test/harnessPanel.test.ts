@@ -10,7 +10,6 @@ import { SCRIPT } from "../src/harness/pageScript.ts";
 import { STYLE } from "../src/harness/pageStyle.ts";
 import { WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
 import { CSRF_HEADER, handleHarness } from "../src/harness/panel.ts";
-import { harnessSecrets } from "../src/harness/secrets.ts";
 import { harnessStore } from "../src/harness/store.ts";
 
 const HOST = "t3-admin.example.dev";
@@ -108,66 +107,37 @@ describe("Settings panel security", () => {
     expect(await response.text()).toContain(`<script>${SCRIPT}</script>`);
   });
 
-  it("keeps direct server header secrets write-only across every endpoint and deletes them on remove", async () => {
-    const { kv, store } = setup({ kind: "service-token" });
-    const secrets = harnessSecrets(kv);
-    const deps = { caller: { kind: "service-token" } as AccessCaller, host: HOST, store, secrets, now: () => NOW };
-    const VALUE = "s3cr3t-header-VALUE-1234";
-    const add = await handleHarness(
-      new Request(`https://${HOST}/_t3flare/settings/api/mcp/servers`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          server: "fixture",
-          url: "https://fixture.example.dev/mcp",
-          auth: { kind: "header", header: "Authorization" },
-          value: VALUE,
-        }),
-      }),
-      deps,
-    );
-    expect(add.status).toBe(200);
-    const texts = [
-      await add.text(),
-      await (await handleHarness(new Request(`https://${HOST}/_t3flare/settings/api/audit`), deps)).text(),
-      await (await handleHarness(new Request(`https://${HOST}/_t3flare/settings/api/settings`), deps)).text(),
-      await (await handleHarness(new Request(`https://${HOST}/_t3flare/settings`), { ...deps, caller: owner })).text(),
-    ];
-    for (const text of texts) {
-      expect(text).not.toContain(VALUE);
-      expect(text).not.toContain(btoa(VALUE));
-    }
-    expect(secrets.read("fixture", "header")).toBe(VALUE);
-
-    await handleHarness(
+  it("saves the Settings server's agent elicitation mode and rejects unknown modes or retired Direct MCP routes", async () => {
+    const { store, deps } = setup({ kind: "service-token" });
+    const setMode = await handleHarness(
       new Request(`https://${HOST}/_t3flare/settings/api/mcp`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "remove", server: "fixture" }),
+        body: JSON.stringify({ op: "server", server: "settings", elicitationMode: "browser" }),
       }),
       deps,
     );
-    expect(secrets.read("fixture", "header")).toBeUndefined();
-  });
+    expect(setMode.status).toBe(200);
+    expect(store.load().mcp?.servers.settings?.elicitationMode).toBe("browser");
 
-  it("refuses reserved names, IP literals, embedded credentials, and plain http for direct servers", async () => {
-    const { kv, deps } = setup({ kind: "service-token" });
-    const withSecrets = { ...deps, secrets: harnessSecrets(kv) };
-    for (const [server, url] of [
-      ["t3", "https://a.example/mcp"],
-      ["x", "http://a.example/mcp"],
-      ["y", "https://10.0.0.1/mcp"],
-      ["z", "https://user:pw@a.example/mcp"],
-    ]) {
-      const response = await handleHarness(
-        new Request(`https://${HOST}/_t3flare/settings/api/mcp/servers`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ server, url }),
-        }),
-        withSecrets,
-      );
-      expect(response.status, url).toBe(400);
-    }
+    const badMode = await handleHarness(
+      new Request(`https://${HOST}/_t3flare/settings/api/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op: "server", server: "settings", elicitationMode: "card" }),
+      }),
+      deps,
+    );
+    expect(badMode.status).toBe(400);
+
+    const retired = await handleHarness(
+      new Request(`https://${HOST}/_t3flare/settings/api/mcp/servers`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ server: "fixture", url: "https://fixture.example/mcp" }),
+      }),
+      deps,
+    );
+    expect(retired.status).toBe(404);
   });
 });

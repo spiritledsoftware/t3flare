@@ -3,6 +3,7 @@
 import { applyMcpChange, type McpServerSetting } from "@t3flare/harness-registry";
 
 import type { AccessCaller } from "../src/access.ts";
+import type { SettingsMcpCaller } from "../src/settings/caller.ts";
 import {
   type EndpointDeps,
   handleSettingsMcp,
@@ -29,7 +30,7 @@ const holdsOf = new WeakMap<SettingsFixture, StreamHolds>();
 /** The endpoint over `f`, its key fixed, its holds short; `extra.holds` stands for another isolate's (a reset). */
 export const endpointOf =
   (f: SettingsFixture, extra: Partial<EndpointDeps> = {}) =>
-  (request: Request, caller: AccessCaller = OWNER) => {
+  (request: Request, caller: SettingsMcpCaller = OWNER) => {
     const holds = holdsOf.get(f) ?? streamHolds();
     holdsOf.set(f, holds);
     return handleSettingsMcp(request, caller, {
@@ -114,7 +115,7 @@ export const initialize = async (
   endpoint: ReturnType<typeof endpointOf>,
   version: string,
   capabilities: unknown = BOTH,
-  caller: AccessCaller = OWNER,
+  caller: SettingsMcpCaller = OWNER,
 ) => {
   const response = await endpoint(
     post({

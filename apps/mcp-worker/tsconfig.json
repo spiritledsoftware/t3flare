@@ -1,5 +1,5 @@
 {
-  "extends": "@t3flare/mcp/tsconfig.base.json",
+  "extends": "../../t3code/tsconfig.base.json",
   "compilerOptions": { "erasableSyntaxOnly": true, "types": ["@cloudflare/workers-types", "node"] },
   "include": ["src", "test", "*.ts"]
 }

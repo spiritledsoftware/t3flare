@@ -78,7 +78,6 @@ export default defineConfig({
             "session-protocol",
             "harness-registry",
             "skills",
-            "mcp",
           ].flatMap((name) => each(`@t3flare/${name}`, "typecheck", "lint", "test")),
         ],
       },

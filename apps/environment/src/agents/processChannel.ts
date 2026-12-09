@@ -331,8 +331,6 @@ export interface ChannelStart {
   /** SPI-1389: parked sessions kept from pruning (`ProcessStartInput.keep`). */
   readonly keep?: ProcessStartInput["keep"];
   readonly thread?: string;
-  /** The process's tool handle for the MCP relay (ADR-0028). */
-  readonly toolHandle?: string;
   /** The Model endpoints the process reaches through the model relay, by id (SPI-1167): with any, it gets a model handle. */
   readonly modelRelay?: ReadonlyArray<string>;
   /** Opaque CLI sign-in auth files materialized at 0600 inside the process's ephemeral home (ADR-0051, SPI-1461). */
@@ -414,7 +412,6 @@ export class ProcessChannel {
         ...(input.prune === undefined ? {} : { prune: input.prune }),
         ...(input.keep === undefined ? {} : { keep: input.keep }),
         ...(input.thread === undefined ? {} : { thread: input.thread }),
-        ...(input.toolHandle === undefined ? {} : { toolHandle: input.toolHandle }),
         ...(input.modelRelay === undefined ? {} : { modelRelay: input.modelRelay }),
         ...(input.authFiles === undefined ? {} : { authFiles: input.authFiles }),
       });

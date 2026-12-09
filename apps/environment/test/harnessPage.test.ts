@@ -115,18 +115,16 @@ describe("harness page security", () => {
     ).toEqual([["icon", "data:image/svg+xml,"]]);
   });
 
-  it("escapes hostile strings in every server-supplied MCP, audit, status, skill, and Workspace field", () => {
+  it("escapes hostile strings in every server-supplied Settings server, Owner client, audit, status, skill, and Workspace field", () => {
     const row: McpRow = {
       name: HOSTILE,
       setting: {
-        kind: "direct",
+        kind: "settings",
         enabled: true,
+        writes: true,
         exposure: HOSTILE,
-        url: HOSTILE,
-        auth: { kind: "header", header: HOSTILE },
       },
-      secret: { set: true, setAt: FIXTURE_NOW, fingerprint: HOSTILE },
-      status: "failed",
+      status: "ok",
       listedAt: FIXTURE_NOW,
       error: HOSTILE,
       tools: [{ name: HOSTILE, upstream: HOSTILE, class: "write", hinted: HOSTILE, exposure: HOSTILE }],
@@ -138,14 +136,20 @@ describe("harness page security", () => {
     const page = renderPage({
       resolved: resolveHarness(EMPTY_HARNESS),
       csrf: HOSTILE,
-      mcp: [
-        row,
-        {
-          ...row,
-          setting: { ...row.setting, enabled: HOSTILE as unknown as boolean, auth: { kind: HOSTILE } },
-          status: HOSTILE,
-        },
-      ],
+      mcp: [row],
+      ownerClients: {
+        endpoint: `https://t3.example.dev/_t3flare/mcp?x=${HOSTILE}`,
+        viewer: HOSTILE,
+        clients: [
+          {
+            key: `other-${HOSTILE}`,
+            clientName: HOSTILE,
+            mode: "browser",
+            firstSeen: FIXTURE_NOW,
+            lastSeen: FIXTURE_NOW,
+          },
+        ],
+      },
       audit: [
         {
           at: FIXTURE_NOW,
@@ -192,9 +196,22 @@ describe("harness page security", () => {
     expect(page).not.toContain("<img");
     expect(page.match(/<script/g)).toHaveLength(1);
     expect(page).toContain(escapeHtml(HOSTILE));
+    expect(page).toContain('id="settings-server"');
+    expect(page).toContain("data-agent-elicitation-mode");
     const parsed = tagsOf(page);
     expect(balance(parsed)).toBe("balanced");
     expect(parsed.some((tag) => Object.keys(tag.attrs).some((name) => /^on/i.test(name)))).toBe(false);
+
+    // When no Settings server row or Owner clients view is given, omit both the section and its nav link.
+    const withoutSettings = renderPage({
+      resolved: resolveHarness(EMPTY_HARNESS),
+      csrf: "ok",
+      mcp: [],
+      audit: [],
+      status: {},
+    });
+    expect(withoutSettings).not.toContain('href="#settings-server"');
+    expect(withoutSettings).not.toContain('id="settings-server"');
   });
 
   it("writes every answer in the page script as text (never HTML) and parses as valid JS", () => {

@@ -1,13 +1,21 @@
 // @effect-diagnostics globalDate:off
 // The Settings page's fixture state (SPI-1086): what the page snapshot test renders and `scripts/panel-preview.ts` writes
-// or serves for a local look. Four MCP servers in every state the page draws: Commissary (added by hand with its `x-api-key`
-// header, SPI-1160) listed with no tools, a direct server listed with tools (one class set by the owner, one tool refused), one whose listing failed, and an OAuth server never
-// signed in. Fixed times, so the render is stable.
-import { applyChange, applyToolsChange, EMPTY_HARNESS, resolveHarness, type T3ToolListing } from "@t3flare/harness-registry";
+// or serves for a local look. Includes the built-in Settings server (with one tool hidden and one Owner client) and
+// fixed times so the render is stable.
+import {
+  applyChange,
+  applyToolsChange,
+  DEFAULT_AGENT_ELICITATION_MODE,
+  EMPTY_HARNESS,
+  resolveHarness,
+  SETTINGS_SERVER,
+  type T3ToolListing,
+} from "@t3flare/harness-registry";
 
 import type { WorkspaceRow, WorkspacesView } from "../../src/agents/workspaceView.ts";
-import type { McpRow, PageInput } from "../../src/harness/page.ts";
+import type { McpRow, OwnerClientsView, PageInput } from "../../src/harness/page.ts";
 import type { AuditEntry } from "../../src/harness/store.ts";
+import { SETTINGS_TOOLS } from "../../src/settings/tools.ts";
 
 export const FIXTURE_NOW = Date.UTC(2026, 10, 13, 9, 41);
 const minutes = (count: number) => FIXTURE_NOW - count * 60_000;
@@ -37,52 +45,55 @@ export const FIXTURE_T3_TOOLS: T3ToolListing = {
   left: ["t3_attachment_upload"],
 };
 
-const tool = (upstream: string, cls: "read" | "write", hinted: "read" | "write" = cls) => ({ name: `mcp__fixture__${upstream}`, upstream, class: cls, hinted, exposure: "deferred" });
-
 export const FIXTURE_MCP: ReadonlyArray<McpRow> = [
   {
-    name: "commissary",
-    setting: { kind: "direct", enabled: true, exposure: "deferred", url: "https://api.commissary-fixture.invalid/mcp?toolkits=fixture", auth: { kind: "header", header: "x-api-key" } },
-    secret: { set: true, setAt: minutes(60), fingerprint: "51c0" },
+    name: SETTINGS_SERVER,
+    setting: {
+      kind: "settings",
+      enabled: true,
+      writes: true,
+      exposure: "deferred",
+      elicitationMode: DEFAULT_AGENT_ELICITATION_MODE,
+    },
     status: "ok",
-    listedAt: minutes(12),
+    listedAt: FIXTURE_NOW,
     error: null,
-    tools: [],
+    tools: SETTINGS_TOOLS.map((entry) => ({
+      name: `mcp__settings__${entry.name}`,
+      upstream: entry.name,
+      class: entry.class,
+      hinted: entry.class,
+      exposure: entry.name === "purge_workspace" ? "hidden" : "deferred",
+    })),
     overrides: {},
+    toolExposure: { purge_workspace: "hidden" },
     refused: [],
   },
-  {
-    name: "fixture",
-    setting: { kind: "direct", enabled: true, exposure: "deferred", url: "https://t3flare-mcpfixture-panel.example.workers.dev/mcp", auth: { kind: "header", header: "Authorization" } },
-    secret: { set: true, setAt: minutes(30), fingerprint: "9e2b" },
-    status: "ok",
-    listedAt: minutes(3),
-    error: null,
-    tools: [tool("fixture_echo", "write", "read"), { ...tool("fixture_note", "write"), exposure: "hidden" }, tool("fixture_inject", "read"), tool("fixture_slow", "read"), tool("fixture_ask", "write"), tool("fixture_page", "read")],
-    overrides: { fixture_echo: "write" },
-    toolExposure: { fixture_note: "hidden" },
-    refused: [{ tool: "fixture.flip", reason: "its name collides with fixture_flip as mcp__fixture__fixture_flip" }],
-  },
-  {
-    name: "docs",
-    setting: { kind: "direct", enabled: true, exposure: "deferred", url: "https://mcp.docs-fixture.invalid/mcp", auth: { kind: "header", header: "Authorization" } },
-    secret: { set: true, setAt: minutes(40), fingerprint: "232d" },
-    status: "failed",
-    listedAt: null,
-    error: "Unreachable: The server is unavailable (HTTP 530)",
-    tools: [],
-    overrides: {},
-    refused: [],
-  },
-  { name: "linear", setting: { kind: "direct", enabled: true, exposure: "deferred", url: "https://mcp.linear.app/mcp", auth: { kind: "oauth" } }, oauth: { signedIn: false }, status: "never", listedAt: null, error: null, tools: [], overrides: {}, refused: [] },
 ];
 
+export const FIXTURE_OWNER_CLIENTS: OwnerClientsView = {
+  endpoint: "https://t3.example.dev/_t3flare/mcp",
+  viewer: "7f3c9a",
+  clients: [{ key: "7f3c9a", clientName: "claude-code", mode: "browser", firstSeen: minutes(30), lastSeen: minutes(4) }],
+};
+
 export const FIXTURE_AUDIT: ReadonlyArray<AuditEntry> = [
-  { at: minutes(2), entity: "harness", caller: "owner:7f3c9a", action: "mcp.class", target: "fixture/fixture_echo", after: { classes: { fixture_echo: "write" } } },
-  { at: minutes(3), entity: "harness", caller: "service-token", action: "mcp.test", target: "fixture", after: { status: "ok" } },
-  { at: minutes(5), entity: "harness", caller: "service-token", action: "mcp.test", target: "docs", after: { status: "failed" } },
-  { at: minutes(9), entity: "harness", caller: "owner:7f3c9a", action: "extension.change", target: "codemode", after: { settings: { inlineBudget: 3000 } } },
-  { at: minutes(40), entity: "harness", caller: "owner:7f3c9a", action: "mcp.add", target: "docs", after: { kind: "direct", url: "https://mcp.docs-fixture.invalid/mcp", auth: { kind: "header", header: "Authorization" }, secret: { set: true, fingerprint: "232d" } } },
+  {
+    at: minutes(3),
+    entity: "harness",
+    caller: "owner:7f3c9a",
+    action: "mcp.change",
+    target: "settings",
+    after: { elicitationMode: "model" },
+  },
+  {
+    at: minutes(9),
+    entity: "harness",
+    caller: "owner:7f3c9a",
+    action: "extension.change",
+    target: "codemode",
+    after: { settings: { inlineBudget: 3000 } },
+  },
 ];
 
 const DAY = 24 * 60 * 60_000;
@@ -173,6 +184,7 @@ export const fixturePage = (overrides: Partial<PageInput> = {}): PageInput => ({
   resolved: resolveHarness(changed.harness),
   csrf: "fixture-csrf-token",
   mcp: FIXTURE_MCP,
+  ownerClients: FIXTURE_OWNER_CLIENTS,
   t3Tools: FIXTURE_T3_TOOLS,
   audit: FIXTURE_AUDIT,
   status: {

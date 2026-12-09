@@ -23,7 +23,7 @@
 //   endpoint's API and auth (SPI-1172, `relayFailure.ts`), in its terminal and its error items. A failed open (Claude
 //   Code checks its key at open) carries the process's relay record too, as t3's open error's setup cause (SPI-1223).
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
-import { newHandle, toWorkspace } from "@t3flare/workspace-client";
+import { toWorkspace } from "@t3flare/workspace-client";
 import {
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -66,8 +66,6 @@ export interface CliSession {
   readonly workspace: string | null;
   turnActive: boolean;
   limitFiber: Fiber.Fiber<void> | undefined;
-  /** The session's process's tool handle for the MCP relay (ADR-0028): 256 random bits, never logged. */
-  readonly toolHandle: string;
   /** The model the session was opened with (SPI-1167: Codex's process provider is its model's). */
   model?: string;
   /**
@@ -104,9 +102,6 @@ export const sessionFor = (
       workspace: cwd === null ? null : (toWorkspace(cwd)?.id ?? null),
       turnActive: false,
       limitFiber: undefined,
-      // One handle per session: were two of its processes ever live at once, the Workspace DO's `toolCaller` would name
-      // the older.
-      toolHandle: newHandle(),
     };
     sessions.set(providerSessionId, session);
   }

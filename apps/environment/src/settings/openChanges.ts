@@ -171,11 +171,12 @@ export const outcomeOf = (record: ChangeRecord): ChangeOutcome => ({
 
 // ── Answers ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Who answers: the card (the owner, by construction), or the identity a door admitted. */
+/** Who answers: the identity a door admitted (owner, service-token, or an own agent thread). */
 export type Answerer =
   | { readonly kind: "card" }
   | { readonly kind: "owner"; readonly subject: string }
-  | { readonly kind: "service-token" };
+  | { readonly kind: "service-token" }
+  | { readonly kind: "agent"; readonly thread: string };
 
 export interface AnswerInput {
   readonly by: AnsweredBy;
@@ -220,7 +221,9 @@ const answererProblem = (record: ChangeRecord, answer: AnswerInput): string | un
   const same = (): boolean =>
     record.caller.principal === "service-token"
       ? answer.answerer.kind === "service-token"
-      : answer.answerer.kind === "owner" && answer.answerer.subject === record.caller.key;
+      : record.caller.door === "own"
+        ? answer.answerer.kind === "agent" && answer.answerer.thread === record.caller.key
+        : answer.answerer.kind === "owner" && answer.answerer.subject === record.caller.key;
   switch (answer.by) {
     case "card":
       if (record.mode !== "card" || answer.answerer.kind !== "card") return "this change is not answered on a card";

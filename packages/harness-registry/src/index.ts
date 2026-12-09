@@ -6,18 +6,17 @@
 import { JSON_ESCAPE_MAX_BYTES, SESSION_ROW_BYTES, SESSION_ROW_ENVELOPE_BYTES } from "@t3flare/session-protocol";
 
 import {
+  DEFAULT_AGENT_ELICITATION_MODE,
   defaultSettingsServer,
+  ELICITATION_MODES,
+  type ElicitationMode,
   type Exposure,
   type McpServerSetting,
-  RESERVED_SERVER_NAMES,
-  SERVER_NAME,
   SETTINGS_SERVER,
   SETTINGS_SERVER_LIMIT_KEYS,
   SETTINGS_SERVER_LIMITS,
   type SettingsServerLimitKey,
-  type ServerAuth,
   type SettingsServerLimits,
-  type ToolClass,
 } from "./mcp.ts";
 import {
   AGENT_EXITED_TERMINALS_KEPT,
@@ -443,15 +442,14 @@ export type SettingRef =
   | { readonly settingsServer: SettingsServerLimitKey };
 
 /**
- * The Settings page's headings `settingPlace` names: its sections, and the Settings server's card in the MCP servers
- * section. The page renders these (apps/environment/test/harnessPage.test.ts holds the two to each other).
+ * The Settings page's headings `settingPlace` names: its sections. The page renders these
+ * (apps/environment/test/harnessPage.test.ts holds the two to each other).
  */
 export const SETTINGS_PAGE_PLACES = {
   environment: "Environment",
   workspaces: "Workspaces",
   extensions: "Extensions",
   tools: "Tools",
-  mcp: "MCP servers",
   settingsServer: "Settings server",
 } as const;
 
@@ -479,7 +477,7 @@ const placed = (
     };
   }
   if ("settingsServer" in ref)
-    return { entry: SETTINGS_SERVER_LIMITS[ref.settingsServer], at: [places.mcp, places.settingsServer] };
+    return { entry: SETTINGS_SERVER_LIMITS[ref.settingsServer], at: [places.settingsServer] };
   const extension = entryOf(ref.extension);
   const entry = extension?.settings[ref.key];
   if (extension === undefined || entry === undefined) throw new Error(`No setting ${ref.extension}.${ref.key}`);
@@ -685,33 +683,26 @@ export interface StoredHarness {
 export const EMPTY_HARNESS: StoredHarness = { revision: 0, global: {}, overrides: {} };
 
 /**
- * The MCP server set (ADR-0028): the direct servers the owner added, and the Settings server's entry (on, deferred and
- * read-write, plan D2), implied until a change stores one. Any other stored kind is dropped (the retired built-in
- * `commissary` kind among them, before SPI-1160), so its name is free and the next change saves the set without it.
+ * The MCP server set in Harness settings (ADR-0028, ADR-0035): only the built-in Settings server's entry remains here;
+ * third-party MCP servers live in stock t3's Settings → Tools (`mcpServers`). Any legacy `direct` or `commissary` entry
+ * stored before retirement is ignored on load and dropped at the next save.
  */
 export const mcpServersOf = (stored: StoredHarness): Readonly<Record<string, McpServerSetting>> => ({
-  // The Settings server's own entry is set last, from `settingsEntryOf`; no other entry may take its name.
-  ...Object.fromEntries(
-    Object.entries(stored.mcp?.servers ?? {}).filter(
-      ([name, server]) => server.kind === "direct" && name !== SETTINGS_SERVER,
-    ),
-  ),
   settings: settingsEntryOf(stored),
 });
-
-/**
- * A stored entry the set ignores (plan D2, SPI-1197 review): a server stored under the Settings server's name that is
- * not the Settings server (a Direct server named `settings`, added before the name was reserved), or an entry of kind
- * `settings` under any other name. Ignored, never mistaken for the Settings server; the panel's Status names it, and
- * the next change to the set drops it from storage.
- */
-const ignoredServer = (name: string, server: McpServerSetting): boolean =>
-  (name === SETTINGS_SERVER) !== (server.kind === "settings");
 
 /** The Settings server's entry: the stored one when it is of kind `settings`, else the implied default. */
 const settingsEntryOf = (stored: StoredHarness): McpServerSetting => {
   const kept = stored.mcp?.servers?.[SETTINGS_SERVER];
   return kept !== undefined && kept.kind === "settings" ? kept : defaultSettingsServer();
+};
+
+/** The Settings server's agent elicitation mode (`model`, `browser`, or `native`), defaulting to `model`. */
+export const settingsServerElicitationModeOf = (stored: StoredHarness): ElicitationMode => {
+  const mode = settingsEntryOf(stored).elicitationMode;
+  return mode !== undefined && (ELICITATION_MODES as ReadonlyArray<string>).includes(mode)
+    ? mode
+    : DEFAULT_AGENT_ELICITATION_MODE;
 };
 
 /**
@@ -756,57 +747,26 @@ export const movedLimits = (
   });
 };
 
-/** The names of stored MCP entries the set ignores (`ignoredServer`), for the panel's Status. */
-export const ignoredServersOf = (stored: StoredHarness): ReadonlyArray<string> =>
-  Object.entries(stored.mcp?.servers ?? {})
-    .filter(([name, server]) => ignoredServer(name, server))
-    .map(([name]) => name);
-
-/** One change to the MCP server set from the panel or a script. */
-export type McpChange =
-  | {
-      readonly op: "server";
-      readonly server: string;
-      readonly enabled?: boolean;
-      readonly exposure?: Exposure;
-      readonly toolExposure?: Readonly<Record<string, Exposure | null>>;
-      /** The Settings server's entry only (plan D2): whether its write tools are offered. */
-      readonly writes?: boolean;
-      /**
-       * The Settings server's entry only (SPI-1322): some of its limits (`SETTINGS_SERVER_LIMITS`), merged over those
-       * set. Each is checked against its schema.
-       */
-      readonly limits?: Readonly<Record<string, unknown>>;
-    }
-  /** The owner's class for a tool; `null` returns it to the tool's own hint. */
-  | { readonly op: "class"; readonly server: string; readonly tool: string; readonly class: ToolClass | null }
-  | { readonly op: "add"; readonly server: string; readonly url: string; readonly auth: ServerAuth }
-  | { readonly op: "remove"; readonly server: string };
-
-/** `url` as a direct server may have it (plan §5.3, review M5): HTTPS, a name not an IP literal, no userinfo, no port games. */
-export const directUrlProblem = (url: string): string | undefined => {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return "not a URL";
-  }
-  if (parsed.protocol !== "https:") return "only https";
-  if (parsed.username !== "" || parsed.password !== "") return "no credentials in the URL";
-  const host = parsed.hostname.toLowerCase();
-  if (
-    /^[\d.]+$/.test(host) ||
-    host.startsWith("[") ||
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".internal")
-  )
-    return "a public host name, not an address";
-  return undefined;
-};
+/** One change to the Settings server's entry from the panel or a script. */
+export interface McpChange {
+  readonly op: "server";
+  readonly server: string;
+  readonly enabled?: boolean;
+  readonly exposure?: Exposure;
+  readonly toolExposure?: Readonly<Record<string, Exposure | null>>;
+  /** The Settings server's entry only (plan D2): whether its write tools are offered. */
+  readonly writes?: boolean;
+  /** The Settings server's entry only: how asked changes from own agents are elicited (`model`, `browser`, `native`). */
+  readonly elicitationMode?: ElicitationMode;
+  /**
+   * The Settings server's entry only (SPI-1322): some of its limits (`SETTINGS_SERVER_LIMITS`), merged over those
+   * set. Each is checked against its schema.
+   */
+  readonly limits?: Readonly<Record<string, unknown>>;
+}
 
 /**
- * `url` without its query and fragment (plan D14): a Direct server's URL may carry a key in its query, so whatever shows
+ * `url` without its query and fragment (plan D14): a URL may carry a key in its query, so whatever shows
  * it outside the panel shows this. Text the URL parser refuses (a bad port, an empty host) is cut at its first `?` or
  * `#` (SPI-1195 review): a key in a malformed URL is still a key.
  */
@@ -824,7 +784,7 @@ export const withoutQuery = (url: string): string => {
   return parsed.href;
 };
 
-/** `stored` with the MCP `change` applied and the revision bumped, or why it is refused. */
+/** `stored` with the Settings server `change` applied and the revision bumped, or why it is refused. */
 export const applyMcpChange = (
   stored: StoredHarness,
   change: McpChange,
@@ -835,52 +795,20 @@ export const applyMcpChange = (
     ok: true as const,
     harness: { ...stored, revision: stored.revision + 1, mcp: { servers: next } },
   });
-  if (change.op === "add") {
-    if (!SERVER_NAME.test(change.server)) return { ok: false, error: `${change.server}: a name of a-z, 0-9 and -` };
-    if (RESERVED_SERVER_NAMES.has(change.server)) return { ok: false, error: `${change.server}: reserved` };
-    if (current !== undefined) return { ok: false, error: `${change.server}: exists` };
-    const problem = directUrlProblem(change.url);
-    if (problem !== undefined) return { ok: false, error: `${change.server}: ${problem}` };
-    if (change.auth.kind === "header" && !/^[A-Za-z0-9-]{1,64}$/.test(change.auth.header))
-      return { ok: false, error: `${change.server}: a header name` };
-    return save({
-      ...servers,
-      [change.server]: { kind: "direct", url: change.url, auth: change.auth, enabled: true, exposure: "deferred" },
-    });
-  }
   if (current === undefined) return { ok: false, error: `${change.server}: no such server` };
-  if (change.op === "remove") {
-    if (current.kind === "settings") return { ok: false, error: `${change.server}: disable it instead` };
-    const { [change.server]: _removed, ...rest } = servers;
-    return save(rest);
-  }
-  if (change.op === "class") {
-    // The Settings server's tools have fixed classes (plan D2), for the panel as for everyone.
-    if (current.kind === "settings") return { ok: false, error: `${change.server}: its tools' classes are fixed` };
-    if (change.class !== null && change.class !== "read" && change.class !== "write")
-      return { ok: false, error: "class: read, write or null" };
-    const { [change.tool]: _previous, ...classes } = current.classes ?? {};
-    return save({
-      ...servers,
-      [change.server]: {
-        ...current,
-        classes: change.class === null ? classes : { ...classes, [change.tool]: change.class },
-      },
-    });
-  }
   if (change.exposure !== undefined && !EXPOSURES.includes(change.exposure))
     return { ok: false, error: `exposure: one of ${EXPOSURES.join(", ")}` };
   if (change.enabled !== undefined && typeof change.enabled !== "boolean")
     return { ok: false, error: "enabled: true or false" };
-  if (change.writes !== undefined) {
-    if (current.kind !== "settings")
-      return { ok: false, error: `${change.server}: only the Settings server has a writes switch` };
-    if (typeof change.writes !== "boolean") return { ok: false, error: "writes: true or false" };
-  }
+  if (change.writes !== undefined && typeof change.writes !== "boolean")
+    return { ok: false, error: "writes: true or false" };
+  if (
+    change.elicitationMode !== undefined &&
+    !(ELICITATION_MODES as ReadonlyArray<string>).includes(change.elicitationMode)
+  )
+    return { ok: false, error: `elicitationMode: one of ${ELICITATION_MODES.join(", ")}` };
   const limits = new Map<string, number>(Object.entries(current.limits ?? {}));
   if (change.limits !== undefined) {
-    if (current.kind !== "settings")
-      return { ok: false, error: `${change.server}: only the Settings server has limits` };
     if (typeof change.limits !== "object" || change.limits === null || Array.isArray(change.limits))
       return { ok: false, error: "limits: an object of limits" };
     for (const [key, value] of Object.entries(change.limits)) {
@@ -907,6 +835,7 @@ export const applyMcpChange = (
       ...(change.enabled === undefined ? {} : { enabled: change.enabled }),
       ...(change.exposure === undefined ? {} : { exposure: change.exposure }),
       ...(change.writes === undefined ? {} : { writes: change.writes }),
+      ...(change.elicitationMode === undefined ? {} : { elicitationMode: change.elicitationMode }),
       ...(change.limits === undefined ? {} : { limits: Object.fromEntries(limits) }),
       toolExposure,
     },
@@ -921,6 +850,11 @@ export interface ResolvedHarness extends Partial<ResolvedTools> {
   >;
   readonly codemode: { readonly enabled: boolean; readonly inlineBudget: number; readonly interruptBudget: number };
   readonly toolSearch: { readonly enabled: boolean };
+  /** Built-in Settings server tool exposures, applied to Pi Durable's `settings` MCP server. */
+  readonly settingsServer?: {
+    readonly exposure: Exposure;
+    readonly toolExposure: Readonly<Record<string, Exposure>>;
+  };
   /**
    * A view from before Exposures existed: names or patterns of the tools offered without a search. A Session keeps the
    * view it last took (`resolvedToolsOf` reads it); a view resolved now has `tools` and `t3` instead.
@@ -972,6 +906,7 @@ export const resolveHarness = (
           : (choice?.enabled ?? entry.default === "on");
     extensions[entry.id] = { enabled, settings };
   }
+  const settingsEntry = mcpServersOf(stored)[SETTINGS_SERVER];
   return {
     revision: stored.revision,
     extensions,
@@ -981,6 +916,14 @@ export const resolveHarness = (
       interruptBudget: extensions.codemode!.settings.interruptBudget as number,
     },
     toolSearch: { enabled: extensions["tool-search"]!.enabled },
+    ...(settingsEntry === undefined
+      ? {}
+      : {
+          settingsServer: {
+            exposure: settingsEntry.exposure,
+            toolExposure: settingsEntry.toolExposure ?? {},
+          },
+        }),
     ...tools,
   };
 };

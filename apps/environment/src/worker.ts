@@ -1,8 +1,6 @@
 // @effect-diagnostics globalConsole:off
 // The environment Worker (ADR-0014): the front door, the Environment DO, and the stock t3 web client as
 // static assets. Kept tiny: t3 itself loads inside the DO, on first use.
-import { OAUTH_PUBLIC_PATHS } from "./harness/oauth.ts";
-
 import * as Access from "./access.ts";
 import type { EnvironmentEnv } from "./environmentDO.ts";
 import type { AccessCaller } from "./access.ts";
@@ -24,7 +22,6 @@ export interface Env extends EnvironmentEnv {
     getByName(name: string): {
       fetch(request: Request): Promise<Response>;
       harness(request: Request, caller: AccessCaller): Promise<Response>;
-      harnessPublic(request: Request): Promise<Response>;
       settingsMcp(request: Request, caller: AccessCaller): Promise<Response>;
     };
   };
@@ -69,9 +66,6 @@ const keysFor = (team: string) => {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    // The direct MCP servers' OAuth callback and client metadata document (ADR-0026, ADR-0010's refinement): public, GET
-    // only, exact paths; the callback checks its single-use state.
-    if (OAUTH_PUBLIC_PATHS.has(url.pathname)) return env.ENVIRONMENT.getByName(ENVIRONMENT_NAME).harnessPublic(request);
     // RFC 9728 path-inserted protected-resource metadata for the Owner-client endpoint (ADR-0036): public, GET/HEAD,
     // exact path, answered here without booting the DO. Root `/.well-known/oauth-*` documents stay t3's own.
     if (url.pathname === SETTINGS_PROTECTED_RESOURCE_PATH) {

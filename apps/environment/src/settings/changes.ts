@@ -78,8 +78,8 @@ export const OPENED_WINDOW_MS = 60 * 60_000;
  * which spend a token's or a server's limits.
  */
 export const READ_WINDOW_MS = 60 * 60_000;
-/** The Settings server's reads that reach GitHub or an MCP server. */
-export const NETWORK_READS: ReadonlySet<string> = new Set(["test_mcp_server", "preview_skills", "check_skill_updates"]);
+/** The Settings server's reads that reach GitHub. */
+export const NETWORK_READS: ReadonlySet<string> = new Set(["preview_skills", "check_skill_updates"]);
 
 /** The reads table: one row per read through the server, kept an hour, for the read caps. */
 export const READS_TABLE = "t3flare_settings_reads";

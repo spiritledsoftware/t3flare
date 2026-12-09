@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off
 // The Settings page served on localhost with its API (SPI-1337): the real `handleHarness` over in-memory deps (the
-// stores, the MCP host, the Open changes and the Owner clients of test/settingsFixture.ts), seeded with the page's
+// stores, the Open changes and the Owner clients of test/settingsFixture.ts), seeded with the page's
 // fixture state (test/fixtures/harnessPage.ts), so Save, Rebuild, Test and the page's other controls run the real route
 // code. The live page sits behind Access: a stage's page asks for its Access sign-in first, and `wrangler dev` has no
 // Access application to admit a browser. This needs neither, nor Cloudflare.
@@ -11,8 +11,6 @@
 //   is not the preview's (`127.0.0.1:<port>` or `localhost:<port>`) is refused, so a rebound DNS name reads nothing.
 // - The Builder is simulated: a Rebuild is ready at once, a Test reports building, then ready `TEST_TAKES_MS` later.
 // - The Container budget shows one Container running; no Container starts.
-// - The MCP engine is simulated from the page fixture: its servers list as the fixture shows them (Commissary with no
-//   tools, `fixture` with its tools and refused tool, `docs` failing, `linear` never signed in, as there is no OAuth). A
 //   server the Owner adds lists nothing; no request leaves the machine, and no tool can be called.
 // - Skills come from a fake GitHub holding one repo, `PREVIEW_SKILLS_REPO`.
 // - The Model endpoints read no model list (no request leaves the machine): an add with a model typed works.
@@ -22,14 +20,7 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
 
-import {
-  applyMcpChange,
-  type BaseBuildRecord,
-  type Exposure,
-  EXPOSURES,
-  resolveEnvironment,
-  type StoredHarness,
-} from "@t3flare/harness-registry";
+import { type BaseBuildRecord, resolveEnvironment } from "@t3flare/harness-registry";
 
 import type { WorkspacesApi } from "../../src/agents/workspaceActions.ts";
 import { type SweepSettings, sweepSettingsOf } from "../../src/agents/deletionSettings.ts";
@@ -44,8 +35,7 @@ import { handleHarness, type HarnessDeps, WORKSPACES_API_PATH } from "../../src/
 import { SETTINGS_PAGE_PATH } from "../../src/harness/paths.ts";
 import { AUDIT_KEY } from "../../src/harness/store.ts";
 import { resolvedForRead } from "../../src/harness/variableSeal.ts";
-import type { McpEngineBinding } from "../../src/mcp/host.ts";
-import { FIXTURE_AUDIT, FIXTURE_HARNESS, FIXTURE_MCP, FIXTURE_T3_TOOLS } from "../../test/fixtures/harnessPage.ts";
+import { FIXTURE_AUDIT, FIXTURE_HARNESS, FIXTURE_T3_TOOLS } from "../../test/fixtures/harnessPage.ts";
 import { DAY, record, t3Tables, viewDeps } from "../../test/fixtures/workspaces.ts";
 import { CREDENTIALS_KEY, settingsFixture } from "../../test/settingsFixture.ts";
 
@@ -87,72 +77,6 @@ const quietly = async <T>(work: () => Promise<T>): Promise<T> => {
     console.log = log;
     console.warn = warn;
   }
-};
-
-/** The page fixture's Harness settings with its MCP servers added, and their tools' overrides set, as the Owner would. */
-const seededHarness = (): StoredHarness => {
-  let harness = FIXTURE_HARNESS;
-  const apply = (change: Parameters<typeof applyMcpChange>[1]) => {
-    const applied = applyMcpChange(harness, change);
-    if (!applied.ok) throw new Error(applied.error);
-    harness = applied.harness;
-  };
-  for (const row of FIXTURE_MCP) {
-    if (row.setting.kind !== "direct" || row.setting.url === undefined) continue;
-    const setting = row.setting.auth;
-    const auth =
-      setting?.kind === "header" && setting.header !== undefined
-        ? { kind: "header" as const, header: setting.header }
-        : setting?.kind === "oauth"
-          ? { kind: "oauth" as const }
-          : { kind: "none" as const };
-    apply({ op: "add", server: row.name, url: row.setting.url, auth });
-    // The page's rows carry these as text; the fixture's are a class and an Exposure each.
-    for (const [tool, cls] of Object.entries(row.overrides ?? {}))
-      if (cls === "read" || cls === "write") apply({ op: "class", server: row.name, tool, class: cls });
-    const exposures = Object.entries(row.toolExposure ?? {}).filter((entry): entry is [string, Exposure] =>
-      (EXPOSURES as ReadonlyArray<string>).includes(entry[1]),
-    );
-    if (exposures.length > 0) apply({ op: "server", server: row.name, toolExposure: Object.fromEntries(exposures) });
-  }
-  return harness;
-};
-
-/**
- * The MCP engine, simulated from the page fixture: a listed server's tools (each hinted read or write as the fixture
- * has it) and refused tools, a failed one's error, and a refusal for everything else. Nothing is fetched.
- */
-const fixtureEngine = (): McpEngineBinding => {
-  const failed = (tag: string, message: string) =>
-    ({ kind: "failed", error: { _tag: tag, message }, state: {} }) as never;
-  return {
-    discover: async (target) => {
-      const row = FIXTURE_MCP.find((each) => each.name === target.conn);
-      if (row === undefined) return failed("NotInPreview", "the preview's MCP engine knows only the fixture's servers");
-      if (row.status === "never") return failed("Unauthorized", "the preview has no OAuth sign-in");
-      if (row.status === "failed") {
-        const [tag = "Error", ...rest] = (row.error ?? "the fixture's listing failed").split(": ");
-        return failed(tag, rest.join(": "));
-      }
-      return {
-        kind: "discovered",
-        era: "legacy",
-        protocolVersion: "2025-06-18",
-        capabilities: { tools: {} },
-        tools: row.tools.map((tool) => ({
-          name: tool.upstream,
-          description: `${tool.upstream} (a fixture tool)`,
-          inputSchema: { type: "object", properties: {} },
-          annotations: { readOnlyHint: tool.hinted === "read" },
-        })),
-        prompts: [],
-        problems: row.refused.map((refused) => ({ tool: refused.tool, problem: refused.reason })),
-        fetchedAt: 0,
-        state: {},
-      } as never;
-    },
-    request: async () => failed("NotInPreview", "the preview calls no MCP tool"),
-  };
 };
 
 /**
@@ -221,19 +145,13 @@ export const panelPreview = async (options: PreviewOptions) => {
   const log = options.log ?? ((line: string) => console.log(line));
   const hosts = [`127.0.0.1:${options.port}`, `localhost:${options.port}`];
   const host = hosts[0]!;
-  const fixture = settingsFixture({ harness: seededHarness(), engine: fixtureEngine() });
+  const fixture = settingsFixture({ harness: FIXTURE_HARNESS });
   // The fixture's own clock follows the real one, so CSRF tokens, audit entries and Open changes all read one time.
   const tick = () => fixture.advance(clock() - fixture.now());
   tick();
   const now = fixture.now;
 
   await quietly(async () => {
-    for (const row of FIXTURE_MCP) {
-      if (row.setting.kind === "direct" && row.setting.auth?.kind === "header")
-        await fixture.secrets.put(row.name, "header", `preview-${row.name}-value`);
-    }
-    // Listed as the fixture shows them; an OAuth server never signed in stays unlisted.
-    for (const row of FIXTURE_MCP) if (row.status !== "never") await fixture.host.list(row.name);
     fixture.kv.put(AUDIT_KEY, [...FIXTURE_AUDIT].reverse());
     fixture.store.noteT3Tools({ ...FIXTURE_T3_TOOLS, listedAt: now() - 9 * 60_000 });
     const commit = fixture.github.push(PREVIEW_SKILLS_REPO, {

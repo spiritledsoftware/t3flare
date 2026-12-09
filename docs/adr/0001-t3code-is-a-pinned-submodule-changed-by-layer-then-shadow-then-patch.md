@@ -55,7 +55,7 @@ Shadows 4 (unchanged), Patches 6.
 
 Shadows 4 (unchanged), Patches 7.
 
-- Patch `0007-pi-relay-tools-are-judged-by-the-relay.patch` (SPI-1076): t3's pi extension does not ask "Allow …?" for a `builtin:mcp` tool (`getAllTools()` source) whose server is one the relay serves this process (`T3FLARE_RELAY_SERVERS`), matched as pi names its tools; t3flare's MCP relay judges and asks for it; see U71 in `docs/upstream-fragility.md`. A Layer cannot reach it: `mcpExtensionSource.ts` is the text of a program pi runs in the Container (`FS_ALIAS_SKIP`), and the CLI profile requires the extension's content to be t3's own. A Shadow would freeze the whole extension for one early return.
+- Patch `0007-pi-relay-tools-are-judged-by-the-relay.patch` (SPI-1076): retired in 2026-12 when the Direct MCP host and CLI MCP relay were replaced by stock t3's MCP gateway and in-process `/mcp/up/settings`.
 
 ## Counts after in-app updates (ADR-0037)
 

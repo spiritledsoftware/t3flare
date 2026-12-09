@@ -5,16 +5,7 @@
 // its API is refused, saying so (SPI-1176). The pure part: no I/O beyond reading the State directory for pi's extension.
 import { isSignIn, type ModelEndpoint, parseEndpointSlug, SETUP_HINT, SIGN_IN_COMPAT } from "@t3flare/models/endpoints";
 import { endpointProviderId, MODEL_HANDLE_ENV, modelRelayUrl, type RelayedEndpoint } from "@t3flare/models/relay";
-import {
-  cliToolTimeoutSec,
-  DEFAULT_MCP_CALL_MS,
-  DEFAULT_PARK_AFTER_MS,
-  DEFAULT_PI_SESSION_RETENTION_DAYS,
-  MCP_RELAY_PREFIX,
-  RELAY_SERVERS_ENV,
-  RESERVED_SERVER_NAMES,
-  TOOL_HANDLE_ENV,
-} from "@t3flare/harness-registry";
+import { DEFAULT_PI_SESSION_RETENTION_DAYS, RESERVED_SERVER_NAMES } from "@t3flare/harness-registry";
 import { CLI_ROOTS, directoriesUp, SKILLS_MOUNT } from "@t3flare/skills";
 import { HARNESS_ROOT, normalize, REPO_ROOT, toWorkspace } from "@t3flare/workspace-client";
 
@@ -76,18 +67,6 @@ export interface ProfileContext {
   readonly readStateFile: (path: string) => string | undefined;
   /** t3's own extension source: a copy is accepted only when it is exactly this (plan §5.2). */
   readonly piExtensionSource: string;
-  /**
-   * The MCP relay's entries for this process (ADR-0028): its tool handle, the servers it gets, and their MCP tool
-   * timeout in seconds (`cliToolTimeoutSec` of Park after at the spawn, SPI-1389). The handle goes only into this
-   * process's environment (review H2: never a Container-wide file).
-   */
-  readonly relay?: {
-    readonly handle: string;
-    readonly servers: ReadonlyArray<string>;
-    readonly toolTimeoutSec: number;
-    /** How long Codex waits for each relay server to start, in seconds (`CLI_MCP_START_SECONDS`, SPI-1366, SPI-1387). */
-    readonly startTimeoutSec: number;
-  };
   /**
    * The Model endpoints that speak OpenAI Responses (SPI-1167), as stored at the spawn: Codex gets one provider each,
    * through the model relay. Absent or empty: none, and Codex is refused.
@@ -164,9 +143,6 @@ export interface PiRelay {
   readonly model: string | undefined;
 }
 
-/** The relay's URL for `server` as the Container reaches it. */
-export const relayUrl = (server: string): string => `http://computer.internal${MCP_RELAY_PREFIX}${server}`;
-
 export interface Launch {
   readonly argv: ReadonlyArray<string>;
   readonly env: Readonly<Record<string, string>>;
@@ -215,22 +191,6 @@ const dropped = (env: LaunchInput["env"]): ReadonlyArray<string> =>
   Object.keys(env).filter((key) => env[key] !== undefined && !READ_ENV.has(key));
 
 const tomlString = (value: string) => JSON.stringify(value);
-
-/**
- * Codex's MCP relay entries (ADR-0028, plan §3.2): one server per relayed source, the handle from the process's
- * environment, Codex's own approval off for them (the relay decides and asks on the thread), the tool timeout
- * `toolTimeoutSec` above the relay's cards and a call (review M11, `cliToolTimeoutSec`), the start wait `startTimeoutSec`
- * (`CLI_MCP_START_SECONDS`, SPI-1387: left out, Codex would use its own default).
- */
-export const codexRelayOverrides = (
-  servers: ReadonlyArray<string>,
-  toolTimeoutSec: number,
-  startTimeoutSec: number,
-): ReadonlyArray<string> =>
-  servers.map(
-    (server) =>
-      `mcp_servers.${server}={url=${tomlString(relayUrl(server))},bearer_token_env_var=${tomlString(TOOL_HANDLE_ENV)},default_tools_approval_mode="approve",tool_timeout_sec=${toolTimeoutSec},startup_timeout_sec=${startTimeoutSec}}`,
-  );
 
 /**
  * Codex's providers for the Model endpoints (SPI-1167): one per OpenAI Responses endpoint, at the model relay with the
@@ -292,8 +252,8 @@ export const codexOverrides = (
     // `features.multi_agent` is left at Codex's default, as stock t3 leaves it (owner, 2026-11-12, back to stock): it
     // was turned off with M0 P10's batch, not for a vendor call of its own; its subagents use the thread's provider.
     "analytics.enabled=false",
-    // Review F4: the handles stay out of Codex's shells; the marker stays in them (part 2's kill script).
-    `shell_environment_policy.exclude=[${tomlString(TOOL_HANDLE_ENV)},${tomlString(MODEL_HANDLE_ENV)}]`,
+    // Review F4: the model handle stays out of Codex's shells; the marker stays in them (part 2's kill script).
+    `shell_environment_policy.exclude=[${tomlString(MODEL_HANDLE_ENV)}]`,
     `shell_environment_policy.set.T3FLARE_EXEC=${tomlString(key)}`,
     // ADR-0047 §9: Codex's shells inherit the whole process environment (Codex's default), whatever an Owner's kept
     // config.toml says: `core` or `none` would drop COMMAND_ENV's MISE_* and the Variables, and mise with them.
@@ -393,11 +353,7 @@ const codexLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer 
   if (endpoints.length === 0) return { refused: NO_CODEX_ENDPOINT };
   const home = homeOf(input.key);
   const thread = input.env.T3CODE_THREAD_ID;
-  const relay = context.relay;
-  const overrides = [
-    ...codexOverrides(input.key, endpoints, context.model),
-    ...(relay === undefined ? [] : codexRelayOverrides(relay.servers, relay.toolTimeoutSec, relay.startTimeoutSec)),
-  ];
+  const overrides = codexOverrides(input.key, endpoints, context.model);
   return {
     argv: [`${CLI_BIN}/codex`, "app-server", ...overrides.flatMap((value) => ["-c", value])],
     env: {
@@ -405,7 +361,6 @@ const codexLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer 
       LANG: "C.UTF-8",
       CODEX_HOME: `${home}/codex`,
       CODEX_SQLITE_HOME: `${home}/sqlite`,
-      ...(relay === undefined ? {} : { [TOOL_HANDLE_ENV]: relay.handle }),
     },
     ...codexDotfiles(home, context, overrides),
     files: [codexConfig(home, context)],
@@ -496,29 +451,22 @@ export const piRelayModelsJson = (relay: PiRelay): string =>
     1,
   )}\n`;
 
+/** Guards Pi CLI's built-in HTTP MCP tool call timeout (seconds) so long gateway/elicitation calls do not time out prematurely. */
+const PI_MCP_TIMEOUT_SECONDS = 300;
+
 /**
- * pi's MCP entries (ADR-0028, SPI-1076, settings-mcp plan D4): its user-level `mcp.json` in the agent directory
- * (`PI_CODING_AGENT_DIR`), one streamable-HTTP server per relayed source plus any stock t3 MCP gateway or headerless
- * HTTPS servers. Tokens are named as env references (`${T3FLARE_TOOL_HANDLE}` / `${T3_MCP_BEARER_TOKEN}`), never
- * written literally into `mcp.json`. A repository's `.pi/mcp.json` cannot replace an entry: project trust stays off.
+ * pi's MCP entries (ADR-0028, SPI-1076): its user-level `mcp.json` in the agent directory (`PI_CODING_AGENT_DIR`), one
+ * streamable-HTTP server per stock t3 MCP gateway or headerless HTTPS server. Bearer tokens are named as env references
+ * (`${T3_MCP_BEARER_TOKEN}`), never written literally into `mcp.json`. A repository's `.pi/mcp.json` cannot replace an
+ * entry: project trust stays off.
  */
 export const piMcpJson = (
-  servers: ReadonlyArray<string>,
-  toolTimeoutSec: number,
-  gatewayServers: ReadonlyArray<PiGatewayMcpServer> = [],
+  gatewayServers: ReadonlyArray<PiGatewayMcpServer>,
+  toolTimeoutSec = PI_MCP_TIMEOUT_SECONDS,
 ): string => {
-  const blocked = new Set([...RESERVED_SERVER_NAMES, ...servers]);
-  const entries: Array<[string, Record<string, unknown>]> = servers.map((server) => [
-    server,
-    {
-      url: relayUrl(server),
-      headers: { Authorization: `Bearer \${${TOOL_HANDLE_ENV}}` },
-      timeout: toolTimeoutSec,
-      exposure: "deferred",
-    },
-  ]);
+  const entries: Array<[string, Record<string, unknown>]> = [];
   for (const server of gatewayServers) {
-    if (blocked.has(server.name)) continue;
+    if (RESERVED_SERVER_NAMES.has(server.name)) continue;
     entries.push([
       server.name,
       {
@@ -650,28 +598,18 @@ const piLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => 
       env.T3_MCP_URL = t3Url;
       env.T3_MCP_BEARER_TOKEN = input.env.T3_MCP_BEARER_TOKEN!;
     }
-    // SPI-1076 (plan D4): the relay's servers and stock t3 MCP gateway servers through pi's built-in MCP, which the
-    // fork's `--no-extensions` turns off (M0 P16), so only this launch gets them. The handle is in this process's
-    // environment alone (review H2); relay servers go in `T3FLARE_RELAY_SERVERS` (Patch 0007), while gateway servers do
-    // not so pi's permission hook enforces t3's runtime mode on them.
-    const relay = context.relay;
-    const relayServers = relay?.servers ?? [];
+    // SPI-1076: stock t3 MCP gateway servers (including `/mcp/up/settings`) through pi's built-in MCP, which the fork's
+    // `--no-extensions` turns off (M0 P16), so only this launch gets them.
     const gatewayServers = (context.piGatewayMcp ?? []).filter(
       (server) =>
         isHttpsWithoutCredentials(server.url) &&
         (!server.useT3Bearer || (hasT3Bearer && server.url.startsWith(`${t3Url}/up/`))),
     );
-    if (relayServers.length > 0 || gatewayServers.length > 0) {
-      const toolTimeoutSec = relay?.toolTimeoutSec ?? cliToolTimeoutSec(DEFAULT_PARK_AFTER_MS, DEFAULT_MCP_CALL_MS);
+    if (gatewayServers.length > 0) {
       files.push({
         path: `${home}/agent/mcp.json`,
-        text: piMcpJson(relayServers, toolTimeoutSec, gatewayServers),
+        text: piMcpJson(gatewayServers),
       });
-      if (relay !== undefined && relayServers.length > 0) {
-        env[TOOL_HANDLE_ENV] = relay.handle;
-        // Patch 0007: t3's extension lets a built-in MCP tool through unasked only when its server is one of these.
-        env[RELAY_SERVERS_ENV] = relayServers.join(",");
-      }
     }
   }
   const thread = input.env.T3CODE_THREAD_ID;

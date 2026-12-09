@@ -99,15 +99,11 @@ const PROBE_MODEL: EndpointModel = {
 const PROBE = { id: "probe", label: "Probe", api: "anthropic-messages" as const, models: [PROBE_MODEL] };
 const PROBE_SLUG = `${PROBE.id}/${PROBE_MODEL.id}`;
 
-/** The profile's launch at the fixture's path, with the MCP relay's entries when `relay` names them; a refusal throws. */
-export const launchOf = (
-  input: Omit<LaunchInput, "allowProbe" | "cwd">,
-  relay?: Parameters<typeof profileLaunch>[1]["relay"],
-): Launch => {
+/** The profile's launch at the fixture's path; a refusal throws. */
+export const launchOf = (input: Omit<LaunchInput, "allowProbe" | "cwd">): Launch => {
   const answer = profileLaunch(
     { ...input, cwd: T3_PATH, allowProbe: false },
     {
-      ...(relay === undefined ? {} : { relay }),
       readStateFile: (file) => (file === EXTENSION ? PI_T3_MCP_EXTENSION_SOURCE : undefined),
       piExtensionSource: PI_T3_MCP_EXTENSION_SOURCE,
       endpoints: [PROBE],

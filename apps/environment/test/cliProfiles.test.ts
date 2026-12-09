@@ -58,7 +58,7 @@ describe("Codex profile security", () => {
       expect.arrayContaining([
         'model_provider="t3flare-endpoint-work-gw"',
         "allow_login_shell=false",
-        'shell_environment_policy.exclude=["T3FLARE_TOOL_HANDLE","T3FLARE_MODEL_HANDLE"]',
+        'shell_environment_policy.exclude=["T3FLARE_MODEL_HANDLE"]',
         'approval_policy="on-request"',
         'sandbox_mode="read-only"',
       ]),
@@ -110,27 +110,41 @@ describe("pi profile security", () => {
     }
   });
 
-  it("keeps T3FLARE_TOOL_HANDLE out of files/argv and omits mcp.json & handle on forks or empty server lists", () => {
-    const HANDLE = "tool-handle-0123456789abcdef";
-    const relayed = (args: ReadonlyArray<string>, servers: ReadonlyArray<string> = ["commissary", "settings"]) =>
+  it("keeps T3_MCP_BEARER_TOKEN out of mcp.json and omits mcp.json on forks or empty gateway server lists", () => {
+    const TOKEN = "t3-bearer-0123456789abcdef";
+    const withGateway = (
+      args: ReadonlyArray<string>,
+      piGatewayMcp: ProfileContext["piGatewayMcp"] = [
+        { name: "settings", url: "https://t3.example/mcp/up/settings", useT3Bearer: true },
+      ],
+    ) =>
       profileLaunch(
-        { cli: "pi", args, key: "proc-1", cwd: "/w/demo", env: {}, allowProbe: false },
-        { ...context, relay: { handle: HANDLE, servers, toolTimeoutSec: 1500, startTimeoutSec: 20 } },
+        {
+          cli: "pi",
+          args,
+          key: "proc-1",
+          cwd: "/w/demo",
+          env: { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: TOKEN },
+          allowProbe: false,
+        },
+        { ...context, piGatewayMcp },
       );
 
-    const normal = relayed(rpc);
+    const normal = withGateway(rpc);
     if ("refused" in normal) throw new Error(normal.refused);
-    expect(normal.env.T3FLARE_TOOL_HANDLE).toBe(HANDLE);
-    for (const file of normal.files ?? []) expect(file.text).not.toContain(HANDLE);
-    expect(normal.argv.join(" ")).not.toContain(HANDLE);
+    expect(normal.env.T3_MCP_BEARER_TOKEN).toBe(TOKEN);
+    const mcpFile = normal.files?.find((file) => file.path.endsWith("mcp.json"));
+    expect(mcpFile).toBeDefined();
+    expect(mcpFile!.text).toContain("${T3_MCP_BEARER_TOKEN}");
+    for (const file of normal.files ?? []) expect(file.text).not.toContain(TOKEN);
+    expect(normal.argv.join(" ")).not.toContain(TOKEN);
 
     for (const isolated of [
-      relayed(["--mode", "rpc", "--offline", "--no-extensions", "--no-tools", "--fork", `${PI_SESSIONS}/s1.jsonl`]),
-      relayed(rpc, []),
+      withGateway(["--mode", "rpc", "--offline", "--no-extensions", "--no-tools", "--fork", `${PI_SESSIONS}/s1.jsonl`]),
+      withGateway(rpc, []),
     ]) {
       if ("refused" in isolated) throw new Error(isolated.refused);
       expect(isolated.files!.some((file) => file.path.endsWith("mcp.json"))).toBe(false);
-      expect(isolated.env.T3FLARE_TOOL_HANDLE).toBeUndefined();
     }
   });
 });

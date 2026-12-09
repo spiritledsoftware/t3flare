@@ -27,7 +27,6 @@ import {
   type StoredEnvironment,
   type StoredHarness,
   type Variable,
-  withoutQuery,
 } from "@t3flare/harness-registry";
 import type { McpTierChange } from "@t3flare/harness-registry";
 import { jsonTextBytes, jsonTextPrefix } from "@t3flare/session-protocol";
@@ -60,7 +59,6 @@ export const HINT_TRUST_LINE = "Its tools' own read-only hints are trusted: a to
  */
 export const PAGE_REASON: Readonly<Record<PageReason, (where: string) => string>> = {
   secret: (where) => `It takes a secret, typed only on ${where}.`,
-  "sign-in": (where) => `Its sign-in starts in the owner's browser, only from ${where}.`,
   skills: (where) => `Each skill's SKILL.md text and files are shown on ${where}; review and approve them there.`,
   oversize: (where) => `It is too long to show whole in a card or a question, so it is answered on ${where}.`,
 };
@@ -131,7 +129,7 @@ export const toolsItems = (
       change.preset === undefined
         ? []
         : [
-            `This applies the ${change.preset} preset to every tool that is not hidden, t3's and MCP servers' included (an MCP server's code-mode-only tools excepted).`,
+            `This applies the ${change.preset} preset to every tool that is not hidden, t3's and the Settings server's included (code-mode-only tools excepted).`,
           ],
   };
 };
@@ -223,130 +221,62 @@ export const environmentItems = (
   });
 };
 
-const hostOf = (url: string): string => {
-  try {
-    return new URL(url).host;
-  } catch {
-    return "";
-  }
-};
-
 /**
- * An MCP change's items and lines, against the stored Harness settings it changes. `secretSet` says whether a header
- * value is stored now (never the value).
+ * A Settings-server change's items and lines, against the stored Harness settings it changes.
  */
 export const mcpItems = (
   stored: StoredHarness,
   change: McpTierChange,
-  secretSet: (server: string) => boolean,
 ): { readonly items: Array<ChangeItem>; readonly lines: Array<string> } => {
   const servers = mcpServersOf(stored);
   const current = ownEntry(servers, change.server);
-  switch (change.op) {
-    case "add": {
-      // The whole URL as it will be stored, query included (SPI-1199 review): the owner approves exactly what is added,
-      // and the caller wrote it. A stored server's URL (remove, sign-in) is still shown without its query (plan D14).
-      const url = change.url;
-      return {
-        items: [
-          {
-            kind: "mcp-add",
-            server: change.server,
-            url,
-            host: hostOf(change.url),
-            auth: change.auth.kind,
-            ...(change.auth.kind === "header" ? { header: change.auth.header } : {}),
-          },
-        ],
-        lines: [HINT_TRUST_LINE],
-      };
-    }
-    case "remove":
-      return {
-        items: [
-          {
-            kind: "mcp-remove",
-            server: change.server,
-            ...(current?.url === undefined ? {} : { url: withoutQuery(current.url) }),
-          },
-        ],
-        lines: [],
-      };
-    case "header-value":
-      return {
-        items: [
-          {
-            kind: "header-value",
-            server: change.server,
-            header: current?.auth?.kind === "header" ? current.auth.header : "header",
-            set: secretSet(change.server),
-          },
-        ],
-        lines: [],
-      };
-    case "sign-in":
-      return {
-        items: [
-          { kind: "sign-in", server: change.server, url: current?.url === undefined ? "" : withoutQuery(current.url) },
-        ],
-        lines: [],
-      };
-    case "class":
-      return {
-        items: [
-          {
-            kind: "scalar",
-            name: `${change.server}/${change.tool}: class`,
-            before: ownEntry(current?.classes, change.tool) ?? "its own hint",
-            after: change.class ?? "its own hint",
-          },
-        ],
-        lines: [],
-      };
-    case "server": {
-      const items: Array<ChangeItem> = [];
-      if (current === undefined) return { items, lines: [] };
-      if (change.enabled !== undefined && change.enabled !== current.enabled)
-        items.push({
-          kind: "scalar",
-          name: `${change.server}: switch`,
-          before: current.enabled ? "on" : "off",
-          after: change.enabled ? "on" : "off",
-        });
-      if (change.writes !== undefined && change.writes !== (current.writes ?? true)) {
-        items.push({
-          kind: "scalar",
-          name: `${change.server}: write tools`,
-          before: (current.writes ?? true) ? "on" : "off",
-          after: change.writes ? "on" : "off",
-        });
-      }
-      // The Settings server's limits (SPI-1322): one item per limit the change moves, against its value now.
-      if (change.limits !== undefined && current.kind === "settings") {
-        for (const { key, before, after } of movedLimits(stored, change.limits))
-          if (before !== undefined)
-            items.push({ kind: "scalar", name: `${change.server}.limits.${key}`, before, after });
-      }
-      if (change.exposure !== undefined && change.exposure !== current.exposure)
-        items.push({
-          kind: "scalar",
-          name: `${change.server}: Exposure`,
-          before: current.exposure,
-          after: change.exposure,
-        });
-      for (const [tool, exposure] of Object.entries(change.toolExposure ?? {})) {
-        const before = ownEntry(current.toolExposure, tool) ?? null;
-        if (before === exposure) continue;
-        items.push({
-          kind: "scalar",
-          name: `${change.server}/${tool}: Exposure`,
-          before: before ?? `the server's (${current.exposure})`,
-          after: exposure ?? `the server's (${change.exposure ?? current.exposure})`,
-        });
-      }
-      return { items, lines: [] };
-    }
+  const items: Array<ChangeItem> = [];
+  if (current === undefined) return { items, lines: [] };
+  if (change.enabled !== undefined && change.enabled !== current.enabled)
+    items.push({
+      kind: "scalar",
+      name: `${change.server}: switch`,
+      before: current.enabled ? "on" : "off",
+      after: change.enabled ? "on" : "off",
+    });
+  if (change.elicitationMode !== undefined && change.elicitationMode !== (current.elicitationMode ?? "model"))
+    items.push({
+      kind: "scalar",
+      name: `${change.server}: elicitation mode`,
+      before: current.elicitationMode ?? "model",
+      after: change.elicitationMode,
+    });
+  if (change.writes !== undefined && change.writes !== (current.writes ?? true)) {
+    items.push({
+      kind: "scalar",
+      name: `${change.server}: write tools`,
+      before: (current.writes ?? true) ? "on" : "off",
+      after: change.writes ? "on" : "off",
+    });
   }
+  // The Settings server's limits (SPI-1322): one item per limit the change moves, against its value now.
+  if (change.limits !== undefined && current.kind === "settings") {
+    for (const { key, before, after } of movedLimits(stored, change.limits))
+      if (before !== undefined) items.push({ kind: "scalar", name: `${change.server}.limits.${key}`, before, after });
+  }
+  if (change.exposure !== undefined && change.exposure !== current.exposure)
+    items.push({
+      kind: "scalar",
+      name: `${change.server}: Exposure`,
+      before: current.exposure,
+      after: change.exposure,
+    });
+  for (const [tool, exposure] of Object.entries(change.toolExposure ?? {})) {
+    const before = ownEntry(current.toolExposure, tool) ?? null;
+    if (before === exposure) continue;
+    items.push({
+      kind: "scalar",
+      name: `${change.server}/${tool}: Exposure`,
+      before: before ?? `the server's (${current.exposure})`,
+      after: exposure ?? `the server's (${change.exposure ?? current.exposure})`,
+    });
+  }
+  return { items, lines: [] };
 };
 
 /** A skill as a preview finds it, before it is shown. */

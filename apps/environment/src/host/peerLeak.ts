@@ -263,8 +263,6 @@ export const peerLeakCheck = async (
       value: config.authorizationHeader.replace(/^Bearer\s+/i, ""),
     });
   }
-  // Tools step (ADR-0028): the direct servers' header values, OAuth tokens and client secrets.
-  secrets.push(...environment.mcpLeakSecrets());
   for (const extra of input.extra ?? []) if (extra.value.length >= 8) secrets.push(extra);
   const rpc = workspaceRpc(input.workspace);
   // @effect-diagnostics-next-line cryptoRandomUUID:off -- a plain async function: the dump file's name, not a secret

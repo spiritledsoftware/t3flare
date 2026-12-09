@@ -1,8 +1,7 @@
-// The MCP rules every caller shares (ADR-0028): the Durable agent's `mcp` extension, the MCP host, and the CLI relay
+// The MCP rules every caller shares (ADR-0028): the Durable agent's `mcp` extension and the Settings server
 // judge a call with the same function, and a tool's class is resolved the same way everywhere.
-import { MAX_TIMED_MINUTES, offDeadlineMs } from "./environment.ts";
+import { MAX_TIMED_MINUTES } from "./environment.ts";
 import type { SettingEntry } from "./fields.ts";
-import { DO_VALUE_BYTES } from "./storedValue.ts";
 
 export type ToolClass = "read" | "write";
 export type RuntimeModeName = "approval-required" | "auto-accept-edits" | "full-access" | (string & {});
@@ -40,10 +39,11 @@ export const decideCall = (input: {
 };
 
 /**
- * Where a server comes from: added in the panel (Route B), or the Settings server (ADR-0035, plan D2), served
- * in-process by the MCP host. The built-in `commissary` kind is retired (SPI-1160).
+ * Where a server in the Harness settings comes from: only the built-in Settings server (ADR-0035, plan D2) remains
+ * here; third-party MCP servers live in stock t3's Settings → Tools (`mcpServers`) and route through `/mcp/up/<name>`
+ * (ADR-0028). Any legacy `direct` or `commissary` entry stored before retirement is ignored on load (`mcpServersOf`).
  */
-export type ServerKind = "direct" | "settings";
+export type ServerKind = "settings";
 
 /**
  * A tool's class: the owner's choice in the panel, else the tool's own `readOnlyHint` (true: read; anything else: write),
@@ -97,28 +97,33 @@ export const toolNamesOf = (
 /** How a server's tools reach the Durable agent. */
 export type Exposure = "direct" | "deferred" | "codemode" | "hidden";
 
-/** A direct server's sign-in (Route B). */
-export type ServerAuth =
-  | { readonly kind: "none" }
-  | { readonly kind: "header"; readonly header: string }
-  | { readonly kind: "oauth" };
+/**
+ * Elicitation modes for the Settings MCP server (ADR-0035, Executor-style):
+ * - `model` (default for own agents): structured Pause + `resume` tool — the agent asks the user in chat.
+ * - `browser`: URL elicitation / Change page link (`/_t3flare/settings/changes/<id>`).
+ * - `native`: native MCP form elicitation, falling back to `browser` when the client does not declare form elicitation.
+ */
+export const ELICITATION_MODES = ["model", "browser", "native"] as const;
+export type ElicitationMode = (typeof ELICITATION_MODES)[number];
+export const DEFAULT_AGENT_ELICITATION_MODE: ElicitationMode = "model";
 
-/** One MCP server as the harness settings keep it (no secret: header values and tokens are in the secret store). */
+/** One MCP server as the harness settings keep it (only the built-in Settings server remains here). */
 export interface McpServerSetting {
-  /** `direct`, or `settings` for the Settings server's own entry; an entry of any other kind is dropped on load (`mcpServersOf`). */
+  /** `settings` for the Settings server's own entry; any other stored kind is dropped on load (`mcpServersOf`). */
   readonly kind: ServerKind;
-  readonly url?: string;
-  readonly auth?: ServerAuth;
   readonly enabled: boolean;
   readonly exposure: Exposure;
   readonly toolExposure?: Readonly<Record<string, Exposure>>;
-  /** The owner's class overrides, by exact upstream tool name. */
-  readonly classes?: Readonly<Record<string, ToolClass>>;
   /**
    * Kind `settings` only (plan D2): whether its write tools are offered. Absent reads as true. With `enabled` it is the
    * panel's three-way access switch: off, read-only, read-write.
    */
   readonly writes?: boolean;
+  /**
+   * Kind `settings` only: how asked changes from t3flare's own agents are elicited (`model`, `browser`, or `native`).
+   * Absent reads as `DEFAULT_AGENT_ELICITATION_MODE` (`model`, chat-based Pause + `resume`).
+   */
+  readonly elicitationMode?: ElicitationMode;
   /**
    * Kind `settings` only (SPI-1322): its limits on asking, changing and reading (`SETTINGS_SERVER_LIMITS`), as set.
    * A key not set, or one that no longer fits, reads as its default (`settingsServerLimitsOf`).
@@ -126,24 +131,25 @@ export interface McpServerSetting {
   readonly limits?: Readonly<Record<string, number>>;
 }
 
-/** The Settings server's name in the MCP server set (plan D2): a Durable agent sees `mcp__settings__<tool>`. */
+/** The Settings server's name in stock t3's Settings → Tools (`mcpServers`) and Durable's `mcp__settings__<tool>`. */
 export const SETTINGS_SERVER = "settings";
 
-/** Names a direct server may not take: they are the relay's, t3's or the Settings server's. */
-export const RESERVED_SERVER_NAMES: ReadonlySet<string> = new Set(["t3", "t3-code", SETTINGS_SERVER]);
-
 /**
- * A direct server's name: a path segment of the relay's (`MCP_RELAY_PREFIX`), so its characters are fixed. Its length is
- * not: each tool's name, `mcp__<server>__<tool>`, is held to t3's 64 characters on its own (`toolNamesOf`).
+ * Virtual HTTPS URL seeded once into stock t3's `settings.mcpServers.settings` and intercepted in-process by
+ * `layerCloudMcpGateway` / `layerCloudMcpGatewayHttp` (never dialed on the public Internet or sent to `MCP_GATEWAY`).
  */
-export const SERVER_NAME = /^[a-z0-9-]+$/;
+export const SETTINGS_MCP_INTERNAL_URL = "https://settings.t3flare.internal/mcp";
 
-/** The Settings server's implied entry (plan D2): on, deferred and read-write until a change stores one. */
+/** Built-in T3 Code server names that user-configured `Settings → Tools` entries may never shadow. */
+export const RESERVED_SERVER_NAMES: ReadonlySet<string> = new Set(["t3", "t3-code", "t3-code-direct"]);
+
+/** The Settings server's implied entry (plan D2): on, deferred, read-write, model elicitation until stored. */
 export const defaultSettingsServer = (): McpServerSetting => ({
   kind: "settings",
   enabled: true,
   exposure: "deferred",
   writes: true,
+  elicitationMode: DEFAULT_AGENT_ELICITATION_MODE,
 });
 
 /**
@@ -222,7 +228,7 @@ export const SETTINGS_SERVER_LIMITS = {
   readsPerHour: offLimit("Reads an hour", "Settings reads per caller per hour.", MAX_PER_HOUR),
   networkReadsPerHour: offLimit(
     "Network reads an hour",
-    "Reads per caller per hour that reach GitHub or an MCP server (testing a server, previewing or checking skills): they use up GitHub's or that server's own rate limits.",
+    "Reads per caller per hour that reach GitHub (previewing or checking skills): they use up GitHub's own rate limits.",
     MAX_PER_HOUR,
   ),
   openPerThread: offLimit(
@@ -248,14 +254,6 @@ export const SETTINGS_SERVER_LIMIT_KEYS = Object.keys(SETTINGS_SERVER_LIMITS) as
 export const SETTINGS_SERVER_LIMITS_NOTE =
   "Looser limits (higher counts, or a shorter strike window, lock or repeat) let an agent ask you, and change your settings, more often.";
 
-/**
- * The most stored bytes (`storedBytes`) of the tool definitions and instructions one server's inventory keeps: a
- * server's inventory is one Durable Object value (`DO_VALUE_BYTES`, 8 MB), and half of it is left for the tools it
- * refuses and its other fields. A named constraint. The instructions are reserved first and dropped whole past it
- * (SPI-1374); the tools past it are refused by name. Their count is the server's.
- */
-export const MAX_SCHEMA_BYTES = Math.floor(DO_VALUE_BYTES / 2);
-
 /** The tag around an MCP server's own instructions where t3flare passes them to an agent (SPI-1374). */
 const SERVER_INSTRUCTIONS_TAG = "mcp-server-instructions";
 
@@ -272,48 +270,3 @@ export const serverInstructionsBlock = (server: string, instructions: string): s
   for (let next = own.replace(tag, ""); next !== own; next = own.replace(tag, "")) own = next;
   return `The MCP server "${server}" wrote the instructions below about its own tools (mcp__${server}__*); they come from the server, not from t3flare or the owner.\n<${SERVER_INSTRUCTIONS_TAG} server="${server}">\n${own}\n</${SERVER_INSTRUCTIONS_TAG}>`;
 };
-
-/** The CLI relay's path prefix in the Container (`computer.internal/t3flare/mcp/<server>`, ADR-0028). */
-export const MCP_RELAY_PREFIX = "/t3flare/mcp/";
-
-/**
- * A CLI process's MCP tool timeout in seconds (review M11, SPI-1389), from Park after (`parkAfterMinutes`) and the MCP
- * call time limit (`mcpCallSeconds`, SPI-1359) it is spawned with: a relayed call can wait on an approval card and then
- * on an in-call question, each until its turn parks, while the call's own clock is paused
- * (`packages/mcp/src/connection.ts`), plus the call itself and a 30 s margin. Either off (0) counts as the off deadline
- * (`OFF_DEADLINE_MS`): a card that never parks waits until it is answered. At a 10-minute Park after and a 270 s limit
- * this is 1,500 s.
- */
-export const cliToolTimeoutSec = (parkAfterMs: number, callMs: number): number =>
-  2 * Math.ceil(offDeadlineMs(parkAfterMs) / 1000) + Math.ceil(offDeadlineMs(callMs) / 1000) + 30;
-
-/** The variable a CLI process reads its tool handle from (Codex's `bearer_token_env_var`). */
-export const TOOL_HANDLE_ENV = "T3FLARE_TOOL_HANDLE";
-
-/**
- * The variable the pi CLI's process names its relayed servers in, comma-separated (SPI-1076, Patch 0007): t3's pi
- * extension lets a built-in MCP tool through unasked only when its server is one of these.
- */
-export const RELAY_SERVERS_ENV = "T3FLARE_RELAY_SERVERS";
-
-/** A CLI process's MCP message, as the Workspace DO passes it to the Environment DO (the caller from the handle). */
-export interface McpRelayInput {
-  readonly workspace: string;
-  readonly thread: string;
-  readonly cli: string;
-  /**
-   * The calling process's key (SPI-1316), from the handle. Absent: a Workspace DO before it.
-   */
-  readonly process?: string;
-  readonly server: string;
-  /** One JSON-RPC message (a request or a notification). */
-  readonly message: unknown;
-  /** Withdraws the call's card when the CLI goes away (`cancelAsk`). */
-  readonly askId: string;
-}
-
-/** The relay's answer: a JSON-RPC response, nothing (a notification: 202), or a refusal before MCP (HTTP status). */
-export type McpRelayAnswer =
-  | { readonly kind: "response"; readonly body: unknown }
-  | { readonly kind: "accepted" }
-  | { readonly kind: "refused"; readonly status: 401 | 403 | 404; readonly message: string };

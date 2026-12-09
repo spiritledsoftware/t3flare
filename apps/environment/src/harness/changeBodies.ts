@@ -6,35 +6,21 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 const Exposure = Schema.Literals(["direct", "deferred", "codemode", "hidden"]);
+const ElicitationMode = Schema.Literals(["model", "browser", "native"]);
 
-const ServerAuth = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("none") }),
-  Schema.Struct({ kind: Schema.Literal("header"), header: Schema.String }),
-  Schema.Struct({ kind: Schema.Literal("oauth") }),
-]);
-
-/** `McpChange` as a body may carry it. */
-export const McpChangeBody = Schema.Union([
-  Schema.Struct({
-    op: Schema.Literal("server"),
-    server: Schema.String,
-    enabled: Schema.optionalKey(Schema.Boolean),
-    exposure: Schema.optionalKey(Exposure),
-    // `toolExposure: null` is refused on purpose: no client sends it (the panel sends an object), and it changes nothing.
-    toolExposure: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(Exposure))),
-    writes: Schema.optionalKey(Schema.Boolean),
-    // The Settings server's limits (SPI-1322): the registry checks each key and value against its schema.
-    limits: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-  }),
-  Schema.Struct({
-    op: Schema.Literal("class"),
-    server: Schema.String,
-    tool: Schema.String,
-    class: Schema.NullOr(Schema.Literals(["read", "write"])),
-  }),
-  Schema.Struct({ op: Schema.Literal("add"), server: Schema.String, url: Schema.String, auth: ServerAuth }),
-  Schema.Struct({ op: Schema.Literal("remove"), server: Schema.String }),
-]);
+/** `McpChange` as a body may carry it (Settings server entry only). */
+export const McpChangeBody = Schema.Struct({
+  op: Schema.Literal("server"),
+  server: Schema.String,
+  enabled: Schema.optionalKey(Schema.Boolean),
+  exposure: Schema.optionalKey(Exposure),
+  // `toolExposure: null` is refused on purpose: no client sends it (the panel sends an object), and it changes nothing.
+  toolExposure: Schema.optionalKey(Schema.Record(Schema.String, Schema.NullOr(Exposure))),
+  writes: Schema.optionalKey(Schema.Boolean),
+  elicitationMode: Schema.optionalKey(ElicitationMode),
+  // The Settings server's limits (SPI-1322): the registry checks each key and value against its schema.
+  limits: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+});
 
 /** `HarnessChange` as a body may carry it. */
 export const HarnessChangeBody = Schema.Struct({

@@ -22,7 +22,6 @@
 // plugin gives each the process's model handle as its key, from OpenCode's own start environment.
 //
 // SPI-1176: without such an endpoint, either is refused, saying so.
-import { RELAY_SERVERS_ENV, TOOL_HANDLE_ENV } from "@t3flare/harness-registry";
 import { type EndpointApi, type ModelEndpoint, parseEndpointSlug } from "@t3flare/models/endpoints";
 import { parseMcpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import {
@@ -96,11 +95,11 @@ export interface AntigravityLaunchConfig {
    */
   readonly authFiles?: Readonly<Record<string, string>>;
   /**
-   * Whether to wire Direct MCP relay servers (`T3FLARE_RELAY_SERVERS` + `T3FLARE_TOOL_HANDLE`) into this process so
-   * `t3flare-antigravity` writes `$GEMINI_HOME/config/mcp_config.json` (lazy MCP loading). Defaults to true when
-   * `context.relay` has servers; disposable model-refresh spawns pass `false`.
+   * Whether to pass `T3_MCP_URL` / `T3_MCP_BEARER_TOKEN` / `T3_MCP_TOOL_EXPOSURE` so `t3flare-antigravity` writes
+   * `$GEMINI_HOME/config/mcp_config.json` (lazy MCP loading). Defaults to true; disposable model-refresh spawns pass
+   * `false`.
    */
-  readonly mcpRelay?: boolean;
+  readonly includeT3Mcp?: boolean;
 }
 /**
  * The image's OpenCode key plugin (apps/sandbox-image/image/opencode-key-plugin): the process's model handle on each
@@ -297,10 +296,6 @@ const claudeSwitches = (mode: ClaudeMode): Record<string, string> =>
       }
     : { ...CLAUDE_COMMON_SWITCHES };
 
-/** The relay's server names an ACP agent is given (acpDriver's session servers): the owner's third-party servers. */
-const relayNames = (context: ProfileContext): ReadonlyArray<string> =>
-  context.relay === undefined ? [] : context.relay.servers;
-
 /**
  * Claude Code's per-process managed settings (`${home}/managed-settings.json`, served to `claude` via
  * `t3flare-claude-policy` and to `claude-agent-acp` via `claude-handle-unset.cjs` so concurrent direct and relay
@@ -311,14 +306,10 @@ const relayNames = (context: ProfileContext): ReadonlyArray<string> =>
  *   hostile repository's `.claude/settings.json` from hijacking direct CLI sign-in traffic via `apiKeyHelper` or
  *   redirecting to another provider), omits `availableModels` and `model` so stock Claude models work, and pins
  *   `ANTHROPIC_BASE_URL: ""` + `CLAUDE_PINNED_EMPTY` empty.
- * In both modes, pins the asking permission mode (`acpFlavor.ts`), allows the MCP relay's servers without Claude's own
- * prompt, disables Claude's own sandbox, and honours the repository's `.claude/` for everything else.
+ * In both modes, pins the asking permission mode (`acpFlavor.ts`), disables Claude's own sandbox, and honours the
+ * repository's `.claude/` for everything else.
  */
-export const claudeManagedSettings = (
-  mode: ClaudeMode,
-  relayServers: ReadonlyArray<string>,
-  { sessionDays }: SpawnSettings,
-) => ({
+export const claudeManagedSettings = (mode: ClaudeMode, { sessionDays }: SpawnSettings) => ({
   ...(mode.kind === "relay"
     ? {
         apiKeyHelper: mode.keyHelper,
@@ -353,7 +344,7 @@ export const claudeManagedSettings = (
   permissions: {
     defaultMode: "default",
     disableBypassPermissionsMode: "disable",
-    allow: relayServers.map((server) => `mcp__${server}`),
+    allow: [],
     ask: [],
     deny: [],
   },
@@ -399,7 +390,7 @@ const claudeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer
     files: [
       {
         path: `${home}/managed-settings.json`,
-        text: `${JSON.stringify(claudeManagedSettings(mode, relayNames(context), spawn), null, 1)}\n`,
+        text: `${JSON.stringify(claudeManagedSettings(mode, spawn), null, 1)}\n`,
       },
     ],
     // SPI-1153: the Environment skill set as Claude Code's user-level root (`$CLAUDE_CONFIG_DIR/skills`).
@@ -477,13 +468,11 @@ const opencodeProviders = (mode: OpenCodeMode) => {
 };
 
 /**
- * OpenCode's system configuration (`/etc/opencode/opencode.json`). `relayServers`: the MCP relay's servers (ADR-0028),
- * admitted by policy and their tools allowed without OpenCode's prompt (the relay decides and asks). `mode`: the model
- * relay's (SPI-1169); only its providers are usable.
+ * OpenCode's system configuration (`/etc/opencode/opencode.json`). `mode`: the model relay's (SPI-1169); only its
+ * providers are usable.
  */
-export const opencodeConfig = (mode: OpenCodeMode, relayServers: ReadonlyArray<string> = []) => {
-  // The relay's tools are not asked about by OpenCode: the relay decides and asks on the thread (one card per write).
-  const asking = [...ASKING, ...relayServers.map((server) => allow(`${server}_*`, "*"))];
+export const opencodeConfig = (mode: OpenCodeMode) => {
+  const asking = [...ASKING];
   const { providers, model, small } = opencodeProviders(mode);
   return {
     $schema: "https://opencode.ai/config.json",
@@ -497,7 +486,7 @@ export const opencodeConfig = (mode: OpenCodeMode, relayServers: ReadonlyArray<s
       // No vendor account (K3): OpenCode's sign-in and its hosted web search.
       deny("integration.connect"),
       deny("websearch.use"),
-      ...[...relayServers, "t3-code"].map((server) => allow("tool.use", `${server}_*`)),
+      allow("tool.use", "t3-code_*"),
     ],
     permissions: asking,
     agents: {
@@ -544,7 +533,7 @@ const opencodeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnsw
     files: [
       {
         path: `${home}/opencode.json`,
-        text: `${JSON.stringify(opencodeConfig(mode, relayNames(context)), null, 1)}\n`,
+        text: `${JSON.stringify(opencodeConfig(mode), null, 1)}\n`,
       },
     ],
     // SPI-1153: the Environment skill set as OpenCode's user-level root (`$XDG_CONFIG_HOME/opencode/skills`).
@@ -570,25 +559,14 @@ export const antigravityProfileSettings = (
 export const T3_MCP_URL_PATTERN = /^https:\/\/[^/?#]+\/mcp$/;
 
 /**
- * Process-scoped MCP environment variables handed to `t3flare-antigravity`, which writes them into ephemeral
- * `$GEMINI_HOME/config/mcp_config.json` (mode 0600) and unsets all five before execing `antigravity`. Keeping the
- * tokens in env rather than `launch.files` keeps them out of `processCommand` argv, and using `mcp_config.json` avoids
- * `agy` 1.5.19's 48 KB ACP eager-loading drop cutoff. Disposable spawns (`includeRelay: false`) receive no MCP vars.
+ * Process-scoped MCP environment variables handed to `t3flare-antigravity`, which writes `t3-code` into ephemeral
+ * `$GEMINI_HOME/config/mcp_config.json` (mode 0600) and unsets all three before execing `antigravity`. Keeping the
+ * token in env rather than `launch.files` keeps it out of `processCommand` argv, and using `mcp_config.json` avoids
+ * `agy` 1.5.19's 48 KB ACP eager-loading drop cutoff. Disposable spawns (`includeT3Mcp: false`) receive no MCP vars.
  */
-const antigravityMcpEnv = (
-  inputEnv: LaunchInput["env"],
-  relay: ProfileContext["relay"],
-  includeRelay: boolean,
-): Readonly<Record<string, string>> => {
-  if (!includeRelay) return {};
+const antigravityMcpEnv = (inputEnv: LaunchInput["env"], includeT3Mcp: boolean): Readonly<Record<string, string>> => {
+  if (!includeT3Mcp) return {};
   const out: Record<string, string> = {};
-  if (relay !== undefined && relay.handle !== "") {
-    const servers = relay.servers.filter((name) => name !== "" && name !== "t3-code");
-    if (servers.length > 0) {
-      out[TOOL_HANDLE_ENV] = relay.handle;
-      out[RELAY_SERVERS_ENV] = servers.join(",");
-    }
-  }
   const t3Url = inputEnv.T3_MCP_URL;
   const t3Token = inputEnv.T3_MCP_BEARER_TOKEN;
   const t3Exposure = parseMcpToolExposureMode(inputEnv.T3_MCP_TOOL_EXPOSURE);
@@ -614,7 +592,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
   const home = homeOf(input.key);
   const geminiHome = `${home}/gemini`;
   const thread = input.env.T3CODE_THREAD_ID;
-  const mcpEnv = antigravityMcpEnv(input.env, context.relay, config.mcpRelay !== false);
+  const mcpEnv = antigravityMcpEnv(input.env, config.includeT3Mcp !== false);
   const argv = [
     ANTIGRAVITY_EXECUTABLE,
     "acp",

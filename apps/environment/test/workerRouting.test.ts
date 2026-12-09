@@ -63,7 +63,6 @@ const world = (extra: { readonly [K in keyof Env]?: Env[K] | undefined } = {}) =
       getByName: () => ({
         fetch: answer("fetch"),
         harness: answer("harness"),
-        harnessPublic: answer("harnessPublic"),
         settingsMcp: answer("settingsMcp"),
       }),
     },

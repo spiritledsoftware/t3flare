@@ -22,16 +22,10 @@ import {
   mcpServersOf,
   movedLimits,
   resolveHarness,
+  settingsServerElicitationModeOf,
   type StoredHarness,
 } from "./index.ts";
-import {
-  type Exposure,
-  type McpServerSetting,
-  ownEntry,
-  SETTINGS_SERVER,
-  SETTINGS_SERVER_LIMITS,
-  type ToolClass,
-} from "./mcp.ts";
+import { type Exposure, type McpServerSetting, ownEntry, SETTINGS_SERVER, SETTINGS_SERVER_LIMITS } from "./mcp.ts";
 import {
   applyToolsChange,
   builtinTool,
@@ -45,21 +39,18 @@ export type ChangeTier = "free" | "asked";
 
 /**
  * What a change answered on the Change page alone needs there (plan D6; `oversize` is the renderer's, not this
- * function's): a secret typed there, a sign-in started there, or skills whose SKILL.md text and files only the page
- * shows (an install or update: a card would offer Approve on text it cannot show, SPI-1199 review).
+ * function's): a secret typed there, or skills whose SKILL.md text and files only the page shows (an install or update:
+ * a prompt would offer Approve on text it cannot show, SPI-1199 review).
  */
-export type NeedsPage = "secret" | "sign-in" | "skills";
+export type NeedsPage = "secret" | "skills";
 
 export type TierVerdict =
   | { readonly tier: ChangeTier; readonly reasons: ReadonlyArray<string>; readonly needsPage?: NeedsPage }
   /** The change moves nothing: it has no tier, and is answered `unchanged`. */
   | { readonly tier: "unchanged"; readonly reasons: ReadonlyArray<string>; readonly needsPage?: undefined };
 
-/** MCP changes beyond `McpChange`: a header value for an existing header-auth Direct server, and an OAuth sign-in's start. */
-export type McpTierChange =
-  | McpChange
-  | { readonly op: "header-value"; readonly server: string }
-  | { readonly op: "sign-in"; readonly server: string };
+/** Settings-server changes judged by `mcpTier`. */
+export type McpTierChange = McpChange;
 
 /** The Environment skills' operations (ADR-0033), as a tier sees them. */
 export type SkillsTierChange =
@@ -72,8 +63,6 @@ export type TierInput =
       readonly entity: "mcp";
       readonly stored: StoredHarness;
       readonly change: McpTierChange;
-      /** A tool's own class from its `readOnlyHint`, undefined when unknown (not listed, or no inventory). */
-      readonly hintedClass?: (server: string, tool: string) => ToolClass | undefined;
     }
   | {
       readonly entity: "tools";
@@ -182,46 +171,15 @@ const extensionTier = (stored: StoredHarness, change: HarnessChange): TierVerdic
   return verdictOf(parts);
 };
 
-const mcpTier = (
-  stored: StoredHarness,
-  change: McpTierChange,
-  hintedClass: (server: string, tool: string) => ToolClass | undefined,
-): TierVerdict => {
+const mcpTier = (stored: StoredHarness, change: McpTierChange): TierVerdict => {
   const server = change.server;
   const servers = mcpServersOf(stored);
   const current = ownEntry(servers, server);
-  // The Settings server is known by its kind (plan D2); `mcpServersOf` lets no other entry take its name.
   const isSettingsServer = current?.kind === "settings";
-  if (change.op === "add")
-    return verdictOf(
-      [{ asked: true, reason: `${server}: a new server` }],
-      change.auth.kind === "header" ? "secret" : undefined,
-    );
-  if (change.op === "remove") return verdictOf([{ asked: true, reason: `${server}: removed, with its secrets` }]);
-  if (change.op === "header-value")
-    return verdictOf([{ asked: true, reason: `${server}: its header value set` }], "secret");
-  if (change.op === "sign-in")
-    return verdictOf([{ asked: true, reason: `${server}: an OAuth sign-in started` }], "sign-in");
   // Every change to the Settings server's own entry is asked, narrowing included (plan D5).
   const mark = (part: Part): Part =>
     isSettingsServer ? { asked: true, reason: `${part.reason} (the Settings server's own entry)` } : part;
   if (current === undefined) return { tier: "asked", reasons: [`${server}: not a server in the set`] };
-  if (change.op === "class") {
-    const before = ownEntry(current.classes, change.tool);
-    const after = change.class ?? undefined;
-    if (before === after) return { tier: "unchanged", reasons: [] };
-    const name = `${server}/${change.tool}`;
-    if (change.class === "write") return verdictOf([mark({ asked: false, reason: `${name}: marked write` })]);
-    if (change.class === "read") return verdictOf([mark({ asked: true, reason: `${name}: marked read` })]);
-    if (change.class !== null)
-      return verdictOf([mark({ asked: true, reason: `${name}: a class this registry does not know` })]);
-    const hint = hintedClass(server, change.tool);
-    if (hint === undefined)
-      return verdictOf([mark({ asked: true, reason: `${name}: back to its own hint, which is unknown` })]);
-    if (hint === "read" && before === "write")
-      return verdictOf([mark({ asked: true, reason: `${name}: back to its own hint, read` })]);
-    return verdictOf([mark({ asked: false, reason: `${name}: back to its own hint, ${hint}` })]);
-  }
   const parts: Array<Part> = [];
   if (change.enabled !== undefined && typeof change.enabled !== "boolean")
     parts.push({ asked: true, reason: `${server}: a switch that is not true or false` });
@@ -245,6 +203,12 @@ const mcpTier = (
           : { asked: false, reason: `${server}: write tools turned off` },
       ),
     );
+  }
+  if (change.elicitationMode !== undefined) {
+    const before = settingsServerElicitationModeOf(stored);
+    if (change.elicitationMode !== before) {
+      parts.push(mark({ asked: true, reason: `${server}: elicitation mode ${before} to ${change.elicitationMode}` }));
+    }
   }
   // The Settings server's limits (SPI-1322): each that moves is a part, asked in either direction (`mark`); one that
   // stays (a form posts every limit on each save) is none, so a save that moves nothing is `unchanged`.
@@ -371,7 +335,7 @@ export const tierOf = (input: TierInput): TierVerdict => {
     case "tools":
       return toolsTier(input.stored, input.change, input.asksForDirect ?? (() => undefined));
     case "mcp":
-      return mcpTier(input.stored, input.change, input.hintedClass ?? (() => undefined));
+      return mcpTier(input.stored, input.change);
     case "environment":
       return environmentTier(input.stored, input.change);
     case "skills":

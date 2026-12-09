@@ -6,7 +6,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { RELAY_SERVERS_ENV, TOOL_HANDLE_ENV } from "@t3flare/harness-registry";
 import { antigravityRelayTargetId, modelRelayUrl } from "@t3flare/models/relay";
 import { describe, expect, it } from "vitest";
 
@@ -83,30 +82,23 @@ describe("Antigravity CLI profile security boundaries", () => {
   });
 
   it("keeps MCP tokens out of launch.files, strips MCP env for disposable refreshes, and rejects bad T3_MCP_URL", () => {
-    const relay = {
-      handle: "a".repeat(64),
-      servers: ["settings", "executor", "t3-code"],
-      toolTimeoutSec: 300,
-      startTimeoutSec: 30,
-    };
     const apiAnswer = launch(
       ["acp"],
       { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: "t3-secret-token" },
-      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }, { relay }),
+      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }),
     );
     if ("refused" in apiAnswer) throw new Error(apiAnswer.refused);
-    expect(apiAnswer.env[TOOL_HANDLE_ENV]).toBe("a".repeat(64));
-    expect(apiAnswer.env[RELAY_SERVERS_ENV]).toBe("settings,executor");
-    expect(JSON.stringify(apiAnswer.files)).not.toContain("a".repeat(64));
+    expect(apiAnswer.env.T3_MCP_URL).toBe("https://t3.example/mcp");
+    expect(apiAnswer.env.T3_MCP_BEARER_TOKEN).toBe("t3-secret-token");
     expect(JSON.stringify(apiAnswer.files)).not.toContain("t3-secret-token");
 
     const disposable = launch(
       ["acp"],
       { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: "t3-secret-token" },
-      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID, mcpRelay: false }, { relay }),
+      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID, includeT3Mcp: false }),
     );
     if ("refused" in disposable) throw new Error(disposable.refused);
-    expect(disposable.env[TOOL_HANDLE_ENV]).toBeUndefined();
+    expect(disposable.env.T3_MCP_URL).toBeUndefined();
     expect(disposable.env.T3_MCP_BEARER_TOKEN).toBeUndefined();
 
     for (const badUrl of [
@@ -138,18 +130,12 @@ describe("Antigravity CLI profile security boundaries", () => {
           GEMINI_HOME: tmpDir,
           T3_MCP_URL: "https://t3.example/mcp",
           T3_MCP_BEARER_TOKEN: "raw-t3-token",
-          T3FLARE_RELAY_SERVERS: "settings, t3-code, ., .., __proto__, constructor, prototype, ../bad, my-srv1",
-          T3FLARE_TOOL_HANDLE: "b".repeat(64),
         },
       });
       expect(run.status).toBe(0);
       const configPath = path.join(tmpDir, "config", "mcp_config.json");
       expect((fs.statSync(configPath).mode & 0o777).toString(8)).toBe("600");
-      expect(Object.keys(JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers).sort()).toEqual([
-        "my-srv1",
-        "settings",
-        "t3-code",
-      ]);
+      expect(Object.keys(JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers).sort()).toEqual(["t3-code"]);
 
       const blockedFile = path.join(tmpDir, "not-a-dir");
       fs.writeFileSync(blockedFile, "x");
