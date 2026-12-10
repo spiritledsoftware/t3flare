@@ -240,6 +240,7 @@ import {
   layerCloudMcpClientOAuth,
   layerCloudMcpGateway,
   layerCloudMcpGatewayHttp,
+  layerCloudMcpGatewayPrewarmer,
   layerCloudMcpServerIcons,
   makeGatewayFetch,
   type McpGatewayFetchBinding,
@@ -1092,6 +1093,12 @@ export const make = (options: CompositionOptions) => {
         Layer.provideMerge(layerRuntimeServices),
         // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` run with `gatewayFetch` so every
         // outbound MCP, OAuth discovery/token, and icon fetch executes inside the bindings-free `t3flare-mcp` Worker.
+        Layer.provideMerge(
+          layerCloudMcpGatewayPrewarmer(gatewayFetch).pipe(
+            Layer.provide(ProjectionStoreV2.layer),
+            Layer.provide(layerServerSettings),
+          ),
+        ),
         Layer.provideMerge(
           layerCloudMcpGateway.pipe(
             Layer.provideMerge(layerCloudMcpClientOAuth(gatewayFetch).pipe(Layer.provide(layerSecretStore))),

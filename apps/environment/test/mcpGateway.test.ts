@@ -45,11 +45,13 @@ import {
   layerCloudMcpClientOAuth,
   layerCloudMcpGateway,
   layerCloudMcpGatewayHttp,
+  layerCloudMcpGatewayPrewarmer,
   layerCloudMcpServerIcons,
   makeGatewayFetch,
   type McpGatewayFetchBinding,
   StaticHeaderMcpRoutes,
 } from "../src/t3/mcpGateway.ts";
+import { McpGatewayPrewarmer } from "../src/t3/mcpGatewayPrewarm.ts";
 
 const THREAD_ID = ThreadId.make("thread-gateway-1");
 const PROJECT_ID = ProjectId.make("project-gateway-1");
@@ -778,6 +780,8 @@ describe("mergeAcpMcpActivation", () => {
       readonly httpMcpServers: unknown;
       readonly acpMcpServers: unknown;
     }> = [];
+    const order: Array<string> = [];
+    const prewarmedCalls: Array<ReadonlyArray<{ readonly name: string; readonly bearer: string }>> = [];
 
     let previousServices: ReturnType<typeof environmentServices> | undefined;
     try {
@@ -811,6 +815,13 @@ describe("mergeAcpMcpActivation", () => {
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() => Effect.die("unexpected spawn")),
         ),
+        Layer.succeed(McpGatewayPrewarmer, {
+          prewarm: (targets) =>
+            Effect.sync(() => {
+              prewarmedCalls.push(targets);
+              order.push("prewarm");
+            }),
+        }),
       );
 
       const antigravityConfig = Schema.decodeSync(AntigravitySettings)({
@@ -875,10 +886,13 @@ describe("mergeAcpMcpActivation", () => {
                 });
                 return Effect.succeed({
                   start: () =>
-                    Effect.succeed({
-                      sessionId: "ag-sess-1",
-                      initializeResult: { protocolVersion: 1, agentCapabilities: {} },
-                      sessionSetupResult: {},
+                    Effect.sync(() => {
+                      order.push("runtime.start");
+                      return {
+                        sessionId: "ag-sess-1",
+                        initializeResult: { protocolVersion: 1, agentCapabilities: {} },
+                        sessionSetupResult: {},
+                      };
                     }),
                   loadSession: () => Effect.die("unused"),
                   resumeSession: () => Effect.die("unused"),
@@ -940,6 +954,8 @@ describe("mergeAcpMcpActivation", () => {
       );
 
       expect(captured).toHaveLength(1);
+      expect(prewarmedCalls).toEqual([[{ name: "executor", bearer: "thread-token" }]]);
+      expect(order).toEqual(["prewarm", "runtime.start"]);
       expect(captured[0]!.acpMcpServers).toEqual([]);
       expect(captured[0]!.mcpServers).toEqual(captured[0]!.httpMcpServers);
       expect(captured[0]!.httpMcpServers).toEqual([
@@ -1255,5 +1271,434 @@ describe("in-process /mcp/up/settings routing", () => {
       }),
     );
     expect(disabled.status).toBe(404);
+  });
+});
+
+describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
+  it("pre-warms OAuth SSE handshakes, rewrites JSON-RPC ids, replays mid-handshake notifications, and passes through tools/call on the real mcp-session-id", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+    const upstreamCalls: Array<{
+      readonly method: string;
+      readonly sessionId: string | null;
+      readonly auth: string | null;
+    }> = [];
+    let currentSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      mcpServers: {
+        executor: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] },
+        },
+      },
+    };
+
+    const gatewayFetch = makeGatewayFetch({
+      fetch: async (request) => {
+        const body =
+          request.method === "POST" ? ((JSON.parse(await request.text()) as Record<string, unknown>) ?? {}) : {};
+        const rpcMethod = typeof body.method === "string" ? body.method : request.method;
+        const sessionId = request.headers.get("mcp-session-id");
+        upstreamCalls.push({ method: rpcMethod, sessionId, auth: request.headers.get("authorization") });
+
+        if (rpcMethod === "server/discover") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id ?? null,
+              error: { code: -32600, message: "Not initialized" },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (rpcMethod === "initialize") {
+          const payload = JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "executor", version: "1.0.0" },
+            },
+          });
+          return new Response(`event: message\ndata: ${payload}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "mcp-session-id": "exec-sess-1" },
+          });
+        }
+        if (rpcMethod === "notifications/initialized") {
+          return new Response(null, { status: 202, headers: { "mcp-session-id": sessionId ?? "exec-sess-1" } });
+        }
+        if (rpcMethod === "notifications/roots/list_changed") {
+          return new Response("", { status: 202, headers: { "mcp-session-id": sessionId ?? "exec-sess-1" } });
+        }
+        if (rpcMethod === "tools/list") {
+          const params = body.params as Record<string, unknown> | undefined;
+          const tools =
+            params?.cursor === "page-2"
+              ? [{ name: "kalshi", description: "k", inputSchema: { type: "object", properties: {} } }]
+              : [{ name: "alpaca", description: "a", inputSchema: { type: "object", properties: {} } }];
+          const payload = JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools } });
+          return new Response(`event: message\ndata: ${payload}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "mcp-session-id": sessionId ?? "exec-sess-1" },
+          });
+        }
+        if (rpcMethod === "tools/call") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "live-ok" }] } }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json", "mcp-session-id": sessionId ?? "exec-sess-1" },
+            },
+          );
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const mockOAuth = Layer.succeed(
+      McpClientOAuth.McpClientOAuth,
+      McpClientOAuth.McpClientOAuth.of({
+        start: () => Effect.die("unused"),
+        complete: () => Effect.die("unused"),
+        status: () => Effect.succeed("signedIn"),
+        accessToken: () => Effect.succeed("oauth-token-1"),
+        holdsToken: () => Effect.succeed(true),
+        signOut: () => Effect.void,
+      }),
+    );
+
+    const sharedBase = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(mockOAuth),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.sync(() => currentSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+      Layer.merge(Layer.succeed(McpSignInNotices.McpSignInNotices, { announce: () => Effect.void } as never)),
+    );
+
+    const { invoke, authorizationHeader, prewarm, gatewaySvc } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ctx = yield* Layer.build(
+            sharedBase.pipe(
+              Layer.provideMerge(layerCloudMcpGatewayPrewarmer(gatewayFetch).pipe(Layer.provide(sharedBase))),
+            ),
+          );
+          const gateway = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+          const registry = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+          const prewarmer = yield* McpGatewayPrewarmer.pipe(Effect.provide(ctx));
+          const issued = yield* registry.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+          yield* gateway.route({
+            enabled: true,
+            providerInstanceId: INSTANCE_ID,
+            threadId: THREAD_ID,
+            credentialId: issued.config.providerSessionId,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: issued.config.authorizationHeader,
+            tools: agentTools(
+              [{ name: "executor", transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] } }],
+              [],
+            ),
+          });
+          const app = yield* HttpRouter.toHttpEffect(layerCloudMcpGatewayHttp(gatewayFetch)).pipe(Effect.provide(ctx));
+          const runWithCtx = Effect.runPromiseWith(ctx);
+          const handler = (request: Request): Promise<{ status: number; headers: Headers; text: string }> =>
+            runWithCtx(
+              Effect.scoped(
+                app.pipe(
+                  Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(request)),
+                  Effect.flatMap((res) =>
+                    Effect.promise(async () => {
+                      const { HttpServerResponse } = await import("effect/http");
+                      const web = HttpServerResponse.toWeb(res);
+                      return { status: web.status, headers: web.headers, text: await web.text() };
+                    }),
+                  ),
+                ),
+              ),
+            );
+          const rawBearer = issued.config.authorizationHeader.replace(/^Bearer\s+/i, "");
+          return {
+            invoke: handler,
+            authorizationHeader: issued.config.authorizationHeader,
+            prewarm: () => runWithCtx(prewarmer.prewarm([{ name: "executor", bearer: rawBearer }])),
+            gatewaySvc: gateway,
+          };
+        }),
+      ),
+    );
+
+    // 1. Pre-warm runs all 4 upstream handshake calls through gatewayFetch.
+    await prewarm();
+    expect(upstreamCalls.map((c) => c.method)).toEqual([
+      "server/discover",
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+    ]);
+    expect(upstreamCalls.every((c) => c.auth === "Bearer oauth-token-1")).toBe(true);
+
+    // 2. Client's handshake hits zero upstream calls and receives rewritten JSON-RPC ids + real mcp-session-id.
+    const post = (body: Record<string, unknown>, sessionId?: string) =>
+      invoke(
+        new Request("http://127.0.0.1/mcp/up/executor", {
+          method: "POST",
+          headers: {
+            authorization: authorizationHeader,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    const discoverRes = await post({ jsonrpc: "2.0", id: 11, method: "server/discover", params: {} });
+    expect(discoverRes.status).toBe(400);
+    expect(JSON.parse(discoverRes.text) as Record<string, unknown>).toMatchObject({ id: 11 });
+
+    const initRes = await post({ jsonrpc: "2.0", id: 22, method: "initialize", params: {} });
+    expect(initRes.status).toBe(200);
+    expect(initRes.headers.get("mcp-session-id")).toBe("exec-sess-1");
+    expect(initRes.text).toContain('"id":22');
+
+    // Mid-handshake non-cached notification must NOT be dropped — replays cleanly to upstream!
+    const rootsRes = await post(
+      { jsonrpc: "2.0", method: "notifications/roots/list_changed", params: {} },
+      "exec-sess-1",
+    );
+    expect(rootsRes.status).toBe(202);
+    expect(upstreamCalls.map((c) => c.method)).toHaveLength(5);
+    expect(upstreamCalls[4]).toEqual({
+      method: "notifications/roots/list_changed",
+      sessionId: "exec-sess-1",
+      auth: "Bearer oauth-token-1",
+    });
+
+    const initializedRes = await post(
+      { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
+      "exec-sess-1",
+    );
+    expect(initializedRes.status).toBe(202);
+    expect(upstreamCalls).toHaveLength(5);
+
+    // Paginated tools/list (cursor set) bypasses page-1 cache and hits upstream directly.
+    const page2Res = await post(
+      { jsonrpc: "2.0", id: 30, method: "tools/list", params: { cursor: "page-2" } },
+      "exec-sess-1",
+    );
+    expect(page2Res.status).toBe(200);
+    expect(page2Res.text).toContain('"kalshi"');
+    expect(upstreamCalls).toHaveLength(6);
+
+    // Page-1 tools/list is served from cache with id rewritten to 33 and consumes/deletes the warmed entry.
+    const toolsRes = await post({ jsonrpc: "2.0", id: 33, method: "tools/list", params: {} }, "exec-sess-1");
+    expect(toolsRes.status).toBe(200);
+    expect(toolsRes.text).toContain('"id":33');
+    expect(toolsRes.text).toContain('"alpaca"');
+    expect(upstreamCalls).toHaveLength(6);
+
+    // Subsequent tools/call passes straight through to upstream on the real mcp-session-id.
+    const callRes = await post(
+      { jsonrpc: "2.0", id: 44, method: "tools/call", params: { name: "alpaca" } },
+      "exec-sess-1",
+    );
+    expect(callRes.status).toBe(200);
+    expect(JSON.parse(callRes.text)).toMatchObject({ id: 44, result: { content: [{ text: "live-ok" }] } });
+    expect(upstreamCalls).toHaveLength(7);
+
+    // 3. Revocation/eviction: serverChanged evicts a warmed entry so next initialize hits upstream.
+    await prewarm();
+    const countAfterSecondWarm = upstreamCalls.length;
+    await Effect.runPromise(gatewaySvc.serverChanged("executor"));
+    // Disabling server immediately returns 404 even if warmed.
+    currentSettings = {
+      ...currentSettings,
+      mcpServers: {
+        executor: { enabled: false, transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] } },
+      },
+    };
+    const blocked = await post({ jsonrpc: "2.0", id: 55, method: "initialize", params: {} });
+    expect(blocked.status).toBe(404);
+    expect(upstreamCalls).toHaveLength(countAfterSecondWarm);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
+
+  it("refreshes expired OAuth tokens once during pre-warm, marks signInRequired on double-401 without caching, and single-flights concurrent pre-warms", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+    let currentToken = "expired-token";
+    let rejectAllTokens = false;
+    let releaseInit: (() => void) | undefined;
+    const initStarted = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    let initCount = 0;
+
+    const currentSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      mcpServers: {
+        executor: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] },
+        },
+      },
+    };
+
+    const gatewayFetch = makeGatewayFetch({
+      fetch: async (request) => {
+        const body = (JSON.parse(await request.text()) as Record<string, unknown>) ?? {};
+        const auth = request.headers.get("authorization");
+        if (rejectAllTokens || auth !== "Bearer fresh-token") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        if (body.method === "server/discover") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "no" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (body.method === "initialize") {
+          initCount += 1;
+          await Promise.resolve();
+          releaseInit?.();
+          await initStarted;
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                serverInfo: { name: "executor", version: "1" },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "mcp-session-id": `s-${initCount}` } },
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const mockOAuth = Layer.succeed(
+      McpClientOAuth.McpClientOAuth,
+      McpClientOAuth.McpClientOAuth.of({
+        start: () => Effect.die("unused"),
+        complete: () => Effect.die("unused"),
+        status: () => Effect.succeed("signedIn"),
+        accessToken: (_server, refused) =>
+          Effect.sync(() => {
+            if (refused === "expired-token") {
+              currentToken = "fresh-token";
+            }
+            return currentToken;
+          }),
+        holdsToken: () => Effect.succeed(true),
+        signOut: () => Effect.void,
+      }),
+    );
+
+    const sharedBase = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(mockOAuth),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.succeed(currentSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ctx = yield* Layer.build(
+            sharedBase.pipe(
+              Layer.provideMerge(layerCloudMcpGatewayPrewarmer(gatewayFetch).pipe(Layer.provide(sharedBase))),
+            ),
+          );
+          const gateway = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+          const registry = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+          const prewarmer = yield* McpGatewayPrewarmer.pipe(Effect.provide(ctx));
+          const issued = yield* registry.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+          yield* gateway.route({
+            enabled: true,
+            providerInstanceId: INSTANCE_ID,
+            threadId: THREAD_ID,
+            credentialId: issued.config.providerSessionId,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: issued.config.authorizationHeader,
+            tools: agentTools(
+              [{ name: "executor", transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] } }],
+              [],
+            ),
+          });
+          const rawBearer = issued.config.authorizationHeader.replace(/^Bearer\s+/i, "");
+
+          // Concurrent pre-warms single-flight AND refresh the expired token once.
+          yield* Effect.all(
+            [
+              prewarmer.prewarm([{ name: "executor", bearer: rawBearer }]),
+              prewarmer.prewarm([{ name: "executor", bearer: rawBearer }]),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(initCount).toBe(1);
+          expect(yield* gateway.signInRequired(THREAD_ID, "executor")).toBe(false);
+
+          // Evict, then fail every token with 401 -> marks signInRequired without caching.
+          yield* gateway.serverChanged("executor");
+          rejectAllTokens = true;
+          yield* prewarmer.prewarm([{ name: "executor", bearer: rawBearer }]);
+          expect(yield* gateway.signInRequired(THREAD_ID, "executor")).toBe(true);
+        }),
+      ),
+    );
+    expect(globalSpy).not.toHaveBeenCalled();
   });
 });
