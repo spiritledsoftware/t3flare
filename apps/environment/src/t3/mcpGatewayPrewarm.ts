@@ -6,12 +6,13 @@
 // server whose cold `initialize` + `tools/list` takes >5 s (e.g. `executor` exposing dozens of upstream apps in
 // 20–30 s) is cancelled at 5 s, left absent for the entire Turn 1, and never reconnected while idle.
 //
-// Pre-warming runs the upstream `server/discover` -> `initialize` -> `notifications/initialized` -> `tools/list`
-// handshake through the bindings-free `t3flare-mcp` Worker (`gatewayFetch`, ADR-0028) ahead of `session/new`, claims
-// the real `mcp-session-id` on the gateway route, and stores a single-use, `(threadId, credentialId, serverName)`-
-// scoped reply set. When `agy` connects during `preloadMCPServers`, `layerCloudMcpGatewayHttp` serves those verbatim
-// upstream replies (rewriting only the JSON-RPC `id`) in milliseconds, and every subsequent request (`tools/call`,
-// pagination, SSE, `DELETE`, reconnects) streams straight through to the upstream on that real `mcp-session-id`.
+// Pre-warming runs the upstream handshake (`server/discover` -> stateless `tools/list` for MCP 2026-07-28, or
+// `server/discover` -> `initialize` -> `notifications/initialized` -> `tools/list` for 2025-11-25/2025-03-26)
+// through the bindings-free `t3flare-mcp` Worker (`gatewayFetch`, ADR-0028) ahead of `session/new`, claims any real
+// `mcp-session-id` on the gateway route, and stores a single-use, `(threadId, credentialId, serverName)`-scoped reply
+// set. When `agy` connects during `preloadMCPServers`, `layerCloudMcpGatewayHttp` serves those verbatim upstream
+// replies (rewriting only the JSON-RPC `id`) in milliseconds, and every subsequent request (`subscriptions/listen`,
+// `tools/call`, pagination, SSE, `DELETE`, reconnects) streams straight through to the upstream.
 import { MCP_RESULT_KIB } from "@t3flare/harness-registry";
 import { SETTINGS_SERVER } from "@t3flare/harness-registry/mcp";
 import { mcpServerVariableRecord, type ThreadId } from "@t3tools/contracts";
@@ -60,17 +61,17 @@ const DISCOVER_RPC_ID = 1;
 const INITIALIZE_RPC_ID = 2;
 const TOOLS_LIST_RPC_ID = 3;
 
+const DISCOVER_META = {
+  "io.modelcontextprotocol/clientCapabilities": ANTIGRAVITY_CLIENT_CAPABILITIES,
+  "io.modelcontextprotocol/clientInfo": ANTIGRAVITY_CLIENT_INFO,
+  "io.modelcontextprotocol/protocolVersion": DISCOVER_PROTOCOL_VERSION,
+} as const;
+
 const DISCOVER_BODY = JSON.stringify({
   jsonrpc: "2.0",
   id: DISCOVER_RPC_ID,
   method: "server/discover",
-  params: {
-    _meta: {
-      "io.modelcontextprotocol/clientCapabilities": ANTIGRAVITY_CLIENT_CAPABILITIES,
-      "io.modelcontextprotocol/clientInfo": ANTIGRAVITY_CLIENT_INFO,
-      "io.modelcontextprotocol/protocolVersion": DISCOVER_PROTOCOL_VERSION,
-    },
-  },
+  params: { _meta: DISCOVER_META },
 });
 const INITIALIZE_BODY = JSON.stringify({
   jsonrpc: "2.0",
@@ -84,6 +85,12 @@ const INITIALIZE_BODY = JSON.stringify({
 });
 const INITIALIZED_BODY = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
 const TOOLS_LIST_BODY = JSON.stringify({ jsonrpc: "2.0", id: TOOLS_LIST_RPC_ID, method: "tools/list", params: {} });
+const TOOLS_LIST_2026_BODY = JSON.stringify({
+  jsonrpc: "2.0",
+  id: TOOLS_LIST_RPC_ID,
+  method: "tools/list",
+  params: { _meta: DISCOVER_META },
+});
 
 const isHttpMcpServer = (
   server: EffectAcpSchema.McpServer,
@@ -126,6 +133,8 @@ export interface WarmedMcpHandshake {
   readonly serverName: string;
   readonly expiresAt: number;
   readonly sessionId: string | undefined;
+  /** False for stateless MCP `2026-07-28` (`server/discover` -> `tools/list` directly without `initialize`). */
+  readonly requiresInitialize: boolean;
   discover: WarmedHttpReply | undefined;
   initialize: WarmedHttpReply | undefined;
   initializeServed: boolean;
@@ -310,9 +319,10 @@ export class WarmedMcpHandshakes {
 
   hasUnconsumed(threadId: ThreadId, credentialId: string, serverName: string): boolean {
     const entry = this.getLive(keyOf(threadId, credentialId, serverName));
-    return (
-      entry !== undefined && !entry.initializeServed && (entry.initialize !== undefined || entry.discover !== undefined)
-    );
+    if (entry === undefined) return false;
+    return entry.requiresInitialize
+      ? !entry.initializeServed && (entry.initialize !== undefined || entry.discover !== undefined)
+      : entry.discover !== undefined;
   }
 
   set(entry: WarmedMcpHandshake): void {
@@ -442,7 +452,7 @@ export class WarmedMcpHandshakes {
     if (
       parsed.method === "tools/list" &&
       !parsed.hasCursor &&
-      entry.initializeServed &&
+      (!entry.requiresInitialize || entry.initializeServed) &&
       entry.toolsList !== undefined &&
       incomingSessionId === entry.sessionId
     ) {
@@ -473,29 +483,67 @@ class ResponseTooLarge {
 
 const isEmptyBodyError = (error: HttpClientError.HttpClientError): boolean => error.reason._tag === "EmptyBodyError";
 
-const readBoundedStream = (stream: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>) =>
+class SseResponseComplete {
+  readonly _tag = "SseResponseComplete";
+}
+
+const concatChunks = (chunks: ReadonlyArray<Uint8Array>, size: number): Uint8Array => {
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+};
+
+const hasCompleteSseRpcReply = (bytes: Uint8Array, expectedRpcId: string | number): boolean => {
+  const text = textDecoder.decode(bytes);
+  const frames = text.split(/\r?\n\r?\n/);
+  // All frames before the last element are terminated by a blank line.
+  for (let index = 0; index < frames.length - 1; index += 1) {
+    for (const line of frames[index]!.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data.length === 0) continue;
+      try {
+        const parsed: unknown = JSON.parse(data);
+        if (isJsonRpcEnvelope(parsed) && parsed.id === expectedRpcId && ("result" in parsed || "error" in parsed)) {
+          return true;
+        }
+      } catch {
+        // Ignore non-JSON SSE data frames.
+      }
+    }
+  }
+  return false;
+};
+
+const readBoundedStream = (
+  stream: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>,
+  contentType: string | undefined,
+  expectedRpcId: string | number | undefined,
+) =>
   Effect.suspend(() => {
     const chunks: Array<Uint8Array> = [];
     let size = 0;
+    const stopOnSseReply =
+      expectedRpcId !== undefined && (contentType ?? "").toLowerCase().includes("text/event-stream");
     return stream.pipe(
       Stream.catchIf(isEmptyBodyError, () => Stream.empty),
       Stream.runForEach((chunk) =>
-        Effect.suspend(() => {
+        Effect.suspend<void, ResponseTooLarge | SseResponseComplete, never>(() => {
           size += chunk.byteLength;
           if (size > ANTIGRAVITY_PREWARM_MAX_BYTES) return Effect.fail(new ResponseTooLarge());
           chunks.push(chunk);
+          if (stopOnSseReply && hasCompleteSseRpcReply(concatChunks(chunks, size), expectedRpcId)) {
+            return Effect.fail(new SseResponseComplete());
+          }
           return Effect.void;
         }),
       ),
-      Effect.map(() => {
-        const body = new Uint8Array(size);
-        let offset = 0;
-        for (const chunk of chunks) {
-          body.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        return body;
-      }),
+      Effect.catchTag("SseResponseComplete", () => Effect.void),
+      Effect.map(() => concatChunks(chunks, size)),
     );
   });
 
@@ -580,7 +628,12 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
           oauthToken = resolved.value;
         }
 
-        const sendRaw = (bodyText: string, extraHeaders: Readonly<Record<string, string>>, token: string | undefined) =>
+        const sendRaw = (
+          bodyText: string,
+          extraHeaders: Readonly<Record<string, string>>,
+          token: string | undefined,
+          expectedRpcId: string | number | undefined,
+        ) =>
           Effect.scoped(
             Effect.gen(function* () {
               const http = HttpClient.withScope(deps.client);
@@ -605,10 +658,15 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
                 Effect.provideService(HttpClient.TracerPropagationEnabled, false),
                 Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
               );
-              const body = yield* readBoundedStream(response.stream.pipe(Stream.interruptWhen(route.ended)));
+              const headers = collectHeaders(response.headers);
+              const body = yield* readBoundedStream(
+                response.stream.pipe(Stream.interruptWhen(route.ended)),
+                headers["content-type"],
+                expectedRpcId,
+              );
               return {
                 status: response.status,
-                headers: collectHeaders(response.headers),
+                headers,
                 body,
               };
             }),
@@ -617,11 +675,12 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
         const postStep = (
           bodyText: string,
           extraHeaders: Readonly<Record<string, string>>,
+          expectedRpcId: string | number | undefined,
           allowNotImplemented = false,
         ) =>
           Effect.gen(function* () {
             if (!(yield* authorized)) return undefined;
-            const first = yield* whileRouted(sendRaw(bodyText, extraHeaders, oauthToken));
+            const first = yield* whileRouted(sendRaw(bodyText, extraHeaders, oauthToken, expectedRpcId));
             if (first === undefined) return undefined;
             let reply = first.value;
             if (reply.status === 401 && route.kind === "oauth" && oauthToken !== undefined) {
@@ -633,7 +692,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
               }
               oauthToken = refreshed.value;
               if (!(yield* authorized)) return undefined;
-              const retried = yield* whileRouted(sendRaw(bodyText, extraHeaders, oauthToken));
+              const retried = yield* whileRouted(sendRaw(bodyText, extraHeaders, oauthToken, expectedRpcId));
               if (retried === undefined) return undefined;
               reply = retried.value;
               if (reply.status === 401) {
@@ -660,6 +719,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
             "mcp-method": "server/discover",
             [PROTOCOL_VERSION_HEADER]: DISCOVER_PROTOCOL_VERSION,
           },
+          DISCOVER_RPC_ID,
           true,
         );
         if (discoverReply === undefined) return;
@@ -683,7 +743,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
           rpcId: discoverJson !== undefined ? DISCOVER_RPC_ID : undefined,
         };
 
-        // If the upstream natively answered `server/discover` with tools, no `initialize` + `tools/list` is needed.
+        // Case A: upstream returned tools inline in `server/discover`.
         if (discoverResult !== undefined && Array.isArray(discoverResult.tools)) {
           const discoverSessionId = discoverReply.headers[SESSION_HEADER];
           if (discoverSessionId !== undefined) route.claimSession(discoverSessionId);
@@ -694,17 +754,78 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
             serverName: target.name,
             expiresAt: now() + ANTIGRAVITY_PREWARM_TTL_MS,
             sessionId: discoverSessionId,
+            requiresInitialize: false,
             discover: warmedDiscover,
             initialize: undefined,
             initializeServed: false,
             initializedPending: false,
             toolsList: undefined,
           });
+          workersLog("log", {
+            t3flare: "mcp-gateway-prewarmed",
+            server: target.name,
+            durationMs: now() - startedAt,
+            stateful: discoverSessionId !== undefined,
+            protocol: DISCOVER_PROTOCOL_VERSION,
+          });
           return;
         }
 
-        // Step 2: `initialize`.
-        const initReply = yield* postStep(INITIALIZE_BODY, {});
+        // Case B: upstream advertises stateless MCP `2026-07-28` (`supportedVersions` includes `"2026-07-28"`).
+        // `agy` 1.5.27–1.5.28 skips `initialize` + `notifications/initialized` and sends stateless `tools/list` directly.
+        const supportsStateless2026 =
+          discoverResult !== undefined &&
+          Array.isArray(discoverResult.supportedVersions) &&
+          discoverResult.supportedVersions.includes(DISCOVER_PROTOCOL_VERSION);
+
+        if (supportsStateless2026) {
+          const discoverSessionId = discoverReply.headers[SESSION_HEADER];
+          const toolsReply = yield* postStep(
+            TOOLS_LIST_2026_BODY,
+            {
+              "mcp-method": "tools/list",
+              [PROTOCOL_VERSION_HEADER]: DISCOVER_PROTOCOL_VERSION,
+              ...(discoverSessionId === undefined ? {} : { [SESSION_HEADER]: discoverSessionId }),
+            },
+            TOOLS_LIST_RPC_ID,
+          );
+          if (toolsReply === undefined || toolsReply.status < 200 || toolsReply.status >= 300) return;
+          const toolsJson = extractJsonRpcMessage(toolsReply.body, toolsReply.headers["content-type"]);
+          if (toolsJson === undefined || "error" in toolsJson || !("result" in toolsJson)) return;
+          if (!(yield* authorized)) return;
+
+          if (discoverSessionId !== undefined) route.claimSession(discoverSessionId);
+          route.setSignInRequired?.(false);
+          deps.store.set({
+            threadId,
+            credentialId,
+            serverName: target.name,
+            expiresAt: now() + ANTIGRAVITY_PREWARM_TTL_MS,
+            sessionId: discoverSessionId,
+            requiresInitialize: false,
+            discover: warmedDiscover,
+            initialize: undefined,
+            initializeServed: false,
+            initializedPending: false,
+            toolsList: {
+              status: toolsReply.status,
+              headers: toolsReply.headers,
+              body: toolsReply.body,
+              rpcId: TOOLS_LIST_RPC_ID,
+            },
+          });
+          workersLog("log", {
+            t3flare: "mcp-gateway-prewarmed",
+            server: target.name,
+            durationMs: now() - startedAt,
+            stateful: discoverSessionId !== undefined,
+            protocol: DISCOVER_PROTOCOL_VERSION,
+          });
+          return;
+        }
+
+        // Case C: legacy MCP handshake (`initialize` -> `notifications/initialized` -> `tools/list`).
+        const initReply = yield* postStep(INITIALIZE_BODY, {}, INITIALIZE_RPC_ID);
         if (initReply === undefined || initReply.status < 200 || initReply.status >= 300) return;
         const initJson = extractJsonRpcMessage(initReply.body, initReply.headers["content-type"]);
         if (
@@ -728,13 +849,13 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
         };
 
         // Step 3: `notifications/initialized`.
-        const initializedReply = yield* postStep(INITIALIZED_BODY, sessionHeaders);
+        const initializedReply = yield* postStep(INITIALIZED_BODY, sessionHeaders, undefined);
         if (initializedReply === undefined || initializedReply.status < 200 || initializedReply.status >= 300) {
           return;
         }
 
         // Step 4: `tools/list` (page 1).
-        const toolsReply = yield* postStep(TOOLS_LIST_BODY, sessionHeaders);
+        const toolsReply = yield* postStep(TOOLS_LIST_BODY, sessionHeaders, TOOLS_LIST_RPC_ID);
         if (toolsReply === undefined || toolsReply.status < 200 || toolsReply.status >= 300) return;
         const toolsJson = extractJsonRpcMessage(toolsReply.body, toolsReply.headers["content-type"]);
         if (toolsJson === undefined || "error" in toolsJson || !("result" in toolsJson)) return;
@@ -748,6 +869,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
           serverName: target.name,
           expiresAt: now() + ANTIGRAVITY_PREWARM_TTL_MS,
           sessionId,
+          requiresInitialize: true,
           discover: warmedDiscover,
           initialize: {
             status: initReply.status,
@@ -769,6 +891,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
           server: target.name,
           durationMs: now() - startedAt,
           stateful: sessionId !== undefined,
+          protocol: negotiatedVersion,
         });
       }).pipe(
         Effect.timeoutOrElse({

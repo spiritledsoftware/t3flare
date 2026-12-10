@@ -1701,4 +1701,221 @@ describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
     );
     expect(globalSpy).not.toHaveBeenCalled();
   });
+
+  it("pre-warms stateless MCP 2026-07-28 servers (server/discover -> tools/list without initialize) and stops reading open-ended SSE POST replies on the JSON-RPC frame", async () => {
+    const globalSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DO globalThis.fetch must never be called");
+    });
+    const upstreamCalls: Array<{
+      readonly method: string;
+      readonly protocolVersion: string | null;
+      readonly sessionId: string | null;
+    }> = [];
+    const currentSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      mcpServers: {
+        executor: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] },
+        },
+      },
+    };
+
+    const gatewayFetch = makeGatewayFetch({
+      fetch: async (request) => {
+        const body = (JSON.parse(await request.text()) as Record<string, unknown>) ?? {};
+        const rpcMethod = typeof body.method === "string" ? body.method : request.method;
+        upstreamCalls.push({
+          method: rpcMethod,
+          protocolVersion: request.headers.get("mcp-protocol-version"),
+          sessionId: request.headers.get("mcp-session-id"),
+        });
+
+        if (rpcMethod === "server/discover") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                resultType: "complete",
+                supportedVersions: ["2026-07-28", "2025-11-25"],
+                capabilities: { tools: { listChanged: true } },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (rpcMethod === "tools/list") {
+          // Simulate an open-ended SSE POST response that emits the JSON-RPC frame and never closes EOF.
+          const payload = JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tools: [{ name: "alpaca", description: "a", inputSchema: { type: "object", properties: {} } }] },
+          });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(`event: message\ndata: ${payload}\n\n`));
+              // Intentionally never call controller.close() to prove readBoundedStream stops on the SSE frame.
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (rpcMethod === "subscriptions/listen") {
+          return new Response('event: ready\ndata: {"ok":true}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { ok: true } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const mockOAuth = Layer.succeed(
+      McpClientOAuth.McpClientOAuth,
+      McpClientOAuth.McpClientOAuth.of({
+        start: () => Effect.die("unused"),
+        complete: () => Effect.die("unused"),
+        status: () => Effect.succeed("signedIn"),
+        accessToken: () => Effect.succeed("oauth-token-2026"),
+        holdsToken: () => Effect.succeed(true),
+        signOut: () => Effect.void,
+      }),
+    );
+
+    const sharedBase = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(mockOAuth),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.succeed(currentSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+      Layer.merge(Layer.succeed(McpSignInNotices.McpSignInNotices, { announce: () => Effect.void } as never)),
+    );
+
+    const { invoke, authorizationHeader, prewarm } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ctx = yield* Layer.build(
+            sharedBase.pipe(
+              Layer.provideMerge(
+                layerCloudMcpGatewayPrewarmer(gatewayFetch, { timeoutMs: 2_000 }).pipe(Layer.provide(sharedBase)),
+              ),
+            ),
+          );
+          const gateway = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+          const registry = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+          const prewarmer = yield* McpGatewayPrewarmer.pipe(Effect.provide(ctx));
+          const issued = yield* registry.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+          yield* gateway.route({
+            enabled: true,
+            providerInstanceId: INSTANCE_ID,
+            threadId: THREAD_ID,
+            credentialId: issued.config.providerSessionId,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: issued.config.authorizationHeader,
+            tools: agentTools(
+              [{ name: "executor", transport: { type: "http", url: "https://mcp.executor.example/mcp", headers: [] } }],
+              [],
+            ),
+          });
+          const app = yield* HttpRouter.toHttpEffect(layerCloudMcpGatewayHttp(gatewayFetch)).pipe(Effect.provide(ctx));
+          const runWithCtx = Effect.runPromiseWith(ctx);
+          const handler = (request: Request): Promise<{ status: number; headers: Headers; text: string }> =>
+            runWithCtx(
+              Effect.scoped(
+                app.pipe(
+                  Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(request)),
+                  Effect.flatMap((res) =>
+                    Effect.promise(async () => {
+                      const { HttpServerResponse } = await import("effect/http");
+                      const web = HttpServerResponse.toWeb(res);
+                      return { status: web.status, headers: web.headers, text: await web.text() };
+                    }),
+                  ),
+                ),
+              ),
+            );
+          const rawBearer = issued.config.authorizationHeader.replace(/^Bearer\s+/i, "");
+          return {
+            invoke: handler,
+            authorizationHeader: issued.config.authorizationHeader,
+            prewarm: () => runWithCtx(prewarmer.prewarm([{ name: "executor", bearer: rawBearer }])),
+          };
+        }),
+      ),
+    );
+
+    // Pre-warm runs ONLY server/discover + stateless 2026-07-28 tools/list (no initialize), and finishes without EOF wait.
+    await prewarm();
+    // Second prewarm sees hasUnconsumed === true and skips duplicate upstream calls.
+    await prewarm();
+    expect(upstreamCalls).toEqual([
+      { method: "server/discover", protocolVersion: "2026-07-28", sessionId: null },
+      { method: "tools/list", protocolVersion: "2026-07-28", sessionId: null },
+    ]);
+
+    const post = (body: Record<string, unknown>) =>
+      invoke(
+        new Request("http://127.0.0.1/mcp/up/executor", {
+          method: "POST",
+          headers: {
+            authorization: authorizationHeader,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2026-07-28",
+            "mcp-method": String(body.method),
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    // agy sends server/discover (id=1), then stateless tools/list (id=2, NO initialize, NO mcp-session-id).
+    const discoverRes = await post({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} });
+    expect(discoverRes.status).toBe(200);
+    expect(JSON.parse(discoverRes.text)).toMatchObject({
+      id: 1,
+      result: { supportedVersions: ["2026-07-28", "2025-11-25"] },
+    });
+
+    const toolsRes = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    expect(toolsRes.status).toBe(200);
+    expect(toolsRes.text).toContain('"id":2');
+    expect(toolsRes.text).toContain('"alpaca"');
+    expect(upstreamCalls).toHaveLength(2);
+
+    // Subsequent subscriptions/listen and tools/call pass straight through to upstream.
+    const subRes = await post({ jsonrpc: "2.0", id: 3, method: "subscriptions/listen", params: {} });
+    expect(subRes.status).toBe(200);
+    expect(subRes.text).toContain("event: ready");
+
+    const callRes = await post({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "alpaca" } });
+    expect(callRes.status).toBe(200);
+    expect(JSON.parse(callRes.text)).toMatchObject({ id: 4, result: { ok: true } });
+    expect(upstreamCalls).toHaveLength(4);
+    expect(globalSpy).not.toHaveBeenCalled();
+  });
 });
