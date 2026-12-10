@@ -2127,10 +2127,7 @@ Moved from U58 when its Commissary readers went (SPI-1176).
     in `cliSignInStore`, wire `ProviderInstance.auth` (`setup.canAuthenticate: true`), run `refreshModels` in the Auth
     runner (zero Projects required), and record per-turn ACP usage (`usage_update` / `PromptResponse.usage` under
     `geminiPromptUsage: true`) in `t3flare_usage` without double-counting Model-relayed `gemini-api-key` turns.
-  - **HTTP MCP relay & Direct permission auto-allow**: `makeRuntime` materializes `t3-code` (carrying `t3-tool-exposure` via `T3_MCP_TOOL_EXPOSURE`, since `v0.1.14`'s `deferMcpTools: "proxy"`) and Direct MCP relay servers into `$GEMINI_HOME/config/mcp_config.json` via `t3flare-antigravity` so `agy` lazy-loads tools, forwarding only changed overrides (such as `forkSession`'s target-thread bearer) in ACP `httpMcpServers`. `isAntigravityRelayedMcpRequest` matches `agy` 1.5.19's `Run mcp_<server>_<tool>` and
-    `MCP Tool <tool>` (`ServerName`/`ToolName`) titles (excluding native `edit`/`delete`/`move`/`switch_mode` kinds,
-    `NATIVE_COMMAND_FIELDS`, non-empty `locations`, and `_meta.is_mcp_tool_call === false`) so Direct MCP calls pass
-    ACP unasked and the MCP relay owns their Tool class and approval card.
+  - **HTTP MCP gateway & `t3-code` forwarding**: `makeRuntime` forwards `t3-code` (carrying `t3-tool-exposure: deferred-proxy` from `v0.1.14`'s `deferMcpTools: "proxy"`) and MCP gateway HTTP servers (`settings`, OAuth, and static-header servers via `/mcp/up/<name>`) directly through ACP `httpMcpServers` / `mcpServers` via `mergeAcpMcpActivation`, so `agy` preloads all of them synchronously during `session/new` before Turn 1 (avoiding `agy`'s async `config/mcp_config.json` startup race without host `profileDirectory` polling, and keeping `t3-code` bearer tokens off Container disk).
   - **Park after canonical hashing**: `nativeCalls.ts` strips `agy`'s model-authored `toolSummary` /
     `Arguments.toolSummary` from `rawInput` so repeated calls after a park hash identically across reworded summaries.
   - **In-place steering**: `wrapCliAdapter` runs with `steerRestartsTurn: false` matching `agy` 1.5.19.

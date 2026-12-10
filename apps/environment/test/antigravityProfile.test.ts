@@ -1,11 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off
 // Google Antigravity CLI profile security boundaries: argv allowlist, HOME/GEMINI_HOME & OAuth/relay isolation,
-// env scrubbing, T3_MCP_URL validation, and real execution of `t3flare-antigravity`'s 0600 `mcp_config.json` writer.
-import { spawnSync } from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-
+// and env scrubbing (including dropping T3_MCP_* now that `t3-code` travels over ACP `session/new` HTTP MCP).
 import { antigravityRelayTargetId, modelRelayUrl } from "@t3flare/models/relay";
 import { describe, expect, it } from "vitest";
 
@@ -81,76 +75,21 @@ describe("Antigravity CLI profile security boundaries", () => {
     expect(personal.authFiles).toEqual({ [ANTIGRAVITY_AUTH_TOKEN_FILE]: tokenB64 });
   });
 
-  it("keeps MCP tokens out of launch.files, strips MCP env for disposable refreshes, and rejects bad T3_MCP_URL", () => {
-    const apiAnswer = launch(
+  it("drops T3_MCP_* env vars so t3-code bearer tokens never enter Container env or launch.files", () => {
+    const answer = launch(
       ["acp"],
-      { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: "t3-secret-token" },
+      {
+        T3_MCP_URL: "https://t3.example/mcp",
+        T3_MCP_BEARER_TOKEN: "t3-secret-token",
+        T3_MCP_TOOL_EXPOSURE: "deferred-proxy",
+      },
       context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }),
     );
-    if ("refused" in apiAnswer) throw new Error(apiAnswer.refused);
-    expect(apiAnswer.env.T3_MCP_URL).toBe("https://t3.example/mcp");
-    expect(apiAnswer.env.T3_MCP_BEARER_TOKEN).toBe("t3-secret-token");
-    expect(JSON.stringify(apiAnswer.files)).not.toContain("t3-secret-token");
-
-    const disposable = launch(
-      ["acp"],
-      { T3_MCP_URL: "https://t3.example/mcp", T3_MCP_BEARER_TOKEN: "t3-secret-token" },
-      context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID, includeT3Mcp: false }),
-    );
-    if ("refused" in disposable) throw new Error(disposable.refused);
-    expect(disposable.env.T3_MCP_URL).toBeUndefined();
-    expect(disposable.env.T3_MCP_BEARER_TOKEN).toBeUndefined();
-
-    for (const badUrl of [
-      "http://t3.example/mcp",
-      "https://t3.example/mcp?x=1",
-      "https://t3.example/other",
-      "https://evil.example/mcp#frag",
-    ]) {
-      const rejected = launch(["acp"], { T3_MCP_URL: badUrl, T3_MCP_BEARER_TOKEN: "t3-secret-token" });
-      if ("refused" in rejected) throw new Error(rejected.refused);
-      expect(rejected.env.T3_MCP_URL, badUrl).toBeUndefined();
-      expect(rejected.env.T3_MCP_BEARER_TOKEN, badUrl).toBeUndefined();
-    }
-  });
-
-  it("writes $GEMINI_HOME/config/mcp_config.json at mode 0600, filters unsafe server names, and never leaks tokens on error", () => {
-    const wrapperSource = fs.readFileSync(
-      path.resolve(import.meta.dirname, "../../sandbox-image/image/t3flare-antigravity"),
-      "utf8",
-    );
-    const match = /\/node -e '\n([\s\S]+?)\n' <\/dev\/null >\/dev\/null/.exec(wrapperSource);
-    expect(match?.[1]).toBeTruthy();
-
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3flare-ag-mcp-cfg-"));
-    try {
-      const run = spawnSync(process.execPath, ["-e", match![1]!], {
-        encoding: "utf8",
-        env: {
-          GEMINI_HOME: tmpDir,
-          T3_MCP_URL: "https://t3.example/mcp",
-          T3_MCP_BEARER_TOKEN: "raw-t3-token",
-        },
-      });
-      expect(run.status).toBe(0);
-      const configPath = path.join(tmpDir, "config", "mcp_config.json");
-      expect((fs.statSync(configPath).mode & 0o777).toString(8)).toBe("600");
-      expect(Object.keys(JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers).sort()).toEqual(["t3-code"]);
-
-      const blockedFile = path.join(tmpDir, "not-a-dir");
-      fs.writeFileSync(blockedFile, "x");
-      const failRun = spawnSync(process.execPath, ["-e", match![1]!], {
-        encoding: "utf8",
-        env: {
-          GEMINI_HOME: blockedFile,
-          T3_MCP_URL: "https://t3.example/mcp",
-          T3_MCP_BEARER_TOKEN: "secret-should-not-leak",
-        },
-      });
-      expect(failRun.status).toBe(1);
-      expect(failRun.stderr).not.toContain("secret-should-not-leak");
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    if ("refused" in answer) throw new Error(answer.refused);
+    expect(answer.env.T3_MCP_URL).toBeUndefined();
+    expect(answer.env.T3_MCP_BEARER_TOKEN).toBeUndefined();
+    expect(answer.env.T3_MCP_TOOL_EXPOSURE).toBeUndefined();
+    expect(answer.droppedEnv).toEqual(["T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "T3_MCP_TOOL_EXPOSURE"]);
+    expect(JSON.stringify(answer.files)).not.toContain("t3-secret-token");
   });
 });

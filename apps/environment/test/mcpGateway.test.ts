@@ -757,6 +757,218 @@ describe("mergeAcpMcpActivation", () => {
     expect(merged.mcpServers).toEqual(merged.httpMcpServers);
     expect(merged.httpMcpServers).toEqual([activation[0], activation[1], activation[2]]);
   });
+
+  it("AntigravityCliDriver forwards t3-code (with deferred-proxy) and gateway servers over ACP session/new", async () => {
+    const { AntigravitySettings, ProviderSessionId } = await import("@t3tools/contracts");
+    const NodeServices = await import("@effect/platform-node/NodeServices");
+    const IdAllocator = await import("@t3tools/provider-core/server/IdAllocator");
+    const ModelCatalog = await import("@t3tools/provider-core/server/ModelCatalog");
+    const ProviderContinuationRequests = await import("@t3tools/provider-core/server/ProviderContinuationRequests");
+    const ProviderEventLoggers = await import("@t3tools/provider-core/server/ProviderEventLoggers");
+    const ChildProcessSpawner = await import("effect/process/ChildProcessSpawner");
+    const Schema = await import("effect/Schema");
+    const TestProviderHost = await import("../../../t3code/packages/provider-testing/src/TestProviderHost.ts");
+    const { bindEnvironmentServices, environmentServices } = await import("../src/agents/bindings.ts");
+    const { createAntigravityCliInstance } = await import("../src/provider/cli/antigravityDriver.ts");
+    const { makeManualOnlyProviderMaintenanceCapabilities } =
+      await import("@t3tools/provider-core/server/maintenanceResolver");
+
+    const captured: Array<{
+      readonly mcpServers: unknown;
+      readonly httpMcpServers: unknown;
+      readonly acpMcpServers: unknown;
+    }> = [];
+
+    let previousServices: ReturnType<typeof environmentServices> | undefined;
+    try {
+      previousServices = environmentServices();
+    } catch {
+      previousServices = undefined;
+    }
+    bindEnvironmentServices({
+      t3McpUrl: () => "https://t3flare.example/mcp",
+      turnLimitMinutes: () => 0,
+      parkAfterMinutes: () => 0,
+      parkedCards: () => undefined,
+      workspaces: { list: () => [], get: () => undefined },
+    } as never);
+
+    try {
+      const base = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+      const testLayer = Layer.mergeAll(
+        base,
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+        Layer.succeed(ModelCatalog.ModelCatalog, {
+          current: () => Effect.undefined,
+          bundled: () => undefined,
+          refreshInBackground: Effect.void,
+        }),
+        ProviderContinuationRequests.layer,
+        Layer.succeed(ProviderEventLoggers.ProviderEventLoggers, ProviderEventLoggers.NoOpProviderEventLoggers),
+        TestProviderHost.layer().pipe(Layer.provide(base)),
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.die("unexpected spawn")),
+        ),
+      );
+
+      const antigravityConfig = Schema.decodeSync(AntigravitySettings)({
+        enabled: true,
+        authMethod: "gemini-api-key",
+        apiKey: "test-key",
+      });
+      const antigravityInstanceId = ProviderInstanceId.make("antigravity");
+      const providerSessionId = ProviderSessionId.make("ps-ag-1");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sessions = yield* McpProviderSessions.McpProviderSessions;
+          yield* sessions.set({
+            environmentId: ENV_ID,
+            threadId: THREAD_ID,
+            providerSessionId,
+            providerInstanceId: antigravityInstanceId,
+            browserToolsAvailable: true,
+            endpoint: "http://127.0.0.1/mcp",
+            authorizationHeader: "Bearer thread-token",
+            tools: agentTools(
+              [
+                {
+                  name: "settings",
+                  transport: {
+                    type: "http",
+                    url: "http://127.0.0.1/mcp/up/settings",
+                    headers: [{ name: "Authorization", value: "Bearer thread-token", sensitive: true }],
+                  },
+                },
+                {
+                  name: "executor",
+                  transport: {
+                    type: "http",
+                    url: "http://127.0.0.1/mcp/up/executor",
+                    headers: [{ name: "Authorization", value: "Bearer thread-token", sensitive: true }],
+                  },
+                },
+              ],
+              [],
+            ),
+          });
+
+          const instance = yield* createAntigravityCliInstance(
+            {
+              instanceId: antigravityInstanceId,
+              displayName: "Antigravity",
+              enabled: true,
+              config: antigravityConfig,
+            },
+            {
+              maintenance: makeManualOnlyProviderMaintenanceCapabilities({
+                provider: "antigravity" as never,
+                packageName: null,
+              }),
+              makeRuntime: (input) => {
+                captured.push({
+                  mcpServers: input.mcpServers,
+                  httpMcpServers: input.httpMcpServers,
+                  acpMcpServers: input.acpMcpServers,
+                });
+                return Effect.succeed({
+                  start: () =>
+                    Effect.succeed({
+                      sessionId: "ag-sess-1",
+                      initializeResult: { protocolVersion: 1, agentCapabilities: {} },
+                      sessionSetupResult: {},
+                    }),
+                  loadSession: () => Effect.die("unused"),
+                  resumeSession: () => Effect.die("unused"),
+                  forkSession: () => Effect.die("unused"),
+                  prompt: () => Effect.succeed({ stopReason: "end_turn" }),
+                  cancel: Effect.void,
+                  setModel: () => Effect.void,
+                  setSessionModel: () => Effect.void,
+                  setMode: () => Effect.void,
+                  setConfigOption: () => Effect.succeed({ configOptions: [] }),
+                  getConfigOptions: Effect.succeed([
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-4-neon",
+                      options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+                    },
+                  ]),
+                  getModeState: Effect.undefined,
+                  getModels: Effect.undefined,
+                  getEvents: () => Stream.empty,
+                  drainEvents: Effect.void,
+                  handleSessionUpdate: () => Effect.void,
+                  handleRequestPermission: () => Effect.void,
+                  handleReadTextFile: () => Effect.void,
+                  handleWriteTextFile: () => Effect.void,
+                  handleElicitation: () => Effect.void,
+                  handleMcpConnect: () => Effect.void,
+                  handleMcpMessage: () => Effect.void,
+                  handleMcpNotification: () => Effect.void,
+                  handleMcpDisconnect: () => Effect.void,
+                } as never);
+              },
+            },
+          );
+
+          const session = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId,
+            threadId: THREAD_ID,
+            modelSelection: { instanceId: antigravityInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: {
+              cwd: "/w/ws-1",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+          });
+          yield* session.ensureThread({
+            threadId: THREAD_ID,
+            modelSelection: { instanceId: antigravityInstanceId, model: "gemini-4-neon" },
+            runtimePolicy: {
+              cwd: "/w/ws-1",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+          });
+        }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.acpMcpServers).toEqual([]);
+      expect(captured[0]!.mcpServers).toEqual(captured[0]!.httpMcpServers);
+      expect(captured[0]!.httpMcpServers).toEqual([
+        {
+          type: "http",
+          name: "t3-code",
+          url: "https://t3flare.example/mcp",
+          headers: [
+            { name: "Authorization", value: "Bearer thread-token" },
+            { name: "t3-tool-exposure", value: "deferred-proxy" },
+          ],
+        },
+        {
+          type: "http",
+          name: "settings",
+          url: "https://t3flare.example/mcp/up/settings",
+          headers: [{ name: "Authorization", value: "Bearer thread-token" }],
+        },
+        {
+          type: "http",
+          name: "executor",
+          url: "https://t3flare.example/mcp/up/executor",
+          headers: [{ name: "Authorization", value: "Bearer thread-token" }],
+        },
+      ]);
+    } finally {
+      bindEnvironmentServices(previousServices as never);
+    }
+  });
 });
 
 describe("Pi CLI MCP gateway wiring", () => {

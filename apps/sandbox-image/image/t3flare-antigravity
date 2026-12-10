@@ -7,11 +7,6 @@
 #   `conversations/*.db`, `brain/`, and `annotations/` from `/workspace/.t3flare/antigravity` into ephemeral
 #   `$GEMINI_HOME/antigravity-acp`, and snapshots them back periodically (SQLite `VACUUM INTO`, never raw WAL symlinks
 #   on FUSE, and never auth files like `antigravity-oauth-token` or `plugin-secrets.json`).
-# - Lazy MCP configuration: in agy 1.5.19, ACP `session/new` `mcpServers` are eager-loaded into a ~48 KB budget and
-#   overflow tools are silently dropped, whereas Streamable HTTP entries in `$GEMINI_HOME/config/mcp_config.json` enable
-#   lazy loading (`call_mcp_tool`) with zero drops. Writes `$GEMINI_HOME/config/mcp_config.json` atomically at mode 0600
-#   from `T3_MCP_URL`/`T3_MCP_BEARER_TOKEN`/`T3_MCP_TOOL_EXPOSURE` using the pinned Node binary, then unsets all three
-#   variables before execing `antigravity` or starting the snapshot worker.
 # - API-key Handle handoff (ADR-0016): when `T3FLARE_MODEL_HANDLE` is present, passes it as `GEMINI_API_KEY` and unsets
 #   `T3FLARE_MODEL_HANDLE` before execing `antigravity`; the snapshot worker runs with neither variable. When
 #   `T3FLARE_MODEL_HANDLE` is absent (OAuth / Enterprise CLI sign-in), explicitly unsets `GEMINI_API_KEY` and
@@ -141,49 +136,7 @@ if [ -n "${T3FLARE_EXEC:-}" ] && [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ]
     -u T3FLARE_MODEL_HANDLE \
     -u GEMINI_API_KEY \
     -u T3FLARE_EXEC \
-    -u T3_MCP_URL \
-    -u T3_MCP_BEARER_TOKEN \
-    -u T3_MCP_TOOL_EXPOSURE \
     "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$acp_dir" </dev/null >/dev/null 2>&1 &
-fi
-
-# Materialize `$GEMINI_HOME/config/mcp_config.json` (mode 0600) from process env vars so `agy` lazy-loads `t3-code`
-# via `call_mcp_tool` instead of dropping overflow past the 48 KB ACP eager-loading budget. Run with `NODE_OPTIONS` and
-# `T3FLARE_MODEL_HANDLE` unset and stdout redirected so Owner Variables cannot affect this helper or corrupt ACP stdout.
-if [ -n "${GEMINI_HOME:-}" ] && [ "${1:-}" = acp ] && [ -n "${T3_MCP_URL:-}" ]; then
-  /usr/bin/env -u NODE_OPTIONS -u T3FLARE_MODEL_HANDLE /usr/local/share/mise/installs/node/26.13.0/bin/node -e '
-const crypto = require("node:crypto");
-const fs = require("node:fs");
-const path = require("node:path");
-const geminiHome = process.env.GEMINI_HOME;
-const servers = Object.create(null);
-const t3Url = process.env.T3_MCP_URL ?? "";
-const t3Token = process.env.T3_MCP_BEARER_TOKEN ?? "";
-const t3Exposure = process.env.T3_MCP_TOOL_EXPOSURE ?? "";
-if (/^https:\/\/[^/?#]+\/mcp$/.test(t3Url) && t3Token) {
-  const auth = /^Bearer\s+/i.test(t3Token) ? t3Token : `Bearer ${t3Token}`;
-  const headers = { Authorization: auth };
-  if (t3Exposure === "deferred" || t3Exposure === "deferred-proxy") {
-    headers["t3-tool-exposure"] = t3Exposure;
-  }
-  servers["t3-code"] = { url: t3Url, headers };
-}
-if (Object.keys(servers).length > 0) {
-  const dir = path.join(geminiHome, "config");
-  const target = path.join(dir, "mcp_config.json");
-  const tmp = `${target}.tmp.${crypto.randomBytes(8).toString("hex")}`;
-  try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmp, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-    fs.renameSync(tmp, target);
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch {}
-    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "ERR";
-    process.stderr.write(`t3flare-antigravity: failed to write mcp_config.json (${code})\n`);
-    process.exit(1);
-  }
-}
-' </dev/null >/dev/null
 fi
 
 relay_host=computer.internal
@@ -200,9 +153,6 @@ if [ -n "${T3FLARE_MODEL_HANDLE:-}" ]; then
   handle=$T3FLARE_MODEL_HANDLE
   exec /usr/bin/env \
     -u T3FLARE_MODEL_HANDLE \
-    -u T3_MCP_URL \
-    -u T3_MCP_BEARER_TOKEN \
-    -u T3_MCP_TOOL_EXPOSURE \
     GEMINI_API_KEY="$handle" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true \
     no_proxy="$lower" \
@@ -212,9 +162,6 @@ fi
 exec /usr/bin/env \
   -u GEMINI_API_KEY \
   -u GOOGLE_GEMINI_BASE_URL \
-  -u T3_MCP_URL \
-  -u T3_MCP_BEARER_TOKEN \
-  -u T3_MCP_TOOL_EXPOSURE \
   AGY_CLI_DISABLE_AUTO_UPDATE=true \
   no_proxy="$lower" \
   NO_PROXY="$upper" \
