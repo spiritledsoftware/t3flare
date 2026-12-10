@@ -23,7 +23,6 @@
 //
 // SPI-1176: without such an endpoint, either is refused, saying so.
 import { type EndpointApi, type ModelEndpoint, parseEndpointSlug } from "@t3flare/models/endpoints";
-import { parseMcpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import {
   ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE,
   type AntigravityRelayAuthMethod,
@@ -94,12 +93,6 @@ export interface AntigravityLaunchConfig {
    * with zero Model relay Handle or base URL override.
    */
   readonly authFiles?: Readonly<Record<string, string>>;
-  /**
-   * Whether to pass `T3_MCP_URL` / `T3_MCP_BEARER_TOKEN` / `T3_MCP_TOOL_EXPOSURE` so `t3flare-antigravity` writes
-   * `$GEMINI_HOME/config/mcp_config.json` (lazy MCP loading). Defaults to true; disposable model-refresh spawns pass
-   * `false`.
-   */
-  readonly includeT3Mcp?: boolean;
 }
 /**
  * The image's OpenCode key plugin (apps/sandbox-image/image/opencode-key-plugin): the process's model handle on each
@@ -171,8 +164,6 @@ export const CLAUDE_EXECUTABLE = "/opt/t3flare/claude/node_modules/@anthropic-ai
 
 /** t3's env keys these profiles read; everything else is dropped. */
 const READ_ENV = new Set(["T3CODE_THREAD_ID"]);
-/** Antigravity also reads `T3_MCP_URL`, `T3_MCP_BEARER_TOKEN` and `T3_MCP_TOOL_EXPOSURE` to materialize `$GEMINI_HOME/config/mcp_config.json`. */
-const ANTIGRAVITY_READ_ENV = new Set(["T3CODE_THREAD_ID", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "T3_MCP_TOOL_EXPOSURE"]);
 const dropped = (env: LaunchInput["env"], readEnv: ReadonlySet<string> = READ_ENV): ReadonlyArray<string> =>
   Object.keys(env).filter((key) => env[key] !== undefined && !readEnv.has(key));
 
@@ -555,31 +546,6 @@ export const antigravityProfileSettings = (
   return `${JSON.stringify({ auth: { type: config.authMethod }, ...(Object.keys(gcp).length > 0 ? { gcp } : {}) }, null, 1)}\n`;
 };
 
-/** Matches t3's public `/mcp` URL (same fail-closed boundary as `piLaunch` in `cliProfiles.ts`). */
-export const T3_MCP_URL_PATTERN = /^https:\/\/[^/?#]+\/mcp$/;
-
-/**
- * Process-scoped MCP environment variables handed to `t3flare-antigravity`, which writes `t3-code` into ephemeral
- * `$GEMINI_HOME/config/mcp_config.json` (mode 0600) and unsets all three before execing `antigravity`. Keeping the
- * token in env rather than `launch.files` keeps it out of `processCommand` argv, and using `mcp_config.json` avoids
- * `agy` 1.5.19's 48 KB ACP eager-loading drop cutoff. Disposable spawns (`includeT3Mcp: false`) receive no MCP vars.
- */
-const antigravityMcpEnv = (inputEnv: LaunchInput["env"], includeT3Mcp: boolean): Readonly<Record<string, string>> => {
-  if (!includeT3Mcp) return {};
-  const out: Record<string, string> = {};
-  const t3Url = inputEnv.T3_MCP_URL;
-  const t3Token = inputEnv.T3_MCP_BEARER_TOKEN;
-  const t3Exposure = parseMcpToolExposureMode(inputEnv.T3_MCP_TOOL_EXPOSURE);
-  if (typeof t3Url === "string" && T3_MCP_URL_PATTERN.test(t3Url) && typeof t3Token === "string" && t3Token !== "") {
-    out.T3_MCP_URL = t3Url;
-    out.T3_MCP_BEARER_TOKEN = t3Token;
-    if (t3Exposure !== undefined) {
-      out.T3_MCP_TOOL_EXPOSURE = t3Exposure;
-    }
-  }
-  return out;
-};
-
 const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer => {
   if (input.args.length !== 1 || input.args[0] !== "acp")
     return {
@@ -592,7 +558,6 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
   const home = homeOf(input.key);
   const geminiHome = `${home}/gemini`;
   const thread = input.env.T3CODE_THREAD_ID;
-  const mcpEnv = antigravityMcpEnv(input.env, config.includeT3Mcp !== false);
   const argv = [
     ANTIGRAVITY_EXECUTABLE,
     "acp",
@@ -619,9 +584,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
     }
     // Always record GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY as dropped for OAuth/Enterprise launches;
     // `t3flare-antigravity` also unsets both at Container exec time so Owner Variables cannot override routing.
-    const oauthDroppedEnv = [
-      ...new Set([...dropped(input.env, ANTIGRAVITY_READ_ENV), "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"]),
-    ];
+    const oauthDroppedEnv = [...new Set([...dropped(input.env), "GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"])];
     return {
       argv,
       env: {
@@ -630,7 +593,6 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
         LANG: "C.UTF-8",
         AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
         AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-        ...mcpEnv,
       },
       ...dotfilesLaunch("antigravity", home, context.dotfiles),
       files: [
@@ -663,7 +625,6 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
       GOOGLE_GEMINI_BASE_URL: modelRelayUrl(targetId),
-      ...mcpEnv,
     },
     // ADR-0047 §9: Owner's ~/.gemini/config/skills, AGENTS.md, GEMINI.md first; Environment skills merge on top.
     ...dotfilesLaunch("antigravity", home, context.dotfiles),
@@ -678,7 +639,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
     links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
     ...(thread === undefined ? {} : { thread }),
     modelRelay: [targetId],
-    droppedEnv: dropped(input.env, ANTIGRAVITY_READ_ENV),
+    droppedEnv: dropped(input.env),
   } satisfies Launch;
 };
 
