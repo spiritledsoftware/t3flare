@@ -63,6 +63,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -109,6 +110,7 @@ import {
   extractAntigravityUsageUpdateNotification,
   normalizeAntigravityUsageModel,
 } from "./antigravityUsage.ts";
+import { extractGatewayPrewarmTargets, McpGatewayPrewarmer } from "../../t3/mcpGatewayPrewarm.ts";
 import { mergeAcpMcpActivation } from "./acpDriver.ts";
 import { t3McpForCli } from "./relayedMcp.ts";
 import { CliSpawn, type CliSessions, wrapCliAdapter } from "./wrapper.ts";
@@ -540,6 +542,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
   const realMcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const gatewayPrewarmer = yield* McpGatewayPrewarmer;
 
   const settings = { ...config, enabled } satisfies AntigravitySettings;
   const isOAuth = isOAuthAuthMethod(settings.authMethod);
@@ -793,11 +796,20 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
         : undefined);
     // Forward `t3-code` (carrying `t3-tool-exposure: deferred-proxy`) and MCP gateway HTTP servers directly over ACP
     // `session/new` so `agy` preloads them synchronously before Turn 1 instead of racing `config/mcp_config.json`.
+    // Pre-warm external `/mcp/up/<name>` gateway handshakes in parallel with Container spawn so slow upstreams (>5 s)
+    // beat `agy`'s hard-coded 5 s `preloadMCPServers` deadline.
     const initialActivation = mergeAcpMcpActivation(t3Own, inputHttpMcpServers);
     const withActivation = (activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined) => ({
       ...activation,
       ...mergeAcpMcpActivation(t3Own, activation?.httpMcpServers ?? inputHttpMcpServers),
     });
+    const prewarmActivation = (servers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined): Effect.Effect<void> => {
+      const publicMcpUrl = safeServices()?.t3McpUrl?.();
+      if (typeof publicMcpUrl !== "string" || publicMcpUrl.length === 0) return Effect.void;
+      const targets = extractGatewayPrewarmTargets(servers, publicMcpUrl);
+      return targets.length === 0 ? Effect.void : gatewayPrewarmer.prewarm(targets);
+    };
+    const initialPrewarmFiber = yield* Effect.forkScoped(prewarmActivation(initialActivation.httpMcpServers));
     const spawnEnv: Record<string, string> = typeof threadId === "string" ? { T3CODE_THREAD_ID: threadId } : {};
 
     const rawRuntime =
@@ -857,18 +869,44 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
           Effect.flatMap((modeState) => rawRuntime.setMode(antigravitySessionMode(modeId, modeState))),
         ),
       start: () =>
-        rawRuntime
-          .start()
-          .pipe(
-            Effect.tapError((cause): Effect.Effect<void> =>
-              options.onAuthorizationUrl === undefined && isAntigravitySignInRequiredError(cause)
-                ? onAuthRequired
-                : Effect.void,
-            ),
+        Fiber.join(initialPrewarmFiber).pipe(
+          Effect.ignore,
+          Effect.andThen(
+            rawRuntime
+              .start()
+              .pipe(
+                Effect.tapError((cause): Effect.Effect<void> =>
+                  options.onAuthorizationUrl === undefined && isAntigravitySignInRequiredError(cause)
+                    ? onAuthRequired
+                    : Effect.void,
+                ),
+              ),
           ),
-      loadSession: (sessionId, activation) => rawRuntime.loadSession(sessionId, withActivation(activation)),
-      resumeSession: (sessionId, activation) => rawRuntime.resumeSession(sessionId, withActivation(activation)),
-      forkSession: (sessionId, activation, meta) => rawRuntime.forkSession(sessionId, withActivation(activation), meta),
+        ),
+      loadSession: (sessionId, activation) => {
+        const next = withActivation(activation);
+        return Fiber.join(initialPrewarmFiber).pipe(
+          Effect.ignore,
+          Effect.andThen(prewarmActivation(next.httpMcpServers)),
+          Effect.andThen(rawRuntime.loadSession(sessionId, next)),
+        );
+      },
+      resumeSession: (sessionId, activation) => {
+        const next = withActivation(activation);
+        return Fiber.join(initialPrewarmFiber).pipe(
+          Effect.ignore,
+          Effect.andThen(prewarmActivation(next.httpMcpServers)),
+          Effect.andThen(rawRuntime.resumeSession(sessionId, next)),
+        );
+      },
+      forkSession: (sessionId, activation, meta) => {
+        const next = withActivation(activation);
+        return Fiber.join(initialPrewarmFiber).pipe(
+          Effect.ignore,
+          Effect.andThen(prewarmActivation(next.httpMcpServers)),
+          Effect.andThen(rawRuntime.forkSession(sessionId, next, meta)),
+        );
+      },
     } satisfies typeof rawRuntime;
 
     // ADR-0051 §5, SPI-1464: record ACP usage ONLY for direct OAuth/Enterprise turns; `gemini-api-key` turns are

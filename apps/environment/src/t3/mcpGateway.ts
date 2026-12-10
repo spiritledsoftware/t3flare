@@ -44,6 +44,15 @@ import * as ProjectionStoreV2 from "t3/src/orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "t3/src/requestUrl.ts";
 import * as ServerSettings from "t3/src/serverSettings.ts";
 
+import {
+  makeMcpGatewayPrewarmer,
+  McpGatewayPrewarmer,
+  parseMcpPostBody,
+  WarmedMcpHandshakes,
+  WarmedMcpHandshakesService,
+  type PrewarmRouteHandle,
+} from "./mcpGatewayPrewarm.ts";
+
 /** The MCP Worker's `McpGatewayFetch` entrypoint, as bound on the Environment Worker (`MCP_GATEWAY`). */
 export interface McpGatewayFetchBinding {
   fetch(request: Request): Promise<Response>;
@@ -220,6 +229,7 @@ export const layerCloudMcpGateway = Layer.effectContext(
     const bindings = yield* Ref.make(new Map<ThreadId, StaticThreadBinding>());
     const policyEpoch = yield* Ref.make(yield* Deferred.make<void>());
     const serverEpochs = yield* Ref.make(new Map<string, Deferred.Deferred<void>>());
+    const warmed = new WarmedMcpHandshakes();
 
     const serverEpoch = Effect.fnUntraced(function* (name: string) {
       const known = (yield* Ref.get(serverEpochs)).get(name);
@@ -335,6 +345,7 @@ export const layerCloudMcpGateway = Layer.effectContext(
     });
 
     const bumpPolicyChanged = Effect.gen(function* () {
+      warmed.evictAll();
       const fresh = yield* Deferred.make<void>();
       const ended = yield* Ref.getAndSet(policyEpoch, fresh);
       yield* Deferred.succeed(ended, undefined);
@@ -350,15 +361,18 @@ export const layerCloudMcpGateway = Layer.effectContext(
       // after a mid-session OAuth sign-in rather than keeping a static-header server pinned to static headers.
       routes: base.routes,
       forgetThread: Effect.fn("CloudMcpGateway.forgetThread")(function* (threadId: ThreadId) {
+        warmed.evictThread(threadId);
         yield* removeWhere((candidate) => candidate === threadId);
         yield* base.forgetThread(threadId);
       }),
       revokeCredential: Effect.fn("CloudMcpGateway.revokeCredential")(function* (credentialId: string) {
+        warmed.evictCredential(credentialId);
         yield* removeWhere((_, binding) => binding.credentialId === credentialId);
         yield* base.revokeCredential(credentialId);
       }),
       policyChanged: bumpPolicyChanged,
       serverChanged: Effect.fn("CloudMcpGateway.serverChanged")(function* (name: string) {
+        warmed.evictServer(name);
         const ended = yield* Ref.modify(serverEpochs, (current) => {
           const next = new Map(current);
           next.delete(name);
@@ -392,9 +406,79 @@ export const layerCloudMcpGateway = Layer.effectContext(
       upstream: staticUpstream,
       isInternalSettings: isInternalSettingsRoute,
     });
-    return Context.make(McpGateway.McpGateway, gateway).pipe(Context.add(StaticHeaderMcpRoutes, staticRoutes));
+    return Context.make(McpGateway.McpGateway, gateway).pipe(
+      Context.add(StaticHeaderMcpRoutes, staticRoutes),
+      Context.add(WarmedMcpHandshakesService, warmed),
+    );
   }),
 ).pipe(Layer.provide(McpGateway.layer));
+
+/**
+ * Provides `McpGatewayPrewarmer` backed by `WarmedMcpHandshakesService` and `gatewayFetch`, so `AntigravityCliDriver`
+ * can warm slow external `/mcp/up/<name>` servers ahead of `agy`'s 5 s `session/new` preload deadline.
+ */
+export const layerCloudMcpGatewayPrewarmer = (
+  gatewayFetch: typeof globalThis.fetch,
+  options?: { readonly timeoutMs?: number; readonly now?: () => number },
+) =>
+  Layer.effect(
+    McpGatewayPrewarmer,
+    Effect.gen(function* () {
+      const store = yield* WarmedMcpHandshakesService;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const gateway = yield* McpGateway.McpGateway;
+      const staticRoutes = yield* StaticHeaderMcpRoutes;
+      const oauth = yield* McpClientOAuth.McpClientOAuth;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
+      const client = yield* HttpClient.HttpClient;
+
+      const stillAllowed = (threadId: ThreadId, upstream: McpGateway.McpGatewayUpstream) =>
+        Effect.gen(function* () {
+          return gatewayStillAllows(yield* settings.getSettings, yield* projections.getThreadShell(threadId), upstream);
+        }).pipe(Effect.orElseSucceed(() => false));
+
+      const resolveRoute = Effect.fn("CloudMcpGatewayPrewarmer.resolveRoute")(function* (
+        scope: McpThreadInvocationScope,
+        name: string,
+      ): Effect.fn.Return<PrewarmRouteHandle | undefined> {
+        const oauthRoute = yield* gateway.upstream(scope, name);
+        if (oauthRoute !== undefined) {
+          return {
+            kind: "oauth",
+            upstream: oauthRoute.upstream,
+            ended: oauthRoute.ended,
+            active: oauthRoute.active,
+            claimSession: oauthRoute.claimSession,
+            setSignInRequired: oauthRoute.setSignInRequired,
+          };
+        }
+        const staticRoute = yield* staticRoutes.upstream(scope, name);
+        if (staticRoute === undefined) return undefined;
+        if (name === SETTINGS_SERVER && isInternalSettingsUrl(staticRoute.upstream.transport.url)) return undefined;
+        if (yield* oauth.holdsToken(staticRoute.upstream)) return undefined;
+        return {
+          kind: "static",
+          upstream: staticRoute.upstream,
+          ended: staticRoute.ended,
+          active: staticRoute.active,
+          claimSession: staticRoute.claimSession,
+        };
+      });
+
+      return makeMcpGatewayPrewarmer({
+        store,
+        registry,
+        oauth,
+        client,
+        gatewayFetch,
+        resolveRoute,
+        stillAllowed,
+        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(options?.now === undefined ? {} : { now: options.now }),
+      });
+    }),
+  ).pipe(Layer.provide(FetchHttpClient.layer));
 
 class RequestTooLarge {
   readonly _tag = "RequestTooLarge";
@@ -449,8 +533,21 @@ export const layerCloudMcpGatewayHttp = (
           const gateway = yield* McpGateway.McpGateway;
           const oauth = yield* McpClientOAuth.McpClientOAuth;
           const staticRoutes = yield* StaticHeaderMcpRoutes;
+          const warmed = yield* WarmedMcpHandshakesService;
           const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
           const client = yield* HttpClient.HttpClient;
+
+          // Preserves `request`'s prototype chain so `DoHttpServer.settlerOf(request)` still finds its settler if a
+          // buffered POST misses the warmed handshake cache and falls back to stock `McpGatewayHttp`.
+          const replayableRequest = (
+            request: HttpServerRequest.HttpServerRequest,
+            body: Uint8Array,
+          ): HttpServerRequest.HttpServerRequest =>
+            Object.create(request, {
+              stream: { value: Stream.make(body), configurable: true },
+              arrayBuffer: { value: Effect.sync(() => body.slice().buffer), configurable: true },
+              text: { value: Effect.sync(() => new TextDecoder().decode(body)), configurable: true },
+            }) as HttpServerRequest.HttpServerRequest;
 
           const stillAllowed = (
             threadId: ThreadId,
@@ -664,19 +761,90 @@ export const layerCloudMcpGatewayHttp = (
                       const bearer = parseBearerToken(request) ?? "";
                       const scope = bearer.length > 0 ? yield* registry.resolve(bearer) : undefined;
                       if (scope !== undefined) {
+                        const threadId = scope.thread.threadId;
+                        const credentialId = scope.thread.providerSessionId;
                         // Prefer stock OAuth routing whenever an OAuth route or token is active so a server that gained
                         // an OAuth grant mid-session never stays pinned to static headers.
                         const oauthRoute = yield* gateway.upstream(scope, name);
-                        if (oauthRoute === undefined) {
-                          const route = yield* staticRoutes.upstream(scope, name);
-                          if (route !== undefined) {
-                            if (name === SETTINGS_SERVER && isInternalSettingsUrl(route.upstream.transport.url)) {
-                              return yield* handleInternalSettingsRoute(request, reqMethod, bearer, scope, route);
+                        const staticRoute =
+                          oauthRoute === undefined ? yield* staticRoutes.upstream(scope, name) : undefined;
+                        const isInternalSettings =
+                          staticRoute !== undefined &&
+                          name === SETTINGS_SERVER &&
+                          isInternalSettingsUrl(staticRoute.upstream.transport.url);
+
+                        if (isInternalSettings && staticRoute !== undefined) {
+                          return yield* handleInternalSettingsRoute(request, reqMethod, bearer, scope, staticRoute);
+                        }
+
+                        const staticActive =
+                          staticRoute !== undefined && !(yield* oauth.holdsToken(staticRoute.upstream));
+                        const activeRoute = oauthRoute ?? (staticActive ? staticRoute : undefined);
+
+                        if (reqMethod === "DELETE") {
+                          warmed.delete(threadId, credentialId, name);
+                        }
+
+                        let effectiveRequest = request;
+                        if (
+                          reqMethod === "POST" &&
+                          activeRoute !== undefined &&
+                          warmed.has(threadId, credentialId, name)
+                        ) {
+                          const incomingSessionId = request.headers[SESSION_HEADER];
+                          const routeOk =
+                            (yield* activeRoute.active) &&
+                            (yield* stillAllowed(threadId, activeRoute.upstream)) &&
+                            (incomingSessionId === undefined || activeRoute.ownsSession(incomingSessionId));
+                          if (!routeOk) {
+                            warmed.delete(threadId, credentialId, name);
+                          } else {
+                            const declared = Number(request.headers["content-length"] ?? "0");
+                            if (declared > MAX_REQUEST_BYTES) return HttpServerResponse.empty({ status: 413 });
+                            const read = yield* readBounded(request).pipe(
+                              Effect.asSome,
+                              Effect.catchTags({ RequestTooLarge: () => Effect.succeedNone }),
+                            );
+                            if (Option.isNone(read)) return HttpServerResponse.empty({ status: 413 });
+                            const body = read.value;
+                            const hit = warmed.consume(
+                              threadId,
+                              credentialId,
+                              name,
+                              incomingSessionId,
+                              parseMcpPostBody(body),
+                            );
+                            if (hit !== undefined) {
+                              const headers: Record<string, string> = {
+                                "cache-control": "no-store, no-transform",
+                                ...hit.headers,
+                              };
+                              return hit.body.byteLength === 0
+                                ? HttpServerResponse.empty({ status: hit.status, headers })
+                                : HttpServerResponse.uint8Array(hit.body, {
+                                    status: hit.status,
+                                    headers,
+                                    ...(headers["content-type"] ? { contentType: headers["content-type"] } : {}),
+                                  });
                             }
-                            if (!(yield* oauth.holdsToken(route.upstream))) {
-                              return yield* handleStaticRoute(request, reqMethod, bearer, scope, name, route);
-                            }
+                            effectiveRequest = replayableRequest(request, body);
                           }
+                        }
+
+                        if (oauthRoute === undefined && staticRoute !== undefined && staticActive) {
+                          return yield* handleStaticRoute(
+                            effectiveRequest,
+                            reqMethod,
+                            bearer,
+                            scope,
+                            name,
+                            staticRoute,
+                          );
+                        }
+                        if (effectiveRequest !== request) {
+                          return yield* invokeStock(effectiveRequest).pipe(
+                            Effect.provideService(HttpServerRequest.HttpServerRequest, effectiveRequest),
+                          );
                         }
                       }
                     }
