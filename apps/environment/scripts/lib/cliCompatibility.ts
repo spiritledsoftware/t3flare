@@ -10,6 +10,7 @@ const DRIVER_OF_CLI: Readonly<Record<UpdatableCli, ProviderDriverKind>> = {
   codex: ProviderDriverKind.make("codex"),
   pi: ProviderDriverKind.make("pi"),
   claude: ProviderDriverKind.make("claudeAgent"),
+  opencode: ProviderDriverKind.make("opencode"),
   antigravity: ProviderDriverKind.make("antigravity"),
 };
 

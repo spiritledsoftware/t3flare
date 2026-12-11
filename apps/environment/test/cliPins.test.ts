@@ -39,7 +39,7 @@ const antigravityManifest = (version: string, arch: "x64" | "arm64", build = AG_
 });
 
 const fakeIo = (antigravityVersion = "1.6.0"): PinIo => ({
-  sha256Of: async (url) => (url.includes("x86_64") ? A : B),
+  sha256Of: async (url) => (url.includes("x86_64") || url.includes("linux-x64") ? A : B),
   sha512Of: async (url) => (url.includes("linux-arm/") ? AG_SHA512_ARM64 : AG_SHA512_X64),
   fetchJson: async (url) =>
     url.endsWith("linux_arm64.json")
@@ -59,7 +59,7 @@ const fakeIo = (antigravityVersion = "1.6.0"): PinIo => ({
   npmView: () => "",
 });
 
-const pinned = async (cli: "codex" | "pi" | "antigravity", version: string): Promise<PinFiles> => {
+const pinned = async (cli: "codex" | "pi" | "opencode" | "antigravity", version: string): Promise<PinFiles> => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pins-"));
   for (const [file, text] of Object.entries(mainFiles)) {
     fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
@@ -106,6 +106,21 @@ describe("trusted CLI bump supply-chain security gate", () => {
       cliPinRefusal("codex", "0.169.0", mainFiles, {
         ...codex,
         [clisFile]: withClisFields(codex[clisFile], "opencode", { version: "9.9.9" }),
+      }),
+    ).toBeDefined();
+
+    const opencode = await pinned("opencode", "2.5.1");
+    expect(cliPinRefusal("opencode", "2.5.1", mainFiles, opencode)).toBeUndefined();
+    expect(
+      cliPinRefusal("opencode", "2.5.1", mainFiles, {
+        ...opencode,
+        [docker]: withDockerfileArg(opencode[docker], "OPENCODE_SHA256", "e".repeat(64)),
+      }),
+    ).toBeDefined();
+    expect(
+      cliPinRefusal("opencode", "2.5.1", mainFiles, {
+        ...opencode,
+        [clisFile]: withClisFields(opencode[clisFile], "codex", { version: "9.9.9" }),
       }),
     ).toBeDefined();
 
