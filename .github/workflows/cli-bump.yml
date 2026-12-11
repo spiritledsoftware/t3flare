@@ -1,9 +1,9 @@
 name: CLI bump
 
-# ADR-0037 (SPI-1465): move one CLI agent's pin in the Workspace image (the pi CLI, Codex, Claude Code or Antigravity)
-# to its newest version, check it against t3code's compatibility manifest and CLI manifest test, and land it. t3's
-# provider-update button dispatches it through the Environment DO (`t3flare-cli-update <cli>`), which finds the run by
-# its name, `CLI update <update_id>`.
+# ADR-0037 (SPI-1465; #278): move one CLI agent's pin in the Workspace image (the pi CLI, Codex, Claude Code, OpenCode
+# or Antigravity) to its newest version, check it against t3code's compatibility manifest and CLI manifest test, and
+# land it. t3's provider-update button dispatches it through the Environment DO (`t3flare-cli-update <cli>`), which
+# finds the run by its name, `CLI update <update_id>`.
 # `pnpm run cli-bump` (scripts/cli-bump.ts) does the work: a version equal to the pin ends the run as unchanged, and a
 # failure leaves the pin as it was. No live stage deploy or live CLI acceptance test runs here; `deploy-prod.yml` runs
 # `pnpm run check` and its read-only smoke check after `land.yml` fast-forwards `main`. Shares the `bump` concurrency
@@ -25,7 +25,7 @@ on:
       cli:
         description: "The CLI agent to bump"
         type: choice
-        options: [pi, codex, claude, antigravity]
+        options: [pi, codex, claude, opencode, antigravity]
       update_id:
         description: "The in-app Update's id, which names the run"
         required: false

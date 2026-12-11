@@ -1,17 +1,17 @@
 // @effect-diagnostics globalFetch:off globalDate:off globalTimers:off effectFnOpportunity:off cryptoRandomUUID:off
-// CLI updates from t3's stock provider-update button (ADR-0037; in-app updates plan D21, D22; SPI-1465): the pi CLI,
-// Codex, Claude Code and Antigravity each get a real `update` capability on a stage with an update target (D14;
-// docs/deploy.md), whose command is `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it through the
-// `ChildProcessSpawner`, which is our process router: it dispatches `cli-bump.yml` and blocks while it follows the run
-// (t3's 30-minute timeout). CI resolves the CLI's newest version, edits the image's pin, proves it on the `bump` stage
-// and lands it; the prod deploy restarts the Environment, and the card then shows the new version. A failed run exits 1
-// with its failed step and URL.
+// CLI updates from t3's stock provider-update button (ADR-0037; in-app updates plan D21, D22; SPI-1465; #278): the pi
+// CLI, Codex, Claude Code, OpenCode and Antigravity each get a real `update` capability on a stage with an update
+// target (D14; docs/deploy.md), whose command is `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it
+// through the `ChildProcessSpawner`, which is our process router: it dispatches `cli-bump.yml` and blocks while it
+// follows the run (t3's 30-minute timeout). CI resolves the CLI's newest version, edits the image's pin, proves it on
+// the `bump` stage and lands it; the prod deploy restarts the Environment, and the card then shows the new version. A
+// failed run exits 1 with its failed step and URL.
 //
 // `lookupLatestVersion` is the advisory the card compares the pin with (latest only; t3's `ProviderLatestVersions`
 // caches it): npm's `@openai/codex` (its versions are the `rust-v*` releases), `@earendil-works/pi-coding-agent`, the
-// `claudeCodeVersion` of the Claude Agent SDK the newest `@agentclientprotocol/claude-agent-acp` pins, and Google's
-// official Antigravity CLI `manifests/linux_amd64.json` validated with t3's `parseAntigravityCliRelease`. Pi Durable is
-// ours and has no update; OpenCode stays manual (its 2.x line is not on npm).
+// `claudeCodeVersion` of the Claude Agent SDK the newest `@agentclientprotocol/claude-agent-acp` pins, `@opencode/cli`
+// (OpenCode 2.x's npm package, whose versions are the `v*` GitHub releases), and Google's official Antigravity CLI
+// `manifests/linux_amd64.json` validated with t3's `parseAntigravityCliRelease`. Pi Durable is ours and has no update.
 import type { ProviderDriverKind, ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import {
@@ -60,6 +60,7 @@ const CLI_LABELS: Record<UpdatableCli, string> = {
   pi: "the pi CLI",
   codex: "Codex",
   claude: "Claude Code",
+  opencode: "OpenCode",
   antigravity: "Antigravity",
 };
 
@@ -95,6 +96,7 @@ export const lookupLatestCliVersion = async (
 ): Promise<string | null> => {
   try {
     if (cli === "codex") return stringField(await npmDocument(fetchFn, "@openai%2Fcodex/latest"), "version");
+    if (cli === "opencode") return stringField(await npmDocument(fetchFn, "@opencode%2Fcli/latest"), "version");
     if (cli === "pi")
       return stringField(await npmDocument(fetchFn, `${registryName(CLIS.pi.package)}/latest`), "version");
     if (cli === "antigravity") {

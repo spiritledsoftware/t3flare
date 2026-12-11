@@ -67,11 +67,12 @@ const NPM: Partial<Record<UpdatableCli, { readonly dir: string; readonly pkg: st
   claude: { dir: "apps/sandbox-image/image/claude", pkg: CLIS.claude.package },
 };
 
-/** The Dockerfile ARGs a CLI's bump sets (Codex and Antigravity are installed from release tarballs). */
+/** The Dockerfile ARGs a CLI's bump sets (Codex, OpenCode and Antigravity are installed from release tarballs). */
 const DOCKERFILE_ARGS: Record<UpdatableCli, ReadonlyArray<string>> = {
   codex: ["CODEX_VERSION", "CODEX_SHA256"],
   pi: [],
   claude: [],
+  opencode: ["OPENCODE_VERSION", "OPENCODE_SHA256"],
   antigravity: ["ANTIGRAVITY_VERSION", "ANTIGRAVITY_BUILD", "ANTIGRAVITY_SHA512"],
 };
 /** The fields of a CLI's entry in clis.ts its bump sets. */
@@ -79,6 +80,7 @@ const CLIS_FIELDS: Record<UpdatableCli, ReadonlyArray<string>> = {
   codex: ["version", "sha256", "sha256Arm64"],
   pi: ["version"],
   claude: ["version", "packageVersion", "sdkVersion"],
+  opencode: ["version", "sha256", "sha256Arm64"],
   antigravity: ["version", "build", "sha512", "sha512Arm64"],
 };
 
@@ -135,6 +137,12 @@ export const lockedVersion = (lockText: string, name: string): string | undefine
 export const codexTarballs = (version: string) => ({
   amd64: `https://github.com/openai/codex/releases/download/rust-v${version}/codex-x86_64-unknown-linux-musl.tar.gz`,
   arm64: `https://github.com/openai/codex/releases/download/rust-v${version}/codex-aarch64-unknown-linux-musl.tar.gz`,
+});
+
+/** The release tarballs of OpenCode `version` (amd64 for the Workspace image, arm64 for test:docker on an arm64 host). */
+export const opencodeTarballs = (version: string) => ({
+  amd64: `https://github.com/anomalyco/opencode/releases/download/v${version}/opencode-linux-x64.tar.gz`,
+  arm64: `https://github.com/anomalyco/opencode/releases/download/v${version}/opencode-linux-arm64.tar.gz`,
 });
 
 /** The six pinned files, by their path from the repo's root. */
@@ -197,6 +205,10 @@ export const cliPinRefusal = (
   if (cli === "codex" && args.CODEX_VERSION !== version)
     return `the Dockerfile's CODEX_VERSION is ${args.CODEX_VERSION}, not ${version}`;
   if (cli === "codex" && args.CODEX_SHA256 !== fields.sha256) return "the Dockerfile's CODEX_SHA256 is not clis.ts's";
+  if (cli === "opencode" && args.OPENCODE_VERSION !== version)
+    return `the Dockerfile's OPENCODE_VERSION is ${args.OPENCODE_VERSION}, not ${version}`;
+  if (cli === "opencode" && args.OPENCODE_SHA256 !== fields.sha256)
+    return "the Dockerfile's OPENCODE_SHA256 is not clis.ts's";
   if (cli === "antigravity" && args.ANTIGRAVITY_VERSION !== version)
     return `the Dockerfile's ANTIGRAVITY_VERSION is ${args.ANTIGRAVITY_VERSION}, not ${version}`;
   if (cli === "antigravity" && args.ANTIGRAVITY_BUILD !== fields.build)
@@ -265,10 +277,10 @@ export const defaultPinIo: PinIo = {
 };
 
 /**
- * Moves `cli`'s pin to `version` in the pinned files under `root`: Codex's ARGs and both tarballs' hashes; Antigravity's
- * ARGs and both platform manifests + verified SHA-512 tarball hashes; pi's or Claude's package.json and npm lock
- * (Claude's SDK follows the adapter, and Claude Code's version is the SDK's npm `claudeCodeVersion`); and clis.ts.
- * Returns the clis.ts fields it set.
+ * Moves `cli`'s pin to `version` in the pinned files under `root`: Codex's or OpenCode's ARGs and both tarballs'
+ * hashes; Antigravity's ARGs and both platform manifests + verified SHA-512 tarball hashes; pi's or Claude's
+ * package.json and npm lock (Claude's SDK follows the adapter, and Claude Code's version is the SDK's npm
+ * `claudeCodeVersion`); and clis.ts. Returns the clis.ts fields it set.
  */
 export const applyCliPin = async (
   root: string,
@@ -285,6 +297,13 @@ export const applyCliPin = async (
     const [amd64, arm64] = await Promise.all([io.sha256Of(tarballs.amd64), io.sha256Of(tarballs.arm64)]);
     edit(DOCKERFILE, (text) =>
       withDockerfileArg(withDockerfileArg(text, "CODEX_VERSION", version), "CODEX_SHA256", amd64),
+    );
+    fields = { version, sha256: amd64, sha256Arm64: arm64 };
+  } else if (cli === "opencode") {
+    const tarballs = opencodeTarballs(version);
+    const [amd64, arm64] = await Promise.all([io.sha256Of(tarballs.amd64), io.sha256Of(tarballs.arm64)]);
+    edit(DOCKERFILE, (text) =>
+      withDockerfileArg(withDockerfileArg(text, "OPENCODE_VERSION", version), "OPENCODE_SHA256", amd64),
     );
     fields = { version, sha256: amd64, sha256Arm64: arm64 };
   } else if (cli === "antigravity") {
@@ -340,9 +359,9 @@ export const applyCliPin = async (
 
 /** The npm package whose newest version an npm-distributed CLI bump pins. */
 export const latestPackageOf = (cli: Exclude<UpdatableCli, "antigravity">): string =>
-  cli === "codex" ? "@openai/codex" : NPM[cli]!.pkg;
+  cli === "codex" ? "@openai/codex" : cli === "opencode" ? "@opencode/cli" : NPM[cli]!.pkg;
 
-/** Resolves the newest version of `cli`: Google's manifest for Antigravity, npm `@latest` for Codex/pi/Claude. */
+/** Resolves the newest version of `cli`: Google's manifest for Antigravity, npm `@latest` for Codex/OpenCode/pi/Claude. */
 export const resolveLatestCliVersion = async (
   cli: UpdatableCli,
   io: Pick<PinIo, "fetchJson" | "npmView"> = defaultPinIo,

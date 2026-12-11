@@ -54,7 +54,7 @@ export const PINNED_FILES = ["package.json", "pnpm-workspace.yaml", "pnpm-lock.y
 export const T3_PIN_FILES = ["t3code", ...PINNED_FILES] as const;
 
 /** The CLI agents an Update can move: the one list (`cli-bump.yml`'s choices are checked against it). */
-export const UPDATABLE_CLIS = ["pi", "codex", "claude", "antigravity"] as const;
+export const UPDATABLE_CLIS = ["pi", "codex", "claude", "opencode", "antigravity"] as const;
 export type UpdatableCli = (typeof UPDATABLE_CLIS)[number];
 export const isUpdatableCli = (value: unknown): value is UpdatableCli =>
   typeof value === "string" && (UPDATABLE_CLIS as ReadonlyArray<string>).includes(value);
@@ -69,13 +69,14 @@ export const CLI_PIN_FILES = [
   "apps/sandbox-image/src/clis.ts",
 ] as const;
 
-/** A CLI's pin version as its bump names it: Codex's, pi's and Antigravity's own version, Claude's ACP adapter's. */
+/** A CLI's pin version as its bump names it: Codex's, pi's, OpenCode's and Antigravity's own version, Claude's ACP adapter's. */
 export const pinVersionOf = (
   cli: UpdatableCli,
   clis: {
     readonly codex: { readonly version: string };
     readonly pi: { readonly version: string };
     readonly claude: { readonly packageVersion: string };
+    readonly opencode: { readonly version: string };
     readonly antigravity: { readonly version: string };
   },
 ): string => (cli === "claude" ? clis.claude.packageVersion : clis[cli].version);
