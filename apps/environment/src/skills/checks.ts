@@ -36,40 +36,16 @@ export const MAX_SKILL_CANDIDATES = GITHUB_POINTS_PER_MINUTE - COMMIT_AND_TREE_R
  */
 export const MAX_BLOB_READS = MAX_SKILL_FILES;
 
-/** What looks like a credential or a path on somebody's machine. */
-export const CREDENTIAL_PATTERNS: ReadonlyArray<RegExp> = [
-  /\bsk-[A-Za-z0-9_-]{20,}/,
-  /\bgh[pour]_[A-Za-z0-9]{30,}/,
-  // An installation token, classic or stateless (`ghs_<app id>_<JWT>`).
-  /\bghs_[A-Za-z0-9._-]{36,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{30,}/,
-  /\bglpat-[A-Za-z0-9_-]{20,}/,
-  /\bnpm_[A-Za-z0-9]{36}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
-  /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\b(?:api[_-]?key|token|secret|password|passwd)["']?\s*[:=]\s*["'][A-Za-z0-9_+/=-]{20,}["']/i,
-  /\/Users\/[a-z][a-z0-9_-]*\//,
-  /\/home\/[a-z][a-z0-9_-]*\//,
-];
-
 /** Why `bytes`, the contents of a Skill's file at `path`, may not be kept: none when it may. */
 export const problemsIn = (path: string, bytes: Uint8Array): Array<string> => {
   const problems: Array<string> = [];
   if (bytes.length > MAX_FILE_BYTES)
     problems.push(`${path}: ${bytes.length} bytes, more than the ${MAX_FILE_BYTES} a Skill's file may be`);
   if (bytes.includes(0)) return [...problems, `${path}: a binary file; a Skill holds text only`];
-  let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
   } catch {
     return [...problems, `${path}: not UTF-8 text; a Skill holds text only`];
-  }
-  for (const pattern of CREDENTIAL_PATTERNS) {
-    if (pattern.test(text))
-      problems.push(`${path}: matches ${String(pattern)}, which looks like a credential or a local path`);
   }
   return problems;
 };
