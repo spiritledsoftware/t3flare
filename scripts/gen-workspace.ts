@@ -38,13 +38,15 @@ const ADJUSTED = ["packages", "patchedDependencies", "allowBuilds"] as const;
 // Ours, merged into t3's overrides.
 const OUR_OVERRIDES: Record<string, string> = {
   // Our core packages stay where Bun's per-name pins held them (plan §2.6's no-move rule; steps-evidence-1:docs/steps/pnpm/lock-diff.ts).
-  // wrangler and miniflare (tests only) ask for a newer workerd; the deploy uses @alchemy.run/cloudflare-runtime's.
+  // Held at miniflare's tested version (`1.20261026.1`); @alchemy.run/cloudflare-runtime@2.0.0-beta.88 asks for 1.20261117.1.
   workerd: "1.20261026.1",
   "@cloudflare/workers-types@^5.20261104.1": "5.20261108.1",
   // @alchemy.run/cloudflare's `~4.2.0`; t3 does not install it.
   "@effect/sql-d1": "4.2.0",
   // Cloudflare's shared `alchemy-state-store` runs v9, which requires alchemy >= 2.0.0-beta.88; t3code's catalog and
-  // `overrides.alchemy: "catalog:"` still point to 2.0.0-beta.85 (v8). Drop once t3code moves to >= 2.0.0-beta.88.
+  // `overrides.alchemy: "catalog:"` still point to 2.0.0-beta.85 (v8). Once t3code catches up, drop this override and
+  // revert `alchemy`, `@alchemy.run/cloudflare`, and `@distilled.cloud/cloudflare` in apps/environment/package.json and
+  // infra/package.json back to `"catalog:"`.
   alchemy: "2.0.0-beta.88",
   // just-bash (3.6.0, and 3.6.1, the latest) pins guarded-fetch 0.1.3, which pins undici 7.29.0: open Dependabot alerts
   // (< 7.30.1). 7.30.2 is the 7.x t3's graph already installs. Drop this once a just-bash release moves past them.
@@ -129,11 +131,15 @@ for (const key of t3Reachable) {
   }
 }
 
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const patchedDependencies: Record<string, string> = {};
 for (const [key, file] of Object.entries<string>(ws.patchedDependencies ?? {})) {
+  // When OUR_OVERRIDES pins a package to another exact version (e.g. alchemy 2.0.0-beta.88, which already absorbed t3's
+  // beta.85 Artifacts.cached patch), drop t3's old-version patch before round 1 of relock.ts so pnpm does not fail
+  // with ERR_PNPM_UNUSED_PATCH while reading the pre-relock lockfile.
   const name = nameOfKey(key);
   const override = OUR_OVERRIDES[name];
-  if (override !== undefined && /^\d/.test(override) && key !== `${name}@${override}`) continue;
+  if (override !== undefined && EXACT_VERSION.test(override) && key !== `${name}@${override}`) continue;
   if (installed.has(key)) patchedDependencies[key] = `${PREFIX}${file}`;
 }
 // Our own dependency patches (`patches/deps/<scope>__<name>@<version>.patch`): not t3 Patches (ADR-0001 counts those).

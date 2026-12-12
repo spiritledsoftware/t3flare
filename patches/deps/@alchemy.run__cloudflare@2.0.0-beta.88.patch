@@ -1,7 +1,7 @@
-diff --git i/lib/Containers/DurableObjectApplication.d.ts w/lib/Containers/DurableObjectApplication.d.ts
-index 6f96103..ed71e2a 100644
---- i/lib/Containers/DurableObjectApplication.d.ts
-+++ w/lib/Containers/DurableObjectApplication.d.ts
+diff --git a/lib/Containers/DurableObjectApplication.d.ts b/lib/Containers/DurableObjectApplication.d.ts
+index 6f9610392577eedb212e37a1b01cb868cbcc59c0..ed71e2a05818eae1113ef1334244495da16c4184 100644
+--- a/lib/Containers/DurableObjectApplication.d.ts
++++ b/lib/Containers/DurableObjectApplication.d.ts
 @@ -69,6 +69,15 @@ export declare const declareDurableObjectApplication: (worker: {
  export declare const retryNamespacePropagation: <A, E extends {
      readonly _tag: string;
@@ -18,10 +18,10 @@ index 6f96103..ed71e2a 100644
  export declare const LiveDurableObjectApplicationProvider: () => import("effect/Layer").Layer<Provider.Provider<DurableObjectApplication>, never, CloudflareEnvironment | import("alchemy").Stack | import("alchemy").Stage | Containers.CloudflareOpContext>;
  /**
   * Local (dev) provider: `alchemy dev` runs every image through workerd and
-diff --git i/lib/Containers/DurableObjectApplication.js w/lib/Containers/DurableObjectApplication.js
-index 3c8ac8f..9a9c0eb 100644
---- i/lib/Containers/DurableObjectApplication.js
-+++ w/lib/Containers/DurableObjectApplication.js
+diff --git a/lib/Containers/DurableObjectApplication.js b/lib/Containers/DurableObjectApplication.js
+index 3c8ac8f46804dabf15619dadb6345cced9a12d50..9a9c0eb8c846f8421047bd418cd7214b077e90ee 100644
+--- a/lib/Containers/DurableObjectApplication.js
++++ b/lib/Containers/DurableObjectApplication.js
 @@ -56,6 +56,31 @@ export const retryNamespacePropagation = (effect) => effect.pipe(Effect.tapError
      schedule: Schedule.spaced("2 seconds"),
      times: 15,
@@ -79,10 +79,10 @@ index 3c8ac8f..9a9c0eb 100644
          }
          yield* assertServesNamespace(application);
          // 3. Sync declared settings and reset settings no Container declares anymore.
-diff --git i/lib/Workers/WorkerProvider.d.ts w/lib/Workers/WorkerProvider.d.ts
-index 7275d49..67f7e82 100644
---- i/lib/Workers/WorkerProvider.d.ts
-+++ w/lib/Workers/WorkerProvider.d.ts
+diff --git a/lib/Workers/WorkerProvider.d.ts b/lib/Workers/WorkerProvider.d.ts
+index 7275d49dc46ab8b844b5ddbf49513862a57c27d6..67f7e827f16fb319cbc2c8a7b3d47a5ff1fe06a2 100644
+--- a/lib/Workers/WorkerProvider.d.ts
++++ b/lib/Workers/WorkerProvider.d.ts
 @@ -242,6 +242,18 @@ export interface ResolvedWorkersDev {
      enabled: boolean;
      previewsEnabled: boolean;
@@ -102,10 +102,10 @@ index 7275d49..67f7e82 100644
  /**
   * Resolve the `workersDev` prop to its full shape. `true` / omitted means
   * "default workers.dev behavior" (stable URL + version previews), `false`
-diff --git i/lib/Workers/WorkerProvider.js w/lib/Workers/WorkerProvider.js
-index df8c47c..3217138 100644
---- i/lib/Workers/WorkerProvider.js
-+++ w/lib/Workers/WorkerProvider.js
+diff --git a/lib/Workers/WorkerProvider.js b/lib/Workers/WorkerProvider.js
+index df8c47c7372fa1f523df49de823ced71c357000c..3217138f6d8560883dc6fcc62c2870e045c98ec8 100644
+--- a/lib/Workers/WorkerProvider.js
++++ b/lib/Workers/WorkerProvider.js
 @@ -641,6 +641,20 @@ const bindingTargetNotFoundRetrySchedule = () => Schedule.max([Schedule.fixed("2
   */
  const isScriptPutTransportError = (e) => isHttpClientError(e) && e.reason._tag === "TransportError";
@@ -144,10 +144,10 @@ index df8c47c..3217138 100644
              const active = deployments[0];
              deploymentId = active?.id;
              versionId = active?.versions.find((version) => version.percentage === 100)?.versionId;
-diff --git i/src/Containers/DurableObjectApplication.ts w/src/Containers/DurableObjectApplication.ts
-index 4149259..b674a17 100644
---- i/src/Containers/DurableObjectApplication.ts
-+++ w/src/Containers/DurableObjectApplication.ts
+diff --git a/src/Containers/DurableObjectApplication.ts b/src/Containers/DurableObjectApplication.ts
+index 414925936b8a515c89a31d59a8f467ba4a7a3d92..b674a1721dfe53e911868fe01c02b1384e03540c 100644
+--- a/src/Containers/DurableObjectApplication.ts
++++ b/src/Containers/DurableObjectApplication.ts
 @@ -151,6 +151,45 @@ export const retryNamespacePropagation = <A, E extends { readonly _tag: string }
      }),
    );
@@ -240,10 +240,10 @@ index 4149259..b674a17 100644
          ).pipe(Effect.catchTag("DurableObjectAlreadyHasApplication", () => getApplication));
        }
        yield* assertServesNamespace(application);
-diff --git i/src/Workers/WorkerProvider.ts w/src/Workers/WorkerProvider.ts
-index 6919ec4..c898c1d 100644
---- i/src/Workers/WorkerProvider.ts
-+++ w/src/Workers/WorkerProvider.ts
+diff --git a/src/Workers/WorkerProvider.ts b/src/Workers/WorkerProvider.ts
+index 6919ec467d80e68e97ec71a56473492a7de149ef..c898c1d62e79c61941c2ac69231033c58f1e6ed0 100644
+--- a/src/Workers/WorkerProvider.ts
++++ b/src/Workers/WorkerProvider.ts
 @@ -855,6 +855,26 @@ const isScriptPutTransportError = (e: { _tag?: string }): boolean =>
  const retryableScriptPut = (e: Parameters<typeof isBindingTargetNotFound>[0]): boolean =>
    isBindingTargetNotFound(e) || isScriptPutTransportError(e);
