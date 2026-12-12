@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse, stringify } from "yaml";
-import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName } from "./lock.ts";
+import { bareKey, closure, depPatchKey, nameOfKey, providedPackageNames, readLock, versionsByName } from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const t3 = path.join(root, "t3code");
@@ -41,8 +41,11 @@ const OUR_OVERRIDES: Record<string, string> = {
   // wrangler and miniflare (tests only) ask for a newer workerd; the deploy uses @alchemy.run/cloudflare-runtime's.
   workerd: "1.20261026.1",
   "@cloudflare/workers-types@^5.20261104.1": "5.20261108.1",
-  // @alchemy.run/cloudflare's `^4.1.0`; t3 does not install it.
-  "@effect/sql-d1": "4.1.1",
+  // @alchemy.run/cloudflare's `~4.2.0`; t3 does not install it.
+  "@effect/sql-d1": "4.2.0",
+  // Cloudflare's shared `alchemy-state-store` runs v9, which requires alchemy >= 2.0.0-beta.88; t3code's catalog and
+  // `overrides.alchemy: "catalog:"` still point to 2.0.0-beta.85 (v8). Drop once t3code moves to >= 2.0.0-beta.88.
+  alchemy: "2.0.0-beta.88",
   // just-bash (3.6.0, and 3.6.1, the latest) pins guarded-fetch 0.1.3, which pins undici 7.29.0: open Dependabot alerts
   // (< 7.30.1). 7.30.2 is the 7.x t3's graph already installs. Drop this once a just-bash release moves past them.
   "guarded-fetch>undici": "7.30.2",
@@ -128,6 +131,9 @@ for (const key of t3Reachable) {
 
 const patchedDependencies: Record<string, string> = {};
 for (const [key, file] of Object.entries<string>(ws.patchedDependencies ?? {})) {
+  const name = nameOfKey(key);
+  const override = OUR_OVERRIDES[name];
+  if (override !== undefined && /^\d/.test(override) && key !== `${name}@${override}`) continue;
   if (installed.has(key)) patchedDependencies[key] = `${PREFIX}${file}`;
 }
 // Our own dependency patches (`patches/deps/<scope>__<name>@<version>.patch`): not t3 Patches (ADR-0001 counts those).

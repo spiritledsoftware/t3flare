@@ -1,8 +1,8 @@
-diff --git a/lib/Containers/DurableObjectApplication.d.ts b/lib/Containers/DurableObjectApplication.d.ts
-index 2df91cb52ee9763562b723b3333106805ed38c7b..fc3b7f00f16fbb59a237b6d336f66a2d61002ea5 100644
---- a/lib/Containers/DurableObjectApplication.d.ts
-+++ b/lib/Containers/DurableObjectApplication.d.ts
-@@ -74,6 +74,15 @@ export declare const declareDurableObjectApplication: (worker: {
+diff --git i/lib/Containers/DurableObjectApplication.d.ts w/lib/Containers/DurableObjectApplication.d.ts
+index 6f96103..ed71e2a 100644
+--- i/lib/Containers/DurableObjectApplication.d.ts
++++ w/lib/Containers/DurableObjectApplication.d.ts
+@@ -69,6 +69,15 @@ export declare const declareDurableObjectApplication: (worker: {
  export declare const retryNamespacePropagation: <A, E extends {
      readonly _tag: string;
  }, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
@@ -18,11 +18,11 @@ index 2df91cb52ee9763562b723b3333106805ed38c7b..fc3b7f00f16fbb59a237b6d336f66a2d
  export declare const LiveDurableObjectApplicationProvider: () => import("effect/Layer").Layer<Provider.Provider<DurableObjectApplication>, never, CloudflareEnvironment | import("alchemy").Stack | import("alchemy").Stage | Containers.CloudflareOpContext>;
  /**
   * Local (dev) provider: `alchemy dev` runs every image through workerd and
-diff --git a/lib/Containers/DurableObjectApplication.js b/lib/Containers/DurableObjectApplication.js
-index 776d8b751d189973d50d50850c44bbf66ed6d428..d677ffbecbfbbb32f7cf742f135e53148cd1479b 100644
---- a/lib/Containers/DurableObjectApplication.js
-+++ b/lib/Containers/DurableObjectApplication.js
-@@ -35,6 +35,31 @@ export const retryNamespacePropagation = (effect) => effect.pipe(Effect.tapError
+diff --git i/lib/Containers/DurableObjectApplication.js w/lib/Containers/DurableObjectApplication.js
+index 3c8ac8f..9a9c0eb 100644
+--- i/lib/Containers/DurableObjectApplication.js
++++ w/lib/Containers/DurableObjectApplication.js
+@@ -56,6 +56,31 @@ export const retryNamespacePropagation = (effect) => effect.pipe(Effect.tapError
      schedule: Schedule.spaced("2 seconds"),
      times: 15,
  }));
@@ -54,9 +54,9 @@ index 776d8b751d189973d50d50850c44bbf66ed6d428..d677ffbecbfbbb32f7cf742f135e5314
  /** Whether an application id names a created, live application (not a placeholder). */
  const isLiveApplication = (id) => !!id && isLiveId(id);
  /** The one namespace every bound Container attaches the application to. */
-@@ -170,7 +195,14 @@ export const LiveDurableObjectApplicationProvider = () => Provider.succeed(Durab
-         // 2. Ensure
-         if (!application) {
+@@ -197,7 +222,14 @@ export const LiveDurableObjectApplicationProvider = () => Provider.succeed(Durab
+             // Durable Objects and their storage stay where they are.
+             yield* releaseFleetApplication(accountId, durableObjects.namespaceId, session);
              yield* session.note(`Creating container application ${name}...`);
 -            application = yield* retryNamespacePropagation(Containers.createDurableObjectContainerApplication({
 +            let waitNoted = false;
@@ -70,7 +70,7 @@ index 776d8b751d189973d50d50850c44bbf66ed6d428..d677ffbecbfbbb32f7cf742f135e5314
                  accountId,
                  name,
                  schedulingPolicy: "durable_object",
-@@ -182,7 +214,7 @@ export const LiveDurableObjectApplicationProvider = () => Provider.succeed(Durab
+@@ -209,7 +241,7 @@ export const LiveDurableObjectApplicationProvider = () => Provider.succeed(Durab
                          : {}),
                  },
                  observability: settings.observability,
@@ -79,11 +79,11 @@ index 776d8b751d189973d50d50850c44bbf66ed6d428..d677ffbecbfbbb32f7cf742f135e5314
          }
          yield* assertServesNamespace(application);
          // 3. Sync declared settings and reset settings no Container declares anymore.
-diff --git a/lib/Workers/WorkerProvider.d.ts b/lib/Workers/WorkerProvider.d.ts
-index 52242eaa539ecbf77a7b6211103d875b56eaf4b5..e7b1fe9ab90acf14f1c96449989a30e4b56e89d2 100644
---- a/lib/Workers/WorkerProvider.d.ts
-+++ b/lib/Workers/WorkerProvider.d.ts
-@@ -208,6 +208,18 @@ export interface ResolvedWorkersDev {
+diff --git i/lib/Workers/WorkerProvider.d.ts w/lib/Workers/WorkerProvider.d.ts
+index 7275d49..67f7e82 100644
+--- i/lib/Workers/WorkerProvider.d.ts
++++ w/lib/Workers/WorkerProvider.d.ts
+@@ -242,6 +242,18 @@ export interface ResolvedWorkersDev {
      enabled: boolean;
      previewsEnabled: boolean;
  }
@@ -102,11 +102,11 @@ index 52242eaa539ecbf77a7b6211103d875b56eaf4b5..e7b1fe9ab90acf14f1c96449989a30e4
  /**
   * Resolve the `workersDev` prop to its full shape. `true` / omitted means
   * "default workers.dev behavior" (stable URL + version previews), `false`
-diff --git a/lib/Workers/WorkerProvider.js b/lib/Workers/WorkerProvider.js
-index dfb1556eb8940a581533238bb7518ebd11cc3abc..8a30114df4d61cd7ad83f7dd758a04ad96871ded 100644
---- a/lib/Workers/WorkerProvider.js
-+++ b/lib/Workers/WorkerProvider.js
-@@ -591,6 +591,20 @@ const bindingTargetNotFoundRetrySchedule = () => Schedule.max([Schedule.fixed("2
+diff --git i/lib/Workers/WorkerProvider.js w/lib/Workers/WorkerProvider.js
+index df8c47c..3217138 100644
+--- i/lib/Workers/WorkerProvider.js
++++ w/lib/Workers/WorkerProvider.js
+@@ -641,6 +641,20 @@ const bindingTargetNotFoundRetrySchedule = () => Schedule.max([Schedule.fixed("2
   */
  const isScriptPutTransportError = (e) => isHttpClientError(e) && e.reason._tag === "TransportError";
  const retryableScriptPut = (e) => isBindingTargetNotFound(e) || isScriptPutTransportError(e);
@@ -127,23 +127,28 @@ index dfb1556eb8940a581533238bb7518ebd11cc3abc..8a30114df4d61cd7ad83f7dd758a04ad
  /**
   * Upsert a Worker script, routing to the dispatch-namespace endpoint when
   * `dispatchNamespace` is set. The metadata/files contract is identical, and
-@@ -3339,10 +3353,7 @@ export const LiveWorkerProvider = () => Provider.effect(Worker, Effect.gen(funct
+@@ -3533,15 +3547,7 @@ export const LiveWorkerProvider = () => Provider.effect(Worker, Effect.gen(funct
              ? yield* reconcileCrons(name, desiredCrons, previousCrons, session)
              : [];
          if (!dispatchNamespace && versionId === undefined) {
--            const { deployments } = yield* workers.listScriptDeployments({
--                accountId,
--                scriptName: name,
--            });
+-            // Same eventual-consistency window as `setWorkerSubdomain`: on a
+-            // Worker's first deploy, GET /deployments can still return
+-            // `WorkerNotFound` (code 10007) after `putScript` succeeded (#2999).
+-            const { deployments } = yield* workers
+-                .listScriptDeployments({ accountId, scriptName: name })
+-                .pipe(Effect.retry({
+-                while: (error) => error._tag === "WorkerNotFound",
+-                schedule: Schedule.max([Schedule.exponential(200), Schedule.recurs(8)]),
+-            }));
 +            const { deployments } = yield* retryDeploymentsRead(workers.listScriptDeployments({ accountId, scriptName: name }));
              const active = deployments[0];
              deploymentId = active?.id;
              versionId = active?.versions.find((version) => version.percentage === 100)?.versionId;
-diff --git a/src/Containers/DurableObjectApplication.ts b/src/Containers/DurableObjectApplication.ts
-index 3174998ff84a2db3602fb4f52b7a7cc6435f9393..5bed56779dd61fbf2c0d17ae5319a49268ac402e 100644
---- a/src/Containers/DurableObjectApplication.ts
-+++ b/src/Containers/DurableObjectApplication.ts
-@@ -113,6 +113,45 @@ export const retryNamespacePropagation = <A, E extends { readonly _tag: string }
+diff --git i/src/Containers/DurableObjectApplication.ts w/src/Containers/DurableObjectApplication.ts
+index 4149259..b674a17 100644
+--- i/src/Containers/DurableObjectApplication.ts
++++ w/src/Containers/DurableObjectApplication.ts
+@@ -151,6 +151,45 @@ export const retryNamespacePropagation = <A, E extends { readonly _tag: string }
      }),
    );
  
@@ -189,9 +194,9 @@ index 3174998ff84a2db3602fb4f52b7a7cc6435f9393..5bed56779dd61fbf2c0d17ae5319a492
  /** Whether an application id names a created, live application (not a placeholder). */
  const isLiveApplication = (id: string | undefined): id is string => !!id && isLiveId(id);
  
-@@ -292,20 +331,31 @@ export const LiveDurableObjectApplicationProvider = () =>
-       // 2. Ensure
-       if (!application) {
+@@ -336,20 +375,31 @@ export const LiveDurableObjectApplicationProvider = () =>
+         // Durable Objects and their storage stay where they are.
+         yield* releaseFleetApplication(accountId, durableObjects.namespaceId, session);
          yield* session.note(`Creating container application ${name}...`);
 -        application = yield* retryNamespacePropagation(
 -          Containers.createDurableObjectContainerApplication({
@@ -235,11 +240,11 @@ index 3174998ff84a2db3602fb4f52b7a7cc6435f9393..5bed56779dd61fbf2c0d17ae5319a492
          ).pipe(Effect.catchTag("DurableObjectAlreadyHasApplication", () => getApplication));
        }
        yield* assertServesNamespace(application);
-diff --git a/src/Workers/WorkerProvider.ts b/src/Workers/WorkerProvider.ts
-index 90aabe32b61600c3a9f5c8855f2f1b7dc9607009..a18fdf069e54a6852da09d5fff2282621a139028 100644
---- a/src/Workers/WorkerProvider.ts
-+++ b/src/Workers/WorkerProvider.ts
-@@ -787,6 +787,26 @@ const isScriptPutTransportError = (e: { _tag?: string }): boolean =>
+diff --git i/src/Workers/WorkerProvider.ts w/src/Workers/WorkerProvider.ts
+index 6919ec4..c898c1d 100644
+--- i/src/Workers/WorkerProvider.ts
++++ w/src/Workers/WorkerProvider.ts
+@@ -855,6 +855,26 @@ const isScriptPutTransportError = (e: { _tag?: string }): boolean =>
  const retryableScriptPut = (e: Parameters<typeof isBindingTargetNotFound>[0]): boolean =>
    isBindingTargetNotFound(e) || isScriptPutTransportError(e);
  
@@ -266,14 +271,21 @@ index 90aabe32b61600c3a9f5c8855f2f1b7dc9607009..a18fdf069e54a6852da09d5fff228262
  /**
   * Upsert a Worker script, routing to the dispatch-namespace endpoint when
   * `dispatchNamespace` is set. The metadata/files contract is identical, and
-@@ -4328,10 +4348,9 @@ export const LiveWorkerProvider = () =>
+@@ -4571,17 +4591,9 @@ export const LiveWorkerProvider = () =>
              ? yield* reconcileCrons(name, desiredCrons, previousCrons, session)
              : [];
          if (!dispatchNamespace && versionId === undefined) {
--          const { deployments } = yield* workers.listScriptDeployments({
--            accountId,
--            scriptName: name,
--          });
+-          // Same eventual-consistency window as `setWorkerSubdomain`: on a
+-          // Worker's first deploy, GET /deployments can still return
+-          // `WorkerNotFound` (code 10007) after `putScript` succeeded (#2999).
+-          const { deployments } = yield* workers
+-            .listScriptDeployments({ accountId, scriptName: name })
+-            .pipe(
+-              Effect.retry({
+-                while: (error) => error._tag === "WorkerNotFound",
+-                schedule: Schedule.max([Schedule.exponential(200), Schedule.recurs(8)]),
+-              }),
+-            );
 +          const { deployments } = yield* retryDeploymentsRead(
 +            workers.listScriptDeployments({ accountId, scriptName: name }),
 +          );

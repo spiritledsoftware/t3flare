@@ -40,16 +40,16 @@
     "t3": "workspace:*"
   },
   "devDependencies": {
-    "@alchemy.run/cloudflare": "catalog:",
-    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.85",
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.88",
     "@cloudflare/vitest-plugin": "1.5.1",
     "@cloudflare/workers-types": "^5.20261104.1",
-    "@distilled.cloud/cloudflare": "catalog:",
+    "@distilled.cloud/cloudflare": "1.0.0-rc.23",
     "@t3flare/sandbox-image": "workspace:*",
     "@types/node": "catalog:",
-    "alchemy": "catalog:",
+    "alchemy": "2.0.0-beta.88",
     "playwright-core": "1.64.1",
-    "rolldown": "1.2.13",
+    "rolldown": "1.2.16",
     "vitest": "*",
     "wrangler": "4.157.0"
   }

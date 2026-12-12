@@ -139,7 +139,7 @@ overrides:
   micromark-extension-llm-math: 3.1.0
   micromark: 4.0.2
   mdast-util-to-hast: 13.2.1
-  alchemy: "catalog:"
+  alchemy: 2.0.0-beta.88
   expo-audio: 58.0.12
   expo-network: 58.0.5
   "@clerk/expo-native-components": 1.0.0
@@ -223,7 +223,7 @@ overrides:
   "@vercel/config>zod": 4.6.7
   workerd: 1.20261026.1
   "@cloudflare/workers-types@^5.20261104.1": 5.20261108.1
-  "@effect/sql-d1": 4.1.1
+  "@effect/sql-d1": 4.2.0
   guarded-fetch>undici: 7.30.2
   vitest: 5.1.2
   oxlint: 1.96.0
@@ -476,12 +476,11 @@ patchedDependencies:
   "@muse-code/sdk@1.4.6": t3code/patches/@muse-code__sdk@1.4.6.patch
   "@effect/platform-node-shared@4.2.0": t3code/patches/@effect__platform-node-shared@4.2.0.patch
   "@cursor/sdk@1.5.5": t3code/patches/@cursor__sdk@1.5.5.patch
-  alchemy@2.0.0-beta.85: t3code/patches/alchemy@2.0.0-beta.85.patch
   effect@4.2.0: t3code/patches/effect@4.2.0.patch
   "@vitest/browser@5.1.2": t3code/patches/@vitest__browser@5.1.2.patch
   "@zip.js/zip.js@2.25.0": t3code/patches/@zip.js__zip.js@2.25.0.patch
   "@opencode-ai/sdk@1.15.13": t3code/patches/@opencode-ai__sdk@1.15.13.patch
-  "@alchemy.run/cloudflare@2.0.0-beta.85": patches/deps/@alchemy.run__cloudflare@2.0.0-beta.85.patch
+  "@alchemy.run/cloudflare@2.0.0-beta.88": patches/deps/@alchemy.run__cloudflare@2.0.0-beta.88.patch
   "@cloudflare/computer@0.11.2": patches/deps/@cloudflare__computer@0.11.2.patch
   "@earendil-works/pi-durable@1.5.0": patches/deps/@earendil-works__pi-durable@1.5.0.patch
 strictPeerDependencies: true
