@@ -66,8 +66,8 @@ build time. This repository does not include them; each is under its own licence
 
 - Source: <https://github.com/alchemy-run/alchemy>
 - Licence: Apache License 2.0
-- Files: `patches/deps/@alchemy.run__cloudflare@2.0.0-beta.85.patch`, a patch to `@alchemy.run/cloudflare`
-  2.0.0-beta.85. The patch itself shows what changed.
+- Files: `patches/deps/@alchemy.run__cloudflare@2.0.0-beta.88.patch`, a patch to `@alchemy.run/cloudflare`
+  2.0.0-beta.88. The patch itself shows what changed.
 
 ## Licence texts
 
