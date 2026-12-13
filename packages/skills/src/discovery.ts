@@ -110,13 +110,19 @@ export const listingStopped = (listing: DirectoryListing, maxEntries: number): s
       : `its listing stopped at ${listing.entries.length.toLocaleString("en-US")} entries, at its bound of ${LISTING_BOUNDS}; any past them are not found`;
 
 /**
- * t3's mention token, copied from `SKILL_TOKEN_REGEX` in `t3code/packages/shared/src/inlineSkills.ts` (its
- * `matchInlineSkills`): a currency sign after whitespace or the start, then a name with an alphanumeric first
- * character and a letter, not number-like (`5k`, `2e5`). Copied, not imported, so the agents Worker loads no t3 code;
- * `apps/environment/test/skillExpansion.test.ts` pins it to t3's.
+ * t3's mention token, copied from `SKILL_MENTION_PATTERN` in `t3code/packages/shared/src/composerInlineTokens.ts` (used
+ * by `inlineSkills.ts`'s `matchInlineSkills`): a currency sign after whitespace, start, script punctuation or emphasis
+ * markers, then a name with an alphanumeric first character and a letter, not money-like (`5k`, `40mn`, `50-100k`),
+ * followed by a trailing boundary. Copied, not imported, so the agents Worker loads no t3 code;
+ * `apps/environment/test/skillExpansion.test.ts` pins it to t3's `SKILL_MENTION_PATTERN`.
  */
-export const SKILL_TOKEN_REGEX =
-  /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
+const SCRIPT_PUNCTUATION = /(?=[　-〿＀-￯،؛؟۔])[\p{P}\p{S}]/u;
+const SKILL_TRAILING_PUNCTUATION = `*~.,;:!?…)]}"'’”»`;
+const SKILL_TRAILING_END = String.raw`\s|$|${SCRIPT_PUNCTUATION.source}`;
+const SKILL_TRAILING_BOUNDARY = String.raw`(?=${SKILL_TRAILING_END}|[${SKILL_TRAILING_PUNCTUATION.replace("]", "\\]")}]+(?=${SKILL_TRAILING_END}))`;
+const AMOUNT = String.raw`[0-9][0-9_]*(?:[kK]|[mMbBtT]n?|[eE][0-9]+)?`;
+const SKILL_MENTION_SOURCE = String.raw`((?:^|\s|${SCRIPT_PUNCTUATION.source})[*~]*)\p{Sc}(?!${AMOUNT}(?:-${AMOUNT})?(?![a-zA-Z0-9_-]|:[a-zA-Z0-9_-]))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9_-]*(?::[a-zA-Z0-9_-]+)*)`;
+export const SKILL_TOKEN_REGEX = new RegExp(`${SKILL_MENTION_SOURCE}${SKILL_TRAILING_BOUNDARY}`, "gu");
 
 /** Whether `$name` is a mention t3 recognises (`SKILL_TOKEN_REGEX`), within the Agent Skills' 64 characters. */
 export const isMentionable = (name: string): boolean =>

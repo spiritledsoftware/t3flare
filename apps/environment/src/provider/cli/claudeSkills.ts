@@ -44,7 +44,10 @@ export const claudeSkillText = (text: string, skills: ReadonlyArray<ClaudeSkill>
     // The opening mention expands natively: a note would only repeat it.
     if (offset + lead.length === opening) {
       opened = true;
-      return `${lead}/${name}`;
+      // Claude splits slash command names on whitespace, so separate immediate punctuation from `/name` (ClaudeSkillDispatch.ts).
+      const after = text[offset + match.length];
+      const separator = after !== undefined && !/\s/.test(after) ? " " : "";
+      return `${lead}/${name}${separator}`;
     }
     return first ? `${lead}/${name} ${CLAUDE_SKILL_NOTE}${skill.path}]` : `${lead}/${name}`;
   });

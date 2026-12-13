@@ -635,8 +635,8 @@ and field shapes it leans on fail typecheck rather than silently.
     Pi provider (`t3code/packages/provider-pi/src/server/mcpExtensionSource.ts`, its `input` hook).
   - `apps/environment/src/provider/attachments.ts`: `turnPrompt` runs the expansion when its caller passes the thread's
     skills (the Pi Durable adapter; of the ACP builders, OpenCode's since SPI-1151, [U65](#u65-the-cli-agents-skills-and-slash-commands-in-t3s-composer-spi-1151)).
-  - `packages/skills/src/discovery.ts`: `SKILL_TOKEN_REGEX`, a copy of t3's mention token
-    (`t3code/packages/shared/src/inlineSkills.ts`), which `isMentionable` applies to decide which names t3 can mention.
+  - `packages/skills/src/discovery.ts`: `SKILL_TOKEN_REGEX`, a copy of t3's `SKILL_MENTION_PATTERN`
+    (`t3code/packages/shared/src/composerInlineTokens.ts`, used by `inlineSkills.ts`), which `isMentionable` applies to decide which names t3 can mention.
     Copied, not imported: the agents Worker loads no t3 code (`apps/agents/build.ts`).
   - t3: `ProviderInstance.snapshotForCwd` (`provider-core/src/server/driver.ts`) and
     `ProviderRegistry.refreshWorkspaceSnapshot`, with the directory `ProjectService.workspaceScanDirectory` passes; the

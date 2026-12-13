@@ -2,6 +2,7 @@
 // Skill mention / slash expansion boundary and upstream pins against t3's inlineSkills and ChatComposer (U64).
 import * as NodeFs from "node:fs";
 
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { matchInlineSkills } from "@t3tools/shared/inlineSkills";
 import { isMentionable, type PromptTemplate, SKILL_TOKEN_REGEX, type Skill } from "@t3flare/skills";
 import * as Effect from "effect/Effect";
@@ -9,6 +10,7 @@ import { describe, expect, it } from "vitest";
 
 import { normalise } from "../scripts/lib/upstreamFingerprint.ts";
 import { type AttachmentReader, PI_DURABLE_PROMPT_BYTES, turnPrompt } from "../src/provider/attachments.ts";
+import { CLAUDE_SKILL_NOTE, claudeSkillText } from "../src/provider/cli/claudeSkills.ts";
 import type { MessageSkills } from "../src/provider/skills.ts";
 
 const SKILLS = "/workspace/repo/.agents/skills";
@@ -63,6 +65,12 @@ describe("Skill mentions and slash commands", () => {
     }
     expect(await expand("/skill:fruit-code tell me the code")).toBe(`${fruitBlock}\n\ntell me the code`);
     expect(await expand(`/echo "a b" c`)).toBe("Reply with exactly: ECHO a b c");
+    expect(
+      claudeSkillText("$fruit-code, then $veg", [
+        { name: "fruit-code", path: `${SKILLS}/fruit-code/SKILL.md` },
+        { name: "veg", path: `${SKILLS}/veg/SKILL.md` },
+      ]),
+    ).toBe(`/fruit-code , then /veg ${CLAUDE_SKILL_NOTE}${SKILLS}/veg/SKILL.md]`);
   });
 });
 
@@ -82,6 +90,8 @@ describe("upstream pins (U64)", () => {
       "A-b_c:d",
       "5kiwi",
       "e5",
+      "ns:",
+      "ns::bad",
       "a".repeat(64),
     ];
     for (const name of names) {
@@ -89,16 +99,17 @@ describe("upstream pins (U64)", () => {
     }
   });
 
-  it("discovery's copy of t3's mention token is still t3's (inlineSkills.ts)", () => {
+  it("discovery's copy of t3's mention token is still t3's (composerInlineTokens.ts / inlineSkills.ts)", () => {
     const source = NodeFs.readFileSync(
       new URL("../../../t3code/packages/shared/src/inlineSkills.ts", import.meta.url),
       "utf8",
     );
-    const t3 = /const SKILL_TOKEN_REGEX =\s*\/(.+)\/([a-z]*);/.exec(source);
-    expect(t3, "t3 moved SKILL_TOKEN_REGEX; re-read U64").not.toBeNull();
+    expect(source, "t3's inlineSkills.ts stopped using SKILL_MENTION_PATTERN; re-read U64").toContain(
+      "text.matchAll(SKILL_MENTION_PATTERN)",
+    );
     expect({ source: SKILL_TOKEN_REGEX.source, flags: SKILL_TOKEN_REGEX.flags }).toEqual({
-      source: t3![1],
-      flags: t3![2],
+      source: SKILL_MENTION_PATTERN.source,
+      flags: SKILL_MENTION_PATTERN.flags,
     });
   });
 
