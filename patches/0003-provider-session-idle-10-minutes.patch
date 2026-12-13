@@ -1,9 +1,9 @@
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
-index ba1dadad18..0b9d12535a 100644
+index 8da2e848dae..b905a2895bb 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
-@@ -131,7 +131,11 @@ const layerCommandOutputHubProvided = CommandOutputHub.layer.pipe(
-   Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer)),
+@@ -144,7 +144,11 @@ const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
+   Layer.provide(IdAllocator.layer),
  );
  
 -const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
@@ -14,4 +14,4 @@ index ba1dadad18..0b9d12535a 100644
 +}).pipe(
    Layer.provide(
      Layer.mergeAll(
-       layerCommandOutputHubProvided,
+       layerEventSink,

@@ -66,7 +66,6 @@ it("answers every error with t3's reason, message and answeredAs, and no cause",
   });
   const fail = () => Effect.fail(leaky);
   const real = PeerLinks.PeerLinks.of({
-    enabled: Effect.succeed(true),
     link: fail,
     linkUnlessLinked: fail,
     list: fail(),

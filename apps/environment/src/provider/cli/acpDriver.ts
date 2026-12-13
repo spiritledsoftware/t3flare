@@ -42,10 +42,10 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
-  extractClaudeSubagentSessionEvent,
   extractClaudeSubagentUpdate,
   isClaudeProvisionalSubagentTool,
 } from "../../../../../t3code/packages/provider-acp-registry/src/server/claudeAcp.ts";
+import { extractAcpSubagentSessionEvent } from "../../../../../t3code/packages/provider-acp-registry/src/server/subagentSessions.ts";
 import { environmentServices } from "../../agents/bindings.ts";
 import { ACP_PROMPT_BYTES, attachmentReader, NO_BUDGET, turnPrompt } from "../attachments.ts";
 import { cliSnapshotForCwdOf, environmentSkillsAccess, messageSkillsFor, type SkillsAccess } from "../skills.ts";
@@ -352,13 +352,13 @@ export const acpFlavor = (
       const slot = guardSlots.get(runtime);
       if (slot !== undefined) slot.capture = captureProposedPlan;
     }),
+  // Standard ACP v2 work state and subagent session events (take effect only when the agent negotiates ACP v2).
+  followAgentWorkState: true,
+  extractSubagentSessionEvent: extractAcpSubagentSessionEvent,
   ...(cli === "claude"
     ? {
-        // claude-agent-acp's ACP v2 work state and subagents, as t3's registry flavor maps them (reg/claudeAcp.ts).
-        followAgentWorkState: true,
         extractSubagentUpdate: extractClaudeSubagentUpdate,
         isProvisionalSubagentTool: isClaudeProvisionalSubagentTool,
-        extractSubagentSessionEvent: extractClaudeSubagentSessionEvent,
       }
     : {}),
 });

@@ -91,6 +91,9 @@ export const SHADOWS: Record<string, string> = {
   "apps/server/src/watchDirectoryReplacements.ts": path.join(here, "src/shadows/watchDirectoryReplacements.ts"),
   "apps/server/src/socketHeartbeat.ts": path.join(here, "src/shadows/socketHeartbeat.ts"),
   "apps/server/src/observability/HeapAttribution.ts": path.join(here, "src/shadows/heapAttribution.ts"),
+  // Stock `PeerNameLookup` spawns a Node DNS lookup child process and loads `undici` via `createRequire`; workerd has
+  // neither and resolves DNS asynchronously in its native `fetch`.
+  "apps/server/src/peer/PeerNameLookup.ts": path.join(here, "src/shadows/peerNameLookup.ts"),
 };
 
 /** Node builtins workerd lacks, replaced for every importer. */

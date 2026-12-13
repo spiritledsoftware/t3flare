@@ -52,6 +52,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ProviderProcesses from "t3/src/process/providerProcesses.ts";
 import * as ExternalLauncher from "t3/src/process/externalLauncher.ts";
 import * as PullRequestHttp from "t3/src/pullRequest/http.ts";
+import * as SpeechCleanupTagger from "t3/src/speech/cleanup/CleanupTagger.ts";
 import * as SpeechModelStore from "t3/src/speech/SpeechModelStore.ts";
 import * as LocalSpeechSynthesis from "t3/src/speech/LocalSpeechSynthesis.ts";
 import * as MathSpeech from "t3/src/speech/MathSpeech.ts";
@@ -209,6 +210,7 @@ import * as ProjectStore from "t3/src/orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "t3/src/orchestration-v2/ThreadSearch.ts";
 import * as PendingSettleScripts from "t3/src/orchestration-v2/PendingSettleScripts.ts";
 import * as ThreadSettlementService from "t3/src/orchestration-v2/ThreadSettlementService.ts";
+import * as BackgroundCompactionService from "t3/src/orchestration-v2/BackgroundCompactionService.ts";
 import * as ThreadPullRequestService from "t3/src/orchestration-v2/ThreadPullRequestService.ts";
 import * as ThreadIssueService from "t3/src/orchestration-v2/ThreadIssueService.ts";
 import * as RunFinalizationService from "t3/src/orchestration-v2/RunFinalizationService.ts";
@@ -253,7 +255,6 @@ import { makePublishRecorder } from "../connect/recorder.ts";
 import {
   layerFollowTextGenerationModel,
   layerPinFastWorktreeCheckoutOff,
-  layerSeedLinkedEnvironmentsOn,
   layerSeedTextGenerationModel,
 } from "../agents/seedSettings.ts";
 import { WORKTREES_ROOT } from "@t3flare/workspace-client";
@@ -403,6 +404,8 @@ export const make = (options: CompositionOptions) => {
 
   const layerNativeTelemetry = NativeTelemetryClient.layer.pipe(Layer.provide(ResourceMonitorBinary.layer));
   const layerDesktopTelemetryReceiver = DesktopTelemetryReceiver.layer.pipe(Layer.provideMerge(layerServerSettings));
+  // As t3's `server.ts`: the launcher reads the receiver optionally, so provide it explicitly.
+  const layerExternalLauncher = ExternalLauncher.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver));
   const layerResourceTelemetry = ResourceTelemetry.layer.pipe(
     Layer.provideMerge(layerNativeTelemetry),
     Layer.provideMerge(layerDesktopTelemetryReceiver),
@@ -702,6 +705,9 @@ export const make = (options: CompositionOptions) => {
   // t3flare: t3's idle compaction worker is not started. It times a thread's `/compact` from the prompt cache's expiry a
   // provider turn reports (`promptCacheExpiresAt`), which only t3's native Claude adapter reports; t3flare runs Claude
   // Code over ACP, which reports none, so it could never fire. Its setting is locked off (`managedPolicy.ts`, SPI-1367).
+  const layerBackgroundCompactionWorker = Layer.effectDiscard(
+    BackgroundCompactionService.make.pipe(Effect.flatMap((service) => service.start())),
+  ).pipe(Layer.provide(ProjectionStoreV2.layer));
   const layerThreadPullRequestWorker = Layer.effectDiscard(
     ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start())),
   ).pipe(Layer.provide(layerPullRequestService));
@@ -800,9 +806,6 @@ export const make = (options: CompositionOptions) => {
     layerFollowTextGenerationModel,
     // t3flare: every worktree is a Workspace of its own (step 2b): no fast checkout cache.
     layerPinFastWorktreeCheckoutOff,
-    // t3flare: the laptop links to the cloud (step 3, L1, once). Agent browser access is the owner's setting, with
-    // stock's default (G11: the pin that held it off is gone).
-    layerSeedLinkedEnvironmentsOn,
     // t3flare: the Settings page's look as an Environment theme, the default once while the owner has set none.
     layerFlareTheme,
   ).pipe(
@@ -874,7 +877,7 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(layerSecretStore),
     Layer.provideMerge(
       Layer.mergeAll(
-        CloudCliTokenManager.layer.pipe(Layer.provide(layerSecretStore), Layer.provide(ExternalLauncher.layer)),
+        CloudCliTokenManager.layer.pipe(Layer.provide(layerSecretStore), Layer.provide(layerExternalLauncher)),
         layerCloudManagedEndpointRuntime,
       ),
     ),
@@ -890,7 +893,7 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(TraceDiagnostics.layer),
     Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
     Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(layerManagedPolicy))),
-    Layer.provideMerge(ExternalLauncher.layer),
+    Layer.provideMerge(layerExternalLauncher),
     Layer.provideMerge(RemoteOpenTargets.layer),
     Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
     Layer.provideMerge(ServerLifecycleEvents.layer),
@@ -1014,7 +1017,20 @@ export const make = (options: CompositionOptions) => {
       SpeechSynthesisStreams.layer.pipe(
         Layer.provideMerge(
           Layer.mergeAll(
-            SpeechService.layer.pipe(Layer.provide(layerServerSettings)),
+            SpeechService.layer.pipe(
+              Layer.provide(layerServerSettings),
+              // t3flare: local speech cleanup downloads a 27 MB ONNX model and runs `onnxruntime-node` in a worker
+              // thread, neither of which runs in the Environment DO; answer undefined so dictation skips local cleanup.
+              Layer.provide(
+                Layer.succeed(
+                  SpeechCleanupTagger.SpeechCleanupTagger,
+                  SpeechCleanupTagger.SpeechCleanupTagger.of({
+                    clean: () => Effect.undefined,
+                    release: Effect.void,
+                  }),
+                ),
+              ),
+            ),
             SpeechAligner.layer.pipe(Layer.provideMerge(LocalSpeechSynthesis.layer)),
             MathSpeech.layer,
           ).pipe(Layer.provide(SpeechModelStore.layer)),
@@ -1088,7 +1104,8 @@ export const make = (options: CompositionOptions) => {
         ConnectReachability.layer,
       );
 
-      return Layer.mergeAll(layerRoutes, layerHttpListening, layerConnect).pipe(
+      // Discard unused background compaction forks before runtime shutdown closes provider connections (as `server.ts`).
+      return Layer.mergeAll(layerBackgroundCompactionWorker, layerRoutes, layerHttpListening, layerConnect).pipe(
         Layer.provide(layerRouteCloudLink),
         Layer.provideMerge(layerRuntimeServices),
         // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` run with `gatewayFetch` so every

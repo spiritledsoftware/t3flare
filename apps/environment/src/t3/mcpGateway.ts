@@ -164,7 +164,7 @@ export const layerCloudMcpClientOAuth = (gatewayFetch: typeof globalThis.fetch) 
         signOut: (server) => (isInternalServer(server) ? Effect.void : run(base.signOut(server))),
       });
     }),
-  ).pipe(Layer.provide(McpClientOAuth.layer));
+  ).pipe(Layer.provide(McpClientOAuth.layer.pipe(Layer.provide(FetchHttpClient.layer))));
 
 /** Wraps `McpServerIcons.layer` so every advertised-icon and favicon fetch uses `gatewayFetch`. */
 export const layerCloudMcpServerIcons = (gatewayFetch: typeof globalThis.fetch) =>
@@ -179,7 +179,7 @@ export const layerCloudMcpServerIcons = (gatewayFetch: typeof globalThis.fetch) 
             : Effect.provideService(base.iconFor(url, headers), FetchHttpClient.Fetch, gatewayFetch),
       });
     }),
-  ).pipe(Layer.provide(McpServerIcons.layer));
+  ).pipe(Layer.provide(McpServerIcons.layer.pipe(Layer.provide(FetchHttpClient.layer))));
 
 interface StaticThreadBinding {
   readonly credentialId: string;
@@ -315,7 +315,7 @@ export const layerCloudMcpGateway = Layer.effectContext(
           yield* Ref.update(bindings, (map) => new Map(map).set(input.threadId, binding));
         }
       }
-      return agentTools(servers, baseRouted.disabledSkills);
+      return agentTools(servers, baseRouted.disabledSkills, baseRouted.disabledAgentMcpServers);
     });
 
     const staticUpstream = Effect.fn("StaticHeaderMcpRoutes.upstream")(function* (

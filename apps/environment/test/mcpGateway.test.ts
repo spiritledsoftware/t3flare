@@ -801,7 +801,7 @@ describe("mergeAcpMcpActivation", () => {
       const base = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
       const testLayer = Layer.mergeAll(
         base,
-        IdAllocator.layer,
+        IdAllocator.layer.pipe(Layer.provide(base)),
         McpProviderSessions.layer,
         Layer.succeed(ModelCatalog.ModelCatalog, {
           current: () => Effect.undefined,

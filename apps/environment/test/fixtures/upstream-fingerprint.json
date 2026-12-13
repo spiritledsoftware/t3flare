@@ -1,10 +1,10 @@
 {
-  "reviewedCommit": "4a68c84103da3859d8b363a009216590b1b795ed",
+  "reviewedCommit": "64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff",
   "regions": [
     {
       "file": "apps/server/src/server.ts",
       "symbol": "*",
-      "hash": "5bab7d5c34901d10",
+      "hash": "c958444f8f6cfaf8",
       "ourFile": "apps/environment/src/t3/composition.ts",
       "entry": "U1"
     },
@@ -40,7 +40,7 @@
     {
       "file": "apps/server/src/vcs/GitVcsDriverCore.ts",
       "symbol": "REVIEW_DIFF_ARGS",
-      "hash": "24eafefbc56f54bf",
+      "hash": "7f4d58d1e18c6aaa",
       "ourFile": "apps/agents/src/workspace/staleReads.ts",
       "entry": "U13"
     },
@@ -103,7 +103,7 @@
     {
       "file": "apps/server/src/peer/PeerLinks.ts",
       "symbol": "PeerLinks",
-      "hash": "30547b9b2c21da8e",
+      "hash": "4ee9ff1ece4fd419",
       "ourFile": "apps/environment/src/t3/peerLinks.ts",
       "entry": "U45"
     },
@@ -166,7 +166,7 @@
     {
       "file": "apps/server/src/watchDirectoryReplacements.ts",
       "symbol": "*",
-      "hash": "4ded72544062f1a1",
+      "hash": "dca08066ca2210b0",
       "ourFile": "apps/environment/src/shadows/watchDirectoryReplacements.ts",
       "entry": "U118"
     },
@@ -176,6 +176,13 @@
       "hash": "7e752931a4573e10",
       "ourFile": "apps/environment/src/shadows/heapAttribution.ts",
       "entry": "U118"
+    },
+    {
+      "file": "apps/server/src/peer/PeerNameLookup.ts",
+      "symbol": "*",
+      "hash": "e10f56466e8989ef",
+      "ourFile": "apps/environment/src/shadows/peerNameLookup.ts",
+      "entry": "U45"
     },
     {
       "file": "apps/web/src/lib/backgroundActivityReporter.ts",
@@ -242,7 +249,7 @@
     },
     {
       "file": "apps/server/src/vcs/GitVcsDriverCore.ts",
-      "literal": "[...diffArgs, ...patchArgs, stat.ref, \"--\", ...pathArgs]",
+      "literal": "[...diffArgs, ...patchArgs, ref, \"--\", ...pathArgs]",
       "ourFile": "apps/agents/src/workspace/staleReads.ts",
       "entry": "U13"
     },
@@ -513,38 +520,39 @@
   ],
   "files": {
     "apps/server/src/config.ts": "b11c683e12a23fa7a4ce49f1ad7c0c5fa67e67bf",
-    "apps/server/src/environment/ServerEnvironment.ts": "53794ec6ce382bda55c5ce321e3a5a0646a42c9a",
-    "apps/server/src/environmentTheme.ts": "73c5e9deb0deb4709578f74fac2290bdc69742f5",
-    "apps/server/src/mcp/OrchestratorMcpService.ts": "4b247e5b30a8df60a78dd27ab707f1283ae65490",
-    "apps/server/src/observability/HeapAttribution.ts": "4b18efd0fb9119203f6a268351df4e6afa31bfe8",
-    "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": "e3eee0b5d942fb63df77645327f1c7388ab4271e",
-    "apps/server/src/orchestration-v2/ThreadSearch.ts": "1421577e1cdba652c2aee86c625bf802bf153767",
-    "apps/server/src/orchestration-v2/messageSearchIndex.ts": "f8b6c4c961a22b8cdcae72b4ac0892e246bf50c0",
-    "apps/server/src/peer/PeerLinks.ts": "188e073fc9f5d16d873f4dd0ac27319926ea5d16",
+    "apps/server/src/environment/ServerEnvironment.ts": "05c2440e0b5ecfe90b824ff97faeebec584276bc",
+    "apps/server/src/environmentTheme.ts": "88164425cbae3204e7e20f7cb7fe5931ad3218dc",
+    "apps/server/src/mcp/OrchestratorMcpService.ts": "165565fc8e4ef2011437b44e911b72f75bd4c5c7",
+    "apps/server/src/observability/HeapAttribution.ts": "0e672d043c18741ab18309421db32c9d451e5e7d",
+    "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts": "d089ab41cff175c1a2a3f4e33bc4844b688dd70f",
+    "apps/server/src/orchestration-v2/ThreadSearch.ts": "bf84f28e68929c7255620f3f43b48b73ccaf2a44",
+    "apps/server/src/orchestration-v2/messageSearchIndex.ts": "f080040d75a9f9f8e72cd4baa5c45ffb828a8156",
+    "apps/server/src/peer/PeerLinks.ts": "82099807c7257c87d5882beb52a329aa8d1ae483",
+    "apps/server/src/peer/PeerNameLookup.ts": "7b578885b8e6abdf4e31bf3cab0b451fdc8d4839",
     "apps/server/src/provider/AntigravityAuth.ts": "6663bfddd9e42ac2a3c70ba68fec14ce15ecf00c",
-    "apps/server/src/provider/AntigravityProvider.ts": "f1cdfb6fab17989a87bad63c8770ed2bba8c834c",
-    "apps/server/src/provider/ClaudeModelCatalog.ts": "0578423b9d3efeeb2fa92febe3f6ce2f684dad15",
-    "apps/server/src/provider/Drivers/AntigravitySkills.ts": "b9431950dc352a19630540f783bd6d6fd5a3d102",
-    "apps/server/src/provider/acp/AntigravityAcpSupport.ts": "ae554ff96a833645bf76d5b7c5bccd0eb93b274a",
-    "apps/server/src/provider/acp/AntigravityProtocol.ts": "e2d4fd32f188998c1a2cf420e872b06bc50f0e12",
-    "apps/server/src/provider/antigravityAuthSupport.ts": "15364e0d9f30920a0cdd78a5ecca0d23d4769cbd",
-    "apps/server/src/provider/antigravityCallback.ts": "5c05b8cb42e6a9c2a2c0e3288a2553cbaed8353c",
+    "apps/server/src/provider/AntigravityProvider.ts": "32f25fd49b49061b2f5b2f2e82eab43b2f402393",
+    "apps/server/src/provider/ClaudeModelCatalog.ts": "c8bc32b19238c2575d9b0539cb8a9b01b86c1486",
+    "apps/server/src/provider/Drivers/AntigravitySkills.ts": "51f1671de37b98f057150f6fa1e914974366dea7",
+    "apps/server/src/provider/acp/AntigravityAcpSupport.ts": "97f54284b108d214baa9dfed01d0bfad08ab364f",
+    "apps/server/src/provider/acp/AntigravityProtocol.ts": "d7bcfc9326bdf9c34b0c5f6f859e12b83192a889",
+    "apps/server/src/provider/antigravityAuthSupport.ts": "f53a7e491ad3a06b5d1187bb7f3834f1da9b7dab",
+    "apps/server/src/provider/antigravityCallback.ts": "8fd9326a25624bef6320c3293ab882c601816a31",
     "apps/server/src/provider/antigravityCliRelease.ts": "d53f8a820bf2e3cf2e4283ffae96a52ffbb0e402",
-    "apps/server/src/server.ts": "9211cd7942ce1966cb7cbe259e4b6be5b16e51ff",
+    "apps/server/src/server.ts": "cffb7dfe3bc8ec986cab3dd9f3c77adc126f1782",
     "apps/server/src/settingsSecrets.ts": "459f18ea504bc08cbfa6588b864417da081523af",
     "apps/server/src/socketHeartbeat.ts": "185c85480fa631b04959cca0ea2a83edb2292ddc",
     "apps/server/src/sourceControl/SourceControlDiscovery.ts": "9ddbc6aa9ec6ea62b561acdabc14eae474caed40",
     "apps/server/src/sourceControl/SourceControlRepositoryService.ts": "1f7631487bf046e43027c89d194f7c33bbfd21bf",
-    "apps/server/src/terminal/Manager.ts": "5bb77488164720f787f138872a57668b88dc85e1",
-    "apps/server/src/vcs/GitVcsDriverCore.ts": "cd891f76e0b74618755c07d232066909db1bb289",
-    "apps/server/src/watchDirectoryReplacements.ts": "0905dfae4752cb31e27354a881dfe79086316835",
-    "apps/web/src/components/settings/ProviderSettingsPanel.tsx": "d8d4c1ed9b28e0d777c07f70b3c43adcfc56bd0e",
+    "apps/server/src/terminal/Manager.ts": "15db15449eef8ec49197f4a6cfe021f2e3ccdd48",
+    "apps/server/src/vcs/GitVcsDriverCore.ts": "1a5fcf9ef626827456248d1c300d429c4db33fd2",
+    "apps/server/src/watchDirectoryReplacements.ts": "7600245f4b36ea6d761b172bc05eb0af030fac73",
+    "apps/web/src/components/settings/ProviderSettingsPanel.tsx": "f32cdc6737c1fa15803268657ec0a1ec771d9bfc",
     "apps/web/src/lib/backgroundActivityReporter.ts": "c5386a90ba16c3d33221cbce25057e7ccb3cf6b9",
     "packages/contracts/src/peerLink.ts": "b751c1819c74f82e3680d396f59b5b3d92048d33",
-    "packages/source-control-github/src/server/GitHubCredentials.ts": "a490da112a28eeffc5b0d1eb8ec60ce257df8c21",
+    "packages/source-control-github/src/server/GitHubCredentials.ts": "41203126cb44976fcb2fdc4679621183430937f4",
     "packages/source-control-github/src/server/GitHubHttpClient.ts": "03e1ba0860dfe32e47921dc57c5b71ace52e349b",
-    "packages/source-control-github/src/server/GitHubRequestPolicy.ts": "4cfd3a58b909376abd0025f29daa7eb121d08518",
-    "packages/source-control-github/src/server/GitHubSourceControlProvider.ts": "7901647a229c0df738e7f268e038172ebb7a7e27",
+    "packages/source-control-github/src/server/GitHubRequestPolicy.ts": "34f20104992343a9dd6bede4f3ce03c49891fb39",
+    "packages/source-control-github/src/server/GitHubSourceControlProvider.ts": "b1fe52974ac4b3ab0b1282fabe44a9644ced3eb2",
     "packages/source-control-github/src/server/gitHubAuthStatus.ts": "2766d305a014d71607ce0bf5baa7d21c04de2e4e"
   }
 }

@@ -123,12 +123,8 @@ const scriptedNativeCalls = () => {
   return (_session: unknown, nativeId: string) => recorder.callOf(nativeId);
 };
 
-const layerTest = Layer.mergeAll(
-  NodeServices.layer,
-  NodeCrypto.layer,
-  IdAllocator.layer,
-  McpProviderSessions.layer,
-  TestProviderHost.layer().pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+const layerTest = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, TestProviderHost.layer()).pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
 type Event = ProviderAdapter.ProviderAdapterV2Event;
