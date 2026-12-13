@@ -22,7 +22,6 @@ import {
   sendMessage,
   sleep,
   threadWindow,
-  updateSettings,
   uuid,
   wsCall,
 } from "./lib/client.ts";
@@ -226,7 +225,6 @@ const push = async () => {
 /** A linked thread launched over a Peer link at `access`, in a fresh Durable project; every card accepted. */
 const linked = async () => {
   const cases: Array<Case> = [];
-  await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
   for (const access of ["full-access", "approval-required"] as const) {
     const label = access === "full-access" ? "fa" : "ar";
     const branch = `stock-linked-${label}-${marker}`;

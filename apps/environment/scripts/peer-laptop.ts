@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { base, pair, updateSettings, uuid, wsCall } from "./lib/client.ts";
+import { base, pair, uuid, wsCall } from "./lib/client.ts";
 import { writeEvidence } from "./lib/evidence.ts";
 import { Laptop } from "./lib/laptop.ts";
 import { McpClient, mintPairingCode, signIn } from "./lib/peer.ts";
@@ -34,9 +34,8 @@ const check = (name: string, ok: boolean, detail?: unknown) => {
   return ok;
 };
 
-// The cloud: the owner's session, Linked environments on, the Durable agent on, the fixture project.
+// The cloud: the owner's session, the Durable agent on, the fixture project.
 const cookie = await pair();
-await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
 await wsCall(cookie, "server.updateSettings", {
   patch: {},
   providerInstanceMutation: {
@@ -81,7 +80,6 @@ try {
   const descriptor = await laptop.start();
   out.laptop = { environmentId: descriptor.environmentId, serverVersion: descriptor.serverVersion };
   const laptopCookie = await laptop.pair();
-  await laptop.client.updateSettings(laptopCookie, { linkedEnvironmentsEnabled: true });
   const clone = path.join(dir, "fixture");
   const laptopProjectId = uuid();
   if (!skipRepo) {

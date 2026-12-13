@@ -15,7 +15,6 @@
 //   - F1, F2: an auto-accept-edits link may not change the owner's threads, projects, settings or schedules;
 //   - F4: a worktree launch through the link provisions and skips the project's setup script (`skipped-for-link`);
 //   - F12: the same F1 calls through a full-access link are allowed (t3's documented exception);
-//   - F10: Linked environments off answers 403, and on again the link works;
 //   - F9: revoking the link's client in the cloud answers 401.
 // F11 (the bootstrap token at `/oauth/mcp/decision`) runs in `acceptance.ts` around the Pairing window.
 import {
@@ -27,7 +26,6 @@ import {
   SETTLED,
   sleep,
   threadWindow,
-  updateSettings,
   uuid,
   wsCall,
   wsFirst,
@@ -110,7 +108,6 @@ export const peerAcceptance = async (
   const wants = (row: string) => options.only === undefined || options.only.has(row);
   const stamp = Date.now().toString(36);
 
-  await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
   await wsCall(cookie, "server.updateSettings", {
     patch: {},
     providerInstanceMutation: {
@@ -520,15 +517,7 @@ export const peerAcceptance = async (
     );
   }
 
-  // F10: Linked environments off answers 403; on again, the link works.
-  if (wants("F10")) {
-    await updateSettings(cookie, { linkedEnvironmentsEnabled: false });
-    const off = await mcp.raw({ jsonrpc: "2.0", id: 900, method: "tools/list", params: {} });
-    await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
-    const on = await mcp.call("t3_project_list", {});
-    report.F10 = { off: off.status, on: on.http };
-    check("F10: Linked environments off answers 403, on again works", off.status === 403 && !on.isError, report.F10);
-  }
+  // F10 retired in v0.1.16: Linked environments graduated out of Labs (now controlled only by managed policy).
 
   // F9: revoke the link's client session in the cloud: 401.
   if (wants("F9")) {

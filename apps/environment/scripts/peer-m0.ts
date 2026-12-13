@@ -1,26 +1,16 @@
 // @effect-diagnostics globalConsole:off globalDate:off
 // Step 3, M0 R1: t3's MCP over HTTP in workerd. Signs in to the stage as a Peer link (`t3code-peer-link`) with a
 // pairing code bound to auto-accept-edits, then initialize, tools/list, t3_project_list, t3_thread_read, a 50 s
-// t3_thread_wait; the answers' shapes; a 404 and re-initialisation after an admin restart; a 403 with Linked
-// environments off. Writes .evidence/step-3/m0-mcp.json.
+// t3_thread_wait; the answers' shapes; a 404 and re-initialisation after an admin restart.
+// Writes .evidence/step-3/m0-mcp.json.
 //
 //   node scripts/stage.ts run step3 peer-m0
-import { admin, createProjectAndThread, pair, sleep, updateSettings } from "./lib/client.ts";
+import { admin, createProjectAndThread, pair, sleep } from "./lib/client.ts";
 import { writeEvidence } from "./lib/evidence.ts";
-import { McpClient, mintPairingCode, registerPeerClient, signIn } from "./lib/peer.ts";
+import { McpClient, mintPairingCode, signIn } from "./lib/peer.ts";
 
 const out: Record<string, unknown> = {};
 const cookie = await pair();
-const settings = (await updateSettings(cookie, {}).catch(() => undefined)) as
-  | { linkedEnvironmentsEnabled?: boolean }
-  | undefined;
-out.linkedEnvironmentsBefore = settings?.linkedEnvironmentsEnabled ?? "unknown";
-
-await updateSettings(cookie, { linkedEnvironmentsEnabled: false });
-const refused = await registerPeerClient();
-out.registerWhileOff = { status: refused.status, body: refused.body };
-
-await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
 // A link takes a plain pairing code only: t3 refuses an access-bound (app approval) code for a link (McpOAuth.approve).
 const bound = await mintPairingCode(cookie, { access: "auto-accept-edits", label: "step3 m0 bound" });
 const boundRefused = await signIn(bound.code, "auto-accept-edits").then(
@@ -75,13 +65,6 @@ out.afterRestart = {
   reinitialised: mcp.sessionId !== before,
   initialisations: mcp.initialisations,
 };
-
-await updateSettings(cookie, { linkedEnvironmentsEnabled: false });
-const off = await mcp.raw({ jsonrpc: "2.0", id: 100, method: "tools/list", params: {} });
-out.whileOff = { status: off.status, text: off.text.slice(0, 200) };
-await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
-const back = await mcp.call("t3_project_list", {});
-out.backOn = { http: back.http, isError: back.isError };
 
 writeEvidence("m0-mcp.json", out);
 console.log(JSON.stringify(out, null, 1).slice(0, 4000));

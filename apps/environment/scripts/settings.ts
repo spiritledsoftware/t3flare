@@ -1079,7 +1079,6 @@ const m3 = async (kind: Kind) => {
 const m3Linked = async (kind: "durable" | "codex") => {
   const FILE = kind === "durable" ? "m3-settings-own.json" : "m3-settings-cli-codex.json";
   await enableKind(kind);
-  await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
   const projectId = await projectOf(kind);
   const link = await signIn((await mintPairingCode(cookie, { label: `smcp linked ${kind}` })).code, "full-access", {
     clientName: `smcp linked ${kind}`,

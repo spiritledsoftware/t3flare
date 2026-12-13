@@ -30,7 +30,6 @@ import {
   runsOf,
   SETTLED,
   sleep,
-  updateSettings,
   uuid,
   wsCall,
   wsFirst,
@@ -74,7 +73,6 @@ const task = TASKS[variant] ?? TASKS.main!;
 // ---------------------------------------------------------------------------------------------------------------------
 // The cloud.
 const cookie = await pair();
-await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
 await wsCall(cookie, "server.updateSettings", {
   patch: {},
   providerInstanceMutation: {
@@ -110,7 +108,7 @@ try {
   out.laptop = { environmentId: descriptor.environmentId, serverVersion: descriptor.serverVersion };
   laptopCookie = await laptop.pair();
   await lp.wsCall(laptopCookie, "server.updateSettings", {
-    patch: { linkedEnvironmentsEnabled: true },
+    patch: {},
     providerInstanceMutation: piInstanceMutation(),
   });
   const clone = path.join(dir, "fixture");

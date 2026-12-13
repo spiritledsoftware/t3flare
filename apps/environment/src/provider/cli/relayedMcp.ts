@@ -59,7 +59,7 @@ export const cliSafeMcpTools = (
     }
     servers.push(server);
   }
-  return agentTools(servers, tools.disabledSkills);
+  return agentTools(servers, tools.disabledSkills, tools.disabledAgentMcpServers);
 };
 
 /** t3's MCP sessions as a CLI adapter reads them: public `/mcp` + `/mcp/up/*` endpoints, no Container secret leaks. */

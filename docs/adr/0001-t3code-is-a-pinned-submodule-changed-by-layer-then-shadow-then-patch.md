@@ -101,3 +101,9 @@ Shadows 7, Patches 11 (unchanged). Three small leaf-module Shadows eliminate per
 - Shadow `apps/server/src/observability/HeapAttribution.ts` (`apps/environment/src/shadows/heapAttribution.ts`): replaces the 1 s `node:v8` heap sampler and open-span tracking map with a pass-through tracer and `Effect.void` runner (forking no fiber), since workerd has no `node:v8` heap statistics.
 
 `HostResources.layer` is replaced by a Layer (`apps/environment/src/t3/composition.ts`) reporting calm host pressure with `Stream.never` instead of polling `/proc` and `/sys` every 5 s.
+
+## Counts after t3code v0.1.16 (2026-12-13)
+
+Shadows 8, Patches 10 (patch `0007` was retired earlier; `0003` rebased).
+
+- Shadow `apps/server/src/peer/PeerNameLookup.ts` (`apps/environment/src/shadows/peerNameLookup.ts`): stock `PeerLinks` unconditionally invokes `PeerNameLookup.makeWorkerResolver` (spawning a Node child process) and `PeerNameLookup.makeFetch` (`createRequire("undici")`) at layer construction; the Shadow delegates peer requests directly to workerd's native `globalThis.fetch` (see [U45](../upstream-fragility.md#u45-the-cause-stripping-layer-over-t3s-peerlinks-spi-1061)).

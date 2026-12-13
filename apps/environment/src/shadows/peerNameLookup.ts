@@ -4,10 +4,13 @@
 // dispatcher via `createRequire("undici")` so stalled libuv DNS lookups cannot starve other outbound requests.
 // In the Environment DO (workerd), there is no Node child process, no `undici`, and no libuv DNS threadpool:
 // workerd's native `globalThis.fetch` already resolves DNS asynchronously off-thread.
+import type * as NodeDns from "node:dns";
+import type * as NodeNet from "node:net";
+
 import * as Context from "effect/Context";
 
 export interface PeerNameResolver {
-  readonly lookup: (...args: ReadonlyArray<unknown>) => Promise<ReadonlyArray<unknown>>;
+  readonly lookup: (host: string, options: NodeDns.LookupAllOptions) => Promise<ReadonlyArray<NodeDns.LookupAddress>>;
   readonly concurrent: number;
 }
 
@@ -17,18 +20,28 @@ export const Resolver = Context.Reference<PeerNameResolver | undefined>("t3/peer
 
 export const WORKER_CONCURRENT = 1;
 
-export const makeWorkerResolver = () => ({
-  lookup: () => Promise.resolve([]),
+export const makeWorkerResolver = (_host: {
+  readonly executable: string;
+  readonly isExecutable: boolean;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly platform: NodeJS.Platform;
+  readonly idleTimeoutMs?: number;
+  readonly onWorkerExit?: (pid: number | undefined) => void;
+}) => ({
+  lookup: (_host: string, _options: NodeDns.LookupAllOptions): Promise<ReadonlyArray<NodeDns.LookupAddress>> =>
+    Promise.resolve([]),
   concurrent: 1,
   close: () => {},
-  pid: () => undefined,
+  pid: (): number | undefined => undefined,
 });
 
-export const make = () => ({
-  lookup: () => {},
+export const make = (_resolver: PeerNameResolver, _now: () => number) => ({
+  lookup: ((_hostname, _options, callback) => {
+    callback(null, "", 4);
+  }) as NodeNet.LookupFunction,
 });
 
-export const makeFetch = () => ({
+export const makeFetch = (_lookup: NodeNet.LookupFunction, _proxy?: unknown) => ({
   fetch: ((input, init) => globalThis.fetch(input, init)) as typeof globalThis.fetch,
   close: () => Promise.resolve(),
 });

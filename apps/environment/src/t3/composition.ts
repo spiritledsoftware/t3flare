@@ -210,7 +210,6 @@ import * as ProjectStore from "t3/src/orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "t3/src/orchestration-v2/ThreadSearch.ts";
 import * as PendingSettleScripts from "t3/src/orchestration-v2/PendingSettleScripts.ts";
 import * as ThreadSettlementService from "t3/src/orchestration-v2/ThreadSettlementService.ts";
-import * as BackgroundCompactionService from "t3/src/orchestration-v2/BackgroundCompactionService.ts";
 import * as ThreadPullRequestService from "t3/src/orchestration-v2/ThreadPullRequestService.ts";
 import * as ThreadIssueService from "t3/src/orchestration-v2/ThreadIssueService.ts";
 import * as RunFinalizationService from "t3/src/orchestration-v2/RunFinalizationService.ts";
@@ -705,9 +704,10 @@ export const make = (options: CompositionOptions) => {
   // t3flare: t3's idle compaction worker is not started. It times a thread's `/compact` from the prompt cache's expiry a
   // provider turn reports (`promptCacheExpiresAt`), which only t3's native Claude adapter reports; t3flare runs Claude
   // Code over ACP, which reports none, so it could never fire. Its setting is locked off (`managedPolicy.ts`, SPI-1367).
-  const layerBackgroundCompactionWorker = Layer.effectDiscard(
-    BackgroundCompactionService.make.pipe(Effect.flatMap((service) => service.start())),
-  ).pipe(Layer.provide(ProjectionStoreV2.layer));
+  // t3flare: t3's background compaction worker (`BackgroundCompactionService`) is also not started. Codex handles
+  // `backgroundCompactionEnabled` natively inside its own process (via `ProviderSessionManager`); the worker only drives
+  // `prepareCompaction` on adapters that implement it (`PiAdapter`), which reads the Container's `sessionFile` from the
+  // DO's SQLite VFS (`ENOENT`) and spawns `pi --session-dir` (rejected by `PI_FLAGS`, outside `CliSpawn`).
   const layerThreadPullRequestWorker = Layer.effectDiscard(
     ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start())),
   ).pipe(Layer.provide(layerPullRequestService));
@@ -1104,8 +1104,7 @@ export const make = (options: CompositionOptions) => {
         ConnectReachability.layer,
       );
 
-      // Discard unused background compaction forks before runtime shutdown closes provider connections (as `server.ts`).
-      return Layer.mergeAll(layerBackgroundCompactionWorker, layerRoutes, layerHttpListening, layerConnect).pipe(
+      return Layer.mergeAll(layerRoutes, layerHttpListening, layerConnect).pipe(
         Layer.provide(layerRouteCloudLink),
         Layer.provideMerge(layerRuntimeServices),
         // t3flare (ADR-0028): `McpGateway`, `McpClientOAuth`, and `McpServerIcons` run with `gatewayFetch` so every

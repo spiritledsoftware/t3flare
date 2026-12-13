@@ -631,6 +631,7 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
           },
         ],
         ["hidden-skill"],
+        ["disabled-agent-mcp"],
       ),
       "http://127.0.0.1/mcp",
       "https://t3flare.example/mcp",
@@ -638,6 +639,7 @@ describe("cliSafeMcpTools and t3McpForCli", () => {
     );
 
     expect(tools.disabledSkills).toEqual(["hidden-skill"]);
+    expect(tools.disabledAgentMcpServers).toEqual(["disabled-agent-mcp"]);
     expect(tools.servers).toEqual([
       {
         name: "routed-oauth",

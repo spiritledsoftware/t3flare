@@ -12,10 +12,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";
+import type * as T3PeerNameLookup from "t3/src/peer/PeerNameLookup.ts";
 import { descriptorOf, layerLinkingEnvironment, servePeer } from "t3/src/peer/PeerLinks.testkit.ts";
 import { expect, it } from "vitest";
 
 import { isDeniedT3Tool } from "../../agents/src/extensions/t3-guidance.ts";
+import * as PeerNameLookupShadow from "../src/shadows/peerNameLookup.ts";
 import { layerPeerLinksWithoutCause } from "../src/t3/peerLinks.ts";
 
 const cloud: ExecutionEnvironmentDescriptor = descriptorOf("environment-cloud", "Cloud");
@@ -116,4 +118,19 @@ it("leaves t3's `notListed` as t3 wrote it, pointing at a tool the agent is offe
   const named = [...t3Line!.matchAll(/\bt3_[a-z_]+/g)].map((match) => match[0]);
   expect(named).toContain("t3_environment_link");
   expect(named.filter(isDeniedT3Tool)).toEqual([]);
+});
+
+it("PeerNameLookup shadow matches upstream export surface and delegates to globalThis.fetch", async () => {
+  const shadow = PeerNameLookupShadow satisfies typeof T3PeerNameLookup;
+  const worker = shadow.makeWorkerResolver({
+    executable: "/bundle/t3",
+    isExecutable: false,
+    environment: {},
+    platform: "linux",
+  });
+  const names = shadow.make(worker, () => 0);
+  const peerFetch = shadow.makeFetch(names.lookup);
+  expect(typeof peerFetch.fetch).toBe("function");
+  await expect(peerFetch.close()).resolves.toBeUndefined();
+  worker.close();
 });

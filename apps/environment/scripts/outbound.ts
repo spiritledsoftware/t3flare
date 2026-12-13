@@ -30,7 +30,6 @@ import {
   pair,
   runsOf,
   sleep,
-  updateSettings,
   uuid,
   wsCall,
 } from "./lib/client.ts";
@@ -91,7 +90,6 @@ if (phase === "stop") {
 // ---------------------------------------------------------------------------------------------------------------------
 // Both sides.
 const cookie = await pair();
-await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
 await wsCall(cookie, "server.updateSettings", {
   patch: {},
   providerInstanceMutation: {
@@ -116,7 +114,6 @@ if (!running || state.standinId === undefined || process.argv.includes("--fresh"
 }
 const sCookie = await standin.pair();
 const sc = standin.client;
-await sc.updateSettings(sCookie, { linkedEnvironmentsEnabled: true });
 await sc.wsCall(sCookie, "server.updateSettings", {
   patch: {},
   providerInstanceMutation: {

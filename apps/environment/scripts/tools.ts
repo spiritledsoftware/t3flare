@@ -29,7 +29,6 @@ import {
   sendMessage,
   sleep,
   threadWindow,
-  updateSettings,
   uuid,
   wsCall,
 } from "./lib/client.ts";
@@ -1799,7 +1798,6 @@ const linkedThread = async (
   decide: (index: number) => "accept" | "acceptForSession" | "decline",
   access: "full-access" | "approval-required" = "full-access",
 ) => {
-  await updateSettings(cookie, { linkedEnvironmentsEnabled: true });
   const project = await newThread(`${label}-owner`, "approval-required");
   const link = await signIn((await mintPairingCode(cookie, { label: `tools ${label}` })).code, access, {
     clientName: `tools ${label}`,
