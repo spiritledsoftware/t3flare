@@ -78,7 +78,6 @@ if (
 }
 
 const bundleSource = extractAsset("bundle.mjs").toString("utf8");
-const fuseTargetPath = path.posix.join(outDir, "fuse.node");
 
 const seaStubbed = bundleSource
   .replace(
@@ -100,7 +99,7 @@ if (seaStubbed === bundleSource) {
 const patched = seaStubbed.replace(
   /function loadNative\(\)\s*\{[\s\S]*?process\.dlopen\(m,\s*addonPath\);/,
   () =>
-    `function loadNative() { if (cached) return cached; const m = { exports: {} }; try { process.dlopen(m, ${JSON.stringify(fuseTargetPath)});`,
+    'function loadNative() { if (cached) return cached; const m = { exports: {} }; try { process.dlopen(m, import.meta.dirname + "/fuse.node");',
 );
 if (patched === seaStubbed) {
   throw new Error("bundle.mjs: expected loadNative()/process.dlopen(m, addonPath) block was not found");

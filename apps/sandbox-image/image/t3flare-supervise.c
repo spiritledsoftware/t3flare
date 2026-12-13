@@ -23,6 +23,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -115,26 +116,28 @@ static void write_all(int fd, const char *buf, size_t len) {
   }
 }
 
+static void rm_rf_at(int parent_fd, const char *name) {
+  if (unlinkat(parent_fd, name, 0) == 0 || errno == ENOENT) return;
+  if (errno != EISDIR && errno != EPERM) return;
+  int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return;
+  DIR *d = fdopendir(fd);
+  if (d == NULL) {
+    close(fd);
+    return;
+  }
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    rm_rf_at(dirfd(d), ent->d_name);
+  }
+  closedir(d);
+  (void)unlinkat(parent_fd, name, AT_REMOVEDIR);
+}
+
 /* Recursively removes a file or directory (used only for small /run state directories). */
 static void rm_rf(const char *path) {
-  struct stat st;
-  if (lstat(path, &st) != 0) return;
-  if (S_ISDIR(st.st_mode)) {
-    DIR *d = opendir(path);
-    if (d != NULL) {
-      struct dirent *ent;
-      while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        char child[4096];
-        int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        if (n > 0 && (size_t)n < sizeof(child)) rm_rf(child);
-      }
-      closedir(d);
-    }
-    rmdir(path);
-  } else {
-    unlink(path);
-  }
+  rm_rf_at(AT_FDCWD, path);
 }
 
 static void touch_backdated_marker(const char *path) {
@@ -380,7 +383,7 @@ static void send_exit_report(const char *host, const char *port, int status, lon
     fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0) continue;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
-    fcntl(fd, F_SETFL, O_NONBLOCK);
+    set_nonblock(fd);
     int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
     if (rc == 0) break;
     if (errno == EINPROGRESS) {
