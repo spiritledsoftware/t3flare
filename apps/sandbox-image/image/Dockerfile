@@ -42,7 +42,7 @@ ARG DOCKER_APT_GPG_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 FROM --platform=linux/amd64 ghcr.io/cloudflare/computer-computerd-linux-x64:${COMPUTERD_VERSION}@sha256:783f3760367d25ca1555f88e8409d89d9f224737afcda3caa0af3ad0f20524ae AS computerd
 
 # mise is fetched and checked against its digest in a stage of its own, so the final image holds only the binary.
-FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS mise
+FROM --platform=$BUILDPLATFORM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS mise
 ARG MISE_VERSION
 ARG MISE_SHA256
 RUN apt-get update \
@@ -52,7 +52,7 @@ RUN apt-get update \
  && chmod 755 /mise
 
 # Codex, the same way: the release's static binary, checked against its digest, in a stage of its own.
-FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS codex
+FROM --platform=$BUILDPLATFORM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS codex
 ARG CODEX_VERSION
 ARG CODEX_SHA256
 RUN apt-get update \
@@ -64,7 +64,7 @@ RUN apt-get update \
  && chmod 755 /codex
 
 # OpenCode (step 4b), the same way: the release's binary, checked against its digest.
-FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS opencode
+FROM --platform=$BUILDPLATFORM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS opencode
 ARG OPENCODE_VERSION
 ARG OPENCODE_SHA256
 RUN apt-get update \
@@ -76,7 +76,7 @@ RUN apt-get update \
  && chmod 755 /opencode
 
 # Antigravity (SPI-1460, ADR-0051), the same way: Google's release binary, checked against its SHA-512 digest.
-FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS antigravity
+FROM --platform=$BUILDPLATFORM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS antigravity
 ARG ANTIGRAVITY_VERSION
 ARG ANTIGRAVITY_BUILD
 ARG ANTIGRAVITY_SHA512
@@ -91,7 +91,7 @@ RUN apt-get update \
 # The Container desktop's two downloads, the same way: agent-desktop's release (the binary and the clipboard helper it
 # looks for beside itself), and noVNC's tagged source, of which only the page and its scripts are kept. noVNC is not
 # Ubuntu's package, which would bring an apt Node beside the image's.
-FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS desktop
+FROM --platform=$BUILDPLATFORM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS desktop
 ARG AGENT_DESKTOP_VERSION
 ARG AGENT_DESKTOP_SHA256
 ARG NOVNC_VERSION
@@ -109,17 +109,22 @@ RUN apt-get update \
       noVNC-${NOVNC_VERSION}/vnc.html noVNC-${NOVNC_VERSION}/defaults.json noVNC-${NOVNC_VERSION}/mandatory.json \
       noVNC-${NOVNC_VERSION}/package.json noVNC-${NOVNC_VERSION}/LICENSE.txt
 
-# Container Docker's socket activator (#332, ADR-0052), compiled in a stage of its own so the final image holds only
-# the stripped binary.
+# Container C helpers (Docker's socket activator #332/ADR-0052, entrypoint supervisor `t3flare-supervise`,
+# and skills read-only mount helper `t3flare-lock-skills`), compiled in a stage of their own so the final
+# image holds only the stripped binaries.
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS docker-activate
 COPY t3flare-docker-activate.c /src/t3flare-docker-activate.c
+COPY t3flare-supervise.c /src/t3flare-supervise.c
+COPY t3flare-lock-skills.c /src/t3flare-lock-skills.c
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-docker-activate /src/t3flare-docker-activate.c \
- && strip /t3flare-docker-activate \
- && chmod 755 /t3flare-docker-activate
+ && gcc -O2 -Wall -Wextra -Werror -o /t3flare-supervise /src/t3flare-supervise.c \
+ && gcc -O2 -Wall -Wextra -Werror -o /t3flare-lock-skills /src/t3flare-lock-skills.c \
+ && strip /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills \
+ && chmod 755 /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills
 
-FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
+FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS workspace
 
 # The everyday tools agents and scripts expect (some from exe.dev's exeuntu list), build-essential and the
 # headers native npm and pip packages build against, and earlyoom, the memory guard
@@ -137,21 +142,23 @@ RUN apt-get update \
       earlyoom \
  && ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
-COPY --from=computerd /usr/local/bin/computerd /usr/local/bin/computerd
 COPY --from=mise /mise /usr/local/bin/mise
 
 # The base mise.toml's Toolchains (`mise.toml`, which commands read as mise's system config), installed into mise's
 # system directory, /usr/local/share/mise/installs, where mise looks for a version a config asks for before it
 # downloads one. Its lockfile is made here too, next to it, since `mise lock` downloads aqua and Python artifacts to
 # checksum them. A Workspace asking for other versions installs them under /root.
+# Strip debug info from the image's Node binary (-32 MB) in the same layer so the unstripped binary never lands in
+# the final image.
 COPY mise.toml /usr/local/share/t3flare/mise.toml
 RUN cd /usr/local/share/t3flare \
  && export MISE_GLOBAL_CONFIG_FILE=/usr/local/share/t3flare/mise.toml MISE_TRUSTED_CONFIG_PATHS=/usr/local/share/t3flare \
  && mise install --system \
  && mise lock --global --platform linux-x64 \
  && mise reshim --system \
+ && for n in /usr/local/share/mise/installs/node/*/bin/node; do [ -f "$n" ] && [ ! -L "$n" ] && strip --strip-unneeded "$n"; done \
  && rm -rf /root/.cache /root/.local /tmp/*
 
 # SPI-992 (review M5): the system gitconfig of every git the image installs (conda git reads $PREFIX/etc/gitconfig, not
@@ -214,7 +221,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       xvfb x11-utils openbox dbus dbus-x11 at-spi2-core libatk-bridge2.0-0t64 x11vnc websockify \
       fonts-dejavu-core fonts-liberation2 \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 COPY --from=desktop --chown=0:0 /agent-desktop /opt/t3flare/agent-desktop
 COPY --from=desktop --chown=0:0 /novnc /opt/t3flare/novnc
 COPY --chmod=755 container-desktop agent-desktop /opt/t3flare/desktop/bin/
@@ -237,14 +244,15 @@ RUN install -m 0755 -d /etc/apt/keyrings /etc/docker \
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       iptables docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
- && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
  && sed -i 's/^# *user_allow_other/user_allow_other/' /etc/fuse.conf \
  && grep -qx 'user_allow_other' /etc/fuse.conf
 COPY --from=docker-activate --chown=0:0 /t3flare-docker-activate /usr/local/bin/t3flare-docker-activate
 COPY daemon.json /etc/docker/daemon.json
 COPY --chmod=755 container-docker docker docker-compose /opt/t3flare/docker/bin/
 
-COPY --chmod=755 supervise /usr/local/bin/t3flare-supervise
+COPY --from=docker-activate --chown=0:0 /t3flare-supervise /usr/local/bin/t3flare-supervise
+COPY --from=docker-activate --chown=0:0 /t3flare-lock-skills /usr/local/bin/t3flare-lock-skills
 
 # The memory guard, which the supervisor runs: earlyoom (an apt package above), and a note for the commands that run
 # when it stops a process, which the file every command's bash reads first (BASH_ENV) prints when the command ends.
@@ -268,9 +276,9 @@ RUN cp -a /usr/local/share/t3flare /usr/local/share/cloudpid
 # /root, and its shims put them on PATH, before the shims of the image's own installs. PATH is the one variable
 # computerd passes on to a command, so it is the one set here: mise's other settings reach a command in its exec
 # environment (`COMMAND_ENV`, apps/sandbox-image/src/env.ts).
-# computerd keeps its copy of the Workspace in COMPUTERD_DB, on the Container's disk, so a snapshot holds it with its
-# sync positions: a Container restored from one is sent only what changed since, not every file. In memory, the
-# default, it is rebuilt from the Workspace DO at each start.
+# computerd defaults to an in-memory store (`COMPUTERD_DB=memory`): on Cloudflare Containers' virtual disk, SQLite's
+# WAL/DDL fsyncs on a fresh file store added ~680 ms to every cold start (`858 ms` vs `172 ms` in-memory). A
+# Container restored from a future per-Workspace snapshot overrides `COMPUTERD_DB` at launch when needed.
 # The Container Docker (`DOCKER_BIN`) and Container desktop (`DESKTOP_BIN`) directories come before mise's shims, so a
 # Toolchain's own `docker` or `agent-desktop` never skips startup; `COMPUTERD_FUSE_EXTRA_OPTS=allow_other` lets non-root
 # Docker workloads bind-mount `/workspace` and `/w/<id>` (requires `user_allow_other` in `/etc/fuse.conf` above). The
@@ -278,19 +286,56 @@ RUN cp -a /usr/local/share/t3flare /usr/local/share/cloudpid
 # CLI agent through `COMMAND_ENV`, since computerd passes on only PATH. So do the two switches that make Electron
 # (ACCESSIBILITY_ENABLED) and Qt (QT_LINUX_ACCESSIBILITY_ALWAYS_ON) apps show their accessibility trees to
 # agent-desktop: without them they do only when a screen reader runs.
+# Unpack computerd's bundle.mjs + N-API fuse.node directly from the `computerd` stage via BuildKit mounts so neither
+# the duplicate 121 MB Node v22 SEA binary nor the unpack helper enters any layer of the final image. Symlinking the
+# image's own stripped Node runtime as `/opt/t3flare/computerd/computerd` shares the kernel page cache with user
+# `node` commands, restores `/proc/<pid>/comm` == `computerd` via `process.title`, and eliminates base64 data-URL ESM
+# loading + per-boot fuse.node extraction. Both `fuse.node` `process.dlopen` and `GET /health` + `/proc/$pid/comm`
+# are verified right here at build time.
+RUN --mount=from=computerd,source=/usr/local/bin/computerd,target=/mnt/computerd-sea \
+    --mount=type=bind,source=unpack-computerd.mjs,target=/mnt/unpack-computerd.mjs \
+    mkdir -p /var/lib/computerd /tmp/cd-check \
+ && bash -c ' \
+      set -euo pipefail; \
+      NODE_BIN=""; \
+      for p in /usr/local/share/mise/installs/node/*/bin/node; do NODE_BIN="$(readlink -f "$p")"; break; done; \
+      test -x "$NODE_BIN"; \
+      "$NODE_BIN" /mnt/unpack-computerd.mjs /mnt/computerd-sea /opt/t3flare/computerd; \
+      "$NODE_BIN" -e '\''const m={exports:{}}; process.dlopen(m, "/opt/t3flare/computerd/fuse.node"); if (Object.keys(m.exports).length === 0) process.exit(1);'\''; \
+      ln -sf "$NODE_BIN" /opt/t3flare/computerd/computerd; \
+      printf "#!/bin/sh\nexec /opt/t3flare/computerd/computerd /opt/t3flare/computerd/bundle.mjs \"\$@\"\n" > /usr/local/bin/computerd; \
+      chmod 755 /usr/local/bin/computerd; \
+      PORT=18999 MOUNT_POINT=/tmp/cd-check FUSE_MOUNT=none COMPUTERD_DB=memory \
+        /opt/t3flare/computerd/computerd /opt/t3flare/computerd/bundle.mjs >/tmp/cd-check.log 2>&1 & \
+      pid=$!; \
+      ready=0; \
+      for i in $(seq 1 400); do \
+        if curl -sf -I http://127.0.0.1:18999/health >/dev/null 2>&1; then ready=1; break; fi; \
+        sleep 0.05; \
+      done; \
+      comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"; \
+      kill -TERM "$pid" 2>/dev/null || true; \
+      wait "$pid" 2>/dev/null || true; \
+      if [ "$ready" != 1 ] || [ "$comm" != "computerd" ]; then \
+        echo "unpacked computerd check failed: ready=$ready comm=$comm"; \
+        cat /tmp/cd-check.log; \
+        exit 1; \
+      fi \
+    ' \
+ && rm -rf /tmp/cd-check /tmp/cd-check.log /tmp/*
+
 ENV PORT=8080 \
     MOUNT_POINT=/workspace \
     FUSE_MOUNT=auto \
     COMPUTERD_FUSE_EXTRA_OPTS=allow_other \
-    COMPUTERD_DB=/var/lib/computerd/state.db \
+    COMPUTERD_DB=memory \
     DISPLAY=:99 \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/container-desktop/bus \
     ACCESSIBILITY_ENABLED=1 \
     QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 \
-    PATH=/opt/t3flare/docker/bin:/opt/t3flare/desktop/bin:/root/.local/share/mise/shims:/usr/local/share/mise/shims:${PATH}
-RUN mkdir -p /var/lib/computerd
+    PATH=/opt/t3flare/docker/bin:/opt/t3flare/desktop/bin:/root/.local/share/mise/shims:/usr/local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EXPOSE 8080
 
-# computerd runs under a supervisor (`supervise`) that runs the memory guard beside it and reports why it stopped,
-# when it stops on its own.
+# computerd runs under the C supervisor (`t3flare-supervise`) that launches computerd immediately, starts Container
+# Docker's socket activator, defers the memory guard until computerd listens on PORT, and reports unexpected exits.
 ENTRYPOINT ["/usr/local/bin/t3flare-supervise"]

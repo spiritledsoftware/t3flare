@@ -746,6 +746,9 @@ importers:
       '@xterm/headless':
         specifier: 6.0.0
         version: 6.0.0
+      capnweb:
+        specifier: 0.12.0
+        version: 0.12.0
       diff:
         specifier: 9.0.0
         version: 9.0.0

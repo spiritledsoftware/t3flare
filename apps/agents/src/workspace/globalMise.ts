@@ -71,6 +71,12 @@ export interface GlobalMiseDeps {
    * Container's Container setup (undefined in a launch from before it). Absent: the lay-down at a Container start.
    */
   readonly afterSetup?: { readonly setupText: () => string | undefined };
+  /**
+   * Whether the running Container started from a Base snapshot (ADR-0047 §10): a Container started from the raw
+   * Workspace image has no dotfiles mise config (`/root/.config/mise/config.toml`), so an empty Global mise config can
+   * record `none` without spawning bash. Absent: always checks the Container's disk.
+   */
+  readonly fromBase?: () => boolean;
 }
 
 /** The kept outcome of the current Container's lay-down. */
@@ -157,6 +163,28 @@ const layDown = async (
     (known === undefined || known.text !== "" || (deps.afterSetup.setupText() ?? "") === "")
   ) {
     return { runtime, outcome: "none", attempts: attemptsBefore + 1, at: started };
+  }
+  // Raw Workspace image with no Global mise config text: the image ships no `/root/.config/mise/config.toml`, so
+  // nothing can be laid down until Container setup runs (which `#globalMiseAfterSetup` checks if non-empty).
+  if (deps.afterSetup === undefined && known !== undefined && known.text === "" && deps.fromBase?.() === false) {
+    const state: GlobalMiseState = { runtime, outcome: "none", attempts: attemptsBefore + 1, at: started };
+    const report: GlobalMiseReport = {
+      workspace: deps.workspace(),
+      runtime: runtime === "" ? "unknown" : runtime,
+      revision: launch.revision,
+      sha256: launch.sha256,
+      bytes: 0,
+      source: launch.source,
+      outcome: "none",
+      install: null,
+      timedOut: false,
+      limitMinutes: installMinutesOf(known),
+      ms: 0,
+      at: started,
+    };
+    deps.log?.({ t3flare: "global-mise", ...report, attempt: state.attempts, skipped: "image-empty" });
+    deps.report(report);
+    return state;
   }
   const minutes = installMinutesOf(known);
   const result = await run(

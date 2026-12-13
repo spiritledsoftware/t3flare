@@ -11,13 +11,23 @@
 /** Where every Workspace serves the Environment skill set (`@t3flare/skills`' `SKILLS_MOUNT`, pinned equal by a test). */
 export const ENVIRONMENT_SKILLS_DIR = "/workspace/.agents/skills";
 
+/** The marker written in `/run` once the read-only bind mount is active (cleared by `t3flare-supervise` on every boot). */
+export const SKILLS_LOCK_DONE = "/run/t3flare-skills-locked";
+
+/** Compiled C helper shipped in the Workspace image (1 syscall path vs 8 shell forks on the first command). */
+export const SKILLS_LOCK_BIN = "/usr/local/bin/t3flare-lock-skills";
+
 /** The marker a failed lock leaves in the Container, with the reason. */
 export const SKILLS_LOCK_FAILED = "/tmp/t3flare-skills-lock.failed";
 
 /** The POSIX sh snippet put before a Container command (it ends with a newline). */
 export const SKILLS_LOCK_SCRIPT = [
-  `if ! grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo && [ ! -e ${SKILLS_LOCK_FAILED} ]; then`,
-  `  ( exec 9>/tmp/t3flare-skills.lock; flock 9; grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo || { mkdir -p ${ENVIRONMENT_SKILLS_DIR} && mount --bind ${ENVIRONMENT_SKILLS_DIR} ${ENVIRONMENT_SKILLS_DIR} && mount -o remount,bind,ro ${ENVIRONMENT_SKILLS_DIR}; } ) >${SKILLS_LOCK_FAILED}.tmp 2>&1 && rm -f ${SKILLS_LOCK_FAILED}.tmp || mv -f ${SKILLS_LOCK_FAILED}.tmp ${SKILLS_LOCK_FAILED} 2>/dev/null || true`,
+  `if [ ! -e ${SKILLS_LOCK_DONE} ] && [ ! -e ${SKILLS_LOCK_FAILED} ]; then`,
+  `  if [ -x ${SKILLS_LOCK_BIN} ]; then`,
+  `    ${SKILLS_LOCK_BIN} || true`,
+  `  elif ! grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo; then`,
+  `    ( exec 9>/tmp/t3flare-skills.lock; flock 9; grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo || { mkdir -p ${ENVIRONMENT_SKILLS_DIR} && mount --bind ${ENVIRONMENT_SKILLS_DIR} ${ENVIRONMENT_SKILLS_DIR} && mount -o remount,bind,ro ${ENVIRONMENT_SKILLS_DIR}; } ) >${SKILLS_LOCK_FAILED}.tmp 2>&1 && rm -f ${SKILLS_LOCK_FAILED}.tmp || mv -f ${SKILLS_LOCK_FAILED}.tmp ${SKILLS_LOCK_FAILED} 2>/dev/null || true`,
+  `  fi`,
   `fi`,
   ``,
 ].join("\n");

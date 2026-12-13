@@ -12,7 +12,6 @@ import {
   type WorkspaceStub,
 } from "@cloudflare/computer";
 import {
-  ContainerBackend,
   type ContainerLaunchSpec,
   type ContainerRuntimeInfo,
   type IWorkspaceContainerAPI,
@@ -94,17 +93,22 @@ import {
 import {
   BASE_WAIT_POLL_MS,
   baseIdOf,
+  type BasePick,
   type BaseSettings,
   BaseWaitBackend,
   type LaunchFrom,
   launchFrom,
   planBase,
-  REFUSAL_WATCH_MS,
-  startFromBase,
   startSpec,
   waitForBase,
   waitLimitMs,
 } from "./baseStart.ts";
+import {
+  FastContainerBackend,
+  type FastContainerHost,
+  type FastStartResult,
+  type SnapshotWatch,
+} from "./fastContainerBackend.ts";
 import {
   type BuilderKind,
   builderKindOf,
@@ -241,6 +245,8 @@ export interface WorkspaceEnv {
   readonly T3FLARE_TERMINAL_IDLE_MS?: string;
   /** Test stages only: the stage-only probes and faults answer. */
   readonly T3FLARE_FAULTS?: string;
+  /** Test override matching `ContainerBudget`'s `T3FLARE_MAX_CONTAINERS`: disables deferred `budget === 0` lease overlap. */
+  readonly T3FLARE_MAX_CONTAINERS?: string;
 }
 
 export interface ExecInput {
@@ -542,14 +548,12 @@ export class WorkspaceDO extends ContainerHost {
     // Made again for each Container start whose ignore patterns differ: submodules stay on the Container's disk.
     this.#container = new ContainerOnlyBackend({
       make: (patterns, connectTimeoutMs) =>
-        new ContainerBackend({
+        new FastContainerBackend({
           container: () => ({ getWorkspaceContainer: () => this.#budgeted(this.getWorkspaceContainer()) }),
           workspace: ref,
           name: WORKSPACE_CONTAINER,
           // Each start's own size replaces it (`#budgeted`); a start never omits it (an omitted one starts `lite`).
           instance: launchOf({ settings: resolveEnvironment(EMPTY_ENVIRONMENT), source: "default" }).instance,
-          // Unrestricted direct egress in part 1 (an allowlist is deferred, docs/history.md).
-          egress: { mode: "direct" },
           ignore: [...patterns],
           connectTimeoutMs,
         }),
@@ -564,6 +568,12 @@ export class WorkspaceDO extends ContainerHost {
       // Every connect: the Container's runtime id, its steps' key (`ContainerStepsBackend` runs them before a command).
       connected: async (handle) => {
         this.#runtime = handle.runtimeId;
+        // Start GlobalMise concurrently with reconcileWatermarks + pushOnce when it needs to run (it only touches
+        // `/var/lib/t3flare/mise` and `/root`, never `/workspace`). Passive-only reads never trigger steps.
+        const passiveOnly = this.#passiveContainerConnects > 0 && this.#activeContainerConnects === 0;
+        if (!passiveOnly && handle.runtimeId !== undefined && this.#globalMise.due(handle.runtimeId)) {
+          void this.#globalMise.ensure(handle.runtimeId).catch(() => undefined);
+        }
       },
     });
     // A once-per-Container step's script on the running Container: the owner's Variables reach it as every command (a
@@ -622,6 +632,7 @@ export class WorkspaceDO extends ContainerHost {
       workspace: () => this.#workspaceId() ?? null,
       now: () => Date.now(),
       log: (event) => console.log(JSON.stringify(event)),
+      fromBase: () => baseIdOf(ctx.storage.kv.get<ContainerLaunch>(LAUNCH_KEY)?.from) !== undefined,
     });
     this.#containerSetup = new ContainerSetup({
       // As root in / with HOME=/root (ADR-0047): the wrapper sets both too.
@@ -767,15 +778,7 @@ export class WorkspaceDO extends ContainerHost {
       now: () => Date.now(),
       epoch: this.#epoch,
       running: () => this.containerRunning(),
-      startContainer: async () => {
-        try {
-          await this.exec({ script: "true" });
-        } catch (error) {
-          // The budget's own reason, whole, out of computer's connect-retry wrapping (`startRefusal`).
-          const reason = startRefusal(error);
-          throw new Error(reason === undefined ? String(error) : `the Container cannot start: ${reason}`);
-        }
-      },
+      startContainer: () => this.#startContainerFor("terminal"),
       spawn: async (argv, options) => {
         const container = this.ctx.container;
         if (container === undefined) throw new Error("no Container binding");
@@ -1102,14 +1105,41 @@ export class WorkspaceDO extends ContainerHost {
     return this.#sandbox;
   }
 
-  /** Starts the Container for a terminal or a CLI process; the budget's own reason when refused. */
-  async #startContainerFor(_what: "terminal" | "process"): Promise<void> {
+  /**
+   * Starts the Container for a terminal or a CLI process without the dummy `exec("true")` + `pullOnce()` round-trip:
+   * connects & pushes files once, then runs steps, skills lock, and (for CLI processes) the bwrap sandbox probe in parallel.
+   */
+  async #startContainerFor(what: "terminal" | "process"): Promise<void> {
+    this.#alive();
+    await this.#restartForSubmodules().catch(() => undefined);
+    this.#running++;
+    this.#activeContainerConnects++;
     try {
-      await this.exec({ script: "true" });
+      await this.#ready();
+      const patterns = await this.#containerPatterns();
+      await this.#syncEntries("push");
+      const lockScript = containerScript(patterns, ":");
+      const tasks: Array<Promise<unknown>> = [
+        this.#ensureSteps(),
+        (async () => {
+          const container = this.ctx.container;
+          if (container === undefined || !container.running) return;
+          const proc = await container.exec(["sh", "-c", lockScript], { stdout: "ignore", stderr: "ignore" });
+          await proc.exitCode.catch(() => undefined);
+        })(),
+      ];
+      if (what === "process") tasks.push(this.#sandboxWorks());
+      await Promise.all(tasks);
     } catch (error) {
       // The budget's own reason, whole, out of computer's connect-retry wrapping (`startRefusal`).
       const reason = startRefusal(error);
       throw new Error(reason === undefined ? String(error) : `the Container cannot start: ${reason}`);
+    } finally {
+      this.#activeContainerConnects--;
+      this.#running--;
+      this.#lastCommandAt = Date.now();
+      await this.#noteUse();
+      await this.#scheduleAlarm();
     }
   }
 
@@ -1304,7 +1334,7 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /** The platform's Container API with the budget's lease taken before every start (step 2a cost guardrails). */
-  #budgeted(api: IWorkspaceContainerAPI): IWorkspaceContainerAPI {
+  #budgeted(api: IWorkspaceContainerAPI): FastContainerHost {
     // `budget`: the Environment settings' Container budget, carried by a fresh start only; adopting a running Container
     // renews the lease it holds, so a kept launch's budget never overwrites a newer one (ADR-0032).
     const lease = async (budget: number | undefined) => {
@@ -1312,28 +1342,49 @@ export class WorkspaceDO extends ContainerHost {
       if (!answer.ok && (await this.#reclaimFrom(answer.running, answer.max ?? answer.running.length)))
         answer = await this.#budget().acquire(this.ctx.id.toString(), budget);
       if (!answer.ok) throw new Error(`t3flare: the Container cannot start: ${answer.reason}`);
-      await this.ctx.storage.put(LEASED_KEY, true);
-      if ((await this.ctx.storage.get<number>(STARTED_AT_KEY)) === undefined)
-        await this.ctx.storage.put(STARTED_AT_KEY, Date.now());
-      await this.#noteUse();
+      const now = Date.now();
+      const startedAt = await this.ctx.storage.get<number>(STARTED_AT_KEY);
+      await this.ctx.storage.put({
+        [LEASED_KEY]: true,
+        [LAST_USE_KEY]: now,
+        ...(startedAt === undefined ? { [STARTED_AT_KEY]: now } : {}),
+      });
       await this.#scheduleAlarm();
     };
     // Each start, lease and all, goes through the gate: refused once the Workspace is closed, waited out by the close.
-    // Every start that may make a Container (SPI-1333) starts from its Base snapshot when it has one, is watched for the
-    // platform's refusal and goes again from the Workspace image (`startFromBase`). Even with one running, computer makes
-    // a new Container on its restart (computerd unhealthy) and on a start that cannot adopt the running one (a launch spec
-    // that differs after a deploy, an exit): such a start picks its base as a fresh one does, from the settings the running
-    // Container took, without asking the Builder anything. One computer adopts keeps what it started from (`sameLaunch`
-    // ignores the snapshot), and is not watched.
-    const gated =
+    // Every start that may make a Container (SPI-1333) starts from its Base snapshot when it has one, and returns a
+    // non-blocking `snapshotWatch` so `FastContainerBackend` races `monitor()` against direct WebSocket polling instead
+    // of sleeping 1 s before probing.
+    const gatedFast =
       (op: (spec: ContainerLaunchSpec) => Promise<ContainerRuntimeInfo>) =>
-      (spec: ContainerLaunchSpec): Promise<ContainerRuntimeInfo> =>
+      (spec: ContainerLaunchSpec): Promise<FastStartResult> =>
         this.#gate.start(async () => {
           const fresh = !this.containerRunning();
           // SPI-1448: no Owner preview input made on an earlier Container holds the new one.
           if (fresh) this.#ownerPreviewInput.containerStarted();
           const launch = await this.#launch();
-          await lease(fresh ? launch.budget : undefined);
+          const budget = fresh ? launch.budget : undefined;
+          // When Container budget is off (0, the default) and no `T3FLARE_MAX_CONTAINERS` override is active,
+          // `ContainerBudget.acquire` always succeeds (`budget.ts`), so overlap the lease & storage writes with
+          // Container VM boot while still tracking the deferred lease inside `this.#gate` (so `closeContainer()`
+          // and `destroy()` always wait for it) and destroying the Container if the deferred lease ever rejects.
+          const maxOverrideNum = Number(this.env.T3FLARE_MAX_CONTAINERS);
+          const hasBudgetOverride = Number.isInteger(maxOverrideNum) && maxOverrideNum > 0;
+          const deferLease = fresh && budget === 0 && !hasBudgetOverride;
+          let postStart: Promise<void> | undefined;
+          if (deferLease) {
+            postStart = this.#gate.start(async () => {
+              try {
+                await lease(budget);
+              } catch (error) {
+                await this.ctx.container?.destroy().catch(() => undefined);
+                throw error;
+              }
+            });
+            postStart.catch(() => undefined);
+          } else {
+            await lease(budget);
+          }
           // The wait is the kept copy's, as every start's is (`#takeSettings`): a start learns a new wait only by keeping it.
           const kept = this.#keptSettings();
           const from = fresh
@@ -1342,40 +1393,64 @@ export class WorkspaceDO extends ContainerHost {
           const snapshotId = baseIdOf(from);
           // Test stages only: a bogus id in the real one's place (`faultBaseSnapshot`).
           const platformId = snapshotId === undefined ? undefined : (this.#takeBaseFault() ?? snapshotId);
-          let refused = false;
-          const answer = await startFromBase(
-            {
-              start: (id) => op(startSpec(spec, launch.instance, id === undefined ? undefined : platformId)),
+          const info = await op(startSpec(spec, launch.instance, platformId));
+
+          let snapshotWatch: SnapshotWatch | undefined;
+          if (snapshotId !== undefined && info.outcome !== "adopted") {
+            snapshotWatch = {
+              snapshotId,
               monitor: () => this.ctx.container?.monitor() ?? Promise.resolve(),
               destroy: async () => await this.ctx.container?.destroy(),
-              refused: (id, message, late) => {
-                refused = true;
-                this.#baseRefused(id, message, late);
+              refused: (id, message, late) => this.#baseRefused(id, message, late),
+              restored: (id) => {
+                // A Container started from the Base snapshot (SPI-1359): the platform's 30 days for it start again.
+                this.ctx.waitUntil(this.#reportToBuilder({ kind: "restored", id }));
+                if (!fresh && from !== undefined) {
+                  this.#recordFrom(from);
+                  console.log(
+                    JSON.stringify({
+                      t3flare: "container-base-replanned",
+                      workspace: this.#workspaceId() ?? null,
+                      outcome: info.outcome,
+                      from,
+                    }),
+                  );
+                }
               },
-              windowMs: REFUSAL_WATCH_MS,
-            },
-            snapshotId,
-          );
-          // A Container started from the Base snapshot (SPI-1359): the platform's 30 days for it start again, so the
-          // Builder counts it good from now. A refusal past the watch still marks it gone.
-          if (snapshotId !== undefined && answer.outcome !== "adopted" && !refused)
-            this.ctx.waitUntil(this.#reportToBuilder({ kind: "restored", id: snapshotId }));
-          if (!fresh && answer.outcome !== "adopted" && !refused && from !== undefined) {
+              startFromImage: () => this.#gate.start(() => op(startSpec(spec, launch.instance, undefined))),
+            };
+          } else if (!fresh && info.outcome !== "adopted" && from !== undefined) {
             this.#recordFrom(from);
             console.log(
               JSON.stringify({
                 t3flare: "container-base-replanned",
                 workspace: this.#workspaceId() ?? null,
-                outcome: answer.outcome,
+                outcome: info.outcome,
                 from,
               }),
             );
           }
-          return answer;
+          return {
+            info,
+            ...(postStart === undefined ? {} : { postStart }),
+            ...(snapshotWatch === undefined ? {} : { snapshotWatch }),
+          };
         });
+    const startFast = gatedFast((spec) => api.start(spec));
+    const restartFast = gatedFast((spec) => api.restart(spec));
     return {
-      start: gated((spec) => api.start(spec)),
-      restart: gated((spec) => api.restart(spec)),
+      start: async (spec) => {
+        const res = await startFast(spec);
+        await res.postStart;
+        return res.info;
+      },
+      restart: async (spec) => {
+        const res = await restartFast(spec);
+        await res.postStart;
+        return res.info;
+      },
+      startFast,
+      restartFast,
       interceptOutboundHttp: (host, workspace) => api.interceptOutboundHttp(host, workspace),
       interceptAllOutboundHttp: (workspace, token) => api.interceptAllOutboundHttp(workspace, token),
       fetchPort: (port, input, init) => api.fetchPort(port, input, init),
@@ -1417,6 +1492,20 @@ export class WorkspaceDO extends ContainerHost {
     return this.env.CONTAINER_BUDGET.get(this.env.CONTAINER_BUDGET.idFromName(BUDGET_NAME));
   }
 
+  /** Maximum age for reusing settings/Base pick handed off from `#waitForBase()` to `#launch()` in one connect (guards against stale settings). */
+  static readonly #PREPARED_START_MAX_AGE_MS = 5_000;
+  /** Single-use handoff of fresh settings + Base pick from `#waitForBase()` to `#launch()`, avoiding duplicate RPCs. */
+  #preparedStart:
+    | {
+        readonly taken: TakenEnvironment & { readonly readMs: number };
+        readonly pick: BasePick;
+        readonly at: number;
+      }
+    | undefined;
+  /** Reference counts of in-flight active vs passive Container connects so concurrent execs never corrupt `GlobalMise` pre-start. */
+  #activeContainerConnects = 0;
+  #passiveContainerConnects = 0;
+
   /**
    * What this start launches with (ADR-0032). A running Container keeps what it started with: computer's start adopts it
    * only with the same `instance`, and relaunches it otherwise, so a settings change never resizes or restarts it. A
@@ -1428,12 +1517,21 @@ export class WorkspaceDO extends ContainerHost {
     // Before the first recorded launch, a running Container started with the default (today's custom size).
     if (this.containerRunning())
       return running ?? launchOf({ settings: resolveEnvironment(EMPTY_ENVIRONMENT), source: "default" });
-    const taken = await this.#takeSettings();
+    const prepared = this.#preparedStart;
+    this.#preparedStart = undefined;
+    const freshPrepared =
+      prepared !== undefined && Date.now() - prepared.at < WorkspaceDO.#PREPARED_START_MAX_AGE_MS
+        ? prepared
+        : undefined;
+    const taken = freshPrepared?.taken ?? (await this.#takeSettings());
     // What it starts from (SPI-1333): a wait was done before computer's connect (`#waitForBase`), so one left here starts
     // from the image; a key with no Base snapshot is reported to the Builder, which decides whether to build.
-    const pick = await this.#planBase(taken.settings, taken.readMs);
+    const [pick, stepped] = await Promise.all([
+      freshPrepared !== undefined ? Promise.resolve(freshPrepared.pick) : this.#planBase(taken.settings, taken.readMs),
+      withContainerSteps(launchOf(taken), taken),
+    ]);
     if (pick.kind === "image" && pick.missing === true) this.ctx.waitUntil(this.#reportToBuilder({ kind: "missing" }));
-    const launch: ContainerLaunch = { ...(await withContainerSteps(launchOf(taken), taken)), from: launchFrom(pick) };
+    const launch: ContainerLaunch = { ...stepped, from: launchFrom(pick) };
     kv.put(LAUNCH_KEY, launch);
     console.log(
       JSON.stringify({
@@ -1519,11 +1617,29 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /** What a fresh start with `settings` starts from (`planBase`): the Builder's record against this Workspace image. */
-  #planBase(settings: BaseSettings, boundMs: number, options: { readonly mayAsk?: boolean } = {}) {
+  #planBase(
+    settings: BaseSettings,
+    boundMs: number,
+    options: {
+      readonly mayAsk?: boolean;
+      readonly prefetchedRecord?: Promise<BaseBuildRecord>;
+    } = {},
+  ) {
     const stub = this.#builderStub();
+    let prefetched = options.prefetchedRecord;
     return planBase(
       {
-        builder: { record: () => stub.builderRecord(), missing: () => stub.builderReport({ kind: "missing" }) },
+        builder: {
+          record: () => {
+            if (prefetched !== undefined) {
+              const p = prefetched;
+              prefetched = undefined;
+              return p;
+            }
+            return stub.builderRecord();
+          },
+          missing: () => stub.builderReport({ kind: "missing" }),
+        },
         imageDigest: workspaceImage(this.ctx.container),
         boundMs,
       },
@@ -1544,7 +1660,20 @@ export class WorkspaceDO extends ContainerHost {
   #waitForBase(): Promise<void> {
     if (this.containerRunning() || this.#isBuilder() || this.#isAuthRunner()) return Promise.resolve();
     this.#baseWait ??= (async () => {
-      const { settings, readMs } = await this.#takeSettings();
+      // When kept settings already configure a Base snapshot, overlap `builderRecord()` with `environmentSettings()`
+      // so both DO RPCs finish in one round-trip instead of two serial hops before `container.start()`.
+      const kept = this.#keptSettings();
+      let prefetchedRecord: Promise<BaseBuildRecord> | undefined;
+      if (
+        (kept.imageSetup !== "" || kept.globalMiseConfig !== "") &&
+        workspaceImage(this.ctx.container) !== undefined
+      ) {
+        prefetchedRecord = this.#builderStub().builderRecord();
+        prefetchedRecord.catch(() => undefined);
+      }
+      const takenAt = Date.now();
+      const taken = await this.#takeSettings();
+      const { settings, readMs } = taken;
       const started = Date.now();
       let waited = false;
       // The Builder is asked (or told) once a wait; its later polls read the record only.
@@ -1552,7 +1681,12 @@ export class WorkspaceDO extends ContainerHost {
       try {
         const pick = await waitForBase({
           plan: async () => {
-            const next = await this.#planBase(settings, readMs, { mayAsk });
+            const prefetched = prefetchedRecord;
+            prefetchedRecord = undefined;
+            const next = await this.#planBase(settings, readMs, {
+              mayAsk,
+              ...(prefetched === undefined ? {} : { prefetchedRecord: prefetched }),
+            });
             mayAsk = false;
             this.#waitingForBase = next.kind === "wait";
             waited ||= this.#waitingForBase;
@@ -1563,6 +1697,7 @@ export class WorkspaceDO extends ContainerHost {
           limitMs: waitLimitMs(settings),
           pollMs: BASE_WAIT_POLL_MS,
         });
+        if (!waited) this.#preparedStart = { taken, pick, at: takenAt };
         if (waited)
           console.log(
             JSON.stringify({
@@ -1676,6 +1811,12 @@ export class WorkspaceDO extends ContainerHost {
         return { exitCode: -1, status: "not-running", stdout: "", stderr: "", ms: Date.now() - started };
       const timed: TimedBy =
         input.timeoutMs === undefined ? this.#commandLimit() : { timeoutMs: input.timeoutMs, limit: input.limit };
+      const trackContainerConnect = backend === CONTAINER_BACKEND;
+      const isPassive = input.passive === true;
+      if (trackContainerConnect) {
+        if (isPassive) this.#passiveContainerConnects++;
+        else this.#activeContainerConnects++;
+      }
       // Timed from the spawn, as computerd times its deadline: not the Container's start or the files' push before it.
       const { handle, ranMs } = await spawnTimed(
         () =>
@@ -1694,7 +1835,12 @@ export class WorkspaceDO extends ContainerHost {
             ...(execOutput(input.wholeOutput === true) === false ? { output: false } : {}),
           }),
         () => Date.now(),
-      );
+      ).finally(() => {
+        if (trackContainerConnect) {
+          if (isPassive) this.#passiveContainerConnects--;
+          else this.#activeContainerConnects--;
+        }
+      });
       if (input.runId !== undefined) this.#runCancels.started(input.runId, handle);
       const ran = await handle.result();
       // SPI-1430: a command computer ended at its deadline names the limit behind it.
@@ -2636,6 +2782,7 @@ export class WorkspaceDO extends ContainerHost {
    * can record a Container that still holds the budget instead of reporting it stopped.
    */
   async closeContainer(): Promise<{ readonly stopped: true }> {
+    this.#preparedStart = undefined;
     // The last writes come in while a start may still adopt the Container: once closed, a pull that needs one is refused.
     await this.#terminalSync.pullNow().catch(() => undefined);
     if (!(await this.#gate.close()))
@@ -2655,6 +2802,7 @@ export class WorkspaceDO extends ContainerHost {
 
   /** A tombstone restored (`git worktree add` at its path, the admin restore): its Container may start again. */
   async reopenContainer(): Promise<void> {
+    this.#preparedStart = undefined;
     this.#gate.reopen();
   }
 
@@ -3166,6 +3314,7 @@ export class WorkspaceDO extends ContainerHost {
 
   /** Stops the Container now and releases its lease. */
   async stopContainer(): Promise<void> {
+    this.#preparedStart = undefined;
     if (this.ctx.container?.running === true) {
       // CLI processes end first (they flush their session files), then the writes not yet pulled come into the DO.
       const stopped = await this.#processes.stopAll().catch(() => 0);

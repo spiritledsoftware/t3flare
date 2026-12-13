@@ -11,9 +11,9 @@
 // - `pickBase`: pure, over the record, the settings and the image digest.
 // - `waitForBase` in `BaseWaitBackend`, before computer's connect: a wait inside the gated start would run against
 //   computer's 60 s connect deadline (it starts before `host.start`) and hold up a close of the Workspace.
-// - `startFromBase` in the gated start: after a start from the snapshot, the platform's `monitor()` is watched; a refused
-//   snapshot (missing or expired) is seen within a second, not at the end of computer's 60 s connect deadline (one budget its attempts share), and the start goes again
-//   from the Workspace image, once.
+// - `isSnapshotRefusal` + `startSpec`, driven by `FastContainerBackend`'s non-blocking `snapshotWatch`: after a start
+//   from a snapshot, `ctx.container.monitor()` races directly against WebSocket connect so a refused snapshot falls
+//   back to the Workspace image immediately without waiting out a fixed sleep or the 60 s connect deadline.
 import type { BackendHandle, WorkspaceBackend } from "@cloudflare/computer";
 import {
   type BaseBuildRecord,
@@ -221,70 +221,11 @@ export class BaseWaitBackend implements WorkspaceBackend {
   }
 }
 
-/**
- * How long after a start from a snapshot the platform's refusal is waited for. Fixed by the platform: `monitor()` rejects
- * about 0.3 s after a start whose snapshot is missing or expired (the SPI-1332 spike). A refusal later than this is still
- * reported, so the next start does not pick the snapshot again.
- */
-export const REFUSAL_WATCH_MS = 1_000;
-
 /** An error's message, or the value as text. */
 const messageOf = (error: unknown): string => String(error instanceof Error ? error.message : error);
 
 /** Whether `error` is the platform's refusal of a start's snapshot (`Snapshot "<id>" was not found.`). */
 export const isSnapshotRefusal = (error: unknown): boolean => /snapshot\b.*\bnot found/i.test(messageOf(error));
-
-export interface BaseStartDeps<Answer extends { readonly outcome: string }> {
-  /** computer's start, from `snapshotId` or (undefined) the Workspace image. */
-  readonly start: (snapshotId: string | undefined) => Promise<Answer>;
-  /** The platform's `monitor()` of the Container just started. */
-  readonly monitor: () => Promise<void>;
-  readonly destroy: () => Promise<void>;
-  /** The platform refused `id`: the Builder is told, the launch recorded from the image. `late`: after the window. */
-  readonly refused: (id: string, message: string, late: boolean) => void;
-  readonly windowMs: number;
-}
-
-/**
- * A start from `snapshotId` (or the image), with the fast fallback: a refusal within `windowMs` destroys the Container,
- * reports it, and starts once more from the Workspace image; never a second snapshot. A Container computer adopted is not
- * watched (nothing was started).
- */
-export const startFromBase = async <Answer extends { readonly outcome: string }>(
-  deps: BaseStartDeps<Answer>,
-  snapshotId: string | undefined,
-): Promise<Answer> => {
-  if (snapshotId === undefined) return deps.start(undefined);
-  const answer = await deps.start(snapshotId);
-  if (answer.outcome === "adopted") return answer;
-  let watching = true;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const refusal = await new Promise<string | undefined>((resolve) => {
-    timer = setTimeout(() => {
-      watching = false;
-      resolve(undefined);
-    }, deps.windowMs);
-    deps.monitor().then(
-      () => resolve(undefined),
-      (error: unknown) => {
-        if (!isSnapshotRefusal(error)) return resolve(undefined);
-        const message = messageOf(error);
-        if (watching) return resolve(message);
-        // Past the window: computer is connecting to a Container that never ran. It is told, and the next start differs.
-        void deps
-          .destroy()
-          .catch(() => undefined)
-          .then(() => deps.refused(snapshotId, message, true));
-      },
-    );
-  });
-  clearTimeout(timer);
-  watching = false;
-  if (refusal === undefined) return answer;
-  await deps.destroy().catch(() => undefined);
-  deps.refused(snapshotId, refusal, false);
-  return deps.start(undefined);
-};
 
 /**
  * The spec computer's start gets (`ContainerLaunchSpec`): the start's own `instance` always (an omitted one starts `lite`),
