@@ -183,7 +183,7 @@ A removed Workspace whose files are kept for the Grace (uncommitted work, or a r
 _Avoid_: trash, soft delete
 
 **Sweep**:
-The Environment's pass over the Workspace registry, daily and after a project or thread is deleted, that purges what nothing references past the Grace, and stops Containers no Workspace holds.
+The Environment's pass over the Workspace registry, daily and after a project or thread is deleted, that purges what nothing references past the Grace, stops Containers no Workspace holds, and prunes expired auth replay markers from DO key-value storage.
 _Avoid_: garbage collection, cleanup job
 
 **Purge**:

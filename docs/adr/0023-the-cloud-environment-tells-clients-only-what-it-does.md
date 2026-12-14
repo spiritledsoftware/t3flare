@@ -80,3 +80,13 @@ over ACP is a follow-up.
 
 `limits.telemetry: false` stays. It is the Owner's standing decision D1 (SPI-995), a privacy switch rather than a cap,
 and the SPI-1367 review left it as is.
+
+## Refinement (2026-12-14): `accessTokenRenewal` is kept; `sessionKeyPairing` is stripped
+
+- **`accessTokenRenewal` moves from `strip` to `keep`.** DPoP pairing, rolling 30-day renewal at `POST /oauth/token`,
+  atomic DO-KV replay rejection, and Sweep pruning of expired replay markers are now implemented and proven in both
+  automated tests and `scripts/acceptance.ts` ([ADR-0010](0010-the-endpoint-is-public-behind-t3s-own-auth.md)'s 2026-12-14
+  refinement).
+- **`sessionKeyPairing` is classified `strip`.** Stock clients read it alongside `accessTokenRenewal` for "Pair directly"
+  from a T3 Connect session (`supportsDirectPairing`), which cannot apply here because the Cloud Environment's T3 Connect
+  link is a Publish-only link ([ADR-0025](0025-mobile-notifications-come-from-t3s-own-publisher-over-a-publish-only-t3-connect-link.md)).

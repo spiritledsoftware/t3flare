@@ -54,6 +54,18 @@ describe("Pairing bootstrap-token bypass detection", () => {
 
     expect(presents(JSON.stringify({ credential: "a-pairing-token" }))).toBe(false);
     expect(presents("subject_token=a-pairing-token")).toBe(false);
+    // DPoP renewal at `/oauth/token` passes a 2-part access token as `subject_token`; must never be mistaken for the
+    // bootstrap token even if it appears as a substring, while an exact bootstrap `subject_token` is still refused.
+    expect(
+      presents(
+        `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=eyJ2IjoxLCJzaWQiOiJ4In0.${token}-sig&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token`,
+      ),
+    ).toBe(false);
+    expect(
+      presents(
+        `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=${token}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap`,
+      ),
+    ).toBe(true);
     expect(Pairing.BOOTSTRAP_EXCHANGE_PATHS.has("/oauth/mcp/decision")).toBe(true);
     expect(Pairing.BOOTSTRAP_EXCHANGE_PATHS.has("/api/auth/browser-session")).toBe(true);
     expect(Pairing.BOOTSTRAP_EXCHANGE_PATHS.has("/oauth/token")).toBe(true);

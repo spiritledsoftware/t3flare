@@ -1556,10 +1556,11 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     const { sweep } = await import("./agents/deletion.ts");
     const { environmentServices } = await import("./agents/bindings.ts");
     const store = harnessStore(this.ctx.storage.kv);
-    const report = await sweep(
+    const now = Date.now();
+    const workspaceReport = await sweep(
       this.ctx.storage.sql,
       { ...environmentServices().sweep(), dry: options.dry },
-      Date.now(),
+      now,
       this.#sweptSessions,
       this.#purgingSince,
       // ADR-0044 §4: each Workspace the Sweep purges is its own audit entry, beside the Owner's purges.
@@ -1574,6 +1575,39 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
           }),
         ),
     );
+    let replayMarkers: SweepReport["replayMarkers"];
+    try {
+      const { pruneReplayMarkers } = await import("./platform/replayMarkers.ts");
+      replayMarkers = await pruneReplayMarkers(this.ctx.storage, { dry: options.dry, now });
+      if (replayMarkers.removed > 0 || (options.dry && replayMarkers.expired > 0)) {
+        console.log(
+          JSON.stringify({
+            t3flare: "replay-markers-pruned",
+            dry: options.dry,
+            scanned: replayMarkers.scanned,
+            expired: replayMarkers.expired,
+            removed: replayMarkers.removed,
+          }),
+        );
+      }
+      if (replayMarkers.unparseable > 0) {
+        console.warn(
+          JSON.stringify({
+            t3flare: "replay-markers-unparseable",
+            count: replayMarkers.unparseable,
+            sampleKey: replayMarkers.sampleUnparseableKey,
+          }),
+        );
+      }
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          t3flare: "replay-markers-prune-failed",
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+    const report: SweepReport = replayMarkers === undefined ? workspaceReport : { ...workspaceReport, replayMarkers };
     if (!options.dry) {
       this.ctx.storage.kv.put(LAST_SWEEP_KEY, report);
       this.ctx.storage.kv.put(NEXT_SWEEP_KEY, Date.parse(report.nextDue));

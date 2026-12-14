@@ -42,6 +42,7 @@ import * as fs from "node:fs";
 import { defaultTextModel } from "@t3flare/models/endpoints";
 
 import { t3ServerVersion, t3TrackSetting } from "../serverVersion.ts";
+import { runDpopAcceptance } from "./lib/dpopAcceptance.ts";
 import { adminClient, ensureModelEndpoint } from "./lib/modelEndpoint.ts";
 import { checkVersionAgreement } from "./lib/versionAgreement.ts";
 import {
@@ -243,6 +244,11 @@ if (!check("pairs while armed", paired.status === 200, paired.body.slice(0, 300)
   process.exit(1);
 }
 const cookie = paired.cookie;
+
+// 2d. DPoP pairing, authenticated HTTP + WS ticket, renewal, replay rejection, and cleanup (ADR-0010, ADR-0023).
+const dpop = await runDpopAcceptance({ base, cookie, descriptor });
+report.dpop = dpop.report;
+for (const item of dpop.checks) check(item.name, item.ok, item.detail);
 
 // 1b, continued. While the owner has picked no model, text generation names the endpoints' default (SPI-1163). t3 resolves
 // a selection on a provider that is off to another (its fallback), and a new Environment has the Durable agent off: turn it

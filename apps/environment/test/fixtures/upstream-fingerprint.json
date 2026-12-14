@@ -122,6 +122,34 @@
       "entry": "U93"
     },
     {
+      "file": "apps/server/src/auth/ServerSecretStore.ts",
+      "symbol": "isSecretAlreadyExistsError",
+      "hash": "1ac2e1a5ed1576cb",
+      "ourFile": "apps/environment/src/platform/secretStore.ts",
+      "entry": "U122"
+    },
+    {
+      "file": "apps/server/src/auth/replayMarkers.ts",
+      "symbol": "REPLAY_MARKER_PREFIXES",
+      "hash": "6a481a133b741306",
+      "ourFile": "apps/environment/src/platform/replayMarkers.ts",
+      "entry": "U122"
+    },
+    {
+      "file": "apps/server/src/auth/replayMarkers.ts",
+      "symbol": "REPLAY_MARKER_MAX_AGE",
+      "hash": "ae062d29d05e46da",
+      "ourFile": "apps/environment/src/platform/replayMarkers.ts",
+      "entry": "U122"
+    },
+    {
+      "file": "apps/server/src/cloud/CloudLink.ts",
+      "symbol": "CLOUD_REPLAY_MARKER_PREFIXES",
+      "hash": "ea7edd83a2884689",
+      "ourFile": "apps/environment/src/platform/replayMarkers.ts",
+      "entry": "U122"
+    },
+    {
       "file": "apps/server/src/provider/ClaudeModelCatalog.ts",
       "symbol": "BUNDLED_CLAUDE_MODEL_CATALOG",
       "hash": "d24094724bfb8222",
@@ -516,9 +544,25 @@
       "literal": "WS_METHODS.serverReportClientActivity,",
       "ourFile": "apps/environment/src/platform/hibernatingSockets.ts",
       "entry": "U118"
+    },
+    {
+      "file": "apps/server/src/auth/dpop.ts",
+      "literal": "`consumedAt=${DateTime.formatIso(now)}`",
+      "ourFile": "apps/environment/src/platform/replayMarkers.ts",
+      "entry": "U122"
+    },
+    {
+      "file": "apps/server/src/cloud/CloudLink.ts",
+      "literal": "value: stringToBytes(DateTime.formatIso(now))",
+      "ourFile": "apps/environment/src/platform/replayMarkers.ts",
+      "entry": "U122"
     }
   ],
   "files": {
+    "apps/server/src/auth/ServerSecretStore.ts": "04d9d8b9cd35e35673f5a5b5d0a8bee04bf603f0",
+    "apps/server/src/auth/dpop.ts": "795d6ba2f0bf40cbca01388cef3822efb7235d26",
+    "apps/server/src/auth/replayMarkers.ts": "ee12b5d1aecfe411645fce97f9a8702305489f62",
+    "apps/server/src/cloud/CloudLink.ts": "c24ddd321f35c6bd78b5895c58e97b22cd4c3b75",
     "apps/server/src/config.ts": "b11c683e12a23fa7a4ce49f1ad7c0c5fa67e67bf",
     "apps/server/src/environment/ServerEnvironment.ts": "05c2440e0b5ecfe90b824ff97faeebec584276bc",
     "apps/server/src/environmentTheme.ts": "88164425cbae3204e7e20f7cb7fe5931ad3218dc",

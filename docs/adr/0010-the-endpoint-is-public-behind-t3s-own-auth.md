@@ -93,3 +93,27 @@ domain in a zone, for the rate limit.
 `POST /_t3flare/arm-bootstrap?minutes=N` opens the window for N minutes, 15 by default, with no 60-minute clamp. A
 `minutes` that is not a positive number is refused with 400, not swapped for the default. The answer states once that
 while the window is open, anyone holding the bootstrap token can pair a client. The alarm still closes it on time.
+
+## Refinement (2026-12-14): DPoP auto-renewing client sessions, atomic replay markers, and DO-KV pruning
+
+Stock t3 desktop and mobile clients paired with a one-time pairing link now use DPoP-bound client sessions
+(`accessTokenRenewal: keep` in `capabilities.ts`, [ADR-0023](0023-the-cloud-environment-tells-clients-only-what-it-does.md)):
+a 1-hour access token that renews automatically at `POST /oauth/token` within a rolling 30-day inactivity window, so an
+actively used device does not expire. Web browser cookie sessions (`/api/auth/browser-session`) keep stock t3's fixed
+30-day lifetime, and outside the Pairing window `/oauth/token` still refuses only `T3_BOOTSTRAP_TOKEN` (allowing both
+one-time pairing exchanges and DPoP renewals).
+
+- **WAF rate limit supersedes the 2026-11-11 "no refresh grant" note.** `POST /oauth/token` stays in `AUTH_PATHS` at
+  10 `POST`s per 10 s per IP and data center: each paired client renews roughly once an hour (and on wake after >1 h
+  idle), well below 10 requests per 10 s while still keeping brute-force floods off the Environment DO.
+- **Atomic `AlreadyExists` replay protection in DO KV.** `SecretStore.layer` (`apps/environment/src/platform/secretStore.ts`)
+  serializes `create`, `set`, and `remove` with a `Semaphore` and fails `create` on an existing key with
+  `SecretStorePersistError` wrapping `PlatformError(AlreadyExists)` (and validates secret names against `/`, `\`, `\0`),
+  so t3's `dpop.ts` replay check rejects replayed DPoP proofs (`dpopFailureReason: "replay"`).
+- **DO-KV replay-marker pruning on the Sweep.** Upstream's `ReplayMarkers.layer` scans `secretsDir` on `FileSystem` (DO
+  SQLite here) and never saw markers written through `SecretStore.layer` (DO KV). It is removed from `composition.ts`,
+  and `EnvironmentDO.runSweep` runs `pruneReplayMarkers` (`apps/environment/src/platform/replayMarkers.ts`) over DO KV
+  under each marker prefix, deleting entries strictly older than 24 hours in 128-key pages/batches (failing closed on
+  unparseable bytes and running regardless of Workspace `graceDays`, ADR-0003).
+- **DPoP log redaction.** `@t3flare/models/redact` now also redacts `DPoP <token>`, `subject_token`, `wsTicket`,
+  `?wsTicket=`/`&dpop=`, and bare 2-part t3 HMAC-signed tokens while leaving DPoP error prose untouched.

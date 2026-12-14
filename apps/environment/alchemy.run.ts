@@ -76,8 +76,8 @@ const required = Effect.fn("required")(function* (name: DeploymentSettingName) {
  * The routes of t3's server (t3code, pinned) that take a credential from a caller who has no session yet, and so are
  * what a guesser or a flood would hit. All are POSTs:
  *
- *   /oauth/token               bootstrap token exchange: pairing a desktop/mobile client, bearer or DPoP-bound
- *                              (packages/contracts/src/environmentHttp.ts:577, apps/server/src/auth/http.ts:355)
+ *   /oauth/token               token exchange: pairing a desktop/mobile client (bearer or DPoP-bound) and hourly
+ *                              DPoP access-token renewal (packages/contracts/src/environmentHttp.ts, auth/http.ts)
  *   /api/auth/browser-session  bootstrap token -> session cookie: pairing the web client
  *                              (environmentHttp.ts:570, auth/http.ts:300)
  *   /oauth/mcp/register        MCP OAuth dynamic client registration (environmentHttp.ts:648, auth/mcpOAuthHttp.ts:103)
@@ -88,9 +88,9 @@ const required = Effect.fn("required")(function* (name: DeploymentSettingName) {
  *
  * Not limited, because a paired client calls them on every (re)connect and they need its session anyway:
  * GET /api/auth/session, POST /api/auth/websocket-ticket[/:use] (environmentHttp.ts:563, 585, 592), `/ws` and `/mcp`.
- * Guest links (/api/guest/redeem) are not mounted here (src/t3/composition.ts). t3 has no refresh grant: a client's
- * session lasts 30 days (apps/server/src/auth/SessionStore.ts:428) and an MCP client's 30 days
- * (apps/server/src/auth/EnvironmentAuth.ts:79), so these routes see a request only when something pairs or signs in.
+ * Guest links (/api/guest/redeem) are not mounted here (src/t3/composition.ts). Paired DPoP clients renew their 1-hour
+ * access token at `/oauth/token` (~1 POST/hour per device, rolling 30-day inactivity window, ADR-0010), browser
+ * sessions last 30 days, and MCP Peer links renew on use, so normal traffic stays far below 10 POSTs / 10 s per IP.
  */
 const AUTH_PATHS = [
   "/oauth/token",

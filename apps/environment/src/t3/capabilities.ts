@@ -24,9 +24,11 @@ const UPDATE_BY_CI =
 export const CAPABILITIES = {
   repositoryIdentity: keep,
   connectionProbe: keep,
-  // Not yet proven here: no acceptance check pairs with a DPoP key, and a client that sees the flag fails pairing when the
-  // exchange does. Absent, clients pair with a bearer, as before t3 added it.
-  accessTokenRenewal: strip("DPoP pairing and renewal at /oauth/token is not exercised by the acceptance test yet"),
+  // DPoP pairing and rolling 30-day renewal at `/oauth/token`; replay markers live in DO KV and are pruned by the Sweep (ADR-0010, ADR-0023).
+  accessTokenRenewal: keep,
+  sessionKeyPairing: strip(
+    "binds a pairing code to a T3 Connect session's DPoP key for direct-route handoff; the Cloud Environment has only a Publish-only link to T3 Connect (ADR-0023, ADR-0025)",
+  ),
   attachmentUploads: keep,
   questionAttachments: keep,
   fileAttachments: keep,

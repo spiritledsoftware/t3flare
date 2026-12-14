@@ -13,6 +13,8 @@ const GOOGLE_KEY = "AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q";
 const JWT =
   "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyIsImV4cCI6MTc5OTk5OTk5OX0.c2lnbmF0dXJlLW5vdC1yZWFsLWJ1dC1sb25nLWVub3VnaA";
 const OPAQUE_TOKEN = "ac.1.AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+const T3_HMAC_TOKEN =
+  "eyJ2IjoxLCJzaWQiOiJzZXNzXzEyMyIsInN1YiI6Im9uZS10aW1lLXRva2VuIn0.AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE";
 
 describe("redactSecrets", () => {
   it("an Anthropic API key and a Claude Code OAuth token", () => {
@@ -128,6 +130,41 @@ describe("redactSecrets", () => {
     expect(inner.link).toBe(`https://a.example/?key=${REDACTED}`);
   });
 
+  it("redacts DPoP credentials, subject_token, wsTicket, and bare 2-part t3 HMAC tokens", () => {
+    const out = redactSecrets(
+      `Authorization: DPoP ${T3_HMAC_TOKEN}; form subject_token=paircode-1234&subject_token_type=urn:ietf:params:oauth:token-type:access_token; ` +
+        `wss://t3.example/ws?wsTicket=${T3_HMAC_TOKEN}&dpop=${JWT}#frag`,
+    );
+    expect(out).not.toContain(T3_HMAC_TOKEN);
+    expect(out).not.toContain("paircode-1234");
+    expect(out).not.toContain(JWT);
+    expect(out).toContain("subject_token_type=urn:ietf:params:oauth:token-type:access_token");
+    expect(out).toContain("#frag");
+
+    const json = JSON.stringify({
+      subject_token: "paircode-5678",
+      wsTicket: "ticket-value-999",
+      ticket: T3_HMAC_TOKEN,
+    });
+    const parsed = JSON.parse(redactSecrets(json)) as Record<string, string>;
+    expect(parsed).toEqual({
+      subject_token: REDACTED,
+      wsTicket: REDACTED,
+      ticket: REDACTED,
+    });
+  });
+
+  it("leaves DPoP error prose and diagnostic fields alone", () => {
+    for (const prose of [
+      "DPoP verification failed",
+      "DPoP proof replayed.",
+      "DPoP authorization requires a proof-bound access token.",
+      '{"dpop":"replay","dpopFailureReason":"replay","ticket":"SPI-1234"}',
+    ]) {
+      expect(redactSecrets(prose)).toBe(prose);
+    }
+  });
+
   it("property: redacting any JSON gives JSON that parses and holds none of the secrets planted in it", () => {
     const secrets = [
       ANTHROPIC_KEY,
@@ -135,6 +172,7 @@ describe("redactSecrets", () => {
       GOOGLE_KEY,
       JWT,
       OPAQUE_TOKEN,
+      T3_HMAC_TOKEN,
       "xai-AbCdEfGhIjKlMnOpQrStUvWx0123",
     ];
     let seed = 1172;
@@ -144,6 +182,8 @@ describe("redactSecrets", () => {
       "api_key",
       "x-api-key",
       "access_token",
+      "subject_token",
+      "wsTicket",
       "message",
       "type",
       "code",
@@ -157,6 +197,7 @@ describe("redactSecrets", () => {
         "key",
         pick(secrets),
         `Bearer ${pick(secrets)}`,
+        `DPoP ${pick(secrets)}`,
         `api_key=${pick(secrets)}`,
         `?key=${pick(secrets)}`,
         '"',
@@ -168,7 +209,7 @@ describe("redactSecrets", () => {
         ",",
         "null",
       ];
-      return Array.from({ length: 1 + Math.floor(random() * 6) }, () => pick(parts)).join(pick([" ", "", '"', ":"]));
+      return Array.from({ length: 1 + Math.floor(random() * 6) }, () => pick(parts)).join(pick([" ", '"', ":", ","]));
     };
     const value = (depth: number): unknown => {
       const kind = Math.floor(random() * (depth > 3 ? 4 : 6));

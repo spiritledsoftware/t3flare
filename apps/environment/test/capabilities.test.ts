@@ -16,10 +16,17 @@ describe("capabilities contract with upstream t3", () => {
     const stale = Object.keys(CAPABILITIES).filter((key) => !fields.includes(key));
     expect(stale, "t3 no longer has these; remove them from apps/environment/src/t3/capabilities.ts").toEqual([]);
 
-    expect(unclassifiedCapabilities(["repositoryIdentity", "someNewFlag"])).toEqual(["someNewFlag"]);
     expect(
-      cloudCapabilities({ repositoryIdentity: true, someNewFlag: true } as unknown as ExecutionEnvironmentCapabilities),
-    ).toEqual({ repositoryIdentity: true });
+      unclassifiedCapabilities(["repositoryIdentity", "accessTokenRenewal", "sessionKeyPairing", "someNewFlag"]),
+    ).toEqual(["someNewFlag"]);
+    expect(
+      cloudCapabilities({
+        repositoryIdentity: true,
+        accessTokenRenewal: true,
+        sessionKeyPairing: true,
+        someNewFlag: true,
+      } as unknown as ExecutionEnvironmentCapabilities),
+    ).toEqual({ repositoryIdentity: true, accessTokenRenewal: true });
   });
 
   it("advertises serverSelfUpdate only when configured and always strips t3's own update machinery", () => {

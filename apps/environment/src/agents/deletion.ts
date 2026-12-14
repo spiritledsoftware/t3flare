@@ -10,6 +10,7 @@ import { checkpointMsNow, environmentServices } from "./bindings.ts";
 import { byName, type Namespace } from "./rpc.ts";
 import { workspaceRpc } from "./workspaceClient.ts";
 import { SWEEP_EVERY_MS, type SweepSettings } from "./deletionSettings.ts";
+import type { ReplayMarkerPruneReport } from "../platform/replayMarkers.ts";
 import type { WorkspaceRecord } from "./workspaces.ts";
 
 export { SWEEP_EVERY_MS, type SweepSettings, sweepSettingsOf } from "./deletionSettings.ts";
@@ -422,6 +423,8 @@ export interface SweepReport {
   /** Sessions of threads deleted more than the grace ago (destroyed, or that would be on a dry run). */
   readonly sessions?: ReadonlyArray<string>;
   readonly costGuard: ReadonlyArray<{ readonly holder: string; readonly action: string }>;
+  /** Expired auth replay markers pruned from DO KV during this Sweep (ADR-0010, U122). */
+  readonly replayMarkers?: ReplayMarkerPruneReport;
   readonly nextDue: string;
 }
 

@@ -11,6 +11,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
+import * as Semaphore from "effect/Semaphore";
 
 import type { WorkspaceRpc } from "../agents/rpc.ts";
 
@@ -68,41 +70,99 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
     ServerSecretStore.ServerSecretStore,
     Effect.gen(function* () {
       const random = yield* SecureRandom.SecureRandom;
-      const read = (name: string) =>
+      // Cloudflare DO input gates block new external requests during storage I/O, not already-admitted Effect fibers
+      // (e.g., concurrent requests yielding on WebCrypto before calling `create`), so one Semaphore serializes writes.
+      const writeLock = yield* Semaphore.make(1);
+      const keyOf = (name: string): Effect.Effect<string, ServerSecretStore.SecretStoreNameError> =>
+        /[/\\\0]/.test(name)
+          ? Effect.fail(new ServerSecretStore.SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
+          : Effect.succeed(secretStorageKey(name));
+      const readKey = (name: string, key: string) =>
         Effect.tryPromise({
-          try: () => storage.get<ArrayBuffer | Uint8Array>(secretStorageKey(name)),
+          try: () => storage.get<ArrayBuffer | Uint8Array>(key),
           catch: (cause) => new ServerSecretStore.SecretStoreReadError({ resource: name, cause }),
         }).pipe(
           Effect.map((value) =>
             value === undefined ? Option.none<Uint8Array>() : Option.some(new Uint8Array(value as ArrayBuffer)),
           ),
         );
-      const write = (name: string, value: Uint8Array) =>
+      const writeKey = (name: string, key: string, value: Uint8Array) =>
         Effect.tryPromise({
-          try: () => storage.put(secretStorageKey(name), Uint8Array.from(value)),
+          try: () => storage.put(key, Uint8Array.from(value)),
           catch: (cause) => new ServerSecretStore.SecretStorePersistError({ resource: name, cause }),
         });
+      const get = (name: string) => keyOf(name).pipe(Effect.flatMap((key) => readKey(name, key)));
+      const set = (name: string, value: Uint8Array) =>
+        keyOf(name).pipe(
+          Effect.flatMap((key) => writeLock.withPermits(1)(Effect.uninterruptible(writeKey(name, key, value)))),
+        );
       const create = (name: string, value: Uint8Array) =>
-        Effect.flatMap(read(name), (existing) => (Option.isSome(existing) ? Effect.void : write(name, value)));
+        keyOf(name).pipe(
+          Effect.flatMap((key) =>
+            writeLock.withPermits(1)(
+              Effect.uninterruptible(
+                readKey(name, key).pipe(
+                  Effect.flatMap((existing) =>
+                    Option.isSome(existing)
+                      ? Effect.fail(
+                          new ServerSecretStore.SecretStorePersistError({
+                            resource: name,
+                            cause: PlatformError.systemError({
+                              _tag: "AlreadyExists",
+                              module: "SecretStore",
+                              method: "create",
+                              pathOrDescriptor: key,
+                              description: `Secret ${name} already exists.`,
+                            }),
+                          }),
+                        )
+                      : writeKey(name, key, value),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      const remove = (name: string) =>
+        keyOf(name).pipe(
+          Effect.flatMap((key) =>
+            writeLock.withPermits(1)(
+              Effect.uninterruptible(
+                Effect.tryPromise({
+                  try: () => storage.delete(key),
+                  catch: (cause) => new ServerSecretStore.SecretStoreRemoveError({ resource: name, cause }),
+                }).pipe(Effect.asVoid),
+              ),
+            ),
+          ),
+        );
       const service = {
-        get: read,
-        set: write,
+        get,
+        set,
         create,
-        // Requests to one DO are serialized at each await by its input gate, so a read and
-        // the write after it cannot interleave with another creator.
         getOrCreateRandom: (name: string, bytes: number) =>
           Effect.gen(function* () {
-            const existing = yield* read(name);
+            const existing = yield* get(name);
             if (Option.isSome(existing)) return existing.value;
-            const value = yield* random.randomBytes(bytes);
-            yield* write(name, value);
-            return value;
+            const generated = yield* random.randomBytes(bytes);
+            return yield* create(name, generated).pipe(
+              Effect.as(Uint8Array.from(generated)),
+              Effect.catch((error): Effect.Effect<Uint8Array, ServerSecretStore.SecretStoreError> =>
+                ServerSecretStore.isSecretAlreadyExistsError(error)
+                  ? get(name).pipe(
+                      Effect.flatMap(
+                        Option.match({
+                          onNone: () =>
+                            Effect.fail(new ServerSecretStore.SecretStoreConcurrentReadError({ resource: name })),
+                          onSome: Effect.succeed,
+                        }),
+                      ),
+                    )
+                  : Effect.fail(error),
+              ),
+            );
           }),
-        remove: (name: string) =>
-          Effect.tryPromise({
-            try: () => storage.delete(secretStorageKey(name)),
-            catch: (cause) => new ServerSecretStore.SecretStoreRemoveError({ resource: name, cause }),
-          }).pipe(Effect.asVoid),
+        remove,
         ...(workspaceOf === undefined ? {} : { placeThreadFile: placeThreadFileOf(workspaceOf) }),
       };
       return ServerSecretStore.ServerSecretStore.of(service);

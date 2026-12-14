@@ -172,7 +172,6 @@ import * as ServerEnvironment from "t3/src/environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "t3/src/environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "t3/src/environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "t3/src/auth/http.ts";
-import * as ReplayMarkers from "t3/src/auth/replayMarkers.ts";
 import * as CodexManagedTokenBroker from "t3/src/provider/CodexManagedTokenBroker.ts";
 import * as WebhookRoute from "t3/src/scheduledTasks/webhookRoute.ts";
 import * as RelayDeliveryProof from "t3/src/scheduledTasks/RelayDeliveryProof.ts";
@@ -321,8 +320,8 @@ export const make = (options: CompositionOptions) => {
     Effect.gen(function* () {
       const derived = yield* ServerConfig.deriveServerPaths(BASE_DIR, undefined);
       yield* ServerConfig.ensureServerDirectories(derived);
-      // t3's file secret store creates this; ours keeps secrets in DO KV, but replay
-      // markers still live here.
+      // t3's file secret store creates `secretsDir`; ours keeps secrets and replay markers in DO KV (pruned by
+      // `EnvironmentDO.runSweep`, ADR-0010, U122), while keeping the directory present for `serverInternalPaths.ts`.
       yield* (yield* FileSystem.FileSystem).makeDirectory(derived.secretsDir, { recursive: true });
       // The home directory t3 offers when browsing for a project folder (HostProcess.HomeDirectory).
       yield* (yield* FileSystem.FileSystem).makeDirectory(`${BASE_DIR}/home`, { recursive: true });
@@ -798,7 +797,8 @@ export const make = (options: CompositionOptions) => {
     ProviderUsageLimitsIngestion.layer,
     layerProviderInstallationRefresh,
     ProviderInstallation.layer,
-    ReplayMarkers.layer,
+    // t3flare: no upstream `ReplayMarkers.layer` — it scans `secretsDir` via `FileSystem` (DO SQLite), whereas
+    // `SecretStore.layer` writes replay markers to DO KV; `EnvironmentDO.runSweep` prunes them there (ADR-0010, U122).
     Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
     // t3flare: text generation's model points at the Durable agent provider (step 2a, R12).
     layerSeedTextGenerationModel,
