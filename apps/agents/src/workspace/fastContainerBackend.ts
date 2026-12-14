@@ -235,6 +235,7 @@ export class FastContainerBackend implements WorkspaceBackend {
   #pendingUpgrade: Promise<WebSocket> | undefined;
   #resolveUpgrade: ((ws: WebSocket) => void) | undefined;
   #rejectUpgrade: ((error: unknown) => void) | undefined;
+  #cleanFreshRemoteRev: (() => Promise<number | undefined>) | undefined;
 
   constructor(options: FastContainerBackendOptions) {
     this.id = options.id ?? "container-shell";
@@ -433,6 +434,7 @@ export class FastContainerBackend implements WorkspaceBackend {
         stopHeartbeat?.();
         resolve();
         this.#handle = undefined;
+        this.#cleanFreshRemoteRev = undefined;
       };
       ws.addEventListener("close", onClose, { once: true });
       ws.addEventListener("error", onClose, { once: true });
@@ -453,7 +455,8 @@ export class FastContainerBackend implements WorkspaceBackend {
       }
     };
 
-    const freshMemoryStart = startOutcome === "launched" && env.COMPUTERD_DB === "memory";
+    const freshMemoryStart =
+      (startOutcome === "launched" || startOutcome === "relaunched") && env.COMPUTERD_DB === "memory";
 
     // Verify MOUNT_IGNORE, unauthenticated /api 401 enforcement, egress interception, and any deferred lease
     // concurrently before returning the handle so no command or sync ever runs on an unverified Container.
@@ -494,6 +497,8 @@ export class FastContainerBackend implements WorkspaceBackend {
     // invalidate `emptyObjectsStore`; only invoking a sync mutation/fetch or accessing `shell` clears it.
     let initialWatermarksAvailable = freshMemoryStart;
     let emptyObjectsStore = freshMemoryStart;
+    let shellAccessed = false;
+    let lastPushRev: number | undefined;
     const syncRpc: BackendHandle["rpc"]["sync"] = freshMemoryStart
       ? new Proxy(stub.sync, {
           get(target, prop, receiver) {
@@ -518,6 +523,19 @@ export class FastContainerBackend implements WorkspaceBackend {
                 return target.hasObjects(hashes);
               };
             }
+            if (prop === "push") {
+              const value: unknown = Reflect.get(target, prop, receiver);
+              if (typeof value === "function") {
+                return async (...args: Array<unknown>) => {
+                  initialWatermarksAvailable = false;
+                  emptyObjectsStore = false;
+                  const result = (await Reflect.apply(value, target, args)) as { readonly rev?: unknown } | undefined;
+                  if (typeof result?.rev === "number" && result.rev > 0) lastPushRev = result.rev;
+                  return result;
+                };
+              }
+              return value;
+            }
             const value: unknown = Reflect.get(target, prop, receiver);
             if (typeof value === "function") {
               return (...args: Array<unknown>) => {
@@ -537,6 +555,7 @@ export class FastContainerBackend implements WorkspaceBackend {
         get shell() {
           initialWatermarksAvailable = false;
           emptyObjectsStore = false;
+          shellAccessed = true;
           return stub.shell;
         },
       },
@@ -546,10 +565,33 @@ export class FastContainerBackend implements WorkspaceBackend {
       close: async () => {
         cleanup();
         this.#handle = undefined;
+        this.#cleanFreshRemoteRev = undefined;
       },
     };
+    this.#cleanFreshRemoteRev = freshMemoryStart
+      ? async () => {
+          if (this.#handle !== handle || shellAccessed) return undefined;
+          if (lastPushRev !== undefined) return lastPushRev;
+          try {
+            const wm = await stub.sync.watermarks();
+            if (this.#handle !== handle || shellAccessed) return undefined;
+            return typeof wm.currentRev === "number" && wm.currentRev > 0 ? wm.currentRev : undefined;
+          } catch {
+            return undefined;
+          }
+        }
+      : undefined;
     this.#handle = handle;
     return handle;
+  }
+
+  /**
+   * Returns `computerd`'s current revision when the active connection is a freshly launched in-memory `computerd`
+   * whose `shell` RPC has never been accessed yet, so `WorkspaceDO` can align `fetchCursor` immediately after a
+   * cold-boot push without streaming the just-pushed workspace back on the first pull.
+   */
+  async cleanFreshRemoteRev(): Promise<number | undefined> {
+    return this.#cleanFreshRemoteRev === undefined ? undefined : this.#cleanFreshRemoteRev();
   }
 
   /** Fallback handler for outbound `/api` WebSocket upgrade when `POST /connect` is used. */
@@ -618,9 +660,27 @@ export class FastContainerBackend implements WorkspaceBackend {
     | { readonly kind: "failed"; readonly error: unknown }
   > {
     let lastError: unknown;
+    const waitRetry = async (): Promise<boolean> => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const waitMs = Math.min(pollDelayMs(Date.now() - startedAt), remaining);
+      const slept =
+        refusalPromise === undefined
+          ? await sleep(waitMs).then(() => "slept" as const)
+          : await Promise.race([sleep(waitMs).then(() => "slept" as const), refusalPromise]);
+      return slept !== "refused";
+    };
     while (Date.now() < deadline) {
       if (isRefused()) return { kind: "refused" };
       const timeoutMs = Math.min(this.#options.probeTimeoutMs, Math.max(50, deadline - Date.now()));
+      // Use a manually cleared AbortController instead of AbortSignal.timeout(timeoutMs): in workerd, a fetch()
+      // signal stays attached to an upgraded 101 WebSocket, so an uncancelled timeout aborts the live WS with 1006
+      // after probeTimeoutMs (2 s), killing multi-block syncs and long-lived sessions.
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(new DOMException(`direct /api upgrade timed out after ${timeoutMs}ms`, "TimeoutError")),
+        timeoutMs,
+      );
       let outcome: Response | "refused";
       try {
         const fetchPromise = host.fetchPort(this.#options.containerPort, "http://container/api", {
@@ -628,11 +688,12 @@ export class FastContainerBackend implements WorkspaceBackend {
             upgrade: "websocket",
             authorization: `Bearer ${clientSecret}`,
           },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: controller.signal,
         });
         outcome =
           refusalPromise === undefined ? await fetchPromise : await Promise.race([fetchPromise, refusalPromise]);
         if (outcome === "refused") {
+          controller.abort(new DOMException("snapshot refused", "AbortError"));
           void fetchPromise
             .then((res) => {
               res.webSocket?.close();
@@ -644,23 +705,36 @@ export class FastContainerBackend implements WorkspaceBackend {
       } catch (error) {
         lastError = error;
         if (isRefused()) return { kind: "refused" };
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const waitMs = Math.min(pollDelayMs(Date.now() - startedAt), remaining);
-        const slept =
-          refusalPromise === undefined
-            ? await sleep(waitMs).then(() => "slept" as const)
-            : await Promise.race([sleep(waitMs).then(() => "slept" as const), refusalPromise]);
-        if (slept === "refused") return { kind: "refused" };
+        if (!(await waitRetry())) return isRefused() ? { kind: "refused" } : { kind: "failed", error: lastError };
         continue;
+      } finally {
+        clearTimeout(timer);
       }
       if (outcome.status === 101 && outcome.webSocket != null) {
+        if (controller.signal.aborted) {
+          // Guard against a same-turn timer race: never hand back a WebSocket whose upgrade signal already fired.
+          try {
+            outcome.webSocket.close();
+          } catch {
+            // Already closed.
+          }
+          lastError = controller.signal.reason ?? new Error("direct /api upgrade aborted");
+          if (!(await waitRetry())) return isRefused() ? { kind: "refused" } : { kind: "failed", error: lastError };
+          continue;
+        }
         outcome.webSocket.accept();
         return { kind: "connected", ws: outcome.webSocket };
       }
+      await outcome.body?.cancel().catch(() => undefined);
+      if (outcome.status >= 500 && outcome.status <= 599) {
+        // Transient container/proxy startup error (e.g. 502/503 while port 8080 warms up): retry instead of restarting.
+        lastError = new Error(`direct /api returned ${outcome.status}`);
+        if (isRefused()) return { kind: "refused" };
+        if (!(await waitRetry())) return isRefused() ? { kind: "refused" } : { kind: "failed", error: lastError };
+        continue;
+      }
       // Container port answered HTTP, but did not upgrade WebSocket directly: fall back to POST /connect
       // outside the poll-retry catch so non-transient egress or /connect errors fail fast / trigger restart.
-      await outcome.body?.cancel().catch(() => undefined);
       if (outcome.status === 401 || outcome.status === 403) {
         return { kind: "failed", error: new Error(`direct /api returned ${outcome.status}`) };
       }

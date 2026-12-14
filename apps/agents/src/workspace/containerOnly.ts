@@ -92,6 +92,7 @@ const samePatterns = (left: ReadonlyArray<string>, right: ReadonlyArray<string>)
 /** A backend computer can connect, made for one set of ignore patterns (computer's `ContainerBackend`). */
 export interface PatternedBackend extends WorkspaceBackend {
   handleFetch(request: Request): Promise<Response>;
+  cleanFreshRemoteRev?(): Promise<number | undefined>;
 }
 
 /**
@@ -180,6 +181,13 @@ export class ContainerOnlyBackend implements WorkspaceBackend {
   /** The Container's egress and computerd's callbacks, to the backend that is connecting. */
   handleFetch(request: Request): Promise<Response> {
     return this.#current.backend.handleFetch(request);
+  }
+
+  /** `computerd`'s post-push revision when the active connection is a clean fresh in-memory launch (`FastContainerBackend`). */
+  async cleanFreshRemoteRev(): Promise<number | undefined> {
+    return this.#current.backend.cleanFreshRemoteRev === undefined
+      ? undefined
+      : this.#current.backend.cleanFreshRemoteRev();
   }
 
   async connect(host: Parameters<WorkspaceBackend["connect"]>[0]): ReturnType<WorkspaceBackend["connect"]> {

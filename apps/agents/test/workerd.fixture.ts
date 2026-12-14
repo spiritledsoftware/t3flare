@@ -1,6 +1,6 @@
 // The workerd test Worker: the agents Worker's Durable Objects that need no Container or Worker Loader, and a probe of
 // computer's VFS tables.
-import { Workspace } from "@cloudflare/computer";
+import { Workspace, type BackendHandle, type WorkspaceBackend } from "@cloudflare/computer";
 import { DurableObject } from "cloudflare:workers";
 
 import { ContainerBudget } from "../src/budget.ts";
@@ -8,7 +8,8 @@ import { SKILLS_MOUNT, type SkillSet } from "@t3flare/skills";
 import { REPO_ROOT } from "@t3flare/workspace-client";
 
 import { scrollbackStore } from "../src/workspace/agentScrollback.ts";
-import { repoFileSizes } from "../src/workspace/changeLog.ts";
+import { advanceFetchCursor, fetchedThrough, repoFileSizes } from "../src/workspace/changeLog.ts";
+import { CONTAINER_BACKEND } from "../src/workspace/constants.ts";
 import { fileOps } from "../src/workspace/files.ts";
 import { keepPrimed, primeArgvs, primeReadsFor } from "../src/workspace/gitDirReads.ts";
 import { keptFor } from "../src/workspace/gitOutput.ts";
@@ -518,6 +519,182 @@ export class VfsProbe extends DurableObject {
       rowsRead,
       referenceRev: Math.max(nodes, deletions),
       referenceRowsRead: ref.read(),
+    };
+  }
+
+  /**
+   * Exercises a cold-boot `workspace.push` + `workspace.pull` against a real `@cloudflare/computer` Workspace over
+   * DO SQLite, simulating a fresh in-memory `computerd` whose `push()` mints remote revs `1..N`.
+   * Proves that `advanceFetchCursor` keeps a newer DO write from being rolled back by its own cold-boot push while
+   * still pulling Container writes minted after `N`.
+   */
+  async testColdBootFetchCursorAlignment(input: { readonly alignCursor: boolean }): Promise<{
+    readonly fetchAfterRev: number;
+    readonly fetchRevBeforePull: number;
+    readonly fetchRevAfterPull: number;
+    readonly pulledEntries: number;
+    readonly doOnlyFileAfterPull: string;
+    readonly containerCommitRefAfterPull: string;
+    readonly containerCommitLogAfterPull: string;
+  }> {
+    const encoder = new TextEncoder();
+    const sha256 = async (bytes: Uint8Array): Promise<Uint8Array> =>
+      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const toHex = (bytes: Uint8Array): string => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+    type RemoteEntry = {
+      rev: number;
+      kind: "file" | "dir" | "symlink" | "delete";
+      path: string;
+      mode?: number;
+      mtime?: number;
+      chunks?: Array<{ hash: Uint8Array; size: number }>;
+      target?: string;
+    };
+
+    const remoteObjects = new Map<string, Uint8Array>();
+    const remoteEntries: Array<RemoteEntry> = [];
+    let remoteRev = 2; // fresh computerd with FUSE_MOUNT=fuse starts at rev 2 (/ and /workspace)
+    let remoteAppliedPushCursor: { rev: number; path: string | null } = { rev: 0, path: null };
+    let observedFetchAfterRev = -1;
+
+    const addRemoteFile = async (path: string, text: string): Promise<void> => {
+      const bytes = encoder.encode(text);
+      const hash = await sha256(bytes);
+      remoteObjects.set(toHex(hash), bytes);
+      remoteRev += 1;
+      remoteEntries.push({
+        rev: remoteRev,
+        kind: "file",
+        path,
+        mode: 0o644,
+        mtime: Date.now(),
+        chunks: [{ hash, size: bytes.byteLength }],
+      });
+    };
+
+    const fakeBackend: WorkspaceBackend = {
+      id: CONTAINER_BACKEND,
+      type: "cloudflare-container",
+      connect: async (): Promise<BackendHandle> => ({
+        runtimeId: "rt-cold-sync",
+        close: async () => undefined,
+        rpc: {
+          sync: {
+            watermarks: async () => ({
+              currentRev: remoteRev,
+              pushRev: 0,
+              fetchCursor: remoteAppliedPushCursor,
+            }),
+            hasObjects: async (hashes: Array<Uint8Array>) => hashes.filter((h) => remoteObjects.has(toHex(h))),
+            pushObjects: async (stream: ReadableStream<{ hash: Uint8Array; bytes: Uint8Array }>) => {
+              const reader = stream.getReader();
+              for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                remoteObjects.set(toHex(value.hash), value.bytes);
+              }
+              reader.releaseLock();
+            },
+            fetchObjects: async (hashes: Array<Uint8Array>) =>
+              new ReadableStream<{ hash: Uint8Array; bytes: Uint8Array }>({
+                start(controller) {
+                  for (const h of hashes) {
+                    const bytes = remoteObjects.get(toHex(h));
+                    if (bytes !== undefined) controller.enqueue({ hash: h, bytes });
+                  }
+                  controller.close();
+                },
+              }),
+            push: async (pushInput: {
+              senderRev: number;
+              senderCursor?: { rev: number; path: string | null };
+              changes: ReadableStream<RemoteEntry>;
+            }) => {
+              const reader = pushInput.changes.getReader();
+              let applied = 0;
+              for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                remoteRev += 1;
+                remoteEntries.push({ ...value, rev: remoteRev });
+                applied += 1;
+              }
+              reader.releaseLock();
+              const cursor = pushInput.senderCursor ?? { rev: pushInput.senderRev, path: null };
+              if (cursor.rev > remoteAppliedPushCursor.rev) remoteAppliedPushCursor = cursor;
+              return { rev: remoteRev, applied, appliedPushCursor: remoteAppliedPushCursor };
+            },
+            fetchChanges: async (fetchInput: {
+              after?: { rev: number; path: string | null };
+              through?: { rev: number; path: string | null };
+            }) => {
+              const afterRev = fetchInput.after?.rev ?? 0;
+              observedFetchAfterRev = afterRev;
+              const throughRev = fetchInput.through?.rev ?? remoteRev;
+              const matching = remoteEntries.filter((entry) => entry.rev > afterRev && entry.rev <= throughRev);
+              return {
+                currentCursor: { rev: throughRev, path: null },
+                appliedPushCursor: remoteAppliedPushCursor,
+                stream: new ReadableStream<RemoteEntry>({
+                  start(controller) {
+                    for (const entry of matching) controller.enqueue(entry);
+                    controller.close();
+                  },
+                }),
+              };
+            },
+            readEntry: async () => null,
+          } as unknown as BackendHandle["rpc"]["sync"],
+          shell: {} as BackendHandle["rpc"]["shell"],
+        },
+      }),
+    };
+
+    const ws = new Workspace({ storage: this.ctx.storage, backends: [fakeBackend] });
+    await ws.ready();
+    await ws.fs.mkdir(`${REPO_ROOT}/.git/refs/heads`, { recursive: true });
+    await ws.fs.mkdir(`${REPO_ROOT}/.git/logs`, { recursive: true });
+    await ws.fs.writeFile(`${REPO_ROOT}/.git/refs/heads/main`, "5b1b7db\n");
+    await ws.fs.writeFile(`${REPO_ROOT}/.git/logs/HEAD`, "5b1b7db initial\n");
+    await ws.fs.writeFile(`${REPO_ROOT}/do-side.txt`, "cold-boot-v1\n");
+
+    // 1. Cold-boot push to fresh computerd (mints remote revs up to `pushedRemoteRev`).
+    for await (const _progress of ws.push(CONTAINER_BACKEND)) {
+      // Drain all push blocks to completion.
+    }
+    const pushedRemoteRev = remoteRev;
+
+    // 2. Align fetchCursor after cold-boot push when enabled.
+    if (input.alignCursor) {
+      advanceFetchCursor(
+        this.ctx.storage.sql,
+        (closure) => this.ctx.storage.transactionSync(closure),
+        CONTAINER_BACKEND,
+        pushedRemoteRev,
+      );
+    }
+    const fetchRevBeforePull = fetchedThrough(this.ctx.storage.sql, CONTAINER_BACKEND);
+
+    // 3. A newer DO-side write lands BEFORE the first pull, while a Container commit lands AFTER `pushedRemoteRev`.
+    await ws.fs.writeFile(`${REPO_ROOT}/do-side.txt`, "newer-do-v2\n");
+    await addRemoteFile(`${REPO_ROOT}/.git/logs/HEAD`, "723fdbe committed\n");
+    await addRemoteFile(`${REPO_ROOT}/.git/refs/heads/main`, "723fdbe\n");
+
+    // 4. First pull after cold boot.
+    let pulledEntries = 0;
+    for await (const progress of ws.pull(CONTAINER_BACKEND)) {
+      pulledEntries += progress.entries;
+    }
+
+    return {
+      fetchAfterRev: observedFetchAfterRev,
+      fetchRevBeforePull,
+      fetchRevAfterPull: fetchedThrough(this.ctx.storage.sql, CONTAINER_BACKEND),
+      pulledEntries,
+      doOnlyFileAfterPull: await ws.fs.readFile(`${REPO_ROOT}/do-side.txt`, "utf8"),
+      containerCommitRefAfterPull: await ws.fs.readFile(`${REPO_ROOT}/.git/refs/heads/main`, "utf8"),
+      containerCommitLogAfterPull: await ws.fs.readFile(`${REPO_ROOT}/.git/logs/HEAD`, "utf8"),
     };
   }
 }

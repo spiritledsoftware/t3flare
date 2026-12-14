@@ -117,7 +117,15 @@ import {
   proposedSetup,
   workspaceImage,
 } from "./builder.ts";
-import { changedBetween, currentRevision, type RepoFileSizes, repoFileSizes } from "./changeLog.ts";
+import {
+  advanceFetchCursor,
+  changedBetween,
+  currentRevision,
+  fetchedThrough,
+  pushedThrough,
+  type RepoFileSizes,
+  repoFileSizes,
+} from "./changeLog.ts";
 import {
   type ContainerLaunch,
   launchOf,
@@ -504,6 +512,10 @@ export class WorkspaceDO extends ContainerHost {
   readonly #steps: ContainerSteps;
   /** The runtime id of the Container computer last connected to (its lay-down's key). */
   #runtime: string | undefined;
+  /** The runtime id of the running Container that has completed an initial push + fetch-cursor alignment. */
+  #syncedRuntime: string | undefined;
+  /** The runtime id of the running Container whose Environment skills read-only bind lock succeeded. */
+  #skillsLockedRuntime: string | undefined;
   /** Whether bubblewrap works in the running Container (review F5): probed once per Container start. */
   #sandbox: Promise<boolean> | undefined;
   /** G11: when a command of the Workspace's last ran (not t3's passive reads): someone works here. */
@@ -802,7 +814,10 @@ export class WorkspaceDO extends ContainerHost {
       remembered: () => ctx.storage.kv.get<ReadonlyArray<string>>(TERMINAL_MARKERS_KEY) ?? [],
       beforeSpawn: async () => {
         await this.#ensureSteps();
-        if (this.containerRunning()) await this.#syncEntries("push");
+        if (this.containerRunning()) {
+          const runtime = await this.#ensureSyncedForSpawn();
+          await this.#ensureSkillsLocked(runtime);
+        }
       },
       projectRootView: PROJECT_ROOT_VIEW,
       // SPI-1364: `FIRST_PROMPT_SECONDS` (SPI-1387).
@@ -832,7 +847,10 @@ export class WorkspaceDO extends ContainerHost {
       remembered: () => ctx.storage.kv.get<ReadonlyArray<string>>(AGENT_TERMINAL_MARKERS_KEY) ?? [],
       beforeSpawn: async () => {
         await this.#ensureSteps();
-        if (this.containerRunning()) await this.#syncEntries("push");
+        if (this.containerRunning()) {
+          const runtime = await this.#ensureSyncedForSpawn();
+          await this.#ensureSkillsLocked(runtime);
+        }
       },
       projectRootView: PROJECT_ROOT_VIEW,
       holdFirstInput: false,
@@ -883,8 +901,13 @@ export class WorkspaceDO extends ContainerHost {
       // SPI-1387: derived from the Container size the last start kept.
       maxProcesses: () => cliProcessesPerWorkspace(this.#keptSettings()),
       beforeStart: async () => {
-        await this.#ensureSteps();
-        return { sandbox: await this.#sandboxWorks() };
+        const runtime = this.containerRunning() ? await this.#ensureSyncedForSpawn() : undefined;
+        const [, , sandbox] = await Promise.all([
+          this.#ensureSteps(),
+          this.#ensureSkillsLocked(runtime),
+          this.#sandboxWorks(),
+        ]);
+        return { sandbox };
       },
       materializeAuth: async (key, files) => {
         const container = this.ctx.container;
@@ -1106,8 +1129,71 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /**
-   * Starts the Container for a terminal or a CLI process without the dummy `exec("true")` + `pullOnce()` round-trip:
-   * connects & pushes files once, then runs steps, skills lock, and (for CLI processes) the bwrap sandbox probe in parallel.
+   * Aligns `fetchCursor` immediately after a cold-boot push into a fresh in-memory `computerd` so the first pull
+   * never re-streams/gzips the just-pushed workspace or overwrites newer DO writes with the stale cold-boot copy.
+   * Falls back to a real pull whenever the connection is not a clean fresh launch (e.g. adopted or shell-used).
+   */
+  async #alignFetchCursorAfterColdPush(): Promise<void> {
+    if (fetchedThrough(this.ctx.storage.sql, CONTAINER_BACKEND) > 0) return;
+    if (this.#running === 1) {
+      const remoteRev = await this.#container.cleanFreshRemoteRev();
+      if (remoteRev !== undefined && remoteRev > 0) {
+        advanceFetchCursor(
+          this.ctx.storage.sql,
+          (closure) => this.ctx.storage.transactionSync(closure),
+          CONTAINER_BACKEND,
+          remoteRev,
+        );
+        return;
+      }
+    }
+    await this.#syncEntries("pull");
+  }
+
+  /** Ensures `/workspace/.agents/skills` is bind-mounted read-only and submodule dirs exist once per Container runtime. */
+  async #ensureSkillsLocked(runtime?: string, patterns?: ReadonlyArray<string>): Promise<void> {
+    const container = this.ctx.container;
+    if (container === undefined || !container.running) return;
+    const key = runtime ?? (await spawnRuntime(() => this.ctx.storage.get(COMPUTER_RUNTIME_KEY), this.#runtime));
+    if (key !== undefined && this.#skillsLockedRuntime === key) return;
+    const lockScript = containerScript(patterns ?? (await this.#containerPatterns()), ":");
+    const proc = await container.exec(["sh", "-c", lockScript], { stdout: "ignore", stderr: "ignore" });
+    const code = await proc.exitCode.catch(() => 1);
+    if (code === 0 && key !== undefined) this.#skillsLockedRuntime = key;
+  }
+
+  /**
+   * Guarantees a running Container has completed its initial push (and any pending DO writes) before spawning a
+   * Terminal or CLI process. Never swallows errors: a failed push refuses a CLI spawn rather than launching onto an
+   * empty or half-pushed `/workspace`.
+   */
+  async #ensureSyncedForSpawn(): Promise<string | undefined> {
+    await this.#ready();
+    let runtime = await spawnRuntime(() => this.ctx.storage.get(COMPUTER_RUNTIME_KEY), this.#runtime);
+    const sql = this.ctx.storage.sql;
+    const needsPush =
+      runtime === undefined ||
+      this.#syncedRuntime !== runtime ||
+      pushedThrough(sql, CONTAINER_BACKEND) < currentRevision(sql);
+    if (!needsPush) return runtime;
+    this.#running++;
+    this.#activeContainerConnects++;
+    try {
+      await this.#syncEntries("push");
+      await this.#alignFetchCursorAfterColdPush();
+      runtime = await spawnRuntime(() => this.ctx.storage.get(COMPUTER_RUNTIME_KEY), this.#runtime);
+      if (runtime !== undefined) this.#syncedRuntime = runtime;
+      return runtime;
+    } finally {
+      this.#activeContainerConnects--;
+      this.#running--;
+    }
+  }
+
+  /**
+   * Starts the Container for a terminal or a CLI process without the dummy `exec("true")` round-trip:
+   * connects & pushes files once, aligns `fetchCursor` past the pushed revs, then runs steps, skills lock, and
+   * (for CLI processes) the bwrap sandbox probe in parallel.
    */
   async #startContainerFor(what: "terminal" | "process"): Promise<void> {
     this.#alive();
@@ -1118,16 +1204,10 @@ export class WorkspaceDO extends ContainerHost {
       await this.#ready();
       const patterns = await this.#containerPatterns();
       await this.#syncEntries("push");
-      const lockScript = containerScript(patterns, ":");
-      const tasks: Array<Promise<unknown>> = [
-        this.#ensureSteps(),
-        (async () => {
-          const container = this.ctx.container;
-          if (container === undefined || !container.running) return;
-          const proc = await container.exec(["sh", "-c", lockScript], { stdout: "ignore", stderr: "ignore" });
-          await proc.exitCode.catch(() => undefined);
-        })(),
-      ];
+      await this.#alignFetchCursorAfterColdPush();
+      const runtime = await spawnRuntime(() => this.ctx.storage.get(COMPUTER_RUNTIME_KEY), this.#runtime);
+      if (runtime !== undefined) this.#syncedRuntime = runtime;
+      const tasks: Array<Promise<unknown>> = [this.#ensureSteps(), this.#ensureSkillsLocked(runtime, patterns)];
       if (what === "process") tasks.push(this.#sandboxWorks());
       await Promise.all(tasks);
     } catch (error) {
@@ -3038,7 +3118,6 @@ export class WorkspaceDO extends ContainerHost {
     this.#cliSinceScan = true;
     this.#rememberId(input.t3Path.startsWith("/w/") ? input.t3Path.slice(3) : undefined);
     this.#runCancels.dropBefore(input.environmentEpoch);
-    if (this.containerRunning()) await this.#syncEntries("push").catch(() => undefined);
     const answer = await this.#processes.start(input);
     await this.#noteUse();
     this.#processesChanged();
@@ -3319,6 +3398,14 @@ export class WorkspaceDO extends ContainerHost {
       // CLI processes end first (they flush their session files), then the writes not yet pulled come into the DO.
       const stopped = await this.#processes.stopAll().catch(() => 0);
       const pulled = await this.#terminalSync.pullNow().catch(() => -1);
+      if (pulled === -1)
+        console.warn(
+          JSON.stringify({
+            t3flare: "container-stop-pull-failed",
+            workspace: this.#workspaceId() ?? null,
+            stopped,
+          }),
+        );
       if (stopped > 0)
         console.log(
           JSON.stringify({
@@ -3336,6 +3423,8 @@ export class WorkspaceDO extends ContainerHost {
     this.#processes.containerStopped();
     this.#ownerPreviewInput.containerStopped();
     this.#sandbox = undefined;
+    this.#syncedRuntime = undefined;
+    this.#skillsLockedRuntime = undefined;
     await this.#release();
     await this.#compactor.onContainerStopped();
   }

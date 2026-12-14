@@ -57,6 +57,45 @@ export const pushedThrough = (sql: ChangeLogSql, backend: string): number => {
   return cursor.path === null ? cursor.rev : cursor.rev - 1;
 };
 
+/** The remote revision `backend` has already pulled through (`_vfs_watermark.fetchRev`, 0 before the first pull). */
+export const fetchedThrough = (sql: ChangeLogSql, backend: string): number => {
+  const [watermark] = sql
+    .exec<{ v: number }>("SELECT v FROM _vfs_watermark WHERE k = 'fetchRev' AND backend = ?", backend)
+    .toArray();
+  return watermark?.v ?? 0;
+};
+
+/**
+ * Advances `backend`'s pull cursor (`_vfs_watermark.fetchRev` + `_vfs_fetch_cursor`) monotonically to `{ rev, path: null }`.
+ *
+ * Used strictly after a cold-boot push into a freshly launched in-memory `computerd` before any shell command or CLI
+ * process has run, where every remote revision `1..rev` was minted by our own push. Keeping `fetchRev` at 0 would
+ * cause the first pull to probe `fetchChangePack` over the entire pushed tree and risk overwriting newer DO-side writes
+ * with the stale cold-boot copy.
+ */
+export const advanceFetchCursor = (
+  sql: ChangeLogSql,
+  transactionSync: <T>(closure: () => T) => T,
+  backend: string,
+  rev: number,
+): boolean => {
+  if (!Number.isSafeInteger(rev) || rev <= 0) return false;
+  return transactionSync(() => {
+    const current = fetchedThrough(sql, backend);
+    if (rev <= current) return false;
+    sql.exec(
+      "INSERT INTO _vfs_watermark (k, backend, v) VALUES ('fetchRev', ?, ?) ON CONFLICT(k, backend) DO UPDATE SET v = excluded.v",
+      backend,
+      rev,
+    );
+    sql.exec(
+      "INSERT INTO _vfs_fetch_cursor (k, backend, path) VALUES ('fetch', ?, NULL) ON CONFLICT(k, backend) DO UPDATE SET path = excluded.path",
+      backend,
+    );
+    return true;
+  });
+};
+
 const inRanges = (rev: number, ranges: ReadonlyArray<RevisionRange>) =>
   ranges.some(([after, through]) => rev > after && rev <= through);
 

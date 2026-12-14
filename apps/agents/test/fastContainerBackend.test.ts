@@ -11,7 +11,7 @@ import {
 } from "../src/workspace/fastContainerBackend.ts";
 
 class FakeWebSocket {
-  readonly listeners = new Map<string, Array<() => void>>();
+  readonly listeners = new Map<string, Array<(event?: unknown) => void>>();
   accepted = false;
   closed = false;
 
@@ -22,18 +22,18 @@ class FakeWebSocket {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const fn of this.listeners.get("close") ?? []) fn();
+    for (const fn of this.listeners.get("close") ?? []) fn({ code: 1006, reason: "" });
   }
 
   send(_data: unknown): void {}
 
-  addEventListener(type: string, fn: () => void): void {
+  addEventListener(type: string, fn: (event?: unknown) => void): void {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
     this.listeners.set(type, list);
   }
 
-  removeEventListener(type: string, fn: () => void): void {
+  removeEventListener(type: string, fn: (event?: unknown) => void): void {
     const list = this.listeners.get(type);
     if (list === undefined) return;
     const idx = list.indexOf(fn);
@@ -354,5 +354,179 @@ describe("FastContainerBackend", () => {
       (globalThis as { WebSocketPair?: unknown }).WebSocketPair = origWebSocketPair;
       globalThis.Response = OrigResponse;
     }
+  });
+
+  it("keeps upgraded direct WebSocket alive past probeTimeoutMs while still aborting hung dials", async () => {
+    const ws = new FakeWebSocket();
+    let upgradeSignal: AbortSignal | null | undefined;
+    let hungAborted = false;
+    let dialCalls = 0;
+
+    const host = baseHost({
+      startFast: vi.fn(async (): Promise<FastStartResult> => ({
+        info: { runtimeId: "rt-live", clientSecret: "sec-live", outcome: "launched" },
+      })),
+      fetchPort: vi.fn(async (_port, input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url === "http://container/api" && headers.get("upgrade") === "websocket") {
+          dialCalls++;
+          if (dialCalls === 1) {
+            // Simulate a hung TCP dial on the first probe: must abort after probeTimeoutMs.
+            return await new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  hungAborted = true;
+                  reject(init.signal?.reason ?? new Error("aborted"));
+                },
+                { once: true },
+              );
+            });
+          }
+          // Second probe succeeds; mirror workerd's behavior where firing the fetch AbortSignal closes the upgraded WS.
+          upgradeSignal = init?.signal;
+          upgradeSignal?.addEventListener("abort", () => ws.close(), { once: true });
+          return makeUpgradeResponse(ws);
+        }
+        if (url === "http://container/__computerd/info") {
+          return makeJsonResponse(200, { mountPoint: "/workspace", ignore: { supported: true, patterns: [] } });
+        }
+        if (url === "http://container/api") return new Response("unauthorized", { status: 401 });
+        return new Response("not found", { status: 404 });
+      }),
+    });
+
+    const backend = new FastContainerBackend({
+      container: () => ({ getWorkspaceContainer: () => host }),
+      workspace: { binding: "WORKSPACES", id: "ws-live" },
+      name: "WorkspaceContainer",
+      instance: "standard-3",
+      ignore: [],
+      probeTimeoutMs: 60,
+      connectTimeoutMs: 5_000,
+      heartbeatIntervalMs: 0,
+    });
+
+    const handle = await backend.connect();
+    expect(hungAborted).toBe(true);
+    expect(dialCalls).toBe(2);
+
+    // Wait well past probeTimeoutMs (60 ms): the live WebSocket must NOT be closed by a lingering probe timer.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(upgradeSignal?.aborted ?? false).toBe(false);
+    expect(ws.closed).toBe(false);
+
+    await handle.close();
+    expect(ws.closed).toBe(true);
+  });
+
+  it("retries transient 5xx startup responses on direct /api without restarting or falling back to POST /connect", async () => {
+    const ws = new FakeWebSocket();
+    let dialCalls = 0;
+    const restartFast = vi.fn(async (): Promise<FastStartResult> => ({
+      info: { runtimeId: "rt-restarted", clientSecret: "sec-2", outcome: "launched" },
+    }));
+
+    const host = baseHost({
+      startFast: vi.fn(async (): Promise<FastStartResult> => ({
+        info: { runtimeId: "rt-503", clientSecret: "sec-503", outcome: "launched" },
+      })),
+      restartFast,
+      fetchPort: vi.fn(async (_port, input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url === "http://container/api" && headers.get("upgrade") === "websocket") {
+          dialCalls++;
+          if (dialCalls === 1) return new Response("service unavailable", { status: 503 });
+          return makeUpgradeResponse(ws);
+        }
+        if (url === "http://container/connect") {
+          throw new Error("POST /connect must not be called on transient 503");
+        }
+        if (url === "http://container/__computerd/info") {
+          return makeJsonResponse(200, { mountPoint: "/workspace", ignore: { supported: true, patterns: [] } });
+        }
+        if (url === "http://container/api") return new Response("unauthorized", { status: 401 });
+        return new Response("not found", { status: 404 });
+      }),
+    });
+
+    const backend = new FastContainerBackend({
+      container: () => ({ getWorkspaceContainer: () => host }),
+      workspace: { binding: "WORKSPACES", id: "ws-503" },
+      name: "WorkspaceContainer",
+      instance: "standard-3",
+      ignore: [],
+      heartbeatIntervalMs: 0,
+    });
+
+    const handle = await backend.connect();
+    expect(dialCalls).toBe(2);
+    expect(restartFast).not.toHaveBeenCalled();
+    expect(ws.accepted).toBe(true);
+    await handle.close();
+  });
+
+  it("tracks cleanFreshRemoteRev only on fresh in-memory launches before shell access", async () => {
+    const ws = new FakeWebSocket();
+    let outcome: "launched" | "adopted" = "launched";
+    const host = baseHost({
+      startFast: vi.fn(async (): Promise<FastStartResult> => ({
+        info: { runtimeId: `rt-${outcome}`, clientSecret: "sec-1", outcome },
+      })),
+      fetchPort: vi.fn(async (_port, input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url === "http://container/api" && headers.get("upgrade") === "websocket") return makeUpgradeResponse(ws);
+        if (url === "http://container/__computerd/info") {
+          return makeJsonResponse(200, { mountPoint: "/workspace", ignore: { supported: true, patterns: [] } });
+        }
+        if (url === "http://container/api") return new Response("unauthorized", { status: 401 });
+        return new Response("not found", { status: 404 });
+      }),
+    });
+
+    const freshBackend = new FastContainerBackend({
+      container: () => ({ getWorkspaceContainer: () => host }),
+      workspace: { binding: "WORKSPACES", id: "ws-fresh-rev" },
+      name: "WorkspaceContainer",
+      instance: "standard-3",
+      ignore: [],
+      heartbeatIntervalMs: 0,
+    });
+
+    const freshHandle = await freshBackend.connect();
+    // Accessing shell invalidates cleanFreshRemoteRev so Container-side command writes are never skipped.
+    expect(freshHandle.rpc.shell).toBeDefined();
+    expect(await freshBackend.cleanFreshRemoteRev()).toBeUndefined();
+    await freshHandle.close();
+
+    // Adopted Containers never claim a clean fresh remote rev.
+    outcome = "adopted";
+    const adoptedWs = new FakeWebSocket();
+    (host.fetchPort as ReturnType<typeof vi.fn>).mockImplementation(
+      async (_port: number, input: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        if (input === "http://container/api" && headers.get("upgrade") === "websocket")
+          return makeUpgradeResponse(adoptedWs);
+        if (input === "http://container/__computerd/info") {
+          return makeJsonResponse(200, { mountPoint: "/workspace", ignore: { supported: true, patterns: [] } });
+        }
+        if (input === "http://container/api") return new Response("unauthorized", { status: 401 });
+        return new Response("not found", { status: 404 });
+      },
+    );
+    const adoptedBackend = new FastContainerBackend({
+      container: () => ({ getWorkspaceContainer: () => host }),
+      workspace: { binding: "WORKSPACES", id: "ws-adopted-rev" },
+      name: "WorkspaceContainer",
+      instance: "standard-3",
+      ignore: [],
+      heartbeatIntervalMs: 0,
+    });
+    const adoptedHandle = await adoptedBackend.connect();
+    expect(await adoptedBackend.cleanFreshRemoteRev()).toBeUndefined();
+    await adoptedHandle.close();
   });
 });
