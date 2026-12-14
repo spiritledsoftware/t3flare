@@ -27,6 +27,15 @@ import type { TerminalHold } from "./containerLaunch.ts";
 import { ContainerRefused } from "./containerStep.ts";
 import { type AppliedHold, stoppedPastHoldClause } from "./terminalHolds.ts";
 
+/** Raised by `beforeSpawn` when a running Container has never completed its initial sync; refuses the terminal. */
+// @effect-diagnostics-next-line extendsNativeError:off -- matched via instanceof in TerminalHost.open.
+export class InitialSyncRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InitialSyncRefused";
+  }
+}
+
 /** A terminal not heartbeaten for this long is killed (the adapter beats every 30 s). */
 export const HEARTBEAT_LAPSE_MS = 90_000;
 /** A batch closes after this long or this many bytes. */
@@ -215,9 +224,9 @@ export class TerminalHost {
     try {
       await this.#deps.beforeSpawn();
     } catch (error) {
-      // The Container's steps refuse its commands (ADR-0047 §7): the terminal is refused with why. Anything else (a
-      // push that failed) is logged and the shell spawns.
-      if (error instanceof ContainerRefused) {
+      // The Container's steps refuse its commands (ADR-0047 §7), or its initial sync has never completed: refuse the
+      // terminal with why. An incremental push failure on an already-synced Container is logged and the shell spawns.
+      if (error instanceof ContainerRefused || error instanceof InitialSyncRefused) {
         this.#refuse(terminal, error.message);
         return this.#answer([]);
       }

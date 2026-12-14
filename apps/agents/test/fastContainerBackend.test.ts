@@ -1,5 +1,6 @@
 // FastContainerBackend invariants: direct inbound WebSocket upgrade, non-blocking Base snapshot refusal fallback,
 // fresh-launch initial watermark fast-path, adopted ignore-mismatch rejection, and outbound /connect fallback.
+import { newWebSocketRpcSession, RpcTarget } from "capnweb";
 import { describe, expect, it, vi } from "vitest";
 
 import type { ContainerLaunchSpec, ContainerRuntimeInfo } from "@cloudflare/computer/backends/container";
@@ -468,9 +469,62 @@ describe("FastContainerBackend", () => {
     await handle.close();
   });
 
-  it("tracks cleanFreshRemoteRev only on fresh in-memory launches before shell access", async () => {
-    const ws = new FakeWebSocket();
-    let outcome: "launched" | "adopted" = "launched";
+  it("tracks cleanFreshRemoteRev over real Cap'n Web RPC (push rev, applyChangePack watermarks fallback, relaunched, shell invalidation, adopted, stale close)", async () => {
+    const makePair = () => {
+      const client = new FakeWebSocket();
+      const server = new FakeWebSocket();
+      client.send = (data: unknown) => {
+        queueMicrotask(() => {
+          if (!server.closed) {
+            for (const fn of server.listeners.get("message") ?? []) fn({ data });
+          }
+        });
+      };
+      server.send = (data: unknown) => {
+        queueMicrotask(() => {
+          if (!client.closed) {
+            for (const fn of client.listeners.get("message") ?? []) fn({ data });
+          }
+        });
+      };
+      return { client, server };
+    };
+
+    let currentRev = 2;
+    let watermarksCalls = 0;
+    class FakeSync extends RpcTarget {
+      push() {
+        currentRev = 42;
+        return { rev: currentRev, applied: 40, appliedPushCursor: { rev: 40, path: null } };
+      }
+      applyChangePack() {
+        currentRev = 99;
+        return { appliedPushCursor: { rev: 99, path: null }, applied: 57, entryCount: 57 };
+      }
+      watermarks() {
+        watermarksCalls++;
+        return { currentRev, pushRev: 0, fetchCursor: { rev: 0, path: null } };
+      }
+    }
+    class FakeShell extends RpcTarget {}
+    class FakeRoot extends RpcTarget {
+      readonly #sync = new FakeSync();
+      readonly #shell = new FakeShell();
+      get sync() {
+        return this.#sync;
+      }
+      get shell() {
+        return this.#shell;
+      }
+    }
+
+    const attachServer = (serverWs: FakeWebSocket) => {
+      serverWs.accept();
+      newWebSocketRpcSession(serverWs as unknown as WebSocket, new FakeRoot());
+    };
+
+    let outcome: "launched" | "relaunched" | "adopted" = "relaunched";
+    let activeClientWs!: FakeWebSocket;
     const host = baseHost({
       startFast: vi.fn(async (): Promise<FastStartResult> => ({
         info: { runtimeId: `rt-${outcome}`, clientSecret: "sec-1", outcome },
@@ -478,7 +532,12 @@ describe("FastContainerBackend", () => {
       fetchPort: vi.fn(async (_port, input, init) => {
         const url = String(input);
         const headers = new Headers(init?.headers);
-        if (url === "http://container/api" && headers.get("upgrade") === "websocket") return makeUpgradeResponse(ws);
+        if (url === "http://container/api" && headers.get("upgrade") === "websocket") {
+          const pair = makePair();
+          attachServer(pair.server);
+          activeClientWs = pair.client;
+          return makeUpgradeResponse(pair.client);
+        }
         if (url === "http://container/__computerd/info") {
           return makeJsonResponse(200, { mountPoint: "/workspace", ignore: { supported: true, patterns: [] } });
         }
@@ -487,7 +546,8 @@ describe("FastContainerBackend", () => {
       }),
     });
 
-    const freshBackend = new FastContainerBackend({
+    // 1. "relaunched" is treated as fresh in-memory launch: push() captures rev 42 with zero watermarks() RPCs.
+    const backend = new FastContainerBackend({
       container: () => ({ getWorkspaceContainer: () => host }),
       workspace: { binding: "WORKSPACES", id: "ws-fresh-rev" },
       name: "WorkspaceContainer",
@@ -495,38 +555,35 @@ describe("FastContainerBackend", () => {
       ignore: [],
       heartbeatIntervalMs: 0,
     });
+    const handle1 = await backend.connect();
+    const firstWs = activeClientWs;
+    await (handle1.rpc.sync as unknown as { push: () => Promise<unknown> }).push();
+    expect(await backend.cleanFreshRemoteRev()).toBe(42);
+    expect(watermarksCalls).toBe(0);
 
-    const freshHandle = await freshBackend.connect();
-    // Accessing shell invalidates cleanFreshRemoteRev so Container-side command writes are never skipped.
-    expect(freshHandle.rpc.shell).toBeDefined();
-    expect(await freshBackend.cleanFreshRemoteRev()).toBeUndefined();
-    await freshHandle.close();
+    // 2. Pack push (applyChangePack) clears cached rev so cleanFreshRemoteRev() falls back to real watermarks().
+    await (handle1.rpc.sync as unknown as { applyChangePack: () => Promise<unknown> }).applyChangePack();
+    expect(await backend.cleanFreshRemoteRev()).toBe(99);
+    expect(watermarksCalls).toBe(1);
 
-    // Adopted Containers never claim a clean fresh remote rev.
+    // 3. Accessing shell invalidates cleanFreshRemoteRev().
+    expect(handle1.rpc.shell).toBeDefined();
+    expect(await backend.cleanFreshRemoteRev()).toBeUndefined();
+
+    // 4. Reconnecting after close: a delayed close event on the old WS must NOT clear the new handle.
+    await handle1.close();
+    outcome = "launched";
+    currentRev = 2;
+    const handle2 = await backend.connect();
+    await (handle2.rpc.sync as unknown as { push: () => Promise<unknown> }).push();
+    for (const fn of firstWs.listeners.get("close") ?? []) fn({ code: 1006, reason: "late" });
+    expect(await backend.cleanFreshRemoteRev()).toBe(42);
+    await handle2.close();
+
+    // 5. Adopted Containers never claim a clean fresh remote rev.
     outcome = "adopted";
-    const adoptedWs = new FakeWebSocket();
-    (host.fetchPort as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_port: number, input: string, init?: RequestInit) => {
-        const headers = new Headers(init?.headers);
-        if (input === "http://container/api" && headers.get("upgrade") === "websocket")
-          return makeUpgradeResponse(adoptedWs);
-        if (input === "http://container/__computerd/info") {
-          return makeJsonResponse(200, { mountPoint: "/workspace", ignore: { supported: true, patterns: [] } });
-        }
-        if (input === "http://container/api") return new Response("unauthorized", { status: 401 });
-        return new Response("not found", { status: 404 });
-      },
-    );
-    const adoptedBackend = new FastContainerBackend({
-      container: () => ({ getWorkspaceContainer: () => host }),
-      workspace: { binding: "WORKSPACES", id: "ws-adopted-rev" },
-      name: "WorkspaceContainer",
-      instance: "standard-3",
-      ignore: [],
-      heartbeatIntervalMs: 0,
-    });
-    const adoptedHandle = await adoptedBackend.connect();
-    expect(await adoptedBackend.cleanFreshRemoteRev()).toBeUndefined();
-    await adoptedHandle.close();
+    const handle3 = await backend.connect();
+    expect(await backend.cleanFreshRemoteRev()).toBeUndefined();
+    await handle3.close();
   });
 });

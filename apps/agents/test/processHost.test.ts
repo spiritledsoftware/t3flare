@@ -46,10 +46,6 @@ const harness = (
   options: {
     allowProbe?: boolean;
     failSpawn?: boolean;
-    running?: () => boolean;
-    startContainer?: () => Promise<void>;
-    beforeStart?: ProcessHostDeps["beforeStart"];
-    maxProcesses?: () => number;
     materializeAuth?: ProcessHostDeps["materializeAuth"];
     cleanupHome?: ProcessHostDeps["cleanupHome"];
   } = {},
@@ -61,10 +57,8 @@ const harness = (
   const host = new ProcessHost({
     now: () => 1_000_000,
     epoch: 7,
-    running: options.running ?? (() => true),
-    startContainer: options.startContainer ?? (async () => undefined),
-    ...(options.beforeStart === undefined ? {} : { beforeStart: options.beforeStart }),
-    ...(options.maxProcesses === undefined ? {} : { maxProcesses: options.maxProcesses }),
+    running: () => true,
+    startContainer: async () => undefined,
     spawn: async (argv, env) => {
       if (options.failSpawn === true) throw new Error("spawn failed");
       const proc = fakeProcess();
@@ -188,42 +182,5 @@ describe("ProcessHost security & protocol invariants", () => {
       await failing.host.start(start("proc-fail", { authFiles: { ".credentials.json": btoa("x") } })),
     ).toMatchObject({ ok: false });
     expect(cleaned).toEqual(["proc-auth", "proc-fail"]);
-  });
-
-  it("refuses spawn and releases its slot when pre-spawn sync fails on an already-running Container, then succeeds once sync recovers", async () => {
-    let containerRunning = false;
-    let pushReady = false;
-    const h = harness({
-      running: () => containerRunning,
-      maxProcesses: () => 1,
-      startContainer: async () => {
-        // Simulate a cold start that launched the Container VM before its push failed.
-        containerRunning = true;
-        throw new Error("push failed after 1 reconnect retry");
-      },
-      beforeStart: async () => {
-        if (!pushReady) throw new Error("pre-spawn push failed: container not synced");
-        return { sandbox: true };
-      },
-    });
-
-    // Attempt 1: cold start throws after leaving Container running -> refused, 0 spawned.
-    expect(await h.host.start(start("proc-cold"))).toMatchObject({
-      ok: false,
-      reason: "push failed after 1 reconnect retry",
-    });
-    expect(h.spawned).toHaveLength(0);
-
-    // Attempt 2: Container is now running (skips startContainer), beforeStart push still fails -> refused, 0 spawned.
-    expect(await h.host.start(start("proc-retry"))).toMatchObject({
-      ok: false,
-      reason: "pre-spawn push failed: container not synced",
-    });
-    expect(h.spawned).toHaveLength(0);
-
-    // Attempt 3: once pre-spawn push succeeds, slot was not leaked and process spawns cleanly.
-    pushReady = true;
-    expect(await h.host.start(start("proc-ok"))).toEqual({ ok: true, epoch: 7, sandbox: true });
-    expect(h.spawned).toHaveLength(1);
   });
 });

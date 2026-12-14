@@ -10,7 +10,8 @@
 // The model's file tools reach the files directly (`WorkspaceEnvHost` over `Workspace.fs`), not through the Workspace
 // stub, so computer reports no `workspace.fs.*` span for them: this log is the one record of every change, whoever made
 // it. These are dofs' private tables, as of `@cloudflare/computer` 0.11.2 (unchanged since 0.8.0): re-check them when
-// upgrading it. Reads only; a table that cannot be read throws to its caller.
+// upgrading it. Queries are read-only except `advanceFetchCursor`, which monotonically aligns `_vfs_watermark.fetchRev`
+// and `_vfs_fetch_cursor` after a clean cold-boot push; a table that cannot be accessed throws to its caller.
 
 /** A path a push sent: still there (a file or directory, or a symlink), or gone (removed, or renamed away). */
 export type ChangedPath = {

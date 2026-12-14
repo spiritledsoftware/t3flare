@@ -426,6 +426,7 @@ export class FastContainerBackend implements WorkspaceBackend {
     };
 
     let stopHeartbeat: (() => void) | undefined;
+    let currentHandle: BackendHandle | undefined;
     const closed = new Promise<void>((resolve) => {
       let fired = false;
       const onClose = () => {
@@ -433,8 +434,10 @@ export class FastContainerBackend implements WorkspaceBackend {
         fired = true;
         stopHeartbeat?.();
         resolve();
-        this.#handle = undefined;
-        this.#cleanFreshRemoteRev = undefined;
+        if (currentHandle !== undefined && this.#handle === currentHandle) {
+          this.#handle = undefined;
+          this.#cleanFreshRemoteRev = undefined;
+        }
       };
       ws.addEventListener("close", onClose, { once: true });
       ws.addEventListener("error", onClose, { once: true });
@@ -536,6 +539,20 @@ export class FastContainerBackend implements WorkspaceBackend {
               }
               return value;
             }
+            if (prop === "applyChangePack") {
+              const value: unknown = Reflect.get(target, prop, receiver);
+              if (typeof value === "function") {
+                return (...args: Array<unknown>) => {
+                  initialWatermarksAvailable = false;
+                  emptyObjectsStore = false;
+                  // Pack push does not return `computerd`'s post-apply `rev`; clear cached rev so
+                  // `cleanFreshRemoteRev()` queries real `watermarks().currentRev`.
+                  lastPushRev = undefined;
+                  return Reflect.apply(value, target, args);
+                };
+              }
+              return value;
+            }
             const value: unknown = Reflect.get(target, prop, receiver);
             if (typeof value === "function") {
               return (...args: Array<unknown>) => {
@@ -564,10 +581,13 @@ export class FastContainerBackend implements WorkspaceBackend {
       ignore: resolvedIgnore,
       close: async () => {
         cleanup();
-        this.#handle = undefined;
-        this.#cleanFreshRemoteRev = undefined;
+        if (this.#handle === handle) {
+          this.#handle = undefined;
+          this.#cleanFreshRemoteRev = undefined;
+        }
       },
     };
+    currentHandle = handle;
     this.#cleanFreshRemoteRev = freshMemoryStart
       ? async () => {
           if (this.#handle !== handle || shellAccessed) return undefined;
@@ -660,15 +680,19 @@ export class FastContainerBackend implements WorkspaceBackend {
     | { readonly kind: "failed"; readonly error: unknown }
   > {
     let lastError: unknown;
-    const waitRetry = async (): Promise<boolean> => {
+    const retryOrStop = async (
+      error: unknown,
+    ): Promise<{ readonly kind: "refused" } | { readonly kind: "failed"; readonly error: unknown } | undefined> => {
+      lastError = error;
+      if (isRefused()) return { kind: "refused" };
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
+      if (remaining <= 0) return { kind: "failed", error: lastError };
       const waitMs = Math.min(pollDelayMs(Date.now() - startedAt), remaining);
       const slept =
         refusalPromise === undefined
           ? await sleep(waitMs).then(() => "slept" as const)
           : await Promise.race([sleep(waitMs).then(() => "slept" as const), refusalPromise]);
-      return slept !== "refused";
+      return slept === "refused" ? { kind: "refused" } : undefined;
     };
     while (Date.now() < deadline) {
       if (isRefused()) return { kind: "refused" };
@@ -703,9 +727,8 @@ export class FastContainerBackend implements WorkspaceBackend {
           return { kind: "refused" };
         }
       } catch (error) {
-        lastError = error;
-        if (isRefused()) return { kind: "refused" };
-        if (!(await waitRetry())) return isRefused() ? { kind: "refused" } : { kind: "failed", error: lastError };
+        const terminal = await retryOrStop(error);
+        if (terminal !== undefined) return terminal;
         continue;
       } finally {
         clearTimeout(timer);
@@ -718,8 +741,8 @@ export class FastContainerBackend implements WorkspaceBackend {
           } catch {
             // Already closed.
           }
-          lastError = controller.signal.reason ?? new Error("direct /api upgrade aborted");
-          if (!(await waitRetry())) return isRefused() ? { kind: "refused" } : { kind: "failed", error: lastError };
+          const terminal = await retryOrStop(controller.signal.reason ?? new Error("direct /api upgrade aborted"));
+          if (terminal !== undefined) return terminal;
           continue;
         }
         outcome.webSocket.accept();
@@ -728,9 +751,8 @@ export class FastContainerBackend implements WorkspaceBackend {
       await outcome.body?.cancel().catch(() => undefined);
       if (outcome.status >= 500 && outcome.status <= 599) {
         // Transient container/proxy startup error (e.g. 502/503 while port 8080 warms up): retry instead of restarting.
-        lastError = new Error(`direct /api returned ${outcome.status}`);
-        if (isRefused()) return { kind: "refused" };
-        if (!(await waitRetry())) return isRefused() ? { kind: "refused" } : { kind: "failed", error: lastError };
+        const terminal = await retryOrStop(new Error(`direct /api returned ${outcome.status}`));
+        if (terminal !== undefined) return terminal;
         continue;
       }
       // Container port answered HTTP, but did not upgrade WebSocket directly: fall back to POST /connect
