@@ -94,7 +94,7 @@ export const runDpopAcceptance = async (input: {
   let latestToken: string | undefined;
 
   try {
-    // 1. Mint a one-time pairing code (only plain one-time pairing links issue renewable DPoP sessions).
+    // 1. Mint a one-time pairing code (only plain one-time pairing links issue renewable DPoP client sessions).
     const { code } = await mintPairingCode(cookie, { label: "acceptance-dpop" }, base);
 
     // 2. Pair via POST /oauth/token with a DPoP proof (#1).
@@ -151,9 +151,10 @@ export const runDpopAcceptance = async (input: {
       report.sessionBeforeRenew,
     );
 
+    const ticketProof = key.sign("POST", ticketUrl, token1);
     const ticketRes = await fetch(ticketUrl, {
       method: "POST",
-      headers: { authorization: `DPoP ${token1}`, dpop: key.sign("POST", ticketUrl, token1) },
+      headers: { authorization: `DPoP ${token1}`, dpop: ticketProof },
     });
     const ticketJson = (await ticketRes.json().catch(() => undefined)) as Record<string, any> | undefined;
     report.wsTicket = {
@@ -164,6 +165,30 @@ export const runDpopAcceptance = async (input: {
       "DPoP token mints POST /api/auth/websocket-ticket/rpc",
       ticketRes.status === 200 && typeof ticketJson?.ticket === "string" && ticketJson.ticket.length > 0,
       report.wsTicket,
+    );
+
+    // Replaying the authenticated DPoP proof on /api/auth/websocket-ticket/rpc returns 401 replay + WWW-Authenticate: DPoP.
+    const replayedTicketRes = await fetch(ticketUrl, {
+      method: "POST",
+      headers: { authorization: `DPoP ${token1}`, dpop: ticketProof },
+    });
+    const replayedTicketJson = (await replayedTicketRes.json().catch(() => undefined)) as
+      | Record<string, any>
+      | undefined;
+    const replayedTicketWwwAuth = replayedTicketRes.headers.get("www-authenticate");
+    report.wsTicketReplay = {
+      status: replayedTicketRes.status,
+      code: replayedTicketJson?.code,
+      dpopFailureReason: replayedTicketJson?.dpopFailureReason,
+      wwwAuthenticate: replayedTicketWwwAuth,
+    };
+    record(
+      "replaying a DPoP proof on an authenticated route is rejected as replay with WWW-Authenticate: DPoP",
+      replayedTicketRes.status === 401 &&
+        replayedTicketJson?.code === "auth_invalid" &&
+        replayedTicketJson?.dpopFailureReason === "replay" &&
+        (replayedTicketWwwAuth ?? "").includes("DPoP"),
+      report.wsTicketReplay,
     );
 
     // 4. Renew at POST /oauth/token (#2) and verify same sessionId.
@@ -202,20 +227,18 @@ export const runDpopAcceptance = async (input: {
       );
     }
 
-    // 5. Replay the exact renewal proof (#3) -> 401 replay with WWW-Authenticate: DPoP.
+    // 5. Replay the exact renewal proof (#3) -> 401 replay (stock /oauth/token omits WWW-Authenticate on post-consume failures).
     const replayed = await postOAuthToken(tokenUrl, renewParams, renewProof);
     report.replay = {
       status: replayed.status,
       code: replayed.json?.code,
       dpopFailureReason: replayed.json?.dpopFailureReason,
-      wwwAuthenticate: replayed.wwwAuthenticate,
     };
     record(
       "replaying a DPoP proof at /oauth/token is rejected as replay",
       replayed.status === 401 &&
         replayed.json?.code === "auth_invalid" &&
-        replayed.json?.dpopFailureReason === "replay" &&
-        (replayed.wwwAuthenticate ?? "").includes("DPoP"),
+        replayed.json?.dpopFailureReason === "replay",
       report.replay,
     );
   } finally {
@@ -240,7 +263,7 @@ export const runDpopAcceptance = async (input: {
         afterRevokeAuthenticated,
       };
       record(
-        "acceptance DPoP session revoked and rejected after cleanup",
+        "acceptance DPoP client session revoked and rejected after cleanup",
         revokeRes.status === 200 && revokeJson?.revoked === true && afterRevokeAuthenticated === false,
         report.cleanup,
       );

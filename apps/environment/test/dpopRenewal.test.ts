@@ -5,7 +5,7 @@
 import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { computeDpopAccessTokenHash, computeDpopJwkThumbprint, type DpopPublicJwk } from "@t3tools/shared/dpop";
+import { computeDpopAccessTokenHash, type DpopPublicJwk } from "@t3tools/shared/dpop";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -33,7 +33,6 @@ const makeTestDpopKey = () => {
   const publicJwk = publicKey.export({ format: "jwk" }) as DpopPublicJwk;
   let counter = 0;
   return {
-    thumbprint: computeDpopJwkThumbprint(publicJwk),
     sign: (input: { readonly method: string; readonly url: string; readonly iat: number; readonly token?: string }) => {
       const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
       const header = encode({ typ: "dpop+jwt", alg: "ES256", jwk: publicJwk });
@@ -105,7 +104,7 @@ describe("DPoP pairing, renewal, replay protection, and DO-KV pruning", () => {
     expect(ReplayMarkers.REPLAY_MARKER_MAX_AGE_MS).toBe(Duration.toMillis(REPLAY_MARKER_MAX_AGE));
   });
 
-  it("pairs with DPoP, rejects replayed proofs, renews past the 1 h access-token TTL on the same session, and prunes expired DO-KV markers", async () => {
+  it("pairs with DPoP, rejects replayed proofs, renews past the 1 h access-token TTL on the same client session, and prunes expired DO-KV markers", async () => {
     const storage = makeDoStorage();
     const layerConfig = Layer.effect(
       ServerConfig.ServerConfig,

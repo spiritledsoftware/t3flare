@@ -91,50 +91,37 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
           try: () => storage.put(key, Uint8Array.from(value)),
           catch: (cause) => new ServerSecretStore.SecretStorePersistError({ resource: name, cause }),
         });
+      const withWriteLock = <A, E>(name: string, run: (key: string) => Effect.Effect<A, E>) =>
+        keyOf(name).pipe(Effect.flatMap((key) => writeLock.withPermits(1)(Effect.uninterruptible(run(key)))));
       const get = (name: string) => keyOf(name).pipe(Effect.flatMap((key) => readKey(name, key)));
-      const set = (name: string, value: Uint8Array) =>
-        keyOf(name).pipe(
-          Effect.flatMap((key) => writeLock.withPermits(1)(Effect.uninterruptible(writeKey(name, key, value)))),
-        );
+      const set = (name: string, value: Uint8Array) => withWriteLock(name, (key) => writeKey(name, key, value));
       const create = (name: string, value: Uint8Array) =>
-        keyOf(name).pipe(
-          Effect.flatMap((key) =>
-            writeLock.withPermits(1)(
-              Effect.uninterruptible(
-                readKey(name, key).pipe(
-                  Effect.flatMap((existing) =>
-                    Option.isSome(existing)
-                      ? Effect.fail(
-                          new ServerSecretStore.SecretStorePersistError({
-                            resource: name,
-                            cause: PlatformError.systemError({
-                              _tag: "AlreadyExists",
-                              module: "SecretStore",
-                              method: "create",
-                              pathOrDescriptor: key,
-                              description: `Secret ${name} already exists.`,
-                            }),
-                          }),
-                        )
-                      : writeKey(name, key, value),
-                  ),
-                ),
-              ),
+        withWriteLock(name, (key) =>
+          readKey(name, key).pipe(
+            Effect.flatMap((existing) =>
+              Option.isSome(existing)
+                ? Effect.fail(
+                    new ServerSecretStore.SecretStorePersistError({
+                      resource: name,
+                      cause: PlatformError.systemError({
+                        _tag: "AlreadyExists",
+                        module: "SecretStore",
+                        method: "create",
+                        pathOrDescriptor: key,
+                        description: `Secret ${name} already exists.`,
+                      }),
+                    }),
+                  )
+                : writeKey(name, key, value),
             ),
           ),
         );
       const remove = (name: string) =>
-        keyOf(name).pipe(
-          Effect.flatMap((key) =>
-            writeLock.withPermits(1)(
-              Effect.uninterruptible(
-                Effect.tryPromise({
-                  try: () => storage.delete(key),
-                  catch: (cause) => new ServerSecretStore.SecretStoreRemoveError({ resource: name, cause }),
-                }).pipe(Effect.asVoid),
-              ),
-            ),
-          ),
+        withWriteLock(name, (key) =>
+          Effect.tryPromise({
+            try: () => storage.delete(key),
+            catch: (cause) => new ServerSecretStore.SecretStoreRemoveError({ resource: name, cause }),
+          }).pipe(Effect.asVoid),
         );
       const service = {
         get,

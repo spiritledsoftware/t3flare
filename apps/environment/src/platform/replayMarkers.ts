@@ -8,7 +8,7 @@ import { secretStorageKey } from "./secretStore.ts";
 
 /**
  * Mirrored from `t3/src/auth/dpop.ts` (`DPOP_REPLAY_MARKER_PREFIX`) and `t3/src/cloud/CloudLink.ts`
- * (`CLOUD_REPLAY_MARKER_PREFIXES`); pinned by `test/dpopRenewal.workerd.test.ts` and `upstream-fingerprint.json` (U122).
+ * (`CLOUD_REPLAY_MARKER_PREFIXES`); pinned by `test/dpopRenewal.test.ts` and `upstream-fingerprint.json` (U122).
  */
 export const REPLAY_MARKER_PREFIXES = [
   "dpop-proof-",
