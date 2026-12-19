@@ -46,7 +46,7 @@ export interface CardShape {
   readonly node: OrchestrationV2ExecutionNode;
   readonly turnItem: OrchestrationV2TurnItem;
   /** The three events that raise it, in t3's order. */
-  readonly events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
+  readonly events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
 }
 
 /**
@@ -54,7 +54,7 @@ export interface CardShape {
  * (`"message"`: a parked card's question). Takes the turn's next item ordinal.
  */
 export const cardOf = (input: {
-  readonly driver: ProviderAdapter.ProviderAdapterV2Event["driver"];
+  readonly driver: ProviderAdapter.ProviderAdapterEvent["driver"];
   readonly turn: LiveTurn;
   readonly id: RuntimeRequestId;
   readonly title: string;

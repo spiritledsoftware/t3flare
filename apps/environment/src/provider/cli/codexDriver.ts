@@ -1,5 +1,5 @@
 // @effect-diagnostics effectFnOpportunity:off
-// The Codex CLI in the Cloud Environment (step 4a, plan §3, §3.1): t3's own Codex adapter (`makeCodexAdapterV2`) with
+// The Codex CLI in the Cloud Environment (step 4a, plan §3, §3.1): t3's own Codex adapter (`makeCodexAdapter`) with
 // t3flare's readiness (the image's version and the OpenAI Responses Model endpoints; it needs setup without one,
 // SPI-1176; never a spawning probe), its own app-server client factory (a spawn in the thread's Workspace, the request
 // guard), t3's MCP credential withheld (OD-3), text generation on the Model endpoints (Pi Durable's), and the wrapper
@@ -32,10 +32,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import {
-  type CodexAppServerClientFactoryShape,
-  makeCodexAdapterV2,
-} from "t3/src/orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { type CodexAdapterOptions, makeCodexAdapter } from "t3/src/orchestration-v2/Adapters/CodexAdapter.ts";
+import * as CodexSampleUsage from "t3/src/usage/CodexSampleUsage.ts";
 import { ServerConfig } from "t3/src/config.ts";
 
 import { environmentServices } from "../../agents/bindings.ts";
@@ -160,7 +158,7 @@ export const guardClient = (
 export const cliClientFactory = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   sessions: CliSessions,
-): CodexAppServerClientFactoryShape => ({
+): CodexAdapterOptions["clientFactory"] => ({
   open: Effect.fn("CodexCliDriver.open")(function* (input) {
     const cwd = input.runtimePolicy.cwd;
     const openError = (cause: unknown) =>
@@ -264,7 +262,7 @@ export const CodexCliDriver: ProviderDriver<CodexSettings, CodexCliDriverEnv> = 
     } satisfies CodexSettings;
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const fileSystem = yield* FileSystem.FileSystem;
-    const adapter = yield* makeCodexAdapterV2({
+    const adapter = yield* makeCodexAdapter({
       instanceId,
       settings,
       environment: {},
@@ -273,6 +271,7 @@ export const CodexCliDriver: ProviderDriver<CodexSettings, CodexCliDriverEnv> = 
       fileSystem,
       idAllocator: yield* IdAllocator.IdAllocatorV2,
       serverConfig: yield* ServerConfig,
+      sampleUsage: yield* CodexSampleUsage.CodexSampleUsage.pipe(Effect.provide(CodexSampleUsage.layer)),
       continuationRequests,
     }).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, relayed));
     return {

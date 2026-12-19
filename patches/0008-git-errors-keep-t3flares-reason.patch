@@ -1,8 +1,8 @@
 diff --git a/apps/server/src/vcs/GitVcsDriverCore.ts b/apps/server/src/vcs/GitVcsDriverCore.ts
-index b88ade8..3b7bb9a 100644
+index 477ee716204..60723adaf63 100644
 --- a/apps/server/src/vcs/GitVcsDriverCore.ts
 +++ b/apps/server/src/vcs/GitVcsDriverCore.ts
-@@ -552,6 +552,17 @@ function gitFailureDetail(reason: GitCommandFailureReason | null): string {
+@@ -779,6 +779,17 @@ function gitFailureDetail(reason: GitCommandFailureReason | null): string {
    );
  }
  
@@ -20,21 +20,21 @@ index b88ade8..3b7bb9a 100644
  // Existing non-commit objects share the missing-ref fatal diagnostic; Git
  // distinguishes them with a separate error line.
  const GIT_NOT_A_COMMIT_PATTERN = /^error: .+(?:, not a commit|expected commit type)/im;
-@@ -1152,7 +1163,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
+@@ -1886,7 +1897,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
            return yield* new GitCommandError({
              ...gitCommandContext(commandInput),
              ...(reason === null ? {} : { reason }),
--            detail: gitFailureDetail(reason),
-+            detail: gitFailureDetail(reason) + t3flareReason(stderr.text),
+-            detail: detail ?? gitFailureDetail(reason),
++            detail: (detail ?? gitFailureDetail(reason)) + t3flareReason(stderr.text),
              exitCode,
              stdoutLength: stdout.text.length,
              stderrLength: stderr.text.length,
-@@ -1273,7 +1284,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
+@@ -2023,7 +2034,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
            new GitCommandError({
              ...gitCommandContext({ operation, cwd, args }),
              ...(reason === null ? {} : { reason }),
--            detail: options.fallbackErrorDetail ?? gitFailureDetail(reason),
-+            detail: (options.fallbackErrorDetail ?? gitFailureDetail(reason)) + t3flareReason(result.stderr),
+-            detail: options.fallbackErrorDetail ?? detail ?? gitFailureDetail(reason),
++            detail: (options.fallbackErrorDetail ?? detail ?? gitFailureDetail(reason)) + t3flareReason(result.stderr),
              ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
              stdoutLength: result.stdout.length,
              stderrLength: result.stderr.length,

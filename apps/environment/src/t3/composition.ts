@@ -8,6 +8,7 @@ import type { RepositoryIdentity } from "@t3tools/contracts";
 import { CALM_HOST_PRESSURE, EnvironmentHttpApi } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Option from "effect/Option";
+import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -17,7 +18,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
-import { MuseUsageHome } from "@t3tools/provider-muse/server";
+import * as MuseUsageHome from "@t3tools/provider-muse/server/MuseUsageHome";
 import * as CursorAccountReader from "@t3tools/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@t3tools/provider-cursor/server/CursorUsageAccounts";
 import * as Deferred from "effect/Deferred";
@@ -52,6 +53,8 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ProviderProcesses from "t3/src/process/providerProcesses.ts";
 import * as ExternalLauncher from "t3/src/process/externalLauncher.ts";
 import * as PullRequestHttp from "t3/src/pullRequest/http.ts";
+import * as PreviewHttp from "t3/src/preview/http.ts";
+import * as ThreadBrowser from "t3/src/preview/ThreadBrowser.ts";
 import * as SpeechCleanupTagger from "t3/src/speech/cleanup/CleanupTagger.ts";
 import * as SpeechModelStore from "t3/src/speech/SpeechModelStore.ts";
 import * as LocalSpeechSynthesis from "t3/src/speech/LocalSpeechSynthesis.ts";
@@ -117,6 +120,7 @@ import * as DesktopBrowserChannel from "t3/src/preview/DesktopBrowserChannel.ts"
 import * as ProcessRunner from "t3/src/processRunner.ts";
 import * as GitManager from "t3/src/git/GitManager.ts";
 import * as EnvironmentTheme from "t3/src/environmentTheme.ts";
+import * as HomeWidgets from "t3/src/homeWidgets.ts";
 import * as Keybindings from "t3/src/keybindings.ts";
 import * as ServerRuntimeStartup from "t3/src/serverRuntimeStartup.ts";
 import * as AgentAwarenessRelay from "t3/src/relay/AgentAwarenessRelay.ts";
@@ -397,6 +401,8 @@ export const make = (options: CompositionOptions) => {
     Layer.provide(layerSecretStore),
     // t3flare: t3flare's built-in managed policy, not a file on the host (ADR-0023).
     Layer.provideMerge(layerManagedPolicy),
+    // t3flare: no `HistoryReads.layer` — its `Context.Reference` defaults to `null` and only activates when
+    // `T3CODE_DEBUG_HISTORY_READS=1` in `process.env` (empty in workerd).
     Layer.provideMerge(layerPersistence),
   );
 
@@ -624,6 +630,8 @@ export const make = (options: CompositionOptions) => {
   );
 
   const layerAuth = EnvironmentAuth.layer.pipe(
+    // t3flare: no `HistoryReads.layer` — its `Context.Reference` defaults to `null` and only activates when
+    // `T3CODE_DEBUG_HISTORY_READS=1` in `process.env` (empty in workerd).
     Layer.provideMerge(layerPersistence),
     Layer.provide(layerServerEnvironment),
     Layer.provide(layerSecretStore),
@@ -800,6 +808,31 @@ export const make = (options: CompositionOptions) => {
     // t3flare: no upstream `ReplayMarkers.layer` — it scans `secretsDir` via `FileSystem` (DO SQLite), whereas
     // `SecretStore.layer` writes replay markers to DO KV; `EnvironmentDO.runSweep` prunes them there (ADR-0010, U122).
     Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
+    Layer.effectDiscard(
+      Effect.gen(function* () {
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const sessions = yield* McpProviderSessions.McpProviderSessions;
+        // A removed or disabled server won't start again to report recovery.
+        const changes = yield* settings.subscribeChanges;
+        let previous = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+        yield* changes.pipe(
+          Stream.runForEach((current) => {
+            const before = previous;
+            previous = current;
+            return sessions.clearStartupFailures(({ name, definedBy, projectId }) => {
+              if (definedBy === "agent") return isAgentMcpServerOff(current, name);
+              if (before === undefined) return false;
+              const config = (value: typeof current) =>
+                projectId === null
+                  ? value.mcpServers[name]
+                  : value.projectSettingsOverrides[projectId]?.mcpServers?.[name];
+              return JSON.stringify(config(before)) !== JSON.stringify(config(current));
+            });
+          }),
+          Effect.forkScoped,
+        );
+      }),
+    ),
     // t3flare: text generation's model points at the Durable agent provider (step 2a, R12).
     layerSeedTextGenerationModel,
     // t3flare: the setting's model for Claude Code's background model at a spawn (SPI-1168).
@@ -819,12 +852,14 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(SecretCheck.layer),
     Layer.provideMerge(SecretResolver.layer),
     // Above the settings it writes when a theme is applied (as t3's `server.ts`).
-    Layer.provideMerge(EnvironmentTheme.layer),
+    Layer.provideMerge(Layer.merge(EnvironmentTheme.layer, HomeWidgets.layer)),
     Layer.provideMerge(layerServerSettings),
     Layer.provideMerge(layerSourceControlProviderRegistry),
     Layer.provideMerge(layerGit),
     Layer.provideMerge(layerVcs),
     Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
+    // t3flare: no `HistoryReads.layer` — its `Context.Reference` defaults to `null` and only activates when
+    // `T3CODE_DEBUG_HISTORY_READS=1` in `process.env` (empty in workerd).
     Layer.provideMerge(layerPersistence),
     Layer.provideMerge(Layer.mergeAll(Keybindings.layer, layerUsageLimitSources)),
     Layer.provideMerge(ProviderRegistry.layer),
@@ -894,7 +929,7 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
     Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(layerManagedPolicy))),
     Layer.provideMerge(layerExternalLauncher),
-    Layer.provideMerge(RemoteOpenTargets.layer),
+    Layer.provideMerge(RemoteOpenTargets.layer.pipe(Layer.provide(ProcessRunner.layer))),
     Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
     Layer.provideMerge(ServerLifecycleEvents.layer),
     Layer.provide(NetService.layer),
@@ -920,6 +955,7 @@ export const make = (options: CompositionOptions) => {
         Layer.provide(CloudHttp.layer),
         Layer.provide(OrchestrationHttp.layer),
         Layer.provide(PullRequestHttp.layer),
+        Layer.provide(PreviewHttp.layer.pipe(Layer.provide(ThreadBrowser.layer))),
         Layer.provide(ProjectHttp.layer),
         Layer.provide(speechHttpApiLayer),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
@@ -982,6 +1018,8 @@ export const make = (options: CompositionOptions) => {
     Layer.effectDiscard(RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start()))),
     // As t3's `server.ts` (since v0.1.14): runs moves that waited for a turn to end, and settles any a restart cut short.
     Layer.effectDiscard(ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_()))),
+    // t3flare: no `ProviderAutoUpdate.layer` — it polls every 30 minutes and holds a host work-lease directory to
+    // self-install CLIs locally; cloud CLI updates go through CI (`cliUpdate.ts`, ADR-0037).
   ).pipe(
     Layer.provide(PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer))),
     Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
@@ -1120,7 +1158,7 @@ export const make = (options: CompositionOptions) => {
             Layer.provideMerge(layerCloudMcpClientOAuth(gatewayFetch).pipe(Layer.provide(layerSecretStore))),
           ),
         ),
-        Layer.provideMerge(AgentMcpServers.layer),
+        Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),
         Layer.provideMerge(layerCloudMcpServerIcons(gatewayFetch)),
         Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
         Layer.provide(layerActivation),

@@ -205,7 +205,7 @@ interface NativeRequest {
 }
 
 export interface ParkerDeps {
-  readonly driver: ProviderAdapter.ProviderAdapterV2Event["driver"];
+  readonly driver: ProviderAdapter.ProviderAdapterEvent["driver"];
   readonly providerSessionId: string;
   /** t3's thread of the session. */
   readonly thread: string;
@@ -213,9 +213,9 @@ export interface ParkerDeps {
   /** The relay's open cards, by request id. */
   readonly cards: ReadonlyMap<string, ParkableCard>;
   /** Closes a relay card with `answer` (cancelled for t3); its events. */
-  readonly closeCard: (id: string, answer: CliAnswer) => ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
-  readonly offer: (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => void;
-  readonly runtime: Pick<ProviderAdapter.ProviderAdapterV2SessionRuntime, "respondToRuntimeRequest" | "interruptTurn">;
+  readonly closeCard: (id: string, answer: CliAnswer) => ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
+  readonly offer: (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) => void;
+  readonly runtime: Pick<ProviderAdapter.ProviderAdapterSessionRuntime, "respondToRuntimeRequest" | "interruptTurn">;
   /** Park after in ms (0: never park). */
   readonly parkAfterMs: () => number;
   readonly parked: () => ParkedCards | undefined;
@@ -537,7 +537,7 @@ export const parker = (deps: ParkerDeps) => {
     /** Whether a card or request is open: a Turn limit then parks instead of only ending the process. */
     anyOpen: () => deps.cards.size + natives.size > 0,
     /** Follows the CLI's own requests: a pending one arms the park (or is parked, while a park ends the turn). */
-    noteNative: (event: ProviderAdapter.ProviderAdapterV2Event) => {
+    noteNative: (event: ProviderAdapter.ProviderAdapterEvent) => {
       if (event.type === "runtime_request.updated" && !deps.ours(event.runtimeRequest.id)) {
         const request = event.runtimeRequest;
         if (request.status === "pending" && request.responseCapability.type === "live") {
@@ -572,7 +572,7 @@ export const parker = (deps: ParkerDeps) => {
      * A CLI request the Owner allowed on its parked question: answered as allowed, once, when the repeat's whole call
      * (read off the process) matches the parked one's. A request whose call cannot be read is the Owner's again.
      */
-    allowNative: Effect.fn("Park.allowNative")(function* (event: ProviderAdapter.ProviderAdapterV2Event) {
+    allowNative: Effect.fn("Park.allowNative")(function* (event: ProviderAdapter.ProviderAdapterEvent) {
       if (event.type !== "runtime_request.updated" || deps.ours(event.runtimeRequest.id)) return;
       const request = event.runtimeRequest;
       if (request.status !== "pending" || request.responseCapability.type !== "live") return;

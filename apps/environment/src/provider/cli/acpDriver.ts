@@ -1,7 +1,7 @@
 // @effect-diagnostics effectFnOpportunity:off
 // Claude Code and OpenCode in the Cloud Environment (step 4b, plan §3 with the review's F1, F2, F4, F7, F9): t3's own
 // kinds (`claudeAgent` "Claude", `opencode` "OpenCode"), so the stock clients' names and icons apply, each built on
-// t3's generic ACP adapter (`makeAcpAdapterV2`) with a flavor of ours, running `claude-agent-acp` or `opencode acp` in
+// t3's generic ACP adapter (`makeAcpAdapter`) with a flavor of ours, running `claude-agent-acp` or `opencode acp` in
 // the Workspace's Container through 4a's process channel. Readiness is the image's version and the Model endpoints whose
 // API the CLI speaks (it needs setup without one, SPI-1176), never a spawning probe; t3's MCP credential is withheld
 // (OD-3); text generation is Pi Durable's; 4a's wrapper runs around the adapter (one process per session, the hold, the
@@ -26,11 +26,11 @@ import {
 } from "@t3tools/provider-core/server/snapshotSettings";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
-  AcpProviderCapabilitiesV2,
-  makeAcpAdapterV2,
-  type AcpAdapterV2Flavor,
-  type AcpAdapterV2Options,
-  type AcpAdapterV2RuntimeInput,
+  AcpProviderCapabilities,
+  makeAcpAdapter,
+  type AcpAdapterFlavor,
+  type AcpAdapterOptions,
+  type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -90,8 +90,8 @@ export type AcpCliDriverEnv =
  * what the CLI wrote; the wrapper spawns the replacement agent as the session's), Claude's proposed plan recovered (F1).
  */
 export const acpCapabilities = (cli: AcpCli) => ({
-  ...AcpProviderCapabilitiesV2,
-  planning: { ...AcpProviderCapabilitiesV2.planning, emitsProposedPlan: cli === "claude" },
+  ...AcpProviderCapabilities,
+  planning: { ...AcpProviderCapabilities.planning, emitsProposedPlan: cli === "claude" },
 });
 
 /** Never used: only t3's MCP bridge reads it, and t3's MCP is withheld (OD-3). */
@@ -130,7 +130,7 @@ export const mergeAcpMcpActivation = (
 };
 
 /** The runtime each session runs: the CLI through t3's spawner (the process channel). */
-const spawnRuntime = (cli: AcpCli) => (input: AcpAdapterV2RuntimeInput) =>
+const spawnRuntime = (cli: AcpCli) => (input: AcpAdapterRuntimeInput) =>
   Effect.gen(function* () {
     // t3's environment and policy are not passed on: the profile decides the environment (4a §4.6) and the flavor applies
     // the policy. Stdio/ACP MCP bridges are dropped (never run in a Container), while HTTP MCP servers (`t3-code` and
@@ -281,7 +281,7 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
 export interface AcpFlavorOptions {
   readonly prompt?: AcpPromptHooks;
   /** The unguarded runtime (tests replay a recorded agent); by default the CLI through the process channel. */
-  readonly spawn?: AcpAdapterV2Flavor["makeRuntime"];
+  readonly spawn?: AcpAdapterFlavor["makeRuntime"];
   /** SPI-1168, SPI-1169: the Model endpoints as stored now, for the CLI's model ids (an endpoint's by its slug). Absent: none. */
   readonly modelEndpoints?: () => ModelEndpoints | undefined;
   /** ADR-0051, SPI-1466: whether Claude Code has an active direct CLI sign-in. */
@@ -297,7 +297,7 @@ export const acpFlavor = (
   cli: AcpCli,
   driver: ProviderDriverKind,
   options: AcpFlavorOptions = {},
-): AcpAdapterV2Flavor => ({
+): AcpAdapterFlavor => ({
   driver,
   capabilities: acpCapabilities(cli),
   // Carry HTTP MCP servers (`t3-code` and MCP gateway upstreams) in `httpMcpServers` rather than stdio bridges.
@@ -364,7 +364,7 @@ export const acpFlavor = (
 });
 
 /** The prompt hooks of a flavor (`acpPromptBuilder`'s). */
-export type AcpPromptHooks = Pick<AcpAdapterV2Flavor, "buildAttachmentPrompt" | "rewriteUserText">;
+export type AcpPromptHooks = Pick<AcpAdapterFlavor, "buildAttachmentPrompt" | "rewriteUserText">;
 
 /**
  * Prompts (plan §3.5): SPI-993's rules for Durable agents, images inline when the agent takes them, text files inline.
@@ -379,7 +379,7 @@ export const acpPromptBuilder = (
   opencodeSkills?: SkillsAccess,
 ): AcpPromptHooks => {
   const reader = attachmentReader(host, fileSystem);
-  const buildAttachmentPrompt: NonNullable<AcpAdapterV2Flavor["buildAttachmentPrompt"]> = (input) =>
+  const buildAttachmentPrompt: NonNullable<AcpAdapterFlavor["buildAttachmentPrompt"]> = (input) =>
     turnPrompt(
       { text: "", attachments: input.attachments as ReadonlyArray<ChatAttachment> },
       // The message's text is t3's block, already in the prompt: the attachments get what is left of the budget.
@@ -396,7 +396,7 @@ export const acpPromptBuilder = (
       ]),
     );
   if (opencodeSkills === undefined) return { buildAttachmentPrompt };
-  const rewriteUserText: NonNullable<AcpAdapterV2Flavor["rewriteUserText"]> = (text) =>
+  const rewriteUserText: NonNullable<AcpAdapterFlavor["rewriteUserText"]> = (text) =>
     Effect.gen(function* () {
       const turn = yield* CliTurn;
       if (turn === undefined) return text;
@@ -425,7 +425,7 @@ export const acpInstanceFlavor = (
   fileSystem: FileSystem.FileSystem,
   skills: SkillsAccess,
   instanceId?: ProviderInstanceId,
-): AcpAdapterV2Flavor =>
+): AcpAdapterFlavor =>
   acpFlavor(spec.cli, spec.driver, {
     prompt: acpPromptBuilder(host, fileSystem, spec.cli === "opencode" ? skills : undefined),
     modelEndpoints: () => environmentServices().modelEndpoints?.(),
@@ -444,9 +444,9 @@ export const acpInstanceFlavor = (
  */
 export const acpAdapterOptions = (
   instanceId: ProviderInstanceId,
-  flavor: AcpAdapterV2Flavor,
-  continuationRequests: AcpAdapterV2Options["continuationRequests"],
-): AcpAdapterV2Options => ({
+  flavor: AcpAdapterFlavor,
+  continuationRequests: AcpAdapterOptions["continuationRequests"],
+): AcpAdapterOptions => ({
   instanceId,
   flavor,
   selfInvocation: SELF_INVOCATION,
@@ -504,7 +504,7 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
   const fileSystem = yield* FileSystem.FileSystem;
   // SPI-1151: a picked Skill reaches the CLI as its own: Claude Code's mention rewritten (the wrapper), OpenCode's embedded.
   const skillsAccess = environmentSkillsAccess();
-  const adapter = yield* makeAcpAdapterV2(
+  const adapter = yield* makeAcpAdapter(
     acpAdapterOptions(
       instanceId,
       acpInstanceFlavor(spec, host, fileSystem, skillsAccess, instanceId),

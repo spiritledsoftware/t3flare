@@ -1,7 +1,7 @@
 // SPI-1389: park security and transaction-atomicity invariants (`park.ts`):
 // - a failed write rolls back every record and leaves live cards and the CLI process untouched;
 // - the Owner's decision comes from t3's recorded answer alone, never an editable queued message's text.
-import type { ProviderAdapterV2Event } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -36,7 +36,7 @@ interface FixtureOptions {
 const fixture = Effect.fn("fixture")(function* (options: FixtureOptions) {
   const cards = new Map<string, ParkableCard>();
   const answers = new Map<string, CliAnswer>();
-  const shown: Array<ProviderAdapterV2Event> = [];
+  const shown: Array<ProviderAdapterEvent> = [];
   const interrupted = yield* Deferred.make<void>();
   const release = yield* Deferred.make<void>();
   let kills = 0;
@@ -54,7 +54,7 @@ const fixture = Effect.fn("fixture")(function* (options: FixtureOptions) {
     ordinal: 100,
   } as unknown as LiveTurn;
   const park = parker({
-    driver: "claudeAgent" as ProviderAdapterV2Event["driver"],
+    driver: "claudeAgent" as ProviderAdapterEvent["driver"],
     providerSessionId: "session-park",
     thread: THREAD,
     live: () => live,

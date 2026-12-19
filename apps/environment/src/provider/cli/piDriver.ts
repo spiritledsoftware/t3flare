@@ -1,5 +1,5 @@
 // @effect-diagnostics effectFnOpportunity:off
-// The pi CLI in the Cloud Environment (step 4a, plan §3, §5.2, §5.3): t3's own Pi adapter (`makePiAdapterV2`) with
+// The pi CLI in the Cloud Environment (step 4a, plan §3, §5.2, §5.3): t3's own Pi adapter (`makePiAdapter`) with
 // t3flare's readiness (the image's version and the Model endpoints, SPI-1170; it needs setup without one, SPI-1176; never
 // a spawning probe), t3's MCP credential withheld (OD-3), the spawn's profile from `agents/cliProfiles.ts` (t3's
 // permission extension required, its mode always set), plan turns refused, text generation on the Model endpoints (Pi
@@ -27,7 +27,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { makePiAdapterV2 } from "../../../../../t3code/packages/provider-pi/src/server/adapter.ts";
+import { makePiAdapter } from "../../../../../t3code/packages/provider-pi/src/server/adapter.ts";
 import { PiSettings } from "../../../../../t3code/packages/provider-pi/src/settings.ts";
 import { environmentServices } from "../../agents/bindings.ts";
 import { cliMaintenance, cliVersionAdvisory } from "../../updates/cliUpdate.ts";
@@ -173,7 +173,7 @@ export const PiCliDriver: ProviderDriver<PiSettings, PiCliDriverEnv> = {
     });
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     // binaryPath and launchArgs are not used: the profile decides the binary and the flags (plan §3).
-    const adapter = yield* makePiAdapterV2({
+    const adapter = yield* makePiAdapter({
       instanceId,
       settings: { ...config, enabled, binaryPath: "pi", launchArgs: "" },
       environment: {},

@@ -1,6 +1,6 @@
 // @effect-diagnostics globalDate:off
 // A push arrives as plain Promise RPC from the DO host, outside Effect, so its arrival time reads the platform clock.
-// The Durable agent provider's ProviderAdapterV2 (step 2a plan, sections 2–3). A provider session is t3's handle on one
+// The Durable agent provider's ProviderAdapter (step 2a plan, sections 2–3). A provider session is t3's handle on one
 // thread's Session DO (agents Worker): commands go to the Session over DO RPC; its pushes come back through the session
 // sink and the differ turns them into t3's events. The Session is the durable party: a provider session holds nothing
 // a restart would lose but its cursor, and re-reads the Session's state (`snapshot`) whenever it opens or sees a gap.
@@ -176,7 +176,7 @@ export const makePiDurableAdapter = (
   attachments: AttachmentReader,
   skills: SkillsAccess,
 ) =>
-  ProviderAdapter.ProviderAdapterV2.of({
+  ProviderAdapter.ProviderAdapter.of({
     instanceId,
     driver,
     getCapabilities: Effect.fn("PiDurableAdapter.getCapabilities")(function () {
@@ -251,10 +251,10 @@ export const makePiDurableAdapter = (
         lastError: null,
       };
       const events = yield* Queue.unbounded<
-        ProviderAdapter.ProviderAdapterV2Event,
-        ProviderAdapter.ProviderAdapterV2Error | Cause.Done
+        ProviderAdapter.ProviderAdapterEvent,
+        ProviderAdapter.ProviderAdapterError | Cause.Done
       >();
-      const offer = (event: ProviderAdapter.ProviderAdapterV2Event) => Queue.offerUnsafe(events, event);
+      const offer = (event: ProviderAdapter.ProviderAdapterEvent) => Queue.offerUnsafe(events, event);
       const differ: DifferState = makeDifferState(sessionName);
       let thread: OrchestrationV2ProviderThread | null = null;
       /** The cursor (step 2a plan, section 2): in memory; any doubt pulls a snapshot. */
@@ -486,7 +486,7 @@ export const makePiDurableAdapter = (
         return thread;
       });
 
-      const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+      const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
         instanceId,
         driver,
         providerSessionId: input.providerSessionId,

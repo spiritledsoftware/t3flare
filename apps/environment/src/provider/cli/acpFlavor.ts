@@ -44,7 +44,7 @@ const EDIT_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move"]);
  * it. Reads never ask (t3's rule); a plan turn denies edits and leaving plan mode, and asks for the rest.
  */
 export const cliPermissionDisposition = (
-  policy: Pick<ProviderAdapter.ProviderAdapterV2RuntimePolicy, "runtimeMode" | "interactionMode" | "cwd">,
+  policy: Pick<ProviderAdapter.ProviderAdapterRuntimePolicy, "runtimeMode" | "interactionMode" | "cwd">,
   request: Pick<EffectAcpSchema.RequestPermissionRequest, "toolCall">,
 ): AcpPermissionDisposition => {
   const kind = request.toolCall.kind ?? "other";
@@ -58,7 +58,7 @@ export const cliPermissionDisposition = (
 /** The session mode for t3's runtime policy: Claude's `auto` for t3's `auto` outside a plan turn, else the asking mode. */
 export const cliSessionModeForPolicy =
   (cli: AcpCli) =>
-  (policy: Pick<ProviderAdapter.ProviderAdapterV2RuntimePolicy, "runtimeMode" | "interactionMode">): string =>
+  (policy: Pick<ProviderAdapter.ProviderAdapterRuntimePolicy, "runtimeMode" | "interactionMode">): string =>
     cli === "claude" && policy.runtimeMode === "auto" && policy.interactionMode !== "plan"
       ? CLAUDE_AUTO_MODE
       : PINNED_MODE[cli];

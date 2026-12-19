@@ -1,6 +1,6 @@
 // @effect-diagnostics effectFnOpportunity:off globalDate:off cryptoRandomUUID:off
 // Google Antigravity CLI (`agy`) in the Cloud Environment (SPI-1463, SPI-1464; ADR-0051, ADR-0001): layers over stock
-// t3code's Antigravity ACP stack (`AntigravityAdapterV2`, `AntigravityProtocol`, `AntigravityAcpSupport`,
+// t3code's Antigravity ACP stack (`AntigravityAdapter`, `AntigravityProtocol`, `AntigravityAcpSupport`,
 // `AntigravityProvider`) while keeping host-bound pieces off workerd (`clientFileReads: false`, no host `node:sqlite`,
 // pinned Workspace image version without spawning a Container, `makePiDurableTextGeneration()`, and `wrapCliAdapter`
 // for Container holds, Turn limit, Park after, and stock t3 MCP gateway routing for `t3-code` and MCP servers).
@@ -34,7 +34,7 @@ import type { UsageEntry } from "@t3flare/models/usage";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import { fromWorkspace, REPO_ROOT } from "@t3flare/workspace-client";
-import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import { makeAcpAdapter } from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import {
@@ -77,8 +77,8 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
 import {
   makeAntigravityAcpAdapterFlavor,
-  type AntigravityAdapterV2RuntimeInput,
-} from "t3/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts";
+  type AntigravityAdapterRuntimeInput,
+} from "t3/src/orchestration-v2/Adapters/AntigravityAdapter.ts";
 import type { AntigravityAuth } from "t3/src/provider/AntigravityAuth.ts";
 import { makeAntigravityProvider } from "t3/src/provider/AntigravityProvider.ts";
 import { antigravityAuthLabel, isAntigravitySignInRequiredError } from "t3/src/provider/antigravityAuthSupport.ts";
@@ -197,9 +197,9 @@ export const antigravityCloudAuthIssue = (
  * during `ensureThread`/`resumeThread`/`startTurn`/`forkThread` bind `session.process`.
  */
 const provideSessionSpawn = (
-  inner: ProviderAdapter.ProviderAdapterV2["Service"],
-): ProviderAdapter.ProviderAdapterV2["Service"] =>
-  ProviderAdapter.ProviderAdapterV2.of({
+  inner: ProviderAdapter.ProviderAdapter["Service"],
+): ProviderAdapter.ProviderAdapter["Service"] =>
+  ProviderAdapter.ProviderAdapter.of({
     ...inner,
     openSession: (openInput) =>
       Effect.gen(function* () {
@@ -487,7 +487,7 @@ export interface AntigravityCliInstanceOverrides {
   readonly disposableCwd?: () => string | undefined;
   /** Override for tests: supplies the unguarded runtime instead of spawning `antigravity acp`. */
   readonly makeRuntime?: (
-    input: AntigravityAdapterV2RuntimeInput & { readonly spawnConfig: AntigravityLaunchConfig },
+    input: AntigravityAdapterRuntimeInput & { readonly spawnConfig: AntigravityLaunchConfig },
   ) => Effect.Effect<
     AcpSessionRuntime.AcpSessionRuntime["Service"],
     AcpErrors.AcpError | ProviderSetupError,
@@ -751,7 +751,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     });
 
   const makeRuntime = Effect.fn("AntigravityCliDriver.makeRuntime")(function* (
-    runtimeInput: AntigravityAdapterV2RuntimeInput,
+    runtimeInput: AntigravityAdapterRuntimeInput,
   ): Effect.fn.Return<
     AcpSessionRuntime.AcpSessionRuntime["Service"],
     AcpErrors.AcpError | ProviderSetupError,
@@ -1210,7 +1210,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     host,
   });
 
-  const adapter = yield* makeAcpAdapterV2({
+  const adapter = yield* makeAcpAdapter({
     instanceId,
     flavor: stockFlavor,
     selfInvocation: SELF_INVOCATION,

@@ -1,11 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off
-// t3's real ACP adapter (`makeAcpAdapterV2`) through our Claude & OpenCode flavors: approval-required & model slug
+// t3's real ACP adapter (`makeAcpAdapter`) through our Claude & OpenCode flavors: approval-required & model slug
 // pinning, and plan-mode edit/exit-plan refusal even under full-access (review F1).
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderDriverKind, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2, type AcpAdapterV2RuntimeInput } from "@t3tools/provider-acp/server/adapter";
+import { makeAcpAdapter, type AcpAdapterRuntimeInput } from "@t3tools/provider-acp/server/adapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -22,7 +22,7 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
-import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
+import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import { acpFlavor } from "../src/provider/cli/acpDriver.ts";
 import type { AcpCli } from "../src/provider/cli/acpFlavor.ts";
 
@@ -151,7 +151,7 @@ const session = Effect.fn("session")(function* (
   yield* fileSystem.writeFileString(scriptPath, yield* encodeJson(build(cwd)));
   yield* fileSystem.writeFileString(logPath, "");
   const PATH = yield* Config.String("PATH").pipe(Config.withDefault(""));
-  const spawn = Effect.fn("spawn")(function* (input: AcpAdapterV2RuntimeInput) {
+  const spawn = Effect.fn("spawn")(function* (input: AcpAdapterRuntimeInput) {
     const {
       processEnvironment: _env,
       runtimePolicy: _policy,
@@ -179,14 +179,14 @@ const session = Effect.fn("session")(function* (
   });
   const driver = ProviderDriverKind.make(cli === "claude" ? "claudeAgent" : "opencode");
   const instanceId = ProviderInstanceId.make(cli === "claude" ? "claudeAgent" : "opencode");
-  const adapter = yield* makeAcpAdapterV2({
+  const adapter = yield* makeAcpAdapter({
     instanceId,
     flavor: acpFlavor(cli, driver, { spawn }),
     selfInvocation: { command: "none", entrypoint: undefined },
   });
   const threadId = ThreadId.make(`thread-${cli}`);
   const modelSelection = { instanceId, model: "comm/claude-sonnet-5-5" } as const;
-  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+  const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
     runtimeMode: policy.runtimeMode as never,
     interactionMode: policy.interactionMode ?? "default",
     cwd,
@@ -197,8 +197,8 @@ const session = Effect.fn("session")(function* (
     modelSelection,
     runtimePolicy,
   });
-  const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-  const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+  const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+  const seen: Array<ProviderAdapter.ProviderAdapterEvent> = [];
   yield* runtime.events.pipe(
     Stream.runForEach((event) => Effect.sync(() => seen.push(event)).pipe(Effect.andThen(Queue.offer(events, event)))),
     Effect.forkScoped,
@@ -207,7 +207,7 @@ const session = Effect.fn("session")(function* (
   yield* runtime.startTurn(
     makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now: yield* DateTime.now, modelSelection }),
   );
-  const until = Effect.fn("until")(function* (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) {
+  const until = Effect.fn("until")(function* (predicate: (event: ProviderAdapter.ProviderAdapterEvent) => boolean) {
     while (true) {
       const event = yield* Queue.take(events);
       if (predicate(event)) return event;
@@ -230,7 +230,7 @@ const session = Effect.fn("session")(function* (
   return { runtime, until, seen, agentLog, terminal: until((event) => event.type === "turn.terminal") };
 });
 
-const pendingRequest = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+const pendingRequest = (event: ProviderAdapter.ProviderAdapterEvent) =>
   event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending";
 const answers = (log: ReturnType<Effect.Success<ReturnType<typeof session>>["agentLog"]>) =>
   log

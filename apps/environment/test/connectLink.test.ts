@@ -117,7 +117,11 @@ const run = <A, E>(
   const services = Layer.mergeAll(
     Layer.succeed(
       ConnectReachability.ConnectReachability,
-      ConnectReachability.ConnectReachability.of({ check: Effect.die("unused"), latest: () => Effect.succeedNone }),
+      ConnectReachability.ConnectReachability.of({
+        check: Effect.die("unused"),
+        tunnelChanges: Stream.empty,
+        latest: () => Effect.succeedNone,
+      }),
     ),
     Layer.succeed(
       HttpServer.HttpServer,

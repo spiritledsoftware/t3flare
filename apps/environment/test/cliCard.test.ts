@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off effectFnOpportunity:off
-// Park-after security & exact-call replay over t3's real ACP adapter (`makeAcpAdapterV2` + `wrapCliAdapter`) and real
+// Park-after security & exact-call replay over t3's real ACP adapter (`makeAcpAdapter` + `wrapCliAdapter`) and real
 // in-memory SQLite (`parkedCards`): blocks agent self-approval, kills the process, rejects spoofed same-title commands
 // (`rm -rf /` under `"execute ls"`), and ensures client terminals are never advertised to ACP agents.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -13,7 +13,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2, type AcpAdapterV2RuntimeInput } from "@t3tools/provider-acp/server/adapter";
+import { makeAcpAdapter, type AcpAdapterRuntimeInput } from "@t3tools/provider-acp/server/adapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -31,7 +31,7 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
-import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
+import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import type { ChannelProcess } from "../src/agents/processChannel.ts";
 import { argsHashOf } from "../src/mcp/canonical.ts";
 import { PARKED_OWNER_ONLY_REFUSAL, refuseOwnerOnly } from "../src/mcp/ownerOnly.ts";
@@ -127,7 +127,7 @@ const layerTest = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, T
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-type Event = ProviderAdapter.ProviderAdapterV2Event;
+type Event = ProviderAdapter.ProviderAdapterEvent;
 let threads = 0;
 
 const session = Effect.fn("session")(function* (
@@ -144,7 +144,7 @@ const session = Effect.fn("session")(function* (
   );
   yield* fileSystem.writeFileString(logPath, "");
   const PATH = yield* Config.String("PATH").pipe(Config.withDefault(""));
-  const spawn = Effect.fn("spawn")(function* (input: AcpAdapterV2RuntimeInput) {
+  const spawn = Effect.fn("spawn")(function* (input: AcpAdapterRuntimeInput) {
     const {
       processEnvironment: _env,
       runtimePolicy: _policy,
@@ -174,12 +174,12 @@ const session = Effect.fn("session")(function* (
   const instanceId = ProviderInstanceId.make("claudeAgent");
   const sessions: CliSessions = new Map();
   const adapter = wrapCliAdapter(
-    yield* makeAcpAdapterV2(acpAdapterOptions(instanceId, acpFlavor("claude", driver, { spawn }), undefined)),
+    yield* makeAcpAdapter(acpAdapterOptions(instanceId, acpFlavor("claude", driver, { spawn }), undefined)),
     { parkAfterMs: () => 0, ...wrap, sessions },
   );
   const threadId = ThreadId.make(`thread-card-${++threads}`);
   const modelSelection = { instanceId, model: "comm/claude-sonnet-5-5" } as const;
-  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+  const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
     runtimeMode: "approval-required",
     interactionMode: "default",
     cwd,

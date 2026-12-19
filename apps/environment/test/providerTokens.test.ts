@@ -135,7 +135,7 @@ const stockPullRequests = (seen: Array<string>) =>
     Effect.provide(
       GitHubPullRequestApi.layer.pipe(
         Layer.provideMerge(GitHubAppAccess.layer),
-        Layer.provide(restLayer(seen)),
+        Layer.provideMerge(restLayer(seen)),
         Layer.provide(TestSourceControlHost.layer()),
         Layer.provide(NodeServices.layer),
       ),

@@ -7,7 +7,7 @@
 // - `status --porcelain=2 --branch -z [--untracked-files=normal] [--no-ahead-behind]`: each journal path's entry
 //   recomputed from HEAD, the index and the working tree; untracked files collapsed to their topmost untracked
 //   directory, as git's default does.
-// - `diff-index -M --numstat -z HEAD --`: each journal path's record recomputed (HEAD against the working tree).
+// - `diff-index -M --numstat -z <HEAD or 40-char commit OID> --`: each journal path's record recomputed (base against the working tree).
 // - `ls-files --others --exclude-standard -z -- [one file's pathspec]`: journal paths added or removed.
 //   Its `--with-tree=HEAD` form (t3 since v0.1.13, a one-file review read's isolated index) leaves out paths HEAD has.
 // - `-c diff.suppressBlankEmpty=false diff --find-renames … --src-prefix=a/ --dst-prefix=b/ [--minimal]
@@ -88,6 +88,8 @@ const stripHardenedPrefix = (argv: ReadonlyArray<string>): ReadonlyArray<string>
   same(argv.slice(0, HARDENED_PREFIX.length), HARDENED_PREFIX) ? argv.slice(HARDENED_PREFIX.length) : argv;
 
 const STATUS_SHAPE = ["status", "--porcelain=2", "--branch", "-z"];
+const DIFF_INDEX_SHAPE = ["diff-index", "-M", "--numstat", "-z"];
+const COMMIT_OID = /^[0-9a-f]{40}$/;
 const UNTRACKED_NORMAL = "--untracked-files=normal";
 const NO_AHEAD_BEHIND = "--no-ahead-behind";
 const OTHERS_SHAPE = ["ls-files", "--others", "--exclude-standard", "-z", "--"];
@@ -128,8 +130,14 @@ export const kindOf = (
   if (same(args.slice(0, STATUS_SHAPE.length), STATUS_SHAPE) && statusShape) {
     return { kind: "status", base: "HEAD" };
   }
-  if (same(args, ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"]))
-    return { kind: "diff-index-numstat", base: "HEAD" };
+  if (
+    args.length === DIFF_INDEX_SHAPE.length + 2 &&
+    same(args.slice(0, DIFF_INDEX_SHAPE.length), DIFF_INDEX_SHAPE) &&
+    args[DIFF_INDEX_SHAPE.length + 1] === "--"
+  ) {
+    const base = args[DIFF_INDEX_SHAPE.length]!;
+    if (base === "HEAD" || COMMIT_OID.test(base)) return { kind: "diff-index-numstat", base };
+  }
   for (const [shape, withTree] of [
     [OTHERS_SHAPE, false],
     [OTHERS_WITH_TREE_SHAPE, true],
@@ -145,7 +153,7 @@ export const kindOf = (
   const rest = args.slice(REVIEW_PREFIX.length).filter((arg) => arg !== "--minimal");
   const dashes = rest.indexOf("--");
   const base = rest[dashes - 1];
-  if (dashes < 1 || base === undefined || !(base === "HEAD" || /^[0-9a-f]{40}$/.test(base))) return undefined;
+  if (dashes < 1 || base === undefined || !(base === "HEAD" || COMMIT_OID.test(base))) return undefined;
   const matched = REVIEW_MODES.find(({ args }) => same(rest.slice(0, dashes - 1), args));
   const one = pathspecs(rest.slice(dashes + 1));
   return matched === undefined || one === undefined

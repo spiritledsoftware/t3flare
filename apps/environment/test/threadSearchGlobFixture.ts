@@ -11,7 +11,7 @@ const STRIPPED_TEXT = Array.from(INDEX_DROPPED_ACCENTS).reduce(
 );
 
 /** Mirrors `messageSearchIndex.unaccentedMessageSearchText(sql)` verbatim (54-byte GLOB). */
-export const UNACCENTED_MESSAGE_SQL = `CASE WHEN ${FOLDED_TEXT} GLOB '*[${INDEX_DROPPED_ACCENTS}]*' THEN ${STRIPPED_TEXT} ELSE ${FOLDED_TEXT} END`;
+export const UNACCENTED_MESSAGE_SQL = `CASE WHEN instr(CAST(${FOLDED_TEXT} AS BLOB), x'cc') > 0 AND ${FOLDED_TEXT} GLOB '*[${INDEX_DROPPED_ACCENTS}]*' THEN ${STRIPPED_TEXT} ELSE ${FOLDED_TEXT} END`;
 
 /** Mirrors `ThreadSearch.messageHitsQuery`'s two scan-mode `NOT EXISTS` subqueries using `UNACCENTED_MESSAGE_SQL`. */
 export const THREAD_SEARCH_SCAN_QUERY = `SELECT messages.id FROM messages WHERE NOT EXISTS (

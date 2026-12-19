@@ -12,7 +12,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { heldReset } from "@t3flare/models/failures";
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 
-type Event = ProviderAdapter.ProviderAdapterV2Event;
+type Event = ProviderAdapter.ProviderAdapterEvent;
 
 export const cliRelayFailure = (
   failure: OrchestrationV2ProviderFailure,

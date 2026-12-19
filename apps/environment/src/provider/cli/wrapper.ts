@@ -124,7 +124,7 @@ const workspaceOf = (cwd: string | null | undefined): string | null =>
 export interface WrapOptions {
   readonly sessions: CliSessions;
   /** Drops an event before t3 sees it. */
-  readonly dropEvent?: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean;
+  readonly dropEvent?: (event: ProviderAdapter.ProviderAdapterEvent) => boolean;
   /** SPI-1151: the turn's text as the CLI gets it, from the text and the thread's cwd (Claude Code's Skill mentions). */
   readonly rewriteTurnText?: (text: string, cwd: string | null) => Effect.Effect<string>;
   /**
@@ -261,7 +261,7 @@ const underSetupError = (
   providerSessionId: ProviderSessionId,
   detail: string,
   cause: unknown,
-): ProviderAdapter.ProviderAdapterV2Error =>
+): ProviderAdapter.ProviderAdapterError =>
   new ProviderAdapter.ProviderAdapterOpenSessionError({
     driver,
     providerSessionId,
@@ -271,7 +271,7 @@ const underSetupError = (
 /** An open that failed on a refused spawn, as t3 shows it: with the refusal as its failure text. Any other failure as it was. */
 export const withSpawnRefusal =
   (instanceId: ProviderInstanceId, driver: ProviderDriverKind, providerSessionId: ProviderSessionId) =>
-  (error: ProviderAdapter.ProviderAdapterV2Error): ProviderAdapter.ProviderAdapterV2Error => {
+  (error: ProviderAdapter.ProviderAdapterError): ProviderAdapter.ProviderAdapterError => {
     const refusal = spawnRefusalOf(error);
     if (refusal === undefined) return error;
     const detail = /[.!?]$/.test(refusal) ? refusal : `${refusal}.`;
@@ -280,9 +280,9 @@ export const withSpawnRefusal =
 
 /** t3's adapter, as the Cloud Environment runs it. */
 export const wrapCliAdapter = (
-  adapter: ProviderAdapter.ProviderAdapterV2["Service"],
+  adapter: ProviderAdapter.ProviderAdapter["Service"],
   options: WrapOptions,
-): ProviderAdapter.ProviderAdapterV2["Service"] => {
+): ProviderAdapter.ProviderAdapter["Service"] => {
   const { sessions } = options;
   const takeEnvironmentSkills = options.takeEnvironmentSkills ?? ((cwd: string | null) => takeEnvironmentSkillsAt(cwd));
   const now = options.now ?? Date.now;
@@ -309,8 +309,8 @@ export const wrapCliAdapter = (
   /** SPI-1172: a failed turn's terminal or error item, with the relay's classification of the process's last answer. */
   const relayedEvent = (
     session: CliSession,
-    event: ProviderAdapter.ProviderAdapterV2Event,
-  ): Effect.Effect<ProviderAdapter.ProviderAdapterV2Event> =>
+    event: ProviderAdapter.ProviderAdapterEvent,
+  ): Effect.Effect<ProviderAdapter.ProviderAdapterEvent> =>
     failureOf(event) === undefined
       ? Effect.succeed(event)
       : Effect.promise(async () => withRelayFailure(event, await relayFailure(session), now()));
@@ -322,7 +322,7 @@ export const wrapCliAdapter = (
       if (session.limitFiber !== undefined) yield* Fiber.interrupt(session.limitFiber);
       session.limitFiber = undefined;
     });
-  return ProviderAdapter.ProviderAdapterV2.of({
+  return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapter.instanceId,
     driver: adapter.driver,
     getCapabilities: () => adapter.getCapabilities().pipe(Effect.map(cliCapabilities)),
@@ -361,14 +361,14 @@ export const wrapCliAdapter = (
         // G11: `mcpApps` passes through (Codex's App rendering, MCP apps through the relay); upload feedback stays off.
         const { uploadFeedback: _feedback, ...rest } = runtime;
         // ADR-0028: the relay's cards, raised on the live turn and closed by the owner's answer, the ask's withdrawal or the turn's end.
-        const injected = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const injected = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const cards = new Map<string, OpenCard>();
         let live: LiveTurn | undefined;
         const closeCard = (
           id: string,
           decision: ProviderApprovalDecision | null,
           answer: CliAnswer,
-        ): Array<ProviderAdapter.ProviderAdapterV2Event> => {
+        ): Array<ProviderAdapter.ProviderAdapterEvent> => {
           const card = cards.get(id);
           if (card === undefined) return [];
           cards.delete(id);
@@ -405,7 +405,7 @@ export const wrapCliAdapter = (
             },
           ];
         };
-        const offer = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
+        const offer = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) => {
           for (const event of events) Queue.offerUnsafe(injected, event);
         };
         const ours = (id: string) =>
@@ -490,8 +490,8 @@ export const wrapCliAdapter = (
         );
         /** Follows the live turn's ids; at its end, its open cards close (before t3 sees the terminal). */
         const track = (
-          event: ProviderAdapter.ProviderAdapterV2Event,
-        ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> => {
+          event: ProviderAdapter.ProviderAdapterEvent,
+        ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> => {
           const turn = live;
           if (turn === undefined) return [event];
           if (event.type === "provider_turn.updated" && event.providerTurn.nodeId === turn.rootNodeId)
@@ -682,7 +682,7 @@ export const wrapCliAdapter = (
           // t3's ACP adapter rolls back by starting a replacement agent process (SPI-1037): it is spawned as the session's,
           // with its thread and tool handle, as `openSession`'s is.
           rollbackThread: (rollback) => runtime.rollbackThread(rollback).pipe(Effect.provideService(CliSpawn, session)),
-        } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
       }),
   });
 };

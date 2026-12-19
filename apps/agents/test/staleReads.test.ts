@@ -74,7 +74,13 @@ const compare = async (
   } = {},
 ) => {
   const base = git(dir, ["rev-list", "--max-parents=0", "HEAD"]).trim();
-  const shapes = options.only ?? [...SHAPES, [...PATCH, base, "--"], [...STATS, base, "--"], ...(options.extra ?? [])];
+  const shapes = options.only ?? [
+    ...SHAPES,
+    ["diff-index", "-M", "--numstat", "-z", base, "--"],
+    [...PATCH, base, "--"],
+    [...STATS, base, "--"],
+    ...(options.extra ?? []),
+  ];
   const before = shapes.map((argv) => git(dir, argv));
   const journal = change();
   for (const [at, argv] of shapes.entries()) {

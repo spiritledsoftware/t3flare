@@ -281,6 +281,8 @@ const t3NodeFsAlias = (report: FsAliasReport): Plugin => {
  */
 const FS_ALLOWANCES: FsAllowances = {
   fs: {
+    createReadStream:
+      "bootstrap.ts's makeBootstrapInputStream reads the desktop app's bootstrap IPC file descriptor (`readBootstrapEnvelope`), which the Cloud Environment never calls: composition.ts builds ServerConfig directly instead of running t3's CLI entrypoint",
     write:
       "resourceTelemetry/DesktopTelemetryReceiver.ts's writeAllToFileDescriptor writes to the desktop app's control descriptors, which the Cloud Environment never has: composition.ts sets desktopTelemetryControlFd and desktopBrowserControlFd undefined, so DesktopTelemetryReceiver's sendControlMessage and preview/DesktopBrowserChannel.ts's make return before either writes",
   },

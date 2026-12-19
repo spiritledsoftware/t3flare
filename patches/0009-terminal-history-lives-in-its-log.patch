@@ -1,8 +1,8 @@
 diff --git a/apps/server/src/terminal/Manager.ts b/apps/server/src/terminal/Manager.ts
-index 5bb7748816..fb4ea227ce 100644
+index 4e4eb06e08f..02260a42b85 100644
 --- a/apps/server/src/terminal/Manager.ts
 +++ b/apps/server/src/terminal/Manager.ts
-@@ -344,7 +344,7 @@ interface TerminalSessionState {
+@@ -346,7 +346,7 @@ interface TerminalSessionState {
    worktreePath: string | null;
    status: TerminalSessionStatus;
    pid: number | null;
@@ -11,7 +11,7 @@ index 5bb7748816..fb4ea227ce 100644
    sessionGeneration: string;
    outputDeltas: Array<TerminalOutputDeltaEntry | undefined>;
    outputDeltaHead: number;
-@@ -392,7 +392,7 @@ interface TerminalViewer {
+@@ -398,7 +398,7 @@ interface TerminalViewer {
  }
  
  interface PersistHistoryRequest {
@@ -20,7 +20,7 @@ index 5bb7748816..fb4ea227ce 100644
    immediate: boolean;
  }
  
-@@ -407,7 +407,7 @@ type DrainProcessEventAction =
+@@ -413,7 +413,7 @@ type DrainProcessEventAction =
        threadId: string;
        terminalId: string;
        sequence: number;
@@ -29,7 +29,7 @@ index 5bb7748816..fb4ea227ce 100644
        data: string;
      }
    | {
-@@ -465,6 +465,7 @@ function terminalWireLabel(session: TerminalSessionState): string {
+@@ -471,6 +471,7 @@ function terminalWireLabel(session: TerminalSessionState): string {
  
  function snapshot(
    session: TerminalSessionState,
@@ -37,7 +37,7 @@ index 5bb7748816..fb4ea227ce 100644
    supportsSnapshotSequenceState = false,
  ): TerminalSessionSnapshot {
    return {
-@@ -475,7 +476,7 @@ function snapshot(
+@@ -481,7 +482,7 @@ function snapshot(
      status: session.status,
      pid: session.pid,
      supportsConditionalWrites: true,
@@ -46,7 +46,7 @@ index 5bb7748816..fb4ea227ce 100644
      exitCode: session.exitCode,
      exitSignal: session.exitSignal,
      label: terminalWireLabel(session),
-@@ -540,7 +541,7 @@ function incrementalSnapshotHistory(
+@@ -546,7 +547,7 @@ function incrementalSnapshotHistory(
    return chunks.join("");
  }
  
@@ -55,7 +55,7 @@ index 5bb7748816..fb4ea227ce 100644
    session: TerminalSessionState,
    input: {
      readonly supportsSnapshotSequenceState?: boolean | undefined;
-@@ -548,7 +549,7 @@ function snapshotForAttach(
+@@ -554,7 +555,7 @@ function snapshotForAttach(
      readonly sessionGeneration?: string | undefined;
      readonly maxHistoryBytes?: number | undefined;
    },
@@ -64,7 +64,7 @@ index 5bb7748816..fb4ea227ce 100644
    const delta = incrementalSnapshotHistory(
      session,
      input.afterSequence,
-@@ -556,7 +557,7 @@ function snapshotForAttach(
+@@ -562,7 +563,7 @@ function snapshotForAttach(
      input.maxHistoryBytes,
    );
    if (delta === null) {
@@ -73,7 +73,7 @@ index 5bb7748816..fb4ea227ce 100644
    }
    return {
      threadId: session.threadId,
-@@ -1379,6 +1380,82 @@ export class BoundedTerminalHistory {
+@@ -1427,6 +1428,82 @@ export class BoundedTerminalHistory {
    }
  }
  
@@ -156,7 +156,7 @@ index 5bb7748816..fb4ea227ce 100644
  // Pop beyond Ghostty's eight-entry Kitty stacks on both screens before clearing
  // flags. A 1049 round trip preserves the main cursor, text, and scrollback.
  const INHERITED_INPUT_RESET =
-@@ -1625,8 +1702,12 @@ function unfinishedSequenceReplay(held: string): string {
+@@ -1677,8 +1754,12 @@ function unfinishedSequenceReplay(held: string): string {
    return introducer + tail;
  }
  
@@ -171,7 +171,7 @@ index 5bb7748816..fb4ea227ce 100644
    const held = session.pendingHistoryControlSequence;
    const oversized = held.startsWith(OVERSIZED_SEQUENCE);
    // A long CSI compacts into a faithful replay, so only strings and oversized prefixes are omitted.
-@@ -2274,7 +2355,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -2370,7 +2451,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
    yield* fileSystem.makeDirectory(logsDir, { recursive: true }).pipe(Effect.orDie);
  
    const managerId = NodeCrypto.randomUUID();
@@ -183,16 +183,25 @@ index 5bb7748816..fb4ea227ce 100644
    let sessionGenerationCounter = 0;
    const nextSessionGeneration = () => `${managerId}:${++sessionGenerationCounter}`;
    const resetSessionGeneration = (session: TerminalSessionState) => {
-@@ -2758,11 +2842,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -2855,18 +2939,20 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
      yield* registerKillFiber(process, fiber);
    });
  
 -  const persistedHistory = new WeakMap<BoundedTerminalHistory, TerminalHistoryPersistenceCursor>();
 -  const closedHistories = new WeakSet<BoundedTerminalHistory>();
+-  const liveHistories = new WeakMap<BoundedTerminalHistory, Deferred.Deferred<void>>();
+-  const finishOutput = (history: BoundedTerminalHistory) => {
++  const closedHistories = new WeakSet<TerminalHistoryLog>();
++  const liveHistories = new WeakMap<TerminalHistoryLog, Deferred.Deferred<void>>();
++  const finishOutput = (history: TerminalHistoryLog) => {
+     const stopped = liveHistories.get(history);
+     if (!stopped) return;
+     liveHistories.delete(history);
+     Deferred.doneUnsafe(stopped, Effect.void);
+   };
 -  // Flushes run outside the worker's dispatcher; writes stay one at a time, as when it ran them
 -  // all. Distinct terminal ids can also share a file on case-insensitive filesystems.
 -  const historyWrites = yield* Semaphore.make(1);
-+  const closedHistories = new WeakSet<TerminalHistoryLog>();
 +  // t3flare (SPI-1391): one read or write of a history log at a time across the Environment, as a
 +  // read briefly holds a few copies of its history. Taken before a log's lock, after a thread's.
 +  const historyLock = Semaphore.makeUnsafe(1);
@@ -202,7 +211,7 @@ index 5bb7748816..fb4ea227ce 100644
    const persistWorker = yield* makeKeyedCoalescingWorker<
      string,
      PersistHistoryRequest,
-@@ -2793,28 +2879,53 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -2900,28 +2986,53 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
          return;
        }
  
@@ -277,7 +286,7 @@ index 5bb7748816..fb4ea227ce 100644
      }),
    });
  
-@@ -2822,7 +2933,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -2929,7 +3040,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
    const queuePersist = Effect.fnUntraced(function* (
      threadId: string,
      terminalId: string,
@@ -286,7 +295,7 @@ index 5bb7748816..fb4ea227ce 100644
    ) {
      if (closedHistories.has(history)) {
        return;
-@@ -2843,7 +2954,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -2950,7 +3061,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
    const persistHistory = Effect.fn("terminal.persistHistory")(function* (
      threadId: string,
      terminalId: string,
@@ -295,7 +304,7 @@ index 5bb7748816..fb4ea227ce 100644
    ) {
      yield* persistWorker.enqueue(toSessionKey(threadId, terminalId), {
        history,
-@@ -2896,6 +3007,54 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -3003,6 +3114,54 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
      };
    });
  
@@ -350,7 +359,7 @@ index 5bb7748816..fb4ea227ce 100644
    const readHistory = Effect.fn("terminal.readHistory")(function* (
      threadId: string,
      terminalId: string,
-@@ -3495,7 +3654,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -3613,7 +3772,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
                threadId: session.threadId,
                terminalId: session.terminalId,
                sequence: eventStamp.sequence,
@@ -359,7 +368,7 @@ index 5bb7748816..fb4ea227ce 100644
              });
              // Publish startup before draining any events replayed during subscription.
              eventsActivated = true;
-@@ -3847,16 +4006,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -3966,16 +4125,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
      );
      if (!existing) {
        yield* flushPersist(input.threadId, terminalId);
@@ -381,7 +390,7 @@ index 5bb7748816..fb4ea227ce 100644
        const cols = input.cols ?? DEFAULT_OPEN_COLS;
        const rows = input.rows ?? DEFAULT_OPEN_ROWS;
        const session: TerminalSessionState = {
-@@ -3995,7 +4156,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -4115,7 +4276,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
        path.resolve(input.worktreePath ?? input.cwd),
        openWithWorkspaceLease(input).pipe(
          Effect.scoped,
@@ -390,7 +399,7 @@ index 5bb7748816..fb4ea227ce 100644
        ),
      );
  
-@@ -4073,7 +4234,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -4193,7 +4354,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
      if (!input.resume && input.stopOnSettle !== undefined) {
        session.stopOnSettle = input.stopOnSettle;
      }
@@ -399,7 +408,7 @@ index 5bb7748816..fb4ea227ce 100644
    });
  
    const listMetadata = readManagerState.pipe(
-@@ -4262,7 +4423,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -4401,7 +4562,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
      streamSession(
        input,
        requireSession(input.threadId, input.terminalId).pipe(
@@ -408,7 +417,7 @@ index 5bb7748816..fb4ea227ce 100644
        ),
        listener,
        registerCleanup,
-@@ -4276,10 +4437,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -4416,10 +4577,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
      streamSession(
        input,
        getSession(input.threadId, input.terminalId).pipe(

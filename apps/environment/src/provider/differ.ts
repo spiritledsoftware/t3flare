@@ -21,7 +21,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import type { ProviderAdapterV2Event } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   type ApprovalDecision,
   type ContentBlock,
@@ -54,7 +54,7 @@ export interface TurnContext {
   readonly providerTurnOrdinal: number;
   readonly startedAt: DateTime.Utc;
   /** The provider turn as last emitted, to emit its terminal update. */
-  readonly providerTurn: Extract<ProviderAdapterV2Event, { type: "provider_turn.updated" }>["providerTurn"];
+  readonly providerTurn: Extract<ProviderAdapterEvent, { type: "provider_turn.updated" }>["providerTurn"];
   readonly contextWindow: number | null;
   /** Whether the turn's model takes images (a steer's attachments follow it). Absent: it does. */
   readonly acceptsImages?: boolean;
@@ -189,9 +189,9 @@ const startedAtOf = (state: DifferState, key: string, now: DateTime.Utc): DateTi
 /** Pushes `event` unless an identical one was emitted under `key` (timestamps aside). */
 const emitOnce = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   key: string,
-  event: ProviderAdapterV2Event,
+  event: ProviderAdapterEvent,
   identity: unknown,
 ) => {
   const fingerprint = JSON.stringify(identity);
@@ -206,7 +206,7 @@ type ItemBody = { readonly type: string; readonly [field: string]: unknown };
 
 const emitItem = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   key: string,
   kind: OrchestrationV2ExecutionNode["kind"],
@@ -330,7 +330,7 @@ const text = (blocks: ReadonlyArray<ContentBlock>): string =>
 /** Text and reasoning blocks of one response (committed or live), keyed by its generation task and block index. */
 const emitResponse = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   taskId: string,
   blocks: ReadonlyArray<ContentBlock>,
@@ -390,7 +390,7 @@ export type PathOut = (path: string) => string;
 
 const emitTool = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   call: ToolCallInfo,
   status: ItemStatus,
@@ -551,7 +551,7 @@ const emitTool = (
  * turn changed it, and the turn's plan artifact (`plan.updated`), which t3's ingestor gives step durations. Steps keep the
  * Task's id, so a Task keeps its timing as its status moves.
  */
-const emitTodo = (state: DifferState, out: Array<ProviderAdapterV2Event>, pushed: SessionState, now: DateTime.Utc) => {
+const emitTodo = (state: DifferState, out: Array<ProviderAdapterEvent>, pushed: SessionState, now: DateTime.Utc) => {
   const todo = pushed.todo;
   if (todo === undefined || todo === null || todo.rev === state.todoRev) return;
   const turnId =
@@ -590,7 +590,7 @@ const emitTodo = (state: DifferState, out: Array<ProviderAdapterV2Event>, pushed
  */
 const emitProposedPlan = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   callId: string,
   markdown: string,
@@ -662,7 +662,7 @@ export const SKIPPED_OUTPUT = "\n[… earlier output not streamed …]\n";
  */
 const emitOutputDelta = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   callId: string,
   output: string,
@@ -713,7 +713,7 @@ const NOTICES: Readonly<
 
 const emitNotice = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   entry: PushedEntry,
   now: DateTime.Utc,
@@ -801,7 +801,7 @@ const parseArgs = (text: unknown): Readonly<Record<string, unknown>> => {
  */
 const emitNested = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   turn: TurnContext,
   parent: ToolCallInfo,
   result: PushedEntry | undefined,
@@ -943,7 +943,7 @@ const questionView = (question: PendingQuestion): RequestView => ({
 /** Opens each new pending request of a turn this provider session started, and closes those the Session no longer has. */
 const emitRequests = (
   state: DifferState,
-  out: Array<ProviderAdapterV2Event>,
+  out: Array<ProviderAdapterEvent>,
   pending: ReadonlyArray<RequestView>,
   now: DateTime.Utc,
 ) => {
@@ -1164,8 +1164,8 @@ export const diff = (
   now: DateTime.Utc,
   pathOut: PathOut = (path) => path,
   textOut: (text: string) => string = (text) => text,
-): Array<ProviderAdapterV2Event> => {
-  const out: Array<ProviderAdapterV2Event> = [];
+): Array<ProviderAdapterEvent> => {
+  const out: Array<ProviderAdapterEvent> = [];
   const calls = state.toolCalls;
   const results = state.toolResults;
   const slots = new Map(pushed.live.tools.map((slot) => [slot.callId, slot]));
