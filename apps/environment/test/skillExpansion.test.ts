@@ -122,7 +122,8 @@ describe("upstream pins (U64)", () => {
     const start = normalised.indexOf(normalise('if (item.type === "skill") {'));
     expect(start, "t3's composer dropped the skill pick branch; re-read U64").toBeGreaterThan(-1);
     const nextBranch = normalised.indexOf(normalise('if (item.type === "pull-request") {'), start);
-    const skillBranch = nextBranch === -1 ? normalised.slice(start) : normalised.slice(start, nextBranch);
+    expect(nextBranch, "t3's composer moved the branch after skill pick; re-read U64").toBeGreaterThan(start);
+    const skillBranch = normalised.slice(start, nextBranch);
     expect(skillBranch, "t3's composer changed what it inserts for a skill; re-read U64").toContain(
       normalise("const replacement = `$${item.skill.name} `;"),
     );

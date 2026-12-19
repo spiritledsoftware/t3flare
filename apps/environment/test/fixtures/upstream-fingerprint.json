@@ -523,6 +523,12 @@
     },
     {
       "file": "apps/server/src/orchestration-v2/ThreadSearch.ts",
+      "literal": "(json_extract(substring.value, '$.needsGlob') OR ${sql.literal(MESSAGE_HOLDS_ACCENTED_LATIN)})",
+      "ourFile": "apps/environment/src/platform/sqlAdapter.ts",
+      "entry": "U8"
+    },
+    {
+      "file": "apps/server/src/orchestration-v2/ThreadSearch.ts",
       "literal": "AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')",
       "ourFile": "apps/environment/src/platform/sqlAdapter.ts",
       "entry": "U8"

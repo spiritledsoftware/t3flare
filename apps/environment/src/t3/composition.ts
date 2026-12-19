@@ -401,8 +401,6 @@ export const make = (options: CompositionOptions) => {
     Layer.provide(layerSecretStore),
     // t3flare: t3flare's built-in managed policy, not a file on the host (ADR-0023).
     Layer.provideMerge(layerManagedPolicy),
-    // t3flare: no `HistoryReads.layer` — its `Context.Reference` defaults to `null` and only activates when
-    // `T3CODE_DEBUG_HISTORY_READS=1` in `process.env` (empty in workerd).
     Layer.provideMerge(layerPersistence),
   );
 
@@ -630,8 +628,6 @@ export const make = (options: CompositionOptions) => {
   );
 
   const layerAuth = EnvironmentAuth.layer.pipe(
-    // t3flare: no `HistoryReads.layer` — its `Context.Reference` defaults to `null` and only activates when
-    // `T3CODE_DEBUG_HISTORY_READS=1` in `process.env` (empty in workerd).
     Layer.provideMerge(layerPersistence),
     Layer.provide(layerServerEnvironment),
     Layer.provide(layerSecretStore),

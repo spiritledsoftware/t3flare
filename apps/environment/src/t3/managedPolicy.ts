@@ -33,6 +33,9 @@ export const T3FLARE_POLICY = {
     automaticGitFetchInterval: { value: 0, locked: false },
     // The preview tunnel is not mounted (fragility U4, `previewTunnelSetting`).
     enablePreviewTunnel: off,
+    // Stock provider auto-updates poll every 30 minutes and install CLIs onto a local host; cloud CLI updates go
+    // through CI (`cliUpdate.ts`, ADR-0037) and `ProviderAutoUpdate.layer` is not mounted (`composition.ts`).
+    autoUpdateProviders: off,
     // Stock MCP gateway is on by default, unlocked: agents reach configured HTTP MCP servers through `/mcp/up/*` via
     // the bindings-free `t3flare-mcp` Worker (`t3/mcpGateway.ts`), keeping secrets out of Containers (ADR-0016,
     // ADR-0028). `mcpServers` is unlocked; the built-in `settings` entry is seeded once at boot (`composition.ts`) so

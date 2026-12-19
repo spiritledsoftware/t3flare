@@ -262,6 +262,7 @@ describe("stale reads match real git byte-for-byte", { timeout: GIT_TEST_TIMEOUT
       [[...PATCH, "HEAD", "--", one("src")], true, undefined],
       [[...PATCH, "HEAD", "--", one("edited.txt")], false, undefined],
       [[...PATCH, "HEAD", "--"], true, undefined],
+      [["diff-index", "-M", "--numstat", "-z", base, "--"], true, { GIT_INDEX_FILE: "/tmp/idx" }],
       [[...PATCH, "HEAD", "--", one("edited.txt")], true, { GIT_INDEX_FILE: "/tmp/x" }],
     ] as const) {
       expect(await staleRead({ argv, env }, noAnswers([], within)), argv.join(" ")).toEqual({ found: false });

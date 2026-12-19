@@ -18,7 +18,7 @@ export const THREAD_SEARCH_SCAN_QUERY = `SELECT messages.id FROM messages WHERE 
   SELECT 1 FROM (SELECT ${UNACCENTED_MESSAGE_SQL} AS text) AS message, json_each(?) AS substring
   WHERE instr(lower(message.text), json_extract(substring.value, '$.token')) = 0
     AND NOT (
-      (json_extract(substring.value, '$.accented') OR instr(CAST(message.text AS BLOB), x'c3') > 0)
+      (json_extract(substring.value, '$.needsGlob') OR instr(CAST(message.text AS BLOB), x'c3') > 0)
       AND message.text GLOB json_extract(substring.value, '$.accentInsensitive')
     )
 ) AND NOT EXISTS (
@@ -43,7 +43,7 @@ export const PELICAN_LONG_GLOB = JSON.stringify([
   {
     token: "pelican",
     accentInsensitive: "*[pP][eEèéêëēĕėęěȅȇẹẻẽếềểễệ][lL][iIìíîïĩīĭįı][cC][aAàáâãäåāăą][nN]*",
-    accented: false,
+    needsGlob: false,
   },
 ]);
 
@@ -51,7 +51,7 @@ export const RESUME_ACCENTED_GLOB = JSON.stringify([
   {
     token: "résumé",
     accentInsensitive: "*[rRŕŗř][eEèéêëēĕėęěȅȇẹẻẽếềểễệ][sSśŝşš][uUùúûüũūŭůűų][mM][eEèéêëēĕėęěȅȇẹẻẽếềểễệ]*",
-    accented: true,
+    needsGlob: true,
   },
 ]);
 
@@ -59,8 +59,8 @@ export const FOD_NON_NFD_ACCENTED_GLOB = JSON.stringify([
   {
     token: "fød",
     accentInsensitive: "*[fF][oOòóôõöøōŏőơǒǫǭǿȍȏȫȭȯȱọỏốồổỗộớờởỡợ][dDďđ]*",
-    accented: true,
+    needsGlob: true,
   },
 ]);
 
-export const SHORT_GLOB = JSON.stringify([{ token: "pe", accentInsensitive: "*[pP][eEé]*", accented: false }]);
+export const SHORT_GLOB = JSON.stringify([{ token: "pe", accentInsensitive: "*[pP][eEé]*", needsGlob: false }]);

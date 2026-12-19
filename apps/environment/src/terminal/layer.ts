@@ -16,7 +16,9 @@
 //   own (synthetic) pid for that, and nothing else reads it;
 // - t3's shell lookup (`SpawnExecutableResolution`, since v0.1.11-nightly.20261117.4825) checks this process's disk, where
 //   no shell exists: a shell the Container has (`SHELLS`) resolves to itself, any other to none, so t3 tries its next;
-// - no `resolveProviderInstanceEnvironment` (a provider instance's env can carry credentials, ADR-0016; review F10).
+// - no `resolveProviderInstanceEnvironment` (a provider instance's env can carry credentials, ADR-0016; review F10);
+// - no `browserCommand` (stock writes a host helper script under `/t3` invoking `t3 browser open`, unreachable inside a
+//   Workspace's Container).
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import { EXITED_TERMINALS_KEPT, TERMINAL_HISTORY_KIB } from "@t3flare/harness-registry";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";

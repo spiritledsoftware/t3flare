@@ -112,7 +112,7 @@ export const piSnapshot = (
 /** Latest safe HTTP MCP servers per thread read by `PiCliDriver`, consumed by `cliProcess.ts` when spawning `pi`. */
 const piGatewayServers = new Map<string, ReadonlyArray<PiGatewayMcpServer>>();
 
-/** Returns the thread's stock t3 MCP gateway / headerless HTTPS servers recorded at `PiAdapterV2`'s MCP session read. */
+/** Returns the thread's stock t3 MCP gateway / headerless HTTPS servers recorded at `PiAdapter`'s MCP session read. */
 export const piGatewayServersFor = (threadId: string | undefined): ReadonlyArray<PiGatewayMcpServer> =>
   threadId === undefined ? [] : (piGatewayServers.get(threadId) ?? []);
 

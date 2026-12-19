@@ -64,6 +64,8 @@ export const layerHostProcess = Layer.mergeAll(
   Layer.succeed(HostProcess.InvokedAs, "t3"),
   Layer.succeed(HostProcess.IsExecutable, false),
   Layer.succeed(HostProcess.Addresses, Effect.succeed(new Set<string>())),
+  Layer.succeed(HostProcess.TunnelAddresses, Effect.succeed(new Set<string>())),
+  Layer.succeed(HostProcess.NetworkInterfaces, () => ({})),
   Layer.succeed(HostProcess.UserId, 1000),
 );
 

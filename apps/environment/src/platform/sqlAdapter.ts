@@ -625,7 +625,7 @@ const foldAccentedSubstringsParam = (param: unknown): unknown => {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
     const record = entry as Record<string, unknown>;
     if (
-      record.accented !== true ||
+      record.needsGlob !== true ||
       typeof record.accentInsensitive !== "string" ||
       utf8Bytes(record.accentInsensitive) <= MAX_LIKE_PATTERN_BYTES
     )
@@ -633,7 +633,7 @@ const foldAccentedSubstringsParam = (param: unknown): unknown => {
     const folded = foldedTokenFromAccentGlob(record.accentInsensitive);
     if (folded === null || folded === "") return entry;
     changed = true;
-    return { ...record, token: folded, accented: false };
+    return { ...record, token: folded, needsGlob: false };
   });
   return changed ? JSON.stringify(next) : param;
 };

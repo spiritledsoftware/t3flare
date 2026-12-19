@@ -271,7 +271,9 @@ export const CodexCliDriver: ProviderDriver<CodexSettings, CodexCliDriverEnv> = 
       fileSystem,
       idAllocator: yield* IdAllocator.IdAllocatorV2,
       serverConfig: yield* ServerConfig,
-      sampleUsage: yield* CodexSampleUsage.CodexSampleUsage.pipe(Effect.provide(CodexSampleUsage.layer)),
+      // t3flare: Codex usage comes from the Model relay's `UsageStore` (not stock transcript scanning, which
+      // `builtInDrivers.ts` shadows), so skip writing unread `.jsonl` receipts into DO SQLite.
+      sampleUsage: CodexSampleUsage.CodexSampleUsage.of({ record: () => Effect.void }),
       continuationRequests,
     }).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, relayed));
     return {

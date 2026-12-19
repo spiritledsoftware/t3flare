@@ -131,6 +131,7 @@ export const kindOf = (
     return { kind: "status", base: "HEAD" };
   }
   if (
+    env?.GIT_INDEX_FILE === undefined &&
     args.length === DIFF_INDEX_SHAPE.length + 2 &&
     same(args.slice(0, DIFF_INDEX_SHAPE.length), DIFF_INDEX_SHAPE) &&
     args[DIFF_INDEX_SHAPE.length + 1] === "--"

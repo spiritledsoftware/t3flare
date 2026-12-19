@@ -211,7 +211,7 @@ What a CLI agent's process gets whatever t3 asked: the image's binary, an allowl
 _Avoid_: CLI config
 
 **ACP flavor**:
-What t3flare passes to t3's generic ACP adapter (`makeAcpAdapterV2`) to run Claude Code or OpenCode under t3's kinds: the agent's spawn through the process channel, the pinned asking mode, t3flare's answer to each permission request, the approval card, the model ids and a failed prompt's failure (`provider/cli/acpDriver.ts`, `acpFlavor.ts`).
+What t3flare passes to t3's generic ACP adapter (`makeAcpAdapter`) to run Claude Code or OpenCode under t3's kinds: the agent's spawn through the process channel, the pinned asking mode, t3flare's answer to each permission request, the approval card, the model ids and a failed prompt's failure (`provider/cli/acpDriver.ts`, `acpFlavor.ts`).
 _Avoid_: ACP driver, registry agent (t3's ACP Registry driver is another thing, refused)
 
 **Managed settings**:
