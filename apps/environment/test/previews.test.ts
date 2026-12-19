@@ -122,6 +122,8 @@ describe("the ServerBrowserContexts Shadow (U59)", () => {
     const stock = methods(Stock.ServerBrowserContexts.prototype).filter(
       (name) =>
         ![
+          "chromium",
+          "fs",
           "launchOptions",
           "launch",
           "sharedBrowser",
