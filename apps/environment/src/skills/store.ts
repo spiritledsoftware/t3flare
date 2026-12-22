@@ -15,6 +15,7 @@ import {
   normalizeSkillAgentScope,
   type SkillAgentScope,
   type SkillSet,
+  SKILL_AGENTS,
   skillAgentScopeProblem,
   skillSetHash,
 } from "@t3flare/skills";
@@ -166,6 +167,18 @@ export interface SkillStoreOptions {
 
 export type SkillStore = ReturnType<typeof skillStore>;
 
+/** The hash of the rows as they are, over the per-agent mounted view (#362): what `digestsAfter` answers for no change. */
+const projectedHash = async (sql: SqlStorage): Promise<string> => {
+  const digests: Record<string, string> = {};
+  for (const row of sql
+    .exec(
+      "SELECT f.name AS name, f.path AS path, f.sha256 AS sha256 FROM t3flare_env_skill_files f JOIN t3flare_env_skills s ON s.name = f.name WHERE s.enabled = 1",
+    )
+    .toArray())
+    for (const agent of SKILL_AGENTS) digests[`${agent}/${str(row.name)}/${str(row.path)}`] = str(row.sha256);
+  return skillSetHash({}, digests);
+};
+
 export const skillStore = (options: SkillStoreOptions) => {
   const { sql, harness } = options;
   for (const statement of SCHEMA) sql.exec(statement);
@@ -176,7 +189,24 @@ export const skillStore = (options: SkillStoreOptions) => {
       .toArray()
       .map((row) => str(row.name)),
   );
-  if (!columns.has("agents")) sql.exec("ALTER TABLE t3flare_env_skills ADD COLUMN agents TEXT");
+  if (!columns.has("agents")) {
+    sql.exec("ALTER TABLE t3flare_env_skills ADD COLUMN agents TEXT");
+    // The stored hash is the pre-#362 flat one, over unprojected paths. SHA-256 is async, so it is rewritten as this
+    // microtask: until it lands, a Workspace holding the flat hash would no-op its take and keep the listing it held.
+    // It is written only while the stored value is still the flat one captured here, so a change that lands first
+    // keeps its own hash; and it computes from the rows as they are whenever it lands, so it converges either way.
+    const [row] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash'").toArray();
+    const flat = row === undefined ? EMPTY_SKILL_SET_HASH : str(row.value);
+    void projectedHash(sql).then((next) => {
+      if (next === flat) return;
+      const [current] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash'").toArray();
+      if ((current === undefined ? EMPTY_SKILL_SET_HASH : str(current.value)) === flat)
+        sql.exec(
+          "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          next,
+        );
+    });
+  }
 
   const rowOf = (row: Record<string, unknown>): EnvironmentSkillRow => ({
     name: str(row.name),
@@ -371,9 +401,12 @@ export const skillStore = (options: SkillStoreOptions) => {
       return { hash: hash(), files, ...(Object.keys(agents).length === 0 ? {} : { agents }) };
     },
     /**
-     * Applies `change` as one synchronous block (see the header). Without `expectedRevision` it tries again (three tries in
-     * all) when the revision moved while the set's hash was made; with it (plan D15) it never retries, and a revision other
-     * than the one expected refuses the change as `moved`.
+     * Applies `change` as one synchronous block (see the header). A change that names a scope is validated here —
+     * unknown IDs and an empty subset are refused, a subset is normalized (deduplicated, `SKILL_AGENTS`' order) — so
+     * every caller, not only the HTTP API, writes a scope the store keeps and `sameScope` compares canonically.
+     * Without `expectedRevision` it tries again (three tries in all) when the revision moved while the set's hash was
+     * made; with it (plan D15) it never retries, and a revision other than the one expected refuses the change as
+     * `moved`.
      */
     apply: async (
       change: SkillChange,
@@ -382,6 +415,18 @@ export const skillStore = (options: SkillStoreOptions) => {
       expectedRevision?: number,
     ): Promise<ChangeAnswer> => {
       const actor: AuditActor = typeof caller === "string" ? { caller } : caller;
+      if (change.kind === "install" || change.kind === "scope") {
+        const problem = skillAgentScopeProblem(change.agents);
+        if (problem !== undefined)
+          return {
+            ok: false,
+            error: `the agents of ${change.kind === "install" ? change.skill.name : change.name} ${problem}`,
+          };
+      }
+      const scoped: SkillChange =
+        change.kind === "install" || change.kind === "scope"
+          ? { ...change, agents: normalizeSkillAgentScope(change.agents) }
+          : change;
       if (expectedRevision !== undefined) {
         const moved = (revision: number): ChangeAnswer => ({
           ok: false,
@@ -390,17 +435,17 @@ export const skillStore = (options: SkillStoreOptions) => {
         });
         const now = harness.loadEnvironment().revision;
         if (now !== expectedRevision) return moved(now);
-        const next = await skillSetHash({}, digestsAfter(change));
+        const next = await skillSetHash({}, digestsAfter(scoped));
         return options.transactionSync(() => {
           const revision = harness.loadEnvironment().revision;
-          return revision === expectedRevision ? write(change, next, actor, at) : moved(revision);
+          return revision === expectedRevision ? write(scoped, next, actor, at) : moved(revision);
         });
       }
       for (let attempt = 0; attempt < 3; attempt++) {
         const revision = harness.loadEnvironment().revision;
-        const next = await skillSetHash({}, digestsAfter(change));
+        const next = await skillSetHash({}, digestsAfter(scoped));
         const answer = options.transactionSync(() =>
-          harness.loadEnvironment().revision === revision ? write(change, next, actor, at) : undefined,
+          harness.loadEnvironment().revision === revision ? write(scoped, next, actor, at) : undefined,
         );
         if (answer !== undefined) return answer;
       }

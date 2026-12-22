@@ -12,6 +12,7 @@ import {
   type Skill,
   type SkillAgentScope,
   type SkillSet,
+  SKILLS_MOUNT_ROOT,
 } from "@t3flare/skills";
 
 /** Where the held set's hash is kept; absent, the Workspace holds the empty set. */
@@ -42,11 +43,17 @@ export const skillSetStore = (storage: SkillSetStorage) => {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let held: { readonly hash: string; readonly listing: ReadonlyArray<Skill> } | undefined;
-  const current = () =>
-    (held ??= {
+  const current = () => {
+    held ??= {
       hash: storage.kv.get<string>(HASH_KEY) ?? EMPTY_SKILL_SET_HASH,
       listing: storage.kv.get<ReadonlyArray<Skill>>(LISTING_KEY) ?? [],
-    });
+    };
+    // A listing held from before #362 names the flat mount (`/workspace/.agents/skills`): none of it is served, so it
+    // is dropped and the next take (the Environment's hash moved with the projection) replaces it wholesale.
+    if (held.listing.some((skill) => !skill.filePath.startsWith(`${SKILLS_MOUNT_ROOT}/`)))
+      held = { hash: held.hash, listing: [] };
+    return held;
+  };
   return {
     hash: (): string => current().hash,
     /** The Skills the held set declares, at the `durable` mount (#362). */

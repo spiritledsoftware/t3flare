@@ -40,7 +40,6 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
       "---\nname: repo-hello\ndescription: Repo skill\n---\n\nHello from Repo.\n",
     );
     fs.mkdirSync(path.join(workspace, ".t3flare"), { recursive: true });
-    fs.mkdirSync(path.join(workspace, ".agents/skills"), { recursive: true });
     fs.mkdirSync(path.join(envSkills, "env-hello"), { recursive: true });
     fs.writeFileSync(
       path.join(envSkills, "env-hello", "SKILL.md"),

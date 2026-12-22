@@ -450,11 +450,11 @@ A directory in which an agent looks for Skills, such as a repository's `.agents/
 _Avoid_: skills folder, skill path
 
 **Environment skill**:
-A Skill installed into the Cloud Environment by the Owner, or at an agent's asking, offered to every agent in every Project: Durable agents and CLI agents alike.
+A Skill installed into the Cloud Environment by the Owner, or at an agent's asking, offered to the agents it is scoped to: every agent by default (`"all"`), or a named subset — Durable and CLI agents alike — and served read-only at `/workspace/.t3flare/skills/<agent>`.
 _Avoid_: global skill, owner skill, personal skill
 
 **Agent scope**:
-Which agents see an Environment skill: `"all"`, or a non-empty subset of the canonical agent IDs (`durable` and the CLI agents). Served per agent under `/workspace/.t3flare/skills/<agent>`.
+Which agents see an Environment skill: `"all"` (the default), or a non-empty subset of the canonical agent IDs (`durable` and the CLI agents). `"all"` is stored as itself, distinct from listing all six, so an agent added later is in by itself.
 _Avoid_: skill target, agent filter
 
 **Skill source**:

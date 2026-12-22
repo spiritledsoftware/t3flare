@@ -123,6 +123,22 @@ describe("the CLI launch path", () => {
     expect(wrapper).toContain("exec -a setsid /usr/bin/setsid --wait '/opt/t3flare/bin/pi' '--mode' 'rpc'");
   });
 
+  it("links into the read-only skills mount without trying to make an agent's directory there (#362)", () => {
+    // An agent scoped to no skills has a directory only the Container's lock made, on a parent bound read-only: a
+    // launcher that `mkdir -p`'d its target unconditionally would fail the spawn with EROFS.
+    const wrapper = processCommand({
+      marker: "proc-skills",
+      t3Path: "/w/demo",
+      cwd: "/w/demo",
+      argv: ["/opt/t3flare/bin/claude"],
+      links: [{ path: "/var/lib/t3flare/cli/proc-skills/claude/skills", target: "/workspace/.t3flare/skills/claude" }],
+    });
+    expect(wrapper).toContain(
+      "[ -d '/workspace/.t3flare/skills/claude' ] || /usr/bin/mkdir -p '/workspace/.t3flare/skills/claude'",
+    );
+    expect(bareCommands(wrapper)).toEqual([]);
+  });
+
   it("keeps every program absolute and preserves `exec -a setsid` with ephemeral authFiles and authStaged (SPI-1461)", () => {
     const inline = processCommand({
       marker: "proc-auth-inline",

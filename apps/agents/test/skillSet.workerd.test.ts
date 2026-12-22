@@ -23,7 +23,13 @@ const kv = (): SyncKvStorage => {
   };
 };
 
-const store = () => skillSetStore({ kv: kv(), transactionSync: <T>(closure: () => T) => closure() });
+const storeOf = (kvStorage: SyncKvStorage) =>
+  skillSetStore({ kv: kvStorage, transactionSync: <T>(closure: () => T) => closure() });
+
+const store = () => {
+  const kvStorage = kv();
+  return { store: storeOf(kvStorage), kv: kvStorage };
+};
 
 const set = (hash: string, files: Record<string, string>, agents?: Record<string, SkillAgentScope>): SkillSet => ({
   hash,
@@ -33,7 +39,7 @@ const set = (hash: string, files: Record<string, string>, agents?: Record<string
 
 describe("skillSetStore (#362)", () => {
   it("keeps each skill's scope, lists the durable view at its own mount, and replaces a scope change wholesale", () => {
-    const held = store();
+    const { store: held } = store();
     held.replace(set("h1", { "a/SKILL.md": md("a") }, { a: ["pi", "durable"] }));
     expect(held.agents()).toEqual({ a: ["pi", "durable"] });
     expect(held.listing().map((skill) => skill.filePath)).toEqual(["/workspace/.t3flare/skills/durable/a/SKILL.md"]);
@@ -45,8 +51,28 @@ describe("skillSetStore (#362)", () => {
     expect(held.agents()).toEqual({ a: ["pi"], b: "all" });
   });
 
+  it("serves no listing held from before #362, which named the flat mount", () => {
+    const { kv: kvStorage } = store();
+    // What an upgraded Workspace's storage holds: the flat mount's listing under the hash it was taken at.
+    kvStorage.put("t3flare:skills:hash", "h1");
+    kvStorage.put("t3flare:skills:listing", [
+      {
+        name: "a",
+        description: "The a skill.",
+        filePath: "/workspace/.agents/skills/a/SKILL.md",
+        disableModelInvocation: false,
+      },
+    ]);
+    const held = storeOf(kvStorage);
+    expect(held.hash()).toBe("h1");
+    expect(held.listing()).toEqual([]);
+    // The next take replaces it wholesale (the Environment's hash moved with the projection).
+    held.replace(set("h2", { "a/SKILL.md": md("a") }));
+    expect(held.listing().map((skill) => skill.filePath)).toEqual(["/workspace/.t3flare/skills/durable/a/SKILL.md"]);
+  });
+
   it("keeps the held set's scope when a remount falls back to it", async () => {
-    const held = store();
+    const { store: held } = store();
     held.replace(set("h1", { "a/SKILL.md": md("a") }, { a: ["pi"] }));
     const answer = await mountWithFallback(
       held,

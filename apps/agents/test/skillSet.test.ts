@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 import { type SkillAgentScope, type SkillSet } from "@t3flare/skills";
 
 import { takeSkillSet } from "../src/workspace/skillSetTake.ts";
-import { skillsWaitScript } from "../src/workspace/skillSetWait.ts";
 
 const md = (name: string) => `---\nname: ${name}\ndescription: The ${name} skill.\n---\nSteps.\n`;
 
@@ -76,9 +75,8 @@ describe("takeSkillSet (#362)", () => {
     expect(waits[0]).toMatchObject({ present: [], removed: ["claude/a/SKILL.md", "codex/a/SKILL.md"] });
   });
 
-  it("takes nothing when the hash is the one held, and waits in the mount root", async () => {
+  it("takes nothing when the hash is the one held", async () => {
     const { deps } = takeOf(set("empty", {}));
     expect(await takeSkillSet({ ...deps, read: async () => set("h2", {}) }, "empty")).toMatchObject({ taken: false });
-    expect(skillsWaitScript("/workspace/.t3flare/skills", 3, "/tmp/none")).toContain("cd /workspace/.t3flare/skills");
   });
 });

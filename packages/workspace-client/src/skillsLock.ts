@@ -28,7 +28,9 @@ export const SKILLS_LOCK_SCRIPT = [
   `  if [ -x ${SKILLS_LOCK_BIN} ]; then`,
   `    ${SKILLS_LOCK_BIN} || true`,
   `  elif ! grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo; then`,
-  `    ( exec 9>/tmp/t3flare-skills.lock; flock 9; grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo || { mkdir -p ${ENVIRONMENT_SKILLS_DIR} && mount --bind ${ENVIRONMENT_SKILLS_DIR} ${ENVIRONMENT_SKILLS_DIR} && mount -o remount,bind,ro ${ENVIRONMENT_SKILLS_DIR}; } ) >${SKILLS_LOCK_FAILED}.tmp 2>&1 && rm -f ${SKILLS_LOCK_FAILED}.tmp || mv -f ${SKILLS_LOCK_FAILED}.tmp ${SKILLS_LOCK_FAILED} 2>/dev/null || true`,
+  // Every canonical agent's directory (#362, `SKILL_AGENTS`), as the C helper makes them: the mount materializes only
+  // the agents with files, and a CLI's link into an empty agent's directory must not have to make it read-only.
+  `    ( exec 9>/tmp/t3flare-skills.lock; flock 9; grep -qs " ${ENVIRONMENT_SKILLS_DIR} " /proc/self/mountinfo || { mkdir -p ${ENVIRONMENT_SKILLS_DIR} ${ENVIRONMENT_SKILLS_DIR}/durable ${ENVIRONMENT_SKILLS_DIR}/codex ${ENVIRONMENT_SKILLS_DIR}/pi ${ENVIRONMENT_SKILLS_DIR}/claude ${ENVIRONMENT_SKILLS_DIR}/opencode ${ENVIRONMENT_SKILLS_DIR}/antigravity && mount --bind ${ENVIRONMENT_SKILLS_DIR} ${ENVIRONMENT_SKILLS_DIR} && mount -o remount,bind,ro ${ENVIRONMENT_SKILLS_DIR}; } ) >${SKILLS_LOCK_FAILED}.tmp 2>&1 && rm -f ${SKILLS_LOCK_FAILED}.tmp || mv -f ${SKILLS_LOCK_FAILED}.tmp ${SKILLS_LOCK_FAILED} 2>/dev/null || true`,
   `  fi`,
   `fi`,
   ``,

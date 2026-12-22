@@ -200,8 +200,11 @@ const seedLines = (seed: ProcessSeed): ReadonlyArray<string> => {
 
 /** A link's lines: a seeded directory at its path is merged into (`merge`) or replaced; one elsewhere is left as it was. */
 const linkLines = (home: string, link: ProcessLink): ReadonlyArray<string> => {
+  // The target is made only when it is not a directory: an Environment skills mount is read-only once locked (#362),
+  // and an agent scoped to no skills has a directory the lock made, which `mkdir -p` would refuse (EROFS).
   const make = [
-    `/usr/bin/mkdir -p ${quote(link.target)} "$(/usr/bin/dirname ${quote(link.path)})"`,
+    `[ -d ${quote(link.target)} ] || /usr/bin/mkdir -p ${quote(link.target)}`,
+    `/usr/bin/mkdir -p "$(/usr/bin/dirname ${quote(link.path)})"`,
     `/usr/bin/ln -sfn ${quote(link.target)} ${quote(link.path)}`,
   ];
   if (!link.path.startsWith(`${home}/`)) return make;

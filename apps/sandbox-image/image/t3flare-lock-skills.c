@@ -28,6 +28,15 @@
 #define FAILED_FILE "/tmp/t3flare-skills-lock.failed"
 #define FAILED_TMP "/tmp/t3flare-skills-lock.failed.tmp"
 
+/*
+ * Every canonical agent's directory (#362, `SKILL_AGENTS`): made before the parent is bound read-only, because the
+ * mount materializes only the agents with files — an agent scoped to no skills would otherwise have no directory,
+ * and a CLI's link into it (`process.ts` `linkLines`) could not make one on a read-only path.
+ */
+static const char *const AGENT_SKILL_DIRS[] = {
+    "durable", "codex", "pi", "claude", "opencode", "antigravity",
+};
+
 static void write_failed(const char *step, int err) {
   int fd = open(FAILED_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) return;
@@ -190,6 +199,21 @@ int main(void) {
     write_failed("mkdir " SKILLS_DIR, errno);
     rc = 1;
     goto out;
+  }
+  for (size_t i = 0; i < sizeof(AGENT_SKILL_DIRS) / sizeof(AGENT_SKILL_DIRS[0]); i++) {
+    char dir[128];
+    char step[160];
+    if (snprintf(dir, sizeof(dir), "%s/%s", SKILLS_DIR, AGENT_SKILL_DIRS[i]) >= (int)sizeof(dir) ||
+        snprintf(step, sizeof(step), "mkdir %s", dir) >= (int)sizeof(step)) {
+      write_failed("mkdir agent skill dir", ENAMETOOLONG);
+      rc = 1;
+      goto out;
+    }
+    if (mkdir_p(dir) != 0) {
+      write_failed(step, errno);
+      rc = 1;
+      goto out;
+    }
   }
   unsigned long preserved = existing_mount_flags(SKILLS_DIR);
   if (mount(SKILLS_DIR, SKILLS_DIR, NULL, MS_BIND, NULL) != 0) {

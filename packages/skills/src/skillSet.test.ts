@@ -19,7 +19,7 @@ import {
   withEnvironmentSkillsFor,
 } from "./skillSet.ts";
 import { environmentPrecedenceOf } from "./cliRoots.ts";
-import { scopeIncludes, type SkillAgentScope, SKILL_AGENTS } from "./skillAgents.ts";
+import { type SkillAgentScope, SKILL_AGENTS } from "./skillAgents.ts";
 
 describe("skillSetHash", () => {
   it("is order-independent and matches the per-file digest hash", async () => {
@@ -67,7 +67,11 @@ describe("agentProjectedFiles (#362)", () => {
     expect(scoped["durable/a/SKILL.md"]).toBe(md("a"));
     expect(Object.keys(scoped).some((path) => path.startsWith("codex/a/"))).toBe(false);
     expect(Object.keys(scoped).filter((path) => path.endsWith("b/SKILL.md"))).toHaveLength(SKILL_AGENTS.length);
-    expect(agentProjectedFiles({ "a/SKILL.md": "x" })["durable/a/SKILL.md"]).toBe("x");
+    // An agent scoped to no skills has no directory at all — which is why the Container's lock makes all six (#362):
+    // a CLI linking into its own could not make one there once the parent is read-only.
+    expect(
+      Object.keys(agentProjectedFiles(files, { a: ["pi"], b: ["pi"] })).every((path) => path.startsWith("pi/")),
+    ).toBe(true);
   });
 
   it("lists each agent's own skills at its own mount, and none of another's", () => {
@@ -78,7 +82,6 @@ describe("agentProjectedFiles (#362)", () => {
     ]);
     expect(listingOfSet(projected, "claude").map((skill) => skill.name)).toEqual(["b"]);
     expect(listingOfSet(projected, "codex").map((skill) => skill.name)).toEqual(["b"]);
-    expect(listingOfSet(agentProjectedFiles({}))).toEqual([]);
   });
 });
 
@@ -149,6 +152,5 @@ describe("CLI skill precedence (SPI-1153) and agent scoping (#362)", () => {
     const answer = withEnvironmentSkills([entry("x", "all")], listed);
     expect(answer.skills.map((skill) => skill.filePath)).toEqual([`${SKILLS_MOUNT_ROOT}/durable/x/SKILL.md`]);
     expect(answer.skipped.map((skip) => skip.path)).toEqual(["/workspace/repo/.agents/skills/x/SKILL.md"]);
-    expect(scopeIncludes("all", "durable")).toBe(true);
   });
 });

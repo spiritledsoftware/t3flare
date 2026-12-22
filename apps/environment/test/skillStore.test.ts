@@ -73,6 +73,53 @@ describe("the agents column (#362)", () => {
     expect(store.list().map((row) => row.agents)).toEqual(["all"]);
   });
 
+  it("moves the stored flat hash onto the projected one when the column is added", async () => {
+    const oldHash = "f".repeat(64);
+    const text = md("a");
+    const store = make((sql) => {
+      // The pre-#362 tables, a kept skill with its file, and the flat-format hash an upgraded Workspace holds: until
+      // the stored hash moves, that Workspace no-ops its take and keeps the listing it held.
+      sql.exec(`CREATE TABLE t3flare_env_skills (
+        name TEXT PRIMARY KEY, description TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, ref TEXT, commit_sha TEXT NOT NULL,
+        digest TEXT NOT NULL, enabled INTEGER NOT NULL, disable_model_invocation INTEGER NOT NULL, saved_at INTEGER NOT NULL,
+        bytes INTEGER NOT NULL, files INTEGER NOT NULL)`);
+      sql.exec(
+        "CREATE TABLE t3flare_env_skill_files (name TEXT NOT NULL, path TEXT NOT NULL, blob TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (name, path))",
+      );
+      sql.exec("CREATE TABLE t3flare_env_skill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      sql.exec(
+        `INSERT INTO t3flare_env_skills VALUES ('a', 'What a does.', 'owner/repo', 'tools/a', NULL, '${"c".repeat(40)}', 'd', 1, 0, 0, ${text.length}, 1)`,
+      );
+      sql.exec(
+        "INSERT INTO t3flare_env_skill_files VALUES ('a', 'SKILL.md', 'blob', ?, ?, ?)",
+        text.length,
+        fakeSha(text),
+        text,
+      );
+      sql.exec("INSERT INTO t3flare_env_skill_meta VALUES ('hash', ?)", oldHash);
+    });
+    expect(store.hash()).toBe(oldHash);
+    // The rewrite is the migration's own microtask (SHA-256 is async); it lands within a tick.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const moved = store.hash();
+    expect(moved).not.toBe(oldHash);
+    expect(moved).toBe(
+      await skillSetHash({}, Object.fromEntries(SKILL_AGENTS.map((agent) => [`${agent}/a/SKILL.md`, fakeSha(text)]))),
+    );
+  });
+
+  it("refuses a change whose scope is not one, whatever the caller, and keeps a subset normalized", async () => {
+    const store = make();
+    const a = fetched("a");
+    for (const agents of [["claude", "gpt"], [], "codex", { pi: true }])
+      expect(await install(store, a, agents as unknown as "all"), JSON.stringify(agents)).toMatchObject({ ok: false });
+    expect(await store.apply({ kind: "scope", name: "a", agents: [] }, "test", 2_000)).toMatchObject({ ok: false });
+    expect(store.get("a")).toBeUndefined();
+    // A subset any caller hands over unsorted and duplicated is kept normalized: deduplicated, SKILL_AGENTS' order.
+    await install(store, a, ["antigravity", "pi", "pi"]);
+    expect(store.get("a")?.agents).toEqual(["pi", "antigravity"]);
+  });
+
   it('stores a subset normalized (deduplicated, SKILL_AGENTS\' order) and "all" as NULL, distinct from all six', async () => {
     const store = make();
     const skill = fetched("a");
