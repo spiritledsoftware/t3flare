@@ -20,9 +20,10 @@ import {
   settingOf,
   type StoredEnvironment,
 } from "./environment.ts";
-import { type EnvironmentFieldSchema, isOff, type SettingTier } from "./fields.ts";
-import type { Variable } from "./variables.ts";
+import { type EnvironmentFieldSchema, isOff, isSecretField, type SettingTier } from "./fields.ts";
+import { isSealedValue, type Variable } from "./variables.ts";
 import {
+  type ExtensionEntry,
   EXTENSIONS,
   type HarnessChange,
   type McpChange,
@@ -65,7 +66,12 @@ export type SkillsTierChange =
   | { readonly op: "enable"; readonly name: string; readonly enabled: boolean };
 
 export type TierInput =
-  | { readonly entity: "extension"; readonly stored: StoredHarness; readonly change: HarnessChange }
+  | {
+      readonly entity: "extension";
+      readonly stored: StoredHarness;
+      readonly change: HarnessChange;
+      readonly extensions?: ReadonlyArray<ExtensionEntry>;
+    }
   | {
       readonly entity: "mcp";
       readonly stored: StoredHarness;
@@ -189,11 +195,15 @@ const settingPart = (
   return { asked: true, reason: `${shown} (every change to it is asked)` };
 };
 
-const extensionTier = (stored: StoredHarness, change: HarnessChange): TierVerdict => {
-  const entry = EXTENSIONS.find((each) => each.id === change.extension);
+const extensionTier = (
+  stored: StoredHarness,
+  change: HarnessChange,
+  extensionsList: ReadonlyArray<ExtensionEntry> = EXTENSIONS,
+): TierVerdict => {
+  const entry = extensionsList.find((each) => each.id === change.extension);
   if (entry === undefined)
     return { tier: "asked", reasons: [`${change.extension}: not an extension this registry knows`] };
-  const current = resolveHarness(stored).extensions[entry.id]!;
+  const current = resolveHarness(stored, {}, extensionsList).extensions[entry.id]!;
   const parts: Array<Part> = [];
   // Only `false` narrows; anything else that is not `true` would resolve to the default, so it is asked (fails closed).
   if (change.enabled !== undefined && typeof change.enabled !== "boolean")
@@ -207,6 +217,15 @@ const extensionTier = (stored: StoredHarness, change: HarnessChange): TierVerdic
     const setting = ownEntry(entry.settings, key);
     if (setting === undefined) {
       parts.push({ asked: true, reason: `${entry.id}.${key}: not a setting this registry knows` });
+      continue;
+    }
+    if (isSecretField(setting.schema)) {
+      const rawBefore = stored.global.extensions?.[entry.id]?.settings?.[key];
+      const hadSecret = isSealedValue(rawBefore);
+      if (!hadSecret && value === "") continue;
+      if (hadSecret && isSealedValue(value) && rawBefore.fingerprint === value.fingerprint) continue;
+      const action = value === "" ? "secret value cleared" : hadSecret ? "secret value changed" : "secret value set";
+      parts.push({ asked: true, reason: `${entry.id}.${key}: ${action} (every change to it is asked)` });
       continue;
     }
     const before = current.settings[key];
@@ -407,7 +426,7 @@ const skillsTier = (change: SkillsTierChange): TierVerdict => {
 export const tierOf = (input: TierInput): TierVerdict => {
   switch (input.entity) {
     case "extension":
-      return extensionTier(input.stored, input.change);
+      return extensionTier(input.stored, input.change, input.extensions);
     case "tools":
       return toolsTier(input.stored, input.change, input.asksForDirect ?? (() => undefined));
     case "mcp":

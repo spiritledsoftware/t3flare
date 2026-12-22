@@ -33,11 +33,15 @@ const SETTINGS_SCOPE =
 const PURGE_NOTE =
   "A Purge (purge_workspace) names no revision and always waits for the owner's answer, in every mode.";
 
+/** How agents should supply secret values on `change_environment` and `change_extension` (issue #363). */
+const SECRET_REF_NOTE =
+  "For secret Environment variables (secret: true) or secret Extension settings, collect the value from the user with T3 Code's request_secret tool and pass { secretRef, prefix? } rather than asking for raw secrets in chat.";
+
 /**
  * Instructions for callers of the Settings Streamable HTTP MCP endpoint (`/_t3flare/mcp` and `/mcp/up/settings`).
  */
 export const settingsOwnerInstructions = (): string =>
-  `${SETTINGS_SCOPE} Every settings write names the expectedRevision it read. ${PURGE_NOTE} A change that narrows what agents have or can do applies at once in every mode outside plan (and for Owner clients); one that widens it waits for the owner's approval in the configured elicitation mode. Do not repeat a declined change against the same settings; once they have moved, it may be asked again.`;
+  `${SETTINGS_SCOPE} Every settings write names the expectedRevision it read. ${PURGE_NOTE} ${SECRET_REF_NOTE} A change that narrows what agents have or can do applies at once in every mode outside plan (and for Owner clients); one that widens it waits for the owner's approval in the configured elicitation mode. Do not repeat a declined change against the same settings; once they have moved, it may be asked again.`;
 
 /**
  * What a caller is told besides, by its Elicitation mode (plan D12): the mode the owner set on the
@@ -60,6 +64,24 @@ const expectedRevision = (entity: string) => ({
   description: `The ${entity} revision you read (get_settings or a write's result); a moved one is refused with the current revision.`,
 });
 
+/** JSON Schema for a one-use T3 Code `secretRef` value (with optional `prefix` prepended server-side). */
+const SECRET_REF_SCHEMA = {
+  type: "object",
+  required: ["secretRef"],
+  properties: {
+    secretRef: {
+      type: "string",
+      pattern: "^secret-ref:[0-9a-f]{32}$",
+      description: "A one-use secretRef returned by T3 Code's request_secret tool.",
+    },
+    prefix: {
+      type: "string",
+      description: "Optional prefix prepended to the resolved secret value (for example, 'Bearer ').",
+    },
+  },
+  additionalProperties: false,
+} as const;
+
 /** One setting's schema as JSON Schema. */
 const fieldJson = (schema: EnvironmentFieldSchema): Record<string, unknown> => {
   switch (schema.type) {
@@ -79,8 +101,11 @@ const fieldJson = (schema: EnvironmentFieldSchema): Record<string, unknown> => {
             pattern: `^(${schema.values.map((value) => value.replace(/[^A-Za-z0-9]/g, "\\$&")).join("|")}|[1-9][0-9]*)$`,
             description: `One of ${schema.values.join(", ")}, or a whole number of at least ${schema.integers.minimum}, in digits.`,
           };
-    case "text":
-      return schema.maxLength === undefined ? { type: "string" } : { type: "string", maxLength: schema.maxLength };
+    case "text": {
+      const text =
+        schema.maxLength === undefined ? { type: "string" } : { type: "string", maxLength: schema.maxLength };
+      return schema.secret === true ? { anyOf: [text, SECRET_REF_SCHEMA] } : text;
+    }
     case "file":
       return { type: "string", description: `At most ${schema.maxBytes} bytes of UTF-8.` };
     case "ports":
@@ -104,7 +129,11 @@ const fieldJson = (schema: EnvironmentFieldSchema): Record<string, unknown> => {
           type: "object",
           properties: {
             name: { type: "string", description: "A name a shell can export." },
-            value: { type: "string", description: "The value. A secret's read back as empty, with valueRedacted." },
+            value: {
+              anyOf: [{ type: "string" }, SECRET_REF_SCHEMA],
+              description:
+                "The value: text, or for a secret variable (secret: true), { secretRef, prefix? } from request_secret. A secret's read back as empty, with valueRedacted.",
+            },
             secret: { type: "boolean", description: "Whether the value is secret: stored sealed, never read back." },
             valueRedacted: {
               type: "boolean",
@@ -113,7 +142,7 @@ const fieldJson = (schema: EnvironmentFieldSchema): Record<string, unknown> => {
           },
           required: ["name"],
         },
-        description: `The whole set of Variables, each { name, value, secret }. A secret read back has valueRedacted: true; send it so to keep its value, or a new value to replace it. Turning Secret off needs the value given again. Anything run in a Workspace can read every Variable, a secret's value included. Each NAME=value is at most ${MAX_ENV_STRING_BYTES} bytes of UTF-8, and all of them together at most ${MAX_VARIABLES_BYTES}.`,
+        description: `The whole set of Variables, each { name, value, secret }. For a secret variable (secret: true), pass { secretRef, prefix? } from request_secret (preferred for agents) or a direct string value. A secret read back has valueRedacted: true; send it so to keep its value, or a new value to replace it. Turning Secret off needs the value given again. Anything run in a Workspace can read every Variable, a secret's value included. Each NAME=value is at most ${MAX_ENV_STRING_BYTES} bytes of UTF-8, and all of them together at most ${MAX_VARIABLES_BYTES}.`,
       };
   }
 };
@@ -203,7 +232,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
   {
     name: "change_extension",
     class: "write",
-    description: `Changes one Pi Durable extension's switch or some of its settings (the Harness settings); an extension with tools has no switch: change_tools hides or offers its tools. Settings by extension: ${extensionSettings()}. Applies at each thread's next turn. ${ASKED_NOTE}`,
+    description: `Changes one Pi Durable extension's switch or some of its settings (the Harness settings); an extension with tools has no switch: change_tools hides or offers its tools. Secret extension settings accept { secretRef, prefix? } from request_secret (preferred for agents) or a direct string value. Settings by extension: ${extensionSettings()}. Applies at each thread's next turn. ${ASKED_NOTE}`,
     inputSchema: {
       type: "object",
       required: ["expectedRevision", "extension"],
@@ -214,7 +243,8 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
         settings: {
           type: "object",
           propertyNames: { enum: settingNames },
-          description: "Some of the extension's settings, by name; get_settings lists each one's limits.",
+          description:
+            "Some of the extension's settings, by name; get_settings lists each one's limits. Secret extension settings accept { secretRef, prefix? } from request_secret or a direct string value.",
         },
       },
       additionalProperties: false,

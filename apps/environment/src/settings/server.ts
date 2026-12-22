@@ -29,13 +29,20 @@ import {
   cardText,
   ENVIRONMENT_SETTINGS,
   EXTENSIONS,
+  fieldProblem,
+  fitStoredVariables,
   fitVariables,
   type HarnessChange,
+  isRecord,
+  isSealedValue,
+  isSecretField,
   mcpServersOf,
   ownEntry,
   PLAN_REFUSAL,
   resolveEnvironment,
   resolveHarness,
+  type SealedValue,
+  secretTextProblem,
   SETTINGS_SERVER,
   type SettingsServerLimits,
   settingsServerElicitationModeOf,
@@ -46,6 +53,9 @@ import {
   type TierVerdict,
   tierOf,
   type ToolClass,
+  variableEntries,
+  variableNameProblem,
+  variableValueProblem,
   visible,
   withheldFromCommands,
   disclosureReport,
@@ -72,7 +82,13 @@ import {
   readAudit,
 } from "../harness/ops.ts";
 import type { AuditActor } from "../harness/store.ts";
-import { resolvedForRead, sealVariablesIn } from "../harness/variableSeal.ts";
+import {
+  extensionSecretLabelOf,
+  resolvedForRead,
+  sealVariablesIn,
+  variableSecretLabelOf,
+} from "../harness/variableSeal.ts";
+import { isSecretRefObject, parseSecretRefInput, type SecretRefConsumer, type SecretRefInput } from "./secretRefs.ts";
 import { canonicalJson } from "../mcp/canonical.ts";
 import { sha256Hex } from "@t3flare/skills";
 import { previewAtCommit, viewSkill } from "../skills/api.ts";
@@ -109,15 +125,7 @@ import {
   openChangeSummary,
   outcomeOf,
 } from "./openChanges.ts";
-import {
-  askedByText,
-  changeText,
-  environmentItems,
-  extensionItems,
-  shownCallArgs,
-  shownSkills,
-  toolsItems,
-} from "./render.ts";
+import { askedByText, changeText, environmentItems, extensionItems, shownSkills, toolsItems } from "./render.ts";
 import { settingsToolOf } from "./tools.ts";
 import type { ChangeEntity, ChangeItem, ChangeView, PageReason, SettingsCallAnswer } from "./types.ts";
 
@@ -151,6 +159,16 @@ export interface SettingsServerDeps {
    * `workspaceActions.ts`, as the Settings page does. Without it both answer that they are not available here.
    */
   readonly workspaces?: WorkspaceActionsDeps;
+  /**
+   * Consumes a one-use T3 Code `secretRef` from the Environment DO's secret-request store (`secretRefs.ts`, #363).
+   * Required for `{ secretRef, prefix? }` inputs on secret Variables and secret Extension settings.
+   */
+  readonly consumeSecretRef?: SecretRefConsumer;
+  /**
+   * Resolves an own agent's calling thread id to its T3 `projectId` so `secretRef` consumption stays project-scoped
+   * and fails closed when the project cannot be established.
+   */
+  readonly threadProjectId?: (threadId: string) => string | undefined;
 }
 
 /** The status every write's result carries (plan D11's `structuredContent`; `waiting` is an Owner client's, M5). */
@@ -279,7 +297,8 @@ const getSettings = async (
 ): Promise<SettingsCallAnswer> => {
   if (args.entity === "harness") {
     const stored = deps.ops.store.load();
-    const resolved = resolveHarness(stored);
+    const extensions = deps.ops.extensions ?? EXTENSIONS;
+    const resolved = resolveHarness(stored, {}, extensions);
     const settingsEntry = mcpServersOf(stored)[SETTINGS_SERVER];
     return read({
       entity: "harness",
@@ -292,7 +311,7 @@ const getSettings = async (
       })),
       t3: { exposure: resolved.t3.exposure, tools: resolved.t3.tools, listed: deps.ops.store.lastT3Tools() ?? null },
       presets: OFFERED_PRESETS,
-      extensions: EXTENSIONS.map((entry) => ({
+      extensions: extensions.map((entry) => ({
         id: entry.id,
         title: entry.title,
         description: entry.description,
@@ -307,16 +326,21 @@ const getSettings = async (
                 : entry.guard === true
                   ? "a Guard: turning it on or off is asked"
                   : "off to on is asked; on to off is free",
-        settings: Object.entries(entry.settings).map(([key, setting]) => ({
-          key,
-          title: setting.title,
-          description: setting.description,
-          value: resolved.extensions[entry.id]?.settings[key],
-          schema: setting.schema,
-          tier: entry.guard === true ? "asked" : (setting.tier ?? "asked"),
-          // Where the Settings page shows it (ADR-0049 §6), so an agent can point the Owner to it.
-          ...disclosureReport({ extension: entry.id, key }),
-        })),
+        settings: Object.entries(entry.settings).map(([key, setting]) => {
+          const rawStored = stored.global.extensions?.[entry.id]?.settings?.[key];
+          const secretSet = isSecretField(setting.schema) && isSealedValue(rawStored);
+          return {
+            key,
+            title: setting.title,
+            description: setting.description,
+            value: resolved.extensions[entry.id]?.settings[key],
+            ...(isSecretField(setting.schema) ? { secret: true, ...(secretSet ? { valueRedacted: true } : {}) } : {}),
+            schema: setting.schema,
+            tier: entry.guard === true ? "asked" : (setting.tier ?? "asked"),
+            // Where the Settings page shows it (ADR-0049 §6), so an agent can point the Owner to it.
+            ...(extensions === EXTENSIONS ? disclosureReport({ extension: entry.id, key }) : {}),
+          };
+        }),
       })),
       settingsServer: {
         enabled: settingsEntry?.enabled ?? true,
@@ -460,15 +484,29 @@ const planExtension = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string
     ...(args.enabled === undefined ? {} : { enabled: args.enabled as boolean }),
     ...(settings === undefined ? {} : { settings }),
   };
+  const extensions = deps.ops.extensions ?? EXTENSIONS;
   const stored = deps.ops.store.load();
-  const applied = applyChange(stored, change);
+  const applied = applyChange(stored, change, extensions);
   if (!applied.ok) return { refused: applied.error };
+  // Secret extension settings hash by fingerprint (not IV/ciphertext), matching secret Variables in `planEnvironment`.
+  const normalizedSettings =
+    settings === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(settings).map(([key, value]) => [
+            key,
+            isSealedValue(value) ? { secret: true, fingerprint: value.fingerprint } : value,
+          ]),
+        );
   return {
     ...TARGET.extension,
-    verdict: tierOf({ entity: "extension", stored, change }),
-    normalized: { ...change },
-    describe: async () => extensionItems(stored, change),
-    run: async (options) => fromOutcome(changeExtension(deps.ops, change, options)),
+    verdict: tierOf({ entity: "extension", stored, change, extensions }),
+    normalized: {
+      ...change,
+      ...(normalizedSettings === undefined ? {} : { settings: normalizedSettings }),
+    },
+    describe: async () => extensionItems(stored, change, extensions),
+    run: async (options) => fromOutcome(await changeExtension(deps.ops, change, options, { sealedAtDoor: true })),
   };
 };
 
@@ -1428,27 +1466,363 @@ const runRead = async (
   }
 };
 
+type SealedWriteResult =
+  | { readonly ok: true; readonly args: Readonly<Record<string, unknown>> }
+  | { readonly ok: false; readonly status: "refused"; readonly error: string }
+  | { readonly ok: false; readonly status: "moved"; readonly error: string; readonly revision: number };
+
+const checkExpectedRevisionBeforeConsume = (
+  deps: SettingsServerDeps,
+  entity: "environment" | "harness",
+  args: Readonly<Record<string, unknown>>,
+): Extract<SealedWriteResult, { readonly ok: false }> | undefined => {
+  const expected = args.expectedRevision;
+  if (typeof expected !== "number" || !Number.isSafeInteger(expected) || expected < 0) {
+    return { ok: false, status: "refused", error: "expectedRevision is the revision you read, a whole number." };
+  }
+  const current = revisionOf(deps, entity);
+  if (expected !== current) {
+    return {
+      ok: false,
+      status: "moved",
+      revision: current,
+      error: `the ${entityName(entity)} settings are at revision ${current}, not ${expected}; read them again.`,
+    };
+  }
+  return undefined;
+};
+
+const resolveCallerProjectId = (
+  deps: SettingsServerDeps,
+  caller: EndpointCaller,
+  prefix: string,
+): { readonly ok: true; readonly projectId: string | undefined } | { readonly ok: false; readonly error: string } => {
+  if (deps.consumeSecretRef === undefined) return { ok: false, error: `${prefix}: secretRef is not available here` };
+  if (caller.door === "owner") return { ok: true, projectId: undefined };
+  const projectId = deps.threadProjectId?.(caller.thread);
+  if (projectId === undefined) {
+    return {
+      ok: false,
+      error: `${prefix}: A secretRef can only be used from a thread whose project is known.`,
+    };
+  }
+  return { ok: true, projectId };
+};
+
+const resolveAndSealEnvironment = async (
+  deps: SettingsServerDeps,
+  args: Readonly<Record<string, unknown>>,
+  caller: EndpointCaller,
+): Promise<SealedWriteResult> => {
+  const rawSettings = objectArg(args.settings);
+  if (rawSettings === undefined) return { ok: true, args };
+  const settings = withoutNulls(rawSettings);
+  if (!Object.hasOwn(settings, "variables")) return { ok: true, args: { ...args, settings } };
+  const entries = variableEntries(settings.variables);
+  if (entries === undefined) return { ok: true, args: { ...args, settings } };
+
+  const stored = deps.ops.store.loadEnvironment();
+  const hasSecretRef = entries.some((entry) => isRecord(entry) && isSecretRefObject(entry.value));
+  if (!hasSecretRef) {
+    const sealed = await sealVariablesIn(settings, stored, deps.ops.variableSealer);
+    return sealed.ok
+      ? { ok: true, args: { ...args, settings: sealed.settings } }
+      : { ok: false, status: "refused", error: sealed.error };
+  }
+
+  // Pre-validate every non-`variables` setting BEFORE consuming any one-use `secretRef`.
+  const nonVarEntries = Object.entries(settings).filter(([key]) => key !== "variables");
+  if (nonVarEntries.length > 0) {
+    const nonVarCheck = applyEnvironmentChange(stored, { settings: Object.fromEntries(nonVarEntries) });
+    if (!nonVarCheck.ok) return { ok: false, status: "refused", error: nonVarCheck.error };
+  }
+
+  const kept = new Map<string, SealedValue>();
+  for (const variable of fitStoredVariables(stored.settings.variables))
+    if (variable.sealed !== undefined) kept.set(variable.name, variable.sealed);
+
+  // Pre-validate every Variable entry and `secretRef` shape/eligibility BEFORE consuming any one-use ref.
+  const seenNames = new Set<string>();
+  const seenRefs = new Set<string>();
+  const refEntries = new Map<number, SecretRefInput>();
+  const problems: Array<string> = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (!isRecord(entry) || typeof entry.name !== "string") {
+      problems.push('a Variable is { "name": "NAME", "value": "value", "secret": false }');
+      continue;
+    }
+    const { name } = entry;
+    const quoted = JSON.stringify(name);
+    if (entry.sealed !== undefined) {
+      problems.push(`${quoted} gives a sealed value: give its value, or valueRedacted to keep the one stored`);
+      continue;
+    }
+    const nameProblem = variableNameProblem(name);
+    if (nameProblem !== undefined) {
+      problems.push(nameProblem);
+      continue;
+    }
+    if (seenNames.has(name)) {
+      problems.push(`${quoted} is listed twice`);
+      continue;
+    }
+    seenNames.add(name);
+    if (entry.secret !== undefined && typeof entry.secret !== "boolean") {
+      problems.push(`${quoted}'s secret is true or false`);
+      continue;
+    }
+    if (isSecretRefObject(entry.value)) {
+      if (entry.secret !== true) {
+        problems.push(`${quoted} is not secret: secretRef is only allowed on secret variables (set secret: true)`);
+        continue;
+      }
+      if (entry.valueRedacted === true) {
+        problems.push(`${quoted} cannot combine valueRedacted with secretRef`);
+        continue;
+      }
+      const parsed = parseSecretRefInput(entry.value);
+      if (!parsed.ok) {
+        problems.push(`${quoted}: ${parsed.error}`);
+        continue;
+      }
+      if (seenRefs.has(parsed.input.secretRef)) {
+        problems.push(`${quoted}: secretRef may only be used once`);
+        continue;
+      }
+      seenRefs.add(parsed.input.secretRef);
+      refEntries.set(index, parsed.input);
+      continue;
+    }
+    if (entry.secret === true) {
+      if (entry.valueRedacted === true) {
+        if (!kept.has(name))
+          problems.push(`${quoted} keeps a secret value, and none is stored under that name: give its value`);
+      } else if (typeof entry.value !== "string") {
+        problems.push(`${quoted}'s value must be text or { secretRef, prefix? }`);
+      } else {
+        const why =
+          variableValueProblem(name, entry.value) ??
+          (entry.value === "" ? `${quoted} is secret and has no value: give its value` : undefined);
+        if (why !== undefined) problems.push(why);
+      }
+      continue;
+    }
+    if (entry.valueRedacted === true) {
+      problems.push(`${quoted} is not secret: give its value`);
+    } else if (typeof entry.value !== "string") {
+      problems.push(`${quoted}'s value is not text`);
+    } else {
+      const why = variableValueProblem(name, entry.value);
+      if (why !== undefined) problems.push(why);
+    }
+  }
+  if (problems.length > 0) return { ok: false, status: "refused", error: `variables: ${problems.join("; ")}` };
+
+  const sealer = deps.ops.variableSealer;
+  if (sealer === undefined || !sealer.available) {
+    return {
+      ok: false,
+      status: "refused",
+      error:
+        "variables: this Environment has no credentials key (T3FLARE_CREDENTIALS_KEY), so it stores no secret Variable",
+    };
+  }
+  const project = resolveCallerProjectId(deps, caller, "variables");
+  if (!project.ok) return { ok: false, status: "refused", error: project.error };
+
+  const revisionProblem = checkExpectedRevisionBeforeConsume(deps, "environment", args);
+  if (revisionProblem !== undefined) return revisionProblem;
+
+  // All pre-checks passed: consume each one-use secretRef and seal immediately so plaintext never leaves this scope.
+  const out: Array<unknown> = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index] as Readonly<Record<string, unknown>> & { readonly name: string };
+    const refInput = refEntries.get(index);
+    if (refInput !== undefined) {
+      const consumed = await deps.consumeSecretRef!({
+        ref: refInput.secretRef,
+        ...(project.projectId === undefined ? {} : { projectId: project.projectId }),
+      });
+      if (!consumed.ok) {
+        return { ok: false, status: "refused", error: `variables: ${JSON.stringify(entry.name)}: ${consumed.error}` };
+      }
+      const resolved = (refInput.prefix ?? "") + consumed.value;
+      const why =
+        variableValueProblem(entry.name, resolved) ??
+        (resolved === "" ? `${JSON.stringify(entry.name)} is secret and has no value: give its value` : undefined);
+      if (why !== undefined) return { ok: false, status: "refused", error: `variables: ${why}` };
+      out.push({
+        name: entry.name,
+        value: "",
+        secret: true,
+        sealed: await sealer.seal(variableSecretLabelOf(entry.name), resolved),
+      });
+      continue;
+    }
+    if (entry.secret === true) {
+      if (entry.valueRedacted === true) {
+        out.push({ name: entry.name, value: "", secret: true, sealed: kept.get(entry.name)! });
+      } else {
+        out.push({
+          name: entry.name,
+          value: "",
+          secret: true,
+          sealed: await sealer.seal(variableSecretLabelOf(entry.name), entry.value as string),
+        });
+      }
+      continue;
+    }
+    out.push(entry);
+  }
+  return { ok: true, args: { ...args, settings: { ...settings, variables: out } } };
+};
+
+const resolveAndSealExtension = async (
+  deps: SettingsServerDeps,
+  rawArgs: Readonly<Record<string, unknown>>,
+  caller: EndpointCaller,
+): Promise<SealedWriteResult> => {
+  const args = withoutNulls(rawArgs);
+  const extension = stringArg(args, "extension");
+  if (extension === undefined) return { ok: true, args };
+  const rawSettings = args.settings === undefined ? undefined : objectArg(args.settings);
+  if (rawSettings === undefined) return { ok: true, args };
+  const settings = withoutNulls(rawSettings);
+  const extensions = deps.ops.extensions ?? EXTENSIONS;
+  const entry = extensions.find((candidate) => candidate.id === extension);
+  if (entry === undefined) return { ok: true, args };
+
+  // Pre-validate extension-level rules so bad enabled/locked inputs never burn a one-use secretRef.
+  if (entry.locked !== undefined)
+    return { ok: false, status: "refused", error: `${entry.id}: locked (${entry.locked})` };
+  if (args.enabled !== undefined && typeof args.enabled !== "boolean")
+    return { ok: false, status: "refused", error: "enabled is true or false" };
+  if (args.enabled !== undefined && entry.default === "always")
+    return { ok: false, status: "refused", error: `${entry.id}: cannot be turned off` };
+  if (args.enabled !== undefined && entry.tools !== undefined) {
+    return {
+      ok: false,
+      status: "refused",
+      error: `${entry.id}: on while any of its tools is not hidden; set its tools' Exposure instead`,
+    };
+  }
+
+  const seenRefs = new Set<string>();
+  const refFields = new Map<string, SecretRefInput>();
+  const problems: Array<string> = [];
+  let needsSealer = false;
+  for (const [key, rawValue] of Object.entries(settings)) {
+    const setting = Object.hasOwn(entry.settings, key) ? entry.settings[key] : undefined;
+    if (setting === undefined) {
+      problems.push(`${entry.id}.${key}: no such setting`);
+      continue;
+    }
+    if (!isSecretField(setting.schema)) {
+      if (isSecretRefObject(rawValue)) {
+        problems.push(`${entry.id}.${key} is not secret: secretRef is only allowed on secret settings`);
+        continue;
+      }
+      if (isSealedValue(rawValue)) {
+        problems.push(`${entry.id}.${key} is not secret: a sealed value is a secret's only`);
+        continue;
+      }
+      const why = fieldProblem(setting.schema, rawValue);
+      if (why !== undefined) problems.push(`${entry.id}.${key}: ${why}`);
+      continue;
+    }
+    if (isSealedValue(rawValue)) {
+      problems.push(`${entry.id}.${key} gives a sealed value: give its value instead`);
+      continue;
+    }
+    if (isSecretRefObject(rawValue)) {
+      const parsed = parseSecretRefInput(rawValue);
+      if (!parsed.ok) {
+        problems.push(`${entry.id}.${key}: ${parsed.error}`);
+        continue;
+      }
+      if (seenRefs.has(parsed.input.secretRef)) {
+        problems.push(`${entry.id}.${key}: secretRef may only be used once`);
+        continue;
+      }
+      seenRefs.add(parsed.input.secretRef);
+      refFields.set(key, parsed.input);
+      needsSealer = true;
+      continue;
+    }
+    if (typeof rawValue !== "string") {
+      problems.push(`${entry.id}.${key}: text or { secretRef, prefix? }`);
+      continue;
+    }
+    if (rawValue !== "") {
+      const why = secretTextProblem(setting.schema as { readonly maxLength?: number }, rawValue);
+      if (why !== undefined) problems.push(`${entry.id}.${key}: ${why}`);
+      else needsSealer = true;
+    }
+  }
+  if (problems.length > 0) return { ok: false, status: "refused", error: problems.join("; ") };
+
+  if (!needsSealer) return { ok: true, args };
+  const sealer = deps.ops.variableSealer;
+  if (sealer === undefined || !sealer.available) {
+    return {
+      ok: false,
+      status: "refused",
+      error: `${entry.id}: this Environment has no credentials key (T3FLARE_CREDENTIALS_KEY), so it stores no secret setting`,
+    };
+  }
+
+  let projectId: string | undefined;
+  if (refFields.size > 0) {
+    const project = resolveCallerProjectId(deps, caller, entry.id);
+    if (!project.ok) return { ok: false, status: "refused", error: project.error };
+    projectId = project.projectId;
+    const revisionProblem = checkExpectedRevisionBeforeConsume(deps, "harness", args);
+    if (revisionProblem !== undefined) return revisionProblem;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, rawValue] of Object.entries(settings)) {
+    const setting = entry.settings[key]!;
+    const refInput = refFields.get(key);
+    if (refInput !== undefined) {
+      const consumed = await deps.consumeSecretRef!({
+        ref: refInput.secretRef,
+        ...(projectId === undefined ? {} : { projectId }),
+      });
+      if (!consumed.ok) return { ok: false, status: "refused", error: `${entry.id}.${key}: ${consumed.error}` };
+      const resolved = (refInput.prefix ?? "") + consumed.value;
+      const why =
+        resolved === ""
+          ? "secret value may not be empty"
+          : secretTextProblem(setting.schema as { readonly maxLength?: number }, resolved);
+      if (why !== undefined) return { ok: false, status: "refused", error: `${entry.id}.${key}: ${why}` };
+      out[key] = await sealer.seal(extensionSecretLabelOf(entry.id, key), resolved);
+      continue;
+    }
+    if (isSecretField(setting.schema) && typeof rawValue === "string" && rawValue !== "") {
+      out[key] = await sealer.seal(extensionSecretLabelOf(entry.id, key), rawValue);
+      continue;
+    }
+    out[key] = rawValue;
+  }
+  return { ok: true, args: { ...args, settings: out } };
+};
+
 /**
- * A write's arguments with a `change_environment`'s secret Variables sealed (ADR-0046 §4), before anything logs, shows,
- * hashes, keeps or plans them: the Change page, an Open change's stored arguments and the audit entry hold a
- * secret's fingerprint, never its value. Every other write's arguments as given.
+ * Resolves `{ secretRef, prefix? }` inputs and seals secret Variables (`change_environment`) and secret Extension
+ * settings (`change_extension`) at the door, before anything logs, shows, hashes, keeps or plans them (ADR-0046 §4,
+ * issue #363). Every validation and revision check runs before any one-use `secretRef` is consumed.
  */
-const sealedArgs = async (
+const resolveAndSealArgs = async (
   deps: SettingsServerDeps,
   tool: string,
   args: Readonly<Record<string, unknown>>,
-): Promise<
-  | { readonly ok: true; readonly args: Readonly<Record<string, unknown>>; readonly shownArgs?: unknown }
-  | { readonly ok: false; readonly error: string }
-> => {
-  const rawSettings = tool === "change_environment" ? objectArg(args.settings) : undefined;
-  if (rawSettings === undefined) return { ok: true, args };
-  const settings = withoutNulls(rawSettings);
-  const stored = deps.ops.store.loadEnvironment();
-  const sealed = await sealVariablesIn(settings, stored, deps.ops.variableSealer);
-  if (!sealed.ok) return sealed;
-  const sealedArgs = { ...args, settings: sealed.settings };
-  return { ok: true, args: sealedArgs, shownArgs: shownCallArgs(tool, sealedArgs, stored) };
+  caller: EndpointCaller,
+): Promise<SealedWriteResult> => {
+  if (tool === "change_environment") return resolveAndSealEnvironment(deps, args, caller);
+  if (tool === "change_extension") return resolveAndSealExtension(deps, args, caller);
+  return { ok: true, args };
 };
 
 // ── Streamable HTTP MCP doors (`/_t3flare/mcp` for Owner clients and `/mcp/up/settings` for own agents) ───────────
@@ -1752,13 +2126,22 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
   };
   const barred = callerWriteBar(deps, caller);
   if (barred !== undefined) return refuse(barred.reason, barred.text);
-  const prepared = await prepareWrite(deps, tool, args, log);
+  const sealed = await resolveAndSealArgs(deps, tool, args, caller);
+  if (!sealed.ok) {
+    if (sealed.status === "moved") {
+      log("moved", { revision: sealed.revision });
+      return result(written("moved", `Not changed: ${sealed.error}`, { revision: sealed.revision }));
+    }
+    return refuse("invalid", `Not changed: ${scrubUrls(sealed.error)}`);
+  }
+  const sealedInput: OwnerCallInput = { ...input, args: sealed.args };
+  const prepared = await prepareWrite(deps, tool, sealed.args, log);
   if (prepared.kind === "result") return result(prepared.answer);
   const { planned, expected } = prepared;
   // Only an `asked` change waits for the owner (#364): a `free` narrowing change applies at once for t3flare's own
   // agents in every runtime mode outside plan (which `callerWriteBar` above already refused, with the modes the
   // Environment's own record tells), as it always has for an Owner client.
-  if (planned.verdict.tier !== "free") return ownerAsk(deps, input, planned, expected);
+  if (planned.verdict.tier !== "free") return ownerAsk(deps, sealedInput, planned, expected);
   // Off (0, the default, SPI-1386): never hit, and not counted.
   const applied = deps.changes.limits().appliedPerHour;
   const capKey = capKeyOf(caller.door, caller.key);
@@ -1771,7 +2154,7 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
     await applyFree(deps, {
       caller: ownerChangeCaller(caller),
       tool,
-      args,
+      args: sealed.args,
       planned,
       expected,
       actor: {
@@ -1817,19 +2200,7 @@ export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCa
     return { kind: "result", answer: readError(`${tool.name} is hidden by the owner.`) };
   }
   if (tool.class === "write") {
-    const sealed = await sealedArgs(deps, tool.name, input.args);
-    if (!sealed.ok) {
-      deps.log?.({
-        t3flare: "settings-refused",
-        via: "mcp",
-        ...callerLog(input.caller),
-        tool: input.tool,
-        outcome: "refused",
-        reason: "invalid",
-      });
-      return { kind: "result", answer: written("refused", `Not changed: ${sealed.error}`) };
-    }
-    return ownerWrite(deps, { ...input, args: sealed.args });
+    return ownerWrite(deps, input);
   }
   const limited = readLimit(deps, ownerReader(deps, input.caller), tool.name);
   if (limited !== undefined) return { kind: "result", answer: limited };

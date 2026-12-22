@@ -16,7 +16,11 @@ import {
   applyMcpChange,
   digestOf,
   type EnvironmentKey,
+  type ExtensionEntry,
+  EXTENSIONS,
   type HarnessChange,
+  isSealedValue,
+  isSecretField,
   type McpChange,
   resolveEnvironment,
   resolveHarness,
@@ -32,7 +36,7 @@ import {
 import type { ValueSealer } from "../credentials/sealed.ts";
 import { SKILLS_WRITE_ROUTES, skillsChange, type SkillsAnswer, type SkillsApiDeps } from "../skills/api.ts";
 import type { AuditActor, AuditEntry, HarnessStore } from "./store.ts";
-import { type Sealing, sealVariablesIn } from "./variableSeal.ts";
+import { sealExtensionSettingsIn, type Sealing, sealVariablesIn } from "./variableSeal.ts";
 
 /** What every Settings change runs over. */
 export interface OpsDeps {
@@ -42,6 +46,8 @@ export interface OpsDeps {
    * change that sets a secret value is refused; one that keeps the stored values still applies.
    */
   readonly variableSealer?: ValueSealer;
+  /** Override the extension registry (defaults to `EXTENSIONS`; used by tests for secret extension settings). */
+  readonly extensions?: ReadonlyArray<ExtensionEntry>;
   /** The Environment skills (SPI-1148): their store and GitHub reads. */
   readonly skills?: Omit<SkillsApiDeps, "caller" | "now" | "expectedRevision">;
   /**
@@ -106,14 +112,46 @@ const audit = (
   entry: Omit<AuditEntry, keyof AuditActor | "at"> & { readonly at?: number },
 ) => deps.store.audit({ ...actor, ...entry, at: entry.at ?? deps.now() });
 
+/** One extension's stored state as an audit entry keeps it: secret settings redacted to fingerprint only (never ciphertext or plaintext). */
+const extensionAuditView = (
+  extensionId: string,
+  state: { readonly enabled?: boolean; readonly settings?: Readonly<Record<string, unknown>> } | undefined,
+  extensionsList: ReadonlyArray<ExtensionEntry>,
+): unknown => {
+  if (state === undefined) return null;
+  if (state.settings === undefined) return state;
+  const entry = extensionsList.find((candidate) => candidate.id === extensionId);
+  const settings = Object.fromEntries(
+    Object.entries(state.settings).map(([key, value]) => {
+      const setting = entry !== undefined && Object.hasOwn(entry.settings, key) ? entry.settings[key] : undefined;
+      if (isSealedValue(value) || (setting !== undefined && isSecretField(setting.schema) && value !== "")) {
+        return [
+          key,
+          {
+            secret: true,
+            valueRedacted: true,
+            ...(isSealedValue(value) ? { fingerprint: value.fingerprint } : {}),
+          },
+        ];
+      }
+      return [key, value];
+    }),
+  );
+  return { ...state, settings };
+};
+
 /** One extension's switch or settings (ADR-0026): validated against its registry entry, it bumps the Harness revision. */
-export const changeExtension = (
+export const changeExtension = async (
   deps: OpsDeps,
   change: HarnessChange,
   options: OpOptions,
-): Outcome<{ revision: number; resolved: ReturnType<typeof resolveHarness> }> => {
+  sealing: Sealing = {},
+): Promise<Outcome<{ revision: number; resolved: ReturnType<typeof resolveHarness> }>> => {
   const before = deps.store.load();
-  const applied = applyChange(before, change);
+  const extensions = deps.extensions ?? EXTENSIONS;
+  const sealed = await sealExtensionSettingsIn(change, before, deps.variableSealer, sealing, extensions);
+  if (!sealed.ok) return refuse(400, sealed.error);
+  const applied = applyChange(before, sealed.change, extensions);
   if (!applied.ok) return refuse(400, applied.error);
   const stale = moved("Harness", before.revision, options.expectedRevision);
   if (stale !== undefined) return stale;
@@ -122,10 +160,10 @@ export const changeExtension = (
     entity: "harness",
     action: "extension.change",
     target: change.extension,
-    before: before.global.extensions?.[change.extension] ?? null,
-    after: applied.harness.global.extensions?.[change.extension] ?? null,
+    before: extensionAuditView(change.extension, before.global.extensions?.[change.extension], extensions),
+    after: extensionAuditView(change.extension, applied.harness.global.extensions?.[change.extension], extensions),
   });
-  return { ok: true, revision: applied.harness.revision, resolved: resolveHarness(applied.harness) };
+  return { ok: true, revision: applied.harness.revision, resolved: resolveHarness(applied.harness, {}, extensions) };
 };
 
 /**

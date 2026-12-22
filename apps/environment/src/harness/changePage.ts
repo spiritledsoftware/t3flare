@@ -5,7 +5,7 @@
 //
 // It is the only place a header value is typed for an agent's change, and the only place a sign-in's authorization URL
 // goes (in the POST's own answer, to this page's script): ADR-0035, O8.
-import type { StoredEnvironment } from "@t3flare/harness-registry";
+import type { StoredEnvironment, StoredHarness } from "@t3flare/harness-registry";
 
 import { type ChangeRecord, type ClosedBy, durationText } from "../settings/changes.ts";
 import {
@@ -183,7 +183,12 @@ export const renderGonePage = (csrf: string, keptMs: number): string =>
  */
 export const renderChangePage = (
   record: ChangeRecord,
-  input: { readonly csrf: string; readonly now: number; readonly environment?: StoredEnvironment },
+  input: {
+    readonly csrf: string;
+    readonly now: number;
+    readonly environment?: StoredEnvironment;
+    readonly harness?: StoredHarness;
+  },
 ): string => {
   const view = record.shown;
   const open = record.state === "open";
@@ -245,7 +250,7 @@ export const renderChangePage = (
 ${lines}
 <section class="group" aria-label="What changes">${items === "" ? '<div class="change-block"><p class="desc">Nothing to show.</p></div>' : items}</section>
 <section class="group" aria-label="Why it waits"><div class="change-block"><h3>Why it waits for you</h3><ul>${reasons}</ul></div></section>
-<section class="group" aria-label="The agent's call"><div class="change-block"><h3>The call</h3><pre class="text">${visibleHtml(`settings: ${record.tool}\n${JSON.stringify(shownCallArgs(record.tool, record.args, input.environment), null, 2)}`)}</pre></div></section>
+<section class="group" aria-label="The agent's call"><div class="change-block"><h3>The call</h3><pre class="text">${visibleHtml(`settings: ${record.tool}\n${JSON.stringify(shownCallArgs(record.tool, record.args, input.environment, input.harness), null, 2)}`)}</pre></div></section>
 ${answer}
 ${foot}`;
 };

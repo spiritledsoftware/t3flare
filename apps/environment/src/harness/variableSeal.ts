@@ -3,14 +3,20 @@
 // for a Workspace DO's Container start (`environmentDO.ts`'s `environmentSettings()`). The settings value, the audit log,
 // the Change page, an Open change's arguments and every read hold a secret's fingerprint, never its value.
 import {
+  type ExtensionEntry,
+  EXTENSIONS,
   fitStoredVariables,
+  type HarnessChange,
   isRecord,
   isSealedValue,
+  isSecretField,
   readVariable,
   type ResolvedEnvironment,
   resolveEnvironment,
   type SealedValue,
+  secretTextProblem,
   type StoredEnvironment,
+  type StoredHarness,
   type Variable,
   variableEntries,
   variableNameProblem,
@@ -18,9 +24,14 @@ import {
 } from "@t3flare/harness-registry";
 
 import type { ValueSealer } from "../credentials/sealed.ts";
+import { isSecretRefObject } from "../settings/secretRefs.ts";
 
 /** What a secret Variable's value is sealed under: its name, so a sealed value moved to another name does not open. */
-const labelOf = (name: string): string => `t3flare/variables/${name}`;
+export const variableSecretLabelOf = (name: string): string => `t3flare/variables/${name}`;
+
+/** What a secret Extension setting's value is sealed under: extension id and key, so it cannot be moved across fields. */
+export const extensionSecretLabelOf = (extensionId: string, key: string): string =>
+  `t3flare/extensions/${extensionId}/${key}`;
 
 /**
  * Whether a change's sealed values were sealed by the Settings server's door: only its replay of an Open change says
@@ -65,6 +76,12 @@ export const sealVariablesIn = async (
       continue;
     }
     if (!isRecord(entry) || entry.secret !== true || typeof entry.name !== "string") {
+      if (isRecord(entry) && typeof entry.name === "string" && isSecretRefObject(entry.value)) {
+        problems.push(
+          `${JSON.stringify(entry.name)} is not secret: secretRef is only allowed on secret variables (set secret: true)`,
+        );
+        continue;
+      }
       out.push(entry);
       continue;
     }
@@ -74,7 +91,7 @@ export const sealVariablesIn = async (
       const opens =
         isSealedValue(entry.sealed) &&
         sealer !== undefined &&
-        (await sealer.open(labelOf(name), entry.sealed)) !== undefined;
+        (await sealer.open(variableSecretLabelOf(name), entry.sealed)) !== undefined;
       if (opens) out.push({ name, value: "", secret: true, sealed: entry.sealed });
       else problems.push(`${quoted}'s sealed value does not open here: give its value`);
       continue;
@@ -84,6 +101,10 @@ export const sealVariablesIn = async (
       if (sealed === undefined)
         problems.push(`${quoted} keeps a secret value, and none is stored under that name: give its value`);
       else out.push({ name, value: "", secret: true, sealed });
+      continue;
+    }
+    if (isSecretRefObject(entry.value)) {
+      problems.push(`${quoted}: secretRef is only supported through the Settings MCP server`);
       continue;
     }
     if (typeof entry.value !== "string") {
@@ -107,7 +128,7 @@ export const sealVariablesIn = async (
         error:
           "variables: this Environment has no credentials key (T3FLARE_CREDENTIALS_KEY), so it stores no secret Variable",
       };
-    out.push({ name, value: "", secret: true, sealed: await sealer.seal(labelOf(name), entry.value) });
+    out.push({ name, value: "", secret: true, sealed: await sealer.seal(variableSecretLabelOf(name), entry.value) });
   }
   if (problems.length > 0) return { ok: false, error: `variables: ${problems.join("; ")}` };
   return { ok: true, settings: { ...settings, variables: out } };
@@ -128,7 +149,7 @@ export const openVariables = async (
       variables.push({ name: variable.name, value: variable.value, secret: variable.secret });
       continue;
     }
-    const value = await sealer?.open(labelOf(variable.name), variable.sealed);
+    const value = await sealer?.open(variableSecretLabelOf(variable.name), variable.sealed);
     if (value === undefined) unreadable.push(variable.name);
     else variables.push({ name: variable.name, value, secret: true });
   }
@@ -148,7 +169,7 @@ export const readVariables = async (
     fitStoredVariables(stored.settings.variables).map(async (variable) => {
       const read = readVariable(variable);
       if (variable.sealed === undefined) return read;
-      const opens = (await sealer?.open(labelOf(variable.name), variable.sealed)) !== undefined;
+      const opens = (await sealer?.open(variableSecretLabelOf(variable.name), variable.sealed)) !== undefined;
       return opens ? read : { ...read, unreadable: true as const };
     }),
   );
@@ -161,3 +182,91 @@ export const resolvedForRead = async (
   ...resolveEnvironment(stored),
   variables: await readVariables(stored, sealer),
 });
+
+/**
+ * `change` (a Harness extension change) with each secret setting (`schema.type === "text" && schema.secret === true`)
+ * sealed under `t3flare/extensions/<ext>/<key>`. Rejects raw sealed values from outside (only `sealing.sealedAtDoor`
+ * keeps an already-sealed value that opens under its extension/key label) and rejects `secretRef` objects on non-secret
+ * fields or outside the Settings MCP door.
+ */
+export const sealExtensionSettingsIn = async (
+  change: HarnessChange,
+  _stored: StoredHarness,
+  sealer: ValueSealer | undefined,
+  sealing: Sealing = {},
+  extensionsList: ReadonlyArray<ExtensionEntry> = EXTENSIONS,
+): Promise<{ readonly ok: true; readonly change: HarnessChange } | { readonly ok: false; readonly error: string }> => {
+  if (change.settings === undefined) return { ok: true, change };
+  const entry = extensionsList.find((candidate) => candidate.id === change.extension);
+  if (entry === undefined) return { ok: true, change };
+  const out: Record<string, unknown> = {};
+  const problems: Array<string> = [];
+  for (const [key, rawValue] of Object.entries(change.settings)) {
+    const setting = Object.hasOwn(entry.settings, key) ? entry.settings[key] : undefined;
+    if (setting === undefined) {
+      out[key] = rawValue;
+      continue;
+    }
+    if (!isSecretField(setting.schema)) {
+      if (isSealedValue(rawValue)) {
+        problems.push(`${entry.id}.${key} is not secret: a sealed value is a secret's only`);
+        continue;
+      }
+      if (isSecretRefObject(rawValue)) {
+        problems.push(`${entry.id}.${key} is not secret: secretRef is only allowed on secret settings`);
+        continue;
+      }
+      out[key] = rawValue;
+      continue;
+    }
+    if (isSealedValue(rawValue)) {
+      if (sealing.sealedAtDoor !== true) {
+        problems.push(`${entry.id}.${key} gives a sealed value: give its value instead`);
+        continue;
+      }
+      const opens =
+        sealer !== undefined && (await sealer.open(extensionSecretLabelOf(entry.id, key), rawValue)) !== undefined;
+      if (opens) out[key] = rawValue;
+      else problems.push(`${entry.id}.${key}'s sealed value does not open here: give its value`);
+      continue;
+    }
+    if (isSecretRefObject(rawValue)) {
+      problems.push(`${entry.id}.${key}: secretRef is only supported through the Settings MCP server`);
+      continue;
+    }
+    if (typeof rawValue !== "string") {
+      problems.push(`${entry.id}.${key}: text or { secretRef, prefix? }`);
+      continue;
+    }
+    if (rawValue === "") {
+      out[key] = "";
+      continue;
+    }
+    const why = secretTextProblem(setting.schema as { readonly maxLength?: number }, rawValue);
+    if (why !== undefined) {
+      problems.push(`${entry.id}.${key}: ${why}`);
+      continue;
+    }
+    if (sealer === undefined || !sealer.available) {
+      return {
+        ok: false,
+        error: `${entry.id}.${key}: this Environment has no credentials key (T3FLARE_CREDENTIALS_KEY), so it stores no secret setting`,
+      };
+    }
+    out[key] = await sealer.seal(extensionSecretLabelOf(entry.id, key), rawValue);
+  }
+  if (problems.length > 0) return { ok: false, error: problems.join("; ") };
+  return { ok: true, change: { ...change, settings: out } };
+};
+
+/** Opens one stored secret extension setting using the Stage's credentials key, or undefined if unset/unreadable. */
+export const openExtensionSecret = async (
+  extensionId: string,
+  key: string,
+  stored: StoredHarness,
+  sealer: ValueSealer | undefined,
+): Promise<string | undefined> => {
+  const raw = stored.global.extensions?.[extensionId]?.settings?.[key];
+  if (!isSealedValue(raw)) return undefined;
+  return sealer?.open(extensionSecretLabelOf(extensionId, key), raw);
+};

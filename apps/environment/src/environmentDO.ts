@@ -78,6 +78,7 @@ import type { SkillsApiDeps } from "./skills/api.ts";
 import type { SettingsMcpCaller } from "./settings/caller.ts";
 import type { OwnerClients } from "./settings/clients.ts";
 import type { ChangeState } from "./settings/changes.ts";
+import { makeSecretRefConsumer, type SecretRefConsumer, threadProjectIdFrom } from "./settings/secretRefs.ts";
 import type { SettingsServerDeps } from "./settings/server.ts";
 import { githubReader, readAccessFor } from "./skills/contents.ts";
 import { type SkillStore, skillStore } from "./skills/store.ts";
@@ -206,6 +207,8 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   readonly #sockets: HibernatingSocketHub;
   /** The Owner clients' table (settings/clients.ts), one per instance so its DDL runs once, not per request. */
   #ownerClients: OwnerClients | undefined;
+  /** Serialized one-use T3 Code `secretRef` consumer over this DO's KV storage (issue #363). */
+  #secretRefConsumer: SecretRefConsumer | undefined;
   /** SPI-1389: CLI agents' parked cards, in this object's SQLite (lazy so idle WS wakes do zero SQLite/KV work). */
   #parked: ParkedCards | undefined;
   /** SPI-1404: the runs that bring parked change cards in line with their closed changes, one at a time. */
@@ -1036,6 +1039,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       changeClosed: (id, state) => this.#parkedChangeClosed(id, state),
       // `list_workspaces` and `purge_workspace` (ADR-0044 §5): the Settings page's reads and acts.
       workspaces: (await this.workspacesApi()).deps,
+      // Issue #363: serialized one-use `secretRef` consumption from DO KV, project-scoped per calling thread.
+      consumeSecretRef: (this.#secretRefConsumer ??= makeSecretRefConsumer(this.ctx.storage, () => Date.now())),
+      threadProjectId: threadProjectIdFrom(this.ctx.storage.sql),
     };
   }
 

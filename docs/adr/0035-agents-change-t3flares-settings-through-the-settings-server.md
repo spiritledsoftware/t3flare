@@ -402,3 +402,21 @@ owner-only answer, single-answer atomicity, the revision CAS, secret sealing, th
 4. **A decline refuses only the state it refused.** The Declined repeat ignores a decline once the entity's revision has
    moved since the change was asked, so a legitimate retry against the new state is not stuck behind the old refusal.
    The Workspaces' and the Base snapshot's revision never moves, so a declined Purge or Rebuild keeps its repeat.
+
+## Refinement (#363, 2026-12-22): T3 Code `secretRef` inputs on secret Variables and secret Extension settings
+
+Agents can pass `{ secretRef, prefix? }` (matching stock `t3_mcp_server_update`) for secret Environment variables
+(`change_environment`, `settings.variables` entries with `secret: true`) and secret Extension settings
+(`change_extension`, text settings flagged `secret: true` in `@t3flare/harness-registry`):
+
+1. **Sanctioned one-use resolution.** The Settings server consumes each `secret-ref:<hex32>` directly from the
+   Environment DO's `ServerSecretStore` KV namespace (`t3flare/secret/secret-request-<hex32>`) under a per-DO
+   serialization lock, enforcing the `secret-ref:[0-9a-f]{32}` format, 24 h TTL, atomic one-use deletion (failing closed
+   on deletion error or concurrent consumption), and `projectId` binding for own-agent callers (derived from the calling
+   thread's projection row, failing closed when unknown so no thread can consume another project's ref).
+2. **Pre-validation before consumption, immediate sealing, and redaction.** Access checks, plan mode, schema/field
+   eligibility, credentials-key availability, and `expectedRevision` are validated before consuming any one-use ref.
+   After optional `prefix` concatenation, the resolved plaintext is sealed immediately via `variableSeal` (AAD-bound to
+   the variable name or extension/key) before planning, hashing, Open change storage, or audit logging; `applyOpenChange`
+   applies the already-sealed value without re-consuming the ref. Direct string values remain accepted for `native` and
+   external Owner clients, and `{ secretRef }` is refused on non-secret fields.

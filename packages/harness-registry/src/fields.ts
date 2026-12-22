@@ -1,6 +1,12 @@
 // A setting's schema and its validation, shared by the Harness settings' extension registry (index.ts) and the
 // Environment settings (environment.ts): the panel renders a form from each and the API validates against it.
-import { normalizeVariables, type StoredVariable, variablesProblem } from "./variables.ts";
+import {
+  isSealedValue,
+  normalizeVariables,
+  type SealedValue,
+  type StoredVariable,
+  variablesProblem,
+} from "./variables.ts";
 
 /** A setting's schema: the JSON Schema subset the panel renders as a form and the API validates against. */
 export type FieldSchema =
@@ -41,9 +47,16 @@ export type FieldSchema =
   /**
    * Free text (SPI-1058: guardian's rules and policy, typed as pi-guardian's menu takes them); `multiline` is a text area.
    * `maxLength`, in characters, only where a constraint sets one; without it the value that stores the setting bounds it
-   * (SPI-1368).
+   * (SPI-1368). `secret`: stored sealed with the Stage's credentials key (ADR-0046), never read back in clear, and
+   * accepts `{ secretRef, prefix? }` on the Settings MCP server.
    */
-  | { readonly type: "text"; readonly maxLength?: number; readonly default: string; readonly multiline?: boolean }
+  | {
+      readonly type: "text";
+      readonly maxLength?: number;
+      readonly default: string;
+      readonly multiline?: boolean;
+      readonly secret?: true;
+    }
   /**
    * The text of a file a Container gets (SPI-1150: the Global mise config): at most `maxBytes` of UTF-8, no NUL, line
    * ends stored as LF (`normalizeField`). The panel renders it as a monospace text area without `maxlength`, which would
@@ -73,6 +86,21 @@ export type EnvironmentFieldSchema =
     };
 
 export type SettingValue = boolean | number | string;
+
+/** A Harness extension setting value as stored: a plain setting value, or a sealed secret (`secret: true`). */
+export type StoredSettingValue = SettingValue | SealedValue;
+
+/** Whether `schema` is a secret text setting, stored sealed and never read back in clear. */
+export const isSecretField = (schema: EnvironmentFieldSchema): boolean =>
+  schema.type === "text" && schema.secret === true;
+
+/** Why plaintext `value` does not fit a secret text setting's constraints (never quotes `value`), or undefined. */
+export const secretTextProblem = (schema: { readonly maxLength?: number }, value: string): string | undefined => {
+  if (value.includes("\u0000")) return "contains a NUL character";
+  return schema.maxLength === undefined || value.length <= schema.maxLength
+    ? undefined
+    : `text of at most ${schema.maxLength} characters`;
+};
 
 /**
  * A value an Environment setting may hold: a Harness setting's, or a set of Variables (SPI-1152; ADR-0046's list, or the
@@ -178,6 +206,10 @@ export const fieldProblem = (schema: EnvironmentFieldSchema, value: unknown): st
         ? `one of ${schema.values.join(", ")}`
         : `one of ${schema.values.join(", ")}, or a whole number of at least ${schema.integers.minimum}`;
     case "text":
+      if (schema.secret === true) {
+        if (value === "") return undefined;
+        return isSealedValue(value) ? undefined : "a sealed secret value";
+      }
       if (typeof value !== "string") return "text";
       return schema.maxLength === undefined || value.length <= schema.maxLength
         ? undefined

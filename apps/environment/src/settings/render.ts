@@ -13,11 +13,13 @@ import {
   resolveTools,
   type ToolsChange,
   type EnvironmentKey,
+  type ExtensionEntry,
   EXTENSIONS,
   fitVariables,
   type HarnessChange,
   isRecord,
   isSealedValue,
+  isSecretField,
   mcpServersOf,
   movedLimits,
   ownEntry,
@@ -63,12 +65,13 @@ const textual = (schema: { readonly type: string; readonly multiline?: boolean }
 export const extensionItems = (
   stored: StoredHarness,
   change: HarnessChange,
+  extensionsList: ReadonlyArray<ExtensionEntry> = EXTENSIONS,
 ): { readonly items: Array<ChangeItem>; readonly lines: Array<string> } => {
-  const entry = EXTENSIONS.find((each) => each.id === change.extension);
+  const entry = extensionsList.find((each) => each.id === change.extension);
   const items: Array<ChangeItem> = [];
   const lines: Array<string> = [];
   if (entry === undefined) return { items, lines };
-  const current = resolveHarness(stored).extensions[entry.id];
+  const current = resolveHarness(stored, {}, extensionsList).extensions[entry.id];
   if (change.enabled !== undefined && change.enabled !== current?.enabled) {
     items.push({
       kind: "scalar",
@@ -81,9 +84,23 @@ export const extensionItems = (
   }
   for (const [key, after] of Object.entries(change.settings ?? {})) {
     const setting = ownEntry(entry.settings, key);
-    const before = current?.settings[key];
-    if (setting === undefined || before === after) continue;
+    if (setting === undefined) continue;
     const name = `${entry.id}.${key}`;
+    if (isSecretField(setting.schema)) {
+      const rawBefore = stored.global.extensions?.[entry.id]?.settings?.[key];
+      const hadSecret = isSealedValue(rawBefore);
+      if (!hadSecret && after === "") continue;
+      if (hadSecret && isSealedValue(after) && rawBefore.fingerprint === after.fingerprint) continue;
+      items.push({
+        kind: "scalar",
+        name,
+        before: hadSecret ? "secret, set" : "unset",
+        after: isSealedValue(after) ? (hadSecret ? "secret, changed" : "secret, set") : "unset",
+      });
+      continue;
+    }
+    const before = current?.settings[key];
+    if (before === after) continue;
     items.push(
       textual(setting.schema)
         ? { kind: "text", name, before: asText(before), after: asText(after) }
@@ -126,10 +143,28 @@ export const toolsItems = (
 
 /**
  * A Settings call's arguments as a card and the Change page print them (ADR-0046): a `change_environment`'s secret
- * Variable, sealed at the door or kept by `valueRedacted`, as "secret, set", or "secret, changed" when `stored` holds
+ * Variable or a `change_extension`'s sealed secret setting as "secret, set", or "secret, changed" when stored holds
  * another value under its name; never its value or its sealed value. Every other call's arguments as given.
  */
-export const shownCallArgs = (tool: string, args: unknown, stored?: StoredEnvironment): unknown => {
+export const shownCallArgs = (
+  tool: string,
+  args: unknown,
+  stored?: StoredEnvironment,
+  storedHarness?: StoredHarness,
+): unknown => {
+  if (tool === "change_extension" && isRecord(args) && isRecord(args.settings)) {
+    const extId = typeof args.extension === "string" ? args.extension : "";
+    const beforeSettings = storedHarness?.global.extensions?.[extId]?.settings;
+    const settings = Object.fromEntries(
+      Object.entries(args.settings).map(([key, value]) => {
+        if (!isSealedValue(value)) return [key, value];
+        const prior = beforeSettings?.[key];
+        const changed = isSealedValue(prior) && prior.fingerprint !== value.fingerprint;
+        return [key, changed ? "secret, changed" : "secret, set"];
+      }),
+    );
+    return { ...args, settings };
+  }
   if (
     tool !== "change_environment" ||
     !isRecord(args) ||

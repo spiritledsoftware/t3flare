@@ -6,6 +6,7 @@ import {
   CARD_WAIT_MS,
   type ElicitationMode,
   EMPTY_HARNESS,
+  type ExtensionEntry,
   type SettingsServerLimits,
   settingsServerElicitationModeOf,
   settingsServerLimitsOf,
@@ -99,6 +100,12 @@ export interface FixtureOptions {
   readonly panelStatus?: boolean;
   /** Told each Open change's close, as the Environment DO is (SPI-1404). */
   readonly changeClosed?: SettingsServerDeps["changeClosed"];
+  /** Override the extension registry (tests for secret extension settings). */
+  readonly extensions?: ReadonlyArray<ExtensionEntry>;
+  /** One-use `secretRef` consumer (issue #363). */
+  readonly consumeSecretRef?: SettingsServerDeps["consumeSecretRef"];
+  /** Resolves an own agent's calling thread id to its T3 `projectId` (issue #363). */
+  readonly threadProjectId?: SettingsServerDeps["threadProjectId"];
 }
 
 export const agentEndpointCallerOf = (caller: OwnCaller): AgentEndpointCaller => {
@@ -159,7 +166,13 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
     () => settingsServerElicitationModeOf(store.load()),
   );
   let deps: SettingsServerDeps = {
-    ops: { store, variableSealer, skills, now: () => now },
+    ops: {
+      store,
+      variableSealer,
+      skills,
+      now: () => now,
+      ...(options.extensions === undefined ? {} : { extensions: options.extensions }),
+    },
     // As the Environment DO wires it: a Durable thread's modes are the adapter's record, a CLI's its live session's.
     modes: (caller) =>
       caller.thread === undefined ? undefined : (durableModes(caller.thread) ?? cliThreadState(caller.thread)),
@@ -171,6 +184,8 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
     log: (event) => void logs.push(event),
     ...(options.workspaces === undefined ? {} : { workspaces: options.workspaces }),
     ...(options.changeClosed === undefined ? {} : { changeClosed: options.changeClosed }),
+    ...(options.consumeSecretRef === undefined ? {} : { consumeSecretRef: options.consumeSecretRef }),
+    ...(options.threadProjectId === undefined ? {} : { threadProjectId: options.threadProjectId }),
   };
   const durable = (thread = "thread-d", runtimeMode = "approval-required", interactionMode = "default"): OwnCaller => {
     noteDurableModes(thread, { runtimeMode, interactionMode }, modesOwner);

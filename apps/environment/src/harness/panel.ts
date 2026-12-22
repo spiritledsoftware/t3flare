@@ -462,6 +462,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
               csrf,
               now: deps.now?.() ?? Date.now(),
               environment: deps.store.loadEnvironment(),
+              harness: deps.store.load(),
             });
       return new Response(html, {
         status: record === undefined ? 404 : 200,
@@ -694,7 +695,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     return refused(400, "the body is one change: { extension, enabled?, settings? }");
   const decoded = decodeHarnessChange(changeOf(body));
   if (!decoded.ok) return refused(400, `the body is one change: { extension, enabled?, settings? }: ${decoded.error}`);
-  return answer(changeExtension(ops, decoded.change, options));
+  return answer(await changeExtension(ops, decoded.change, options));
 };
 
 /**
