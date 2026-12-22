@@ -215,7 +215,7 @@ import { scrollbackStore } from "./agentScrollback.ts";
 import { AgentTerminals, type ForgottenExit } from "./agentTerminals.ts";
 import { workspacePrompts, workspaceSkills } from "./skills.ts";
 import { mountWithFallback, skillSetMount, skillSetStore } from "./skillSet.ts";
-import { keepPriorSkills } from "./skillSetWait.ts";
+import { keepPriorSkills, type LegacySkillsSweepState, sweepLegacySkillsMount } from "./skillSetWait.ts";
 import { awaitContainerCopy, type TakeAnswer, takeSkillSet } from "./skillSetTake.ts";
 import { ContainerGate } from "./containerGate.ts";
 import { endTerminalsPastHolds, type AppliedHolds } from "./terminalHolds.ts";
@@ -410,7 +410,7 @@ const LAST_CAPTURE_KEY = "t3flare:last-capture";
 const SUBMODULE_HINT_KEY = "t3flare:submodule-hint";
 /** Where Environment skills were mounted before #362 (SPI-1148's flat mount): a root no Workspace defines since. */
 const LEGACY_SKILLS_MOUNT = "/workspace/.agents/skills";
-/** One KV flag: the legacy mount's VFS entries have been swept (#362); absent, the sweep runs again. */
+/** Durable state of the legacy mount sweep (#362): `"pending"` while in flight, `"done"` (or legacy `true`) once swept. */
 const LEGACY_SKILLS_SWEPT_KEY = "t3flare:skills:legacy-mount-swept";
 /** Cached `repoFileSizes` for `REPO_ROOT`, keyed by the repo revision so cold wakes skip full VFS tree walks. */
 const REPO_SIZES_KEY = "t3flare:repo-sizes";
@@ -1372,30 +1372,35 @@ export class WorkspaceDO extends ContainerHost {
    * Sweeps what the pre-#362 mount left (SPI-1148's `/workspace/.agents/skills`, a root no Workspace defines since
    * #362): its `_vfs_mounts` row and the files under it, so the flat mount's skills stop being synced to Containers
    * and read up-walk — the leak #362 closes. Nothing real sits there: a Workspace's repo is at `/workspace/repo`, and
-   * what the Workspace itself had there was moved aside long before (keepPriorSkills). Once ever, by a KV flag; a
-   * failure is swept again by the next call. The row is deleted before the files so the path is ordinary VFS, though a
-   * warm isolate's read-only-mount cache may still refuse the removal until it restarts.
+   * what the Workspace itself had there was moved aside long before (keepPriorSkills). Persists `"pending"` before
+   * deleting `_vfs_mounts` and only marks `"done"` after `fs.rm` succeeds, so a failed `fs.rm` (e.g. transient EROFS
+   * on a warm isolate) or an isolate crash still retries `fs.rm` on the next call.
    */
   async #sweepLegacySkillsMount(): Promise<void> {
-    this.#legacySkillsSwept ??= (async () => {
-      if (this.ctx.storage.kv.get<boolean>(LEGACY_SKILLS_SWEPT_KEY) === true) return;
-      let mounted = false;
-      try {
-        mounted =
-          this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", LEGACY_SKILLS_MOUNT).toArray().length >
-          0;
-      } catch {
-        // A computer with no such table predates mounts entirely: nothing to sweep.
-      }
-      if (mounted) {
-        console.warn(JSON.stringify({ t3flare: "skills-legacy-mount-swept", workspace: this.#workspaceId() ?? null }));
+    this.#legacySkillsSwept ??= sweepLegacySkillsMount({
+      state: () => this.ctx.storage.kv.get<LegacySkillsSweepState>(LEGACY_SKILLS_SWEPT_KEY),
+      setState: (state) => this.ctx.storage.kv.put(LEGACY_SKILLS_SWEPT_KEY, state),
+      mounted: () => {
+        try {
+          return (
+            this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", LEGACY_SKILLS_MOUNT).toArray()
+              .length > 0
+          );
+        } catch {
+          // A computer with no such table predates mounts entirely: nothing to sweep.
+          return false;
+        }
+      },
+      deleteMount: () => {
         this.ctx.storage.sql.exec("DELETE FROM _vfs_mounts WHERE root = ?", LEGACY_SKILLS_MOUNT);
-        await this.#compactor.trackFsWrite(() =>
+      },
+      removeFiles: () =>
+        this.#compactor.trackFsWrite(() =>
           this.#workspace.fs.rm(LEGACY_SKILLS_MOUNT, { recursive: true, force: true }),
-        );
-      }
-      this.ctx.storage.kv.put(LEGACY_SKILLS_SWEPT_KEY, true);
-    })().then(
+        ),
+      warn: () =>
+        console.warn(JSON.stringify({ t3flare: "skills-legacy-mount-swept", workspace: this.#workspaceId() ?? null })),
+    }).then(
       () => undefined,
       (cause: unknown) => {
         // Swept again by the next call: a removal this isolate refused, not one never to retry.

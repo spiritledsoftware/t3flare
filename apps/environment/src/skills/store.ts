@@ -8,6 +8,7 @@
 // the rows as they are, then the rows, the set's hash, the revision and the audit entry are written. The set's hash is
 // made before it, from the files' SHA-256s (no content read), against the revision read then; a moved revision makes it
 // again. So two installs cannot interleave.
+import * as NodeCrypto from "node:crypto";
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 import {
   agentsOfScope,
@@ -15,7 +16,6 @@ import {
   normalizeSkillAgentScope,
   type SkillAgentScope,
   type SkillSet,
-  SKILL_AGENTS,
   skillAgentScopeProblem,
   skillSetHash,
 } from "@t3flare/skills";
@@ -101,6 +101,9 @@ export interface SkillSetRefusal {
 
 const REFUSALS_KEY = "t3flare:environment:skill-refusals";
 const REFUSALS_KEPT = 50;
+const HASH_VERSION_KEY = "hash_version";
+/** Hash format version (#362): `"2"` hashes the per-agent projected view (`<agent>/<name>/<path>`). */
+const HASH_VERSION = "2";
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS t3flare_env_skills (
@@ -167,16 +170,25 @@ export interface SkillStoreOptions {
 
 export type SkillStore = ReturnType<typeof skillStore>;
 
-/** The hash of the rows as they are, over the per-agent mounted view (#362): what `digestsAfter` answers for no change. */
-const projectedHash = async (sql: SqlStorage): Promise<string> => {
+/**
+ * The hash of the enabled rows as they are, over the per-agent mounted view (#362): synchronous SHA-256 over the exact
+ * `<path>\0<sha256>\n` format `skillSetHash` produces, so migration runs atomically inside `transactionSync` before
+ * any reader can observe a pre-#362 flat hash.
+ */
+const projectedHashSync = (sql: SqlStorage): string => {
   const digests: Record<string, string> = {};
   for (const row of sql
     .exec(
-      "SELECT f.name AS name, f.path AS path, f.sha256 AS sha256 FROM t3flare_env_skill_files f JOIN t3flare_env_skills s ON s.name = f.name WHERE s.enabled = 1",
+      "SELECT f.name AS name, f.path AS path, f.sha256 AS sha256, s.agents AS scope FROM t3flare_env_skill_files f JOIN t3flare_env_skills s ON s.name = f.name WHERE s.enabled = 1",
     )
-    .toArray())
-    for (const agent of SKILL_AGENTS) digests[`${agent}/${str(row.name)}/${str(row.path)}`] = str(row.sha256);
-  return skillSetHash({}, digests);
+    .toArray()) {
+    for (const agent of agentsOfScope(scopeOf(row.scope)))
+      digests[`${agent}/${str(row.name)}/${str(row.path)}`] = str(row.sha256);
+  }
+  const paths = Object.keys(digests).sort();
+  const lines: Array<string> = [];
+  for (const path of paths) lines.push(`${path}\0${digests[path]!}\n`);
+  return NodeCrypto.createHash("sha256").update(lines.join(""), "utf8").digest("hex");
 };
 
 export const skillStore = (options: SkillStoreOptions) => {
@@ -189,22 +201,25 @@ export const skillStore = (options: SkillStoreOptions) => {
       .toArray()
       .map((row) => str(row.name)),
   );
-  if (!columns.has("agents")) {
-    sql.exec("ALTER TABLE t3flare_env_skills ADD COLUMN agents TEXT");
-    // The stored hash is the pre-#362 flat one, over unprojected paths. SHA-256 is async, so it is rewritten as this
-    // microtask: until it lands, a Workspace holding the flat hash would no-op its take and keep the listing it held.
-    // It is written only while the stored value is still the flat one captured here, so a change that lands first
-    // keeps its own hash; and it computes from the rows as they are whenever it lands, so it converges either way.
-    const [row] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash'").toArray();
-    const flat = row === undefined ? EMPTY_SKILL_SET_HASH : str(row.value);
-    void projectedHash(sql).then((next) => {
-      if (next === flat) return;
-      const [current] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash'").toArray();
-      if ((current === undefined ? EMPTY_SKILL_SET_HASH : str(current.value)) === flat)
-        sql.exec(
-          "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-          next,
-        );
+  if (!columns.has("agents")) sql.exec("ALTER TABLE t3flare_env_skills ADD COLUMN agents TEXT");
+  // Pre-#362 stores hold a flat hash (and no `hash_version` meta key). Compute and persist the projected hash and
+  // `hash_version = "2"` synchronously inside one transaction so no caller ever observes a stale flat hash and an
+  // interrupted isolate retries durably on the next wake.
+  const [versionRow] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = ?", HASH_VERSION_KEY).toArray();
+  if (versionRow === undefined || str(versionRow.value) !== HASH_VERSION) {
+    options.transactionSync(() => {
+      const [current] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = ?", HASH_VERSION_KEY).toArray();
+      if (current !== undefined && str(current.value) === HASH_VERSION) return;
+      const next = projectedHashSync(sql);
+      sql.exec(
+        "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        next,
+      );
+      sql.exec(
+        "INSERT INTO t3flare_env_skill_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        HASH_VERSION_KEY,
+        HASH_VERSION,
+      );
     });
   }
 
@@ -358,6 +373,11 @@ export const skillStore = (options: SkillStoreOptions) => {
     sql.exec(
       "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       next,
+    );
+    sql.exec(
+      "INSERT INTO t3flare_env_skill_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      HASH_VERSION_KEY,
+      HASH_VERSION,
     );
     const environment = harness.loadEnvironment();
     const revision = environment.revision + 1;

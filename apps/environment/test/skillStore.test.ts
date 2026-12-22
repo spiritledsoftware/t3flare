@@ -73,12 +73,14 @@ describe("the agents column (#362)", () => {
     expect(store.list().map((row) => row.agents)).toEqual(["all"]);
   });
 
-  it("moves the stored flat hash onto the projected one when the column is added", async () => {
+  it("synchronously upgrades a legacy flat hash on the very first read and persists hash_version", async () => {
     const oldHash = "f".repeat(64);
     const text = md("a");
+    let db!: ReturnType<typeof nodeSqlStorage>;
     const store = make((sql) => {
-      // The pre-#362 tables, a kept skill with its file, and the flat-format hash an upgraded Workspace holds: until
-      // the stored hash moves, that Workspace no-ops its take and keeps the listing it held.
+      db = sql;
+      // The pre-#362 tables, a kept skill with its file, and the flat-format hash without `hash_version`: no caller
+      // may observe the flat hash, and `hash_version` must be persisted atomically with the projected hash.
       sql.exec(`CREATE TABLE t3flare_env_skills (
         name TEXT PRIMARY KEY, description TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, ref TEXT, commit_sha TEXT NOT NULL,
         digest TEXT NOT NULL, enabled INTEGER NOT NULL, disable_model_invocation INTEGER NOT NULL, saved_at INTEGER NOT NULL,
@@ -98,14 +100,33 @@ describe("the agents column (#362)", () => {
       );
       sql.exec("INSERT INTO t3flare_env_skill_meta VALUES ('hash', ?)", oldHash);
     });
-    expect(store.hash()).toBe(oldHash);
-    // The rewrite is the migration's own microtask (SHA-256 is async); it lands within a tick.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const moved = store.hash();
-    expect(moved).not.toBe(oldHash);
-    expect(moved).toBe(
-      await skillSetHash({}, Object.fromEntries(SKILL_AGENTS.map((agent) => [`${agent}/a/SKILL.md`, fakeSha(text)]))),
+    const expected = await skillSetHash(
+      {},
+      Object.fromEntries(SKILL_AGENTS.map((agent) => [`${agent}/a/SKILL.md`, fakeSha(text)])),
     );
+    expect(store.hash()).toBe(expected);
+    expect(store.set().hash).toBe(expected);
+    const [version] = db.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash_version'").toArray();
+    expect(version?.value).toBe("2");
+
+    // Simulate a DB whose `agents` column already exists but `hash_version` was never persisted (e.g. interrupted
+    // isolate): reopening the store still rewrites the legacy hash synchronously on first read.
+    db.exec("DELETE FROM t3flare_env_skill_meta WHERE key = 'hash_version'");
+    db.exec("UPDATE t3flare_env_skill_meta SET value = ? WHERE key = 'hash'", oldHash);
+    const kv = new Map<string, unknown>();
+    const api = {
+      get: <T>(key: string) => kv.get(key) as T | undefined,
+      put: <T>(key: string, value: T) => void kv.set(key, value),
+    };
+    const reopened = skillStore({
+      sql: db,
+      transactionSync: (closure) => closure(),
+      harness: harnessStore(api),
+      kv: api,
+    });
+    expect(reopened.hash()).toBe(expected);
+    const [reopenedVersion] = db.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash_version'").toArray();
+    expect(reopenedVersion?.value).toBe("2");
   });
 
   it("refuses a change whose scope is not one, whatever the caller, and keeps a subset normalized", async () => {

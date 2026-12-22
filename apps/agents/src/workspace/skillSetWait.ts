@@ -118,3 +118,42 @@ export const keepPriorSkills = async (options: PriorSkillsOptions): Promise<stri
   );
   return target;
 };
+
+/** Durable state of the pre-#362 flat mount sweep (`true` is the prior boolean value, treated as `"done"`). */
+export type LegacySkillsSweepState = "pending" | "done" | boolean;
+
+export interface LegacySkillsSweepOptions {
+  /** Durable sweep state from KV (`LEGACY_SKILLS_SWEPT_KEY`). */
+  readonly state: () => LegacySkillsSweepState | undefined;
+  /** Persist durable sweep state to KV (`LEGACY_SKILLS_SWEPT_KEY`). */
+  readonly setState: (state: "pending" | "done") => void;
+  /** Whether `_vfs_mounts` still has a row for the legacy mount. */
+  readonly mounted: () => boolean;
+  /** Delete the legacy mount's row from `_vfs_mounts`. */
+  readonly deleteMount: () => void;
+  /** Remove the legacy mount directory from VFS (`fs.rm(mount, { recursive: true, force: true })`). */
+  readonly removeFiles: () => Promise<void>;
+  /** Called once when an actual legacy mount row is being swept. */
+  readonly warn: () => void;
+}
+
+/**
+ * Crash- and retry-safe sweep of the pre-#362 flat skills mount (#362): persists `"pending"` BEFORE deleting
+ * `_vfs_mounts`, then deletes the row, then removes the VFS files, and only marks `"done"` after `removeFiles`
+ * succeeds. If `removeFiles` throws (e.g. transient `EROFS`) or the isolate restarts after deleting `_vfs_mounts`,
+ * the next attempt sees `"pending"` and still runs `removeFiles` instead of skipping it forever.
+ */
+export const sweepLegacySkillsMount = async (options: LegacySkillsSweepOptions): Promise<void> => {
+  const current = options.state();
+  if (current === "done" || current === true) return;
+  const mounted = options.mounted();
+  if (mounted || current === "pending") {
+    if (current !== "pending") options.setState("pending");
+    if (mounted) {
+      options.warn();
+      options.deleteMount();
+    }
+    await options.removeFiles();
+  }
+  options.setState("done");
+};
