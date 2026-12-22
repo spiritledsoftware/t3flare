@@ -172,6 +172,14 @@ input.switch{appearance:none;margin:0}
 .tag-read{color:var(--ok);border-color:color-mix(in oklab,var(--ok-dot) 30%,transparent);background:var(--ok-soft)}
 .tag-write{color:var(--warn);border-color:var(--warn-line);background:var(--warn-soft)}
 .stack{display:flex;flex-direction:column;gap:.75rem}
+.env-cards{gap:1rem}
+.card-head{grid-template-columns:minmax(0,1fr);padding:.875rem 1rem}
+.card-head h2{font-size:.9375rem;font-weight:600}
+.card-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:.5rem .75rem;padding:.625rem 1rem;background:var(--muted);border-bottom-left-radius:var(--radius-lg);border-bottom-right-radius:var(--radius-lg)}
+.card-foot .save-note{margin-right:auto}
+.card-foot-actions{display:flex;align-items:center;gap:.5rem}
+form[data-environment] button[data-save]:not(:disabled){background:var(--primary);border-color:var(--primary);color:var(--primary-fg);box-shadow:inset 0 1px rgb(255 255 255/16%),0 1px 2px color-mix(in oklab,var(--primary) 24%,transparent)}
+form[data-environment] button[data-save]:not(:disabled):hover{background:color-mix(in oklab,var(--primary) 90%,var(--bg))}
 .server-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.75rem 1rem;align-items:start;padding:1rem}
 .server-name{display:flex;flex-wrap:wrap;align-items:center;gap:.375rem .5rem}
 .server-name h3{font-size:.9375rem;font-weight:600}

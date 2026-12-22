@@ -35,6 +35,7 @@ import {
   type BaseBuildRecord,
   describeBaseBuild,
   describeTestBaseBuild,
+  type EnvironmentKey,
   type EnvironmentSettingEntry,
   type ExtensionEntry,
   EXTENSIONS,
@@ -90,6 +91,8 @@ import {
   NO_BUDGET_HEAD,
   noBudgetNow,
   SCRIPT,
+  UNREADABLE_NOTE,
+  UNREADABLE_PLACEHOLDER,
 } from "./pageScript.ts";
 import { endpointsSection, type EndpointsView } from "./pageEndpoints.ts";
 import { workspacesSection, type WorkspacesSectionInput } from "./pageWorkspaces.ts";
@@ -259,26 +262,22 @@ const field = (
   }
 };
 
-/** A stored secret this credentials key does not open: its placeholder. */
-const UNREADABLE_PLACEHOLDER = "Cannot be opened: type its value again";
-
 /**
  * One Variable's row: its name, its value (a text area, so a value with a line break survives a save), its Secret toggle
  * and Remove, then the notes: a name t3flare sets or keeps itself (ADR-0046 §3), and a stored secret this credentials
  * key does not open. A secret's value is never on the page: its text area is empty, marked as set, and the row keeps the
- * name it is stored under (`data-variable-stored`). While the row has that name and Secret on, an empty box keeps the
- * stored value; typing replaces it, and a rename or Secret off asks for the value again (pageScript.ts).
+ * name it is stored under (`data-variable-stored`), even when unreadable so leaving it untouched preserves the stored
+ * sealed entry without blocking edits to other Variables. While the row has that name and Secret on, an empty box keeps
+ * the stored value; typing replaces it, and a rename or Secret off asks for the value again (pageScript.ts).
  */
 const variableRow = (variable: Variable | undefined): string => {
   const name = variable?.name ?? "";
   const secret = variable?.secret === true;
   const unreadable = variable?.unreadable === true;
-  const stored = variable?.valueRedacted === true && !unreadable;
-  const placeholder = stored ? KEPT_PLACEHOLDER : unreadable ? UNREADABLE_PLACEHOLDER : "value";
-  return `<div class="variable${secret ? " is-secret" : ""}" data-variable${stored ? ` data-variable-stored="${escapeHtml(name)}"` : ""}${unreadable ? " data-variable-unreadable" : ""}><input type="text" data-variable-name aria-label="Name" value="${escapeHtml(name)}" placeholder="NAME" autocapitalize="none" spellcheck="false"><textarea rows="1" data-variable-value aria-label="Value" placeholder="${placeholder}" spellcheck="false" autocomplete="off"${unreadable ? " required" : ""}>${secret ? "" : escapeHtml(variable?.value ?? "")}</textarea><label class="variable-secret"><input type="checkbox" data-variable-secret${secret ? " checked" : ""}>Secret</label><button type="button" class="btn btn-sm btn-danger" data-variable-remove aria-label="Remove this Variable">${icon("trash")}</button><p class="hint variable-note" data-variable-note${name !== "" && setByT3flare(name) ? "" : " hidden"}>t3flare sets or keeps this name itself: its own value wins over this one wherever it sets it, and a T3FLARE_ or T3CODE_ name reaches no command.</p>${
-    unreadable
-      ? '<p class="hint variable-note variable-unreadable" role="note">This secret cannot be opened (the credentials key changed or is missing), so no Container gets it: type its value again.</p>'
-      : ""
+  const stored = variable?.valueRedacted === true;
+  const placeholder = unreadable ? UNREADABLE_PLACEHOLDER : stored ? KEPT_PLACEHOLDER : "value";
+  return `<div class="variable${secret ? " is-secret" : ""}" data-variable${stored ? ` data-variable-stored="${escapeHtml(name)}"` : ""}${unreadable ? " data-variable-unreadable" : ""}><input type="text" data-variable-name aria-label="Name" value="${escapeHtml(name)}" placeholder="NAME" autocapitalize="none" spellcheck="false"><textarea rows="1" data-variable-value aria-label="Value" placeholder="${placeholder}" spellcheck="false" autocomplete="off">${secret ? "" : escapeHtml(variable?.value ?? "")}</textarea><label class="variable-secret"><input type="checkbox" data-variable-secret${secret ? " checked" : ""}>Secret</label><button type="button" class="btn btn-sm btn-danger" data-variable-remove aria-label="Remove this Variable">${icon("trash")}</button><p class="hint variable-note" data-variable-note${name !== "" && setByT3flare(name) ? "" : " hidden"}>t3flare sets or keeps this name itself: its own value wins over this one wherever it sets it, and a T3FLARE_ or T3CODE_ name reaches no command.</p>${
+    unreadable ? `<p class="hint variable-note variable-unreadable" role="note">${escapeHtml(UNREADABLE_NOTE)}</p>` : ""
   }</div>`;
 };
 
@@ -566,14 +565,147 @@ const gib = (mib: number) => `${Number((mib / 1024).toFixed(2))} GiB`;
 /** The settings of a custom size's resources (SPI-1365): the script prices the custom row from them as they are typed. */
 const CUSTOM_RESOURCE_KEYS: ReadonlyArray<string> = ["customVcpu", "customMemoryMib", "customDiskMb"];
 
-/** A row of the Environment form: its settings in order, under its title and description (trusted HTML). */
+/** A row of an Environment sub-card: its settings in order, under its title and description (trusted HTML). */
 interface EnvironmentRow {
   readonly id: string;
   readonly title: string;
-  readonly ident?: string;
   readonly desc: string;
-  readonly keys: ReadonlyArray<string>;
+  readonly keys: ReadonlyArray<EnvironmentKey>;
 }
+
+/** One of the 4 independent Environment sub-cards (#365). */
+export type EnvironmentCardId = "compute" | "variables" | "setup" | "lifecycle";
+
+interface EnvironmentCardSpec {
+  readonly id: EnvironmentCardId;
+  readonly title: string;
+  readonly desc: string;
+  readonly rebuildNote?: true;
+  readonly rows: ReadonlyArray<EnvironmentRow>;
+  /** List or file settings rendered as full-width rows (each joined by any settings whose `row` names it). */
+  readonly listKeys: ReadonlyArray<{
+    readonly key: EnvironmentKey;
+    readonly rebuildNote?: true;
+    readonly omitTitle?: true;
+  }>;
+}
+
+const ENVIRONMENT_CARD_SPECS: ReadonlyArray<EnvironmentCardSpec> = [
+  {
+    id: "compute",
+    title: "Compute & Container",
+    desc: "Container size, custom resources, concurrent budget, and Container preview ports.",
+    rows: [
+      {
+        id: "compute-resources",
+        title: "Size & budget",
+        desc: "The vCPU, memory, and disk each Container starts with, and how many may run at once.",
+        keys: ["containerSize", "customVcpu", "customMemoryMib", "customDiskMb", "containerBudget"],
+      },
+      {
+        id: "previews",
+        title: "Previews",
+        desc: "Which Container ports a preview browser can open: by default, any but t3flare's own.",
+        keys: CONTAINER_PREVIEW_SETTING_KEYS,
+      },
+    ],
+    listKeys: [],
+  },
+  {
+    id: "variables",
+    title: "Variables & Secrets",
+    desc: "Environment variables injected into every command, Terminal, CLI agent, and Base build. Secret values are stored sealed; untouched secrets stay preserved when editing other entries.",
+    rebuildNote: true,
+    rows: [],
+    listKeys: [{ key: "variables", omitTitle: true }],
+  },
+  {
+    id: "setup",
+    title: "Image & Startup Setup",
+    desc: "Base snapshot scripts, global mise configuration, per-Container startup scripts, and dotfiles.",
+    rows: [
+      {
+        id: "dotfiles",
+        title: "Dotfiles",
+        desc: "Whether your own config in ~ (/root), from your Image setup or Container setup, reaches Terminals and CLI agents.",
+        keys: DOTFILES_SETTING_KEYS,
+      },
+    ],
+    listKeys: [
+      { key: "imageSetup", rebuildNote: true },
+      { key: "globalMiseConfig", rebuildNote: true },
+      { key: "containerSetup" },
+    ],
+  },
+  {
+    id: "lifecycle",
+    title: "Lifecycle & Limits",
+    desc: "Idle timeouts, Terminal holds, agent turn and parking limits, Workspace purge grace, history retention, and command time limits.",
+    rows: [
+      {
+        id: "container-idle",
+        title: "Container idle & Terminal holds",
+        desc: "How long a Container stays up while idle or held open by Terminals and Container previews.",
+        keys: ["containerIdleMinutes", "terminalBusyHoldMinutes", "terminalPromptHoldMinutes"],
+      },
+      {
+        id: "agents",
+        title: "Agents",
+        desc: "How long an agent's turn may run, and how long a CLI agent's card waits before its turn parks.",
+        keys: AGENT_SETTING_KEYS,
+      },
+      {
+        id: "lifecycle",
+        title: "Sleep and wake",
+        desc: "How long the Environment waits idle before it sleeps, and what wakes it while it sleeps.",
+        keys: LIFECYCLE_SETTING_KEYS,
+      },
+      {
+        id: "history",
+        title: "Grace & history",
+        desc: "How long unreferenced Workspaces, Tombstones, usage records, and Pi and Claude Code sessions are kept.",
+        keys: [...SWEEP_SETTING_KEYS, ...RETENTION_SETTING_KEYS],
+      },
+      {
+        id: "commands",
+        title: "Commands & git",
+        desc: "How long a Container command, clone, checkpoint, or Container start wait may run.",
+        keys: [...COMMAND_SETTING_KEYS, "cloneMinutes", "checkpointMinutes"],
+      },
+      {
+        id: "text-generation",
+        title: "Text generation",
+        desc: "How long a model may take to write a title, a commit message, a pull request or a branch name.",
+        keys: OUTSIDE_REQUEST_SETTING_KEYS,
+      },
+      {
+        id: "skills",
+        title: "Repo skills",
+        desc: "How many of a repository's skills its agents are offered.",
+        keys: SKILLS_SETTING_KEYS,
+      },
+    ],
+    listKeys: [],
+  },
+];
+
+const ENVIRONMENT_ENTRIES = Object.entries(
+  ENVIRONMENT_SETTINGS as Readonly<Record<string, EnvironmentSettingEntry>>,
+) as ReadonlyArray<readonly [EnvironmentKey, EnvironmentSettingEntry]>;
+
+const joiningKeysOf = (rowKey: EnvironmentKey): ReadonlyArray<EnvironmentKey> =>
+  ENVIRONMENT_ENTRIES.filter(([, setting]) => setting.row === rowKey).map(([key]) => key);
+
+/** Every `ENVIRONMENT_SETTINGS` key owned by each of the 4 Environment sub-cards (disjoint, exhaustive). */
+export const ENVIRONMENT_CARD_KEYS: Readonly<Record<EnvironmentCardId, ReadonlyArray<EnvironmentKey>>> = {
+  compute: ENVIRONMENT_CARD_SPECS[0]!.rows.flatMap((row) => row.keys),
+  variables: ENVIRONMENT_CARD_SPECS[1]!.listKeys.flatMap(({ key }) => [key, ...joiningKeysOf(key)]),
+  setup: [
+    ...ENVIRONMENT_CARD_SPECS[2]!.listKeys.flatMap(({ key }) => [key, ...joiningKeysOf(key)]),
+    ...ENVIRONMENT_CARD_SPECS[2]!.rows.flatMap((row) => row.keys),
+  ],
+  lifecycle: ENVIRONMENT_CARD_SPECS[3]!.rows.flatMap((row) => row.keys),
+};
 
 /**
  * An Environment setting's field. A contextual one (ADR-0049 §6) carries its condition for the script, which shows it
@@ -646,9 +778,11 @@ const costTable = (costs: ContainerCostTable, size: string): string => {
   return `<div class="table-wrap"><table class="stacked"><thead><tr><th scope="col">Size</th><th scope="col">vCPU</th><th scope="col">Memory</th><th scope="col">Disk</th><th scope="col">One Container, an hour</th><th scope="col" data-budget-head>${budgetHead(costs.budget)}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 };
 
+const REBUILD_TAG = `<span class="tag">Triggers Base rebuild</span>`;
+
 /**
- * The Environment settings (ADR-0032): one form rendered from their schema, the running Containers, and each size's cost.
- * A later setting (SPI-1150, SPI-1152) is a schema entry, rendered here without page work.
+ * The Environment settings (ADR-0032, #365): 4 independent sub-card forms rendered from `ENVIRONMENT_SETTINGS`, each
+ * posting only its own keys with its own Save and Discard bar, plus running Containers and each size's cost.
  */
 const environmentSection = (
   environment: ResolvedEnvironment,
@@ -657,150 +791,84 @@ const environmentSection = (
   test: TestBlockInput,
 ): string => {
   const values: Readonly<Record<string, unknown>> = { ...environment };
-  // The Grace (ADR-0043) applies at the next Sweep, not at a Container start: the Workspaces section shows it (ADR-0044 §1).
-  const entries = Object.entries(ENVIRONMENT_SETTINGS as Readonly<Record<string, EnvironmentSettingEntry>>).filter(
-    ([key]) => !(SWEEP_SETTING_KEYS as ReadonlyArray<string>).includes(key),
-  );
-  // The scalar settings share the Containers row. The agents' settings (SPI-1315: the Turn limit; SPI-1389: Park after) share
-  // an Agents row, the MCP calls' time limit (SPI-1359) an MCP calls row, the MCP servers' connect and listing time limits
-  // (SPI-1363) an MCP servers row, the text generation time limit (SPI-1366) a Text generation row, the Sleep and wake
-  // settings (SPI-1366) a row of their own, the commands' limits (SPI-1364) a Commands row, the Container previews' ports
-  // (SPI-1364) a Previews row, the Repo skills listed (SPI-1365) a Skills row, how long history is kept (SPI-1323) a
-  // History row, and the dotfiles toggles (ADR-0047 §9) a Dotfiles row, each a `keyedRow`. A list (the Variables) and a
-  // file (the Global mise config, the Container setup) each get a row of their own, which the settings that name it as
-  // their `row` join. One form, one Save.
-  const keyed: ReadonlyArray<string> = [
-    ...AGENT_SETTING_KEYS,
-    ...OUTSIDE_REQUEST_SETTING_KEYS,
-    ...SKILLS_SETTING_KEYS,
-    ...COMMAND_SETTING_KEYS,
-    ...CONTAINER_PREVIEW_SETTING_KEYS,
-    ...RETENTION_SETTING_KEYS,
-    ...DOTFILES_SETTING_KEYS,
-    ...LIFECYCLE_SETTING_KEYS,
-  ];
-  const ownRow = (setting: EnvironmentSettingEntry) =>
-    setting.schema.type === "variables" || setting.schema.type === "file";
+  const entryOf: Readonly<Record<string, EnvironmentSettingEntry>> = ENVIRONMENT_SETTINGS;
   // The budget states its consequence once, under its own description, where the script rewrites it as the input changes.
   const noteFor = (key: string): FieldNote | undefined =>
     key === "containerBudget" ? { text: budgetNote(environment.containerBudget), data: "budget-note" } : undefined;
   // Disclosure (ADR-0049 §6): a visible setting in its row, a contextual one in its row while its condition holds (the
   // script follows the inputs it names; while it does not hold, the field is hidden and disabled, so it is never sent and
-  // its stored value stays), an Advanced one in the same row under the section's Advanced.
-  const entryOf: Readonly<Record<string, EnvironmentSettingEntry>> = Object.fromEntries(entries);
-  const advanced = (key: string) => entryOf[key]!.disclosure === "advanced";
-  const draw = (key: string) => contextualField(key, entryOf[key]!, values, noteFor(key));
-  const containers = entries
-    .filter(([key, setting]) => !ownRow(setting) && setting.row === undefined && !keyed.includes(key))
-    .map(([key]) => key);
-  // Each row of the form: its title, its description (trusted HTML), and its settings in order. The keyed rows are one
-  // group named by their title and described by `desc`.
-  const rows: ReadonlyArray<EnvironmentRow> = [
-    {
-      id: "containers",
-      title: "Containers",
-      ident: `revision <span data-environment-revision>${environment.revision}</span>`,
-      desc: "Their size, how long one may sit idle, how long open Terminals keep it running, how many may run at once, and how long a clone or a checkpoint may run.",
-      keys: containers,
-    },
-    {
-      id: "agents",
-      title: "Agents",
-      desc: "How long an agent's turn may run, and how long a CLI agent's card waits before its turn parks.",
-      keys: AGENT_SETTING_KEYS,
-    },
-    {
-      id: "text-generation",
-      title: "Text generation",
-      desc: "How long a model may take to write a title, a commit message, a pull request or a branch name.",
-      keys: OUTSIDE_REQUEST_SETTING_KEYS,
-    },
-    {
-      id: "lifecycle",
-      title: "Sleep and wake",
-      desc: "How long the Environment waits idle before it sleeps, and what wakes it while it sleeps.",
-      keys: LIFECYCLE_SETTING_KEYS,
-    },
-    {
-      id: "commands",
-      title: "Commands",
-      desc: "How long a command in a Workspace's Container may run, and how long a start waits for the Container.",
-      keys: COMMAND_SETTING_KEYS,
-    },
-    {
-      id: "previews",
-      title: "Previews",
-      desc: "Which Container ports a preview browser can open: by default, any but t3flare's own.",
-      keys: CONTAINER_PREVIEW_SETTING_KEYS,
-    },
-    {
-      id: "skills",
-      title: "Repo skills",
-      desc: "How many of a repository's skills its agents are offered.",
-      keys: SKILLS_SETTING_KEYS,
-    },
-    {
-      id: "history",
-      title: "History",
-      desc: "How long t3flare keeps its usage records and Pi's and Claude Code's sessions.",
-      keys: RETENTION_SETTING_KEYS,
-    },
-    {
-      id: "dotfiles",
-      title: "Dotfiles",
-      desc: "Whether your own config in ~ (/root), from your Image setup or Container setup, reaches Terminals and CLI agents.",
-      keys: DOTFILES_SETTING_KEYS,
-    },
-  ];
-  // A row's settings in one area, the page's or Advanced's. The description, which names every setting of the row, is
-  // drawn where the Owner looks for what the row bounds: under Advanced, and on the page only where the row is whole
-  // there (each setting's own hint says what it does).
+  // its stored value stays), an Advanced one in the same row under the card's Advanced.
+  const advanced = (key: EnvironmentKey) => entryOf[key]!.disclosure === "advanced";
+  const draw = (key: EnvironmentKey) => contextualField(key, entryOf[key]!, values, noteFor(key));
+
   const rowIn = (row: EnvironmentRow, inAdvanced: boolean): string => {
     const keys = row.keys.filter((key) => advanced(key) === inAdvanced);
     if (keys.length === 0) return "";
     const described = inAdvanced || keys.length === row.keys.length;
     const id = `environment-${inAdvanced ? "advanced-" : ""}${row.id}`;
-    const ident = row.ident === undefined || inAdvanced ? "" : `<span class="ident">${row.ident}</span>`;
     const desc = described ? `<p class="desc" id="${id}-desc">${row.desc}</p>` : "";
-    return `<div class="row"><div><div class="row-title"><h3 id="${id}-title">${row.title}</h3>${ident}</div>${desc}</div><div class="row-extra"><div class="fields" role="group" aria-labelledby="${id}-title"${described ? ` aria-describedby="${id}-desc"` : ""}>${keys.map(draw).join("")}</div></div></div>`;
+    return `<div class="row"><div><div class="row-title"><h3 id="${id}-title">${row.title}</h3></div>${desc}</div><div class="row-extra"><div class="fields" role="group" aria-labelledby="${id}-title"${described ? ` aria-describedby="${id}-desc"` : ""}>${keys.map(draw).join("")}</div></div></div>`;
   };
-  // A list (the Variables) and a file (the Global mise config, the Container setup, the Image setup) each get a row of
-  // their own, which the settings that name it as their `row` join; Advanced holds the joining ones that are Advanced,
-  // under the file's title.
-  const lists = entries.filter(([, setting]) => ownRow(setting));
-  const joining = (row: string, inAdvanced: boolean) =>
-    entries.filter(([key, setting]) => setting.row === row && advanced(key) === inAdvanced).map(([key]) => draw(key));
-  const listRows = lists.map(([key, setting]) => {
-    const joined = joining(key, false);
-    // The Image setup's Test (SPI-1334) spans its row, under its text area: it tests the text in the box, unsaved. Stacked
-    // on a phone, it comes right after the text area, before the settings that join the row.
-    const beside = key === "imageSetup" ? testBuildBlock(test) : "";
-    return `<div class="row"><div class="row-title"><h3>${escapeHtml(setting.title)}</h3></div><div class="row-extra"><div class="fields list">${field("environment", key, setting, values[key])}</div>${joined.length === 0 ? "" : `<div class="fields joined">${joined.join("")}</div>`}${beside}</div></div>`;
-  });
-  const advancedLists = lists.flatMap(([key, setting]) => {
-    const joined = joining(key, true);
-    return joined.length === 0
-      ? []
-      : [
-          `<div class="row"><div><div class="row-title"><h3 id="environment-advanced-${key}-title">${escapeHtml(setting.title)}</h3></div></div><div class="row-extra"><div class="fields" role="group" aria-labelledby="environment-advanced-${key}-title">${joined.join("")}</div></div></div>`,
-        ];
-  });
-  const advancedCount = entries.filter(([key]) => advanced(key)).length;
-  const advancedBlock = advancedSettings(
-    "environment",
-    advancedCount,
-    `${rows.map((row) => rowIn(row, true)).join("")}${advancedLists.join("")}`,
-    "the Environment",
-  );
-  const save = `<div class="row"><div class="save"><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div></div>`;
+
+  const renderCard = (card: EnvironmentCardSpec): string => {
+    const titleId = `environment-card-${card.id}-title`;
+    const headTag = card.rebuildNote === true ? REBUILD_TAG : "";
+    const head = `<div class="row card-head"><div><div class="row-title"><h2 id="${titleId}">${escapeHtml(card.title)}</h2>${headTag}</div><p class="desc">${escapeHtml(card.desc)}</p></div></div>`;
+
+    const listRows = card.listKeys.map(({ key, rebuildNote, omitTitle }) => {
+      const setting = entryOf[key]!;
+      const joined = joiningKeysOf(key)
+        .filter((joinedKey) => !advanced(joinedKey))
+        .map(draw);
+      // The Image setup's Test (SPI-1334) spans its row, under its text area: it tests the text in the box, unsaved.
+      const beside = key === "imageSetup" ? testBuildBlock(test) : "";
+      const rowHead =
+        omitTitle === true
+          ? ""
+          : `<div class="row-title"><h3>${escapeHtml(setting.title)}</h3>${rebuildNote === true ? REBUILD_TAG : ""}</div>`;
+      return `<div class="row">${rowHead}<div class="row-extra"><div class="fields list">${field("environment", key, setting, values[key])}</div>${joined.length === 0 ? "" : `<div class="fields joined">${joined.join("")}</div>`}${beside}</div></div>`;
+    });
+
+    const visibleRows = card.rows.map((row) => rowIn(row, false)).join("");
+    const advancedListRows = card.listKeys.flatMap(({ key }) => {
+      const setting = entryOf[key]!;
+      const joined = joiningKeysOf(key)
+        .filter((joinedKey) => advanced(joinedKey))
+        .map(draw);
+      return joined.length === 0
+        ? []
+        : [
+            `<div class="row"><div><div class="row-title"><h3 id="environment-advanced-${key}-title">${escapeHtml(setting.title)}</h3></div></div><div class="row-extra"><div class="fields" role="group" aria-labelledby="environment-advanced-${key}-title">${joined.join("")}</div></div></div>`,
+          ];
+    });
+    const advancedGroupRows = card.rows.map((row) => rowIn(row, true)).join("");
+    const advancedCount = ENVIRONMENT_CARD_KEYS[card.id].filter(advanced).length;
+    const advancedBlock = advancedSettings(
+      `environment-${card.id}`,
+      advancedCount,
+      `${advancedListRows.join("")}${advancedGroupRows}`,
+      card.title,
+    );
+
+    // Order within each card: list/file rows first on Image & Startup Setup (so Image setup comes right after its card
+    // header, before Dotfiles), and regular rows on cards without list rows.
+    const body =
+      card.id === "setup"
+        ? `${listRows.join("")}${visibleRows}${advancedBlock}`
+        : `${visibleRows}${listRows.join("")}${advancedBlock}`;
+
+    const foot = `<div class="card-foot"><span class="save-note" data-save-note aria-live="polite"></span><div class="card-foot-actions"><button type="button" class="btn btn-ghost btn-sm" data-discard disabled>Discard</button><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div></div>`;
+    return `<form class="group" data-environment data-environment-card="${card.id}" id="environment-card-${card.id}" aria-labelledby="${titleId}" novalidate>${head}${body}${foot}</form>`;
+  };
+
   return `<section id="environment" aria-labelledby="environment-title">
-<div class="section-head"><h1 id="environment-title">${icon("container")}Environment</h1></div>
-<p class="section-desc">What every Workspace's Container gets, how long its commands may run, its Terminals and previews, and what t3flare keeps and for how long. A change applies at each Workspace's next Container start unless its setting says otherwise; a running Container keeps what it started with, and a lower budget stops none.</p>
-<form class="group" data-environment aria-labelledby="environment-title" novalidate>${rows.map((row) => rowIn(row, false)).join("")}${listRows.join("")}${advancedBlock}${save}</form>
+<div class="section-head"><h1 id="environment-title">${icon("container")}Environment</h1><span class="chip">Revision <strong data-environment-revision>${environment.revision}</strong></span></div>
+<p class="section-desc">What every Workspace's Container gets, how long its commands may run, its Terminals and previews, and what t3flare keeps and for how long. Each card saves independently; a change applies at each Workspace's next Container start unless its setting says otherwise, a running Container keeps what it started with, and a lower budget stops none.</p>
+<div class="stack env-cards">${ENVIRONMENT_CARD_SPECS.map(renderCard).join("\n")}</div>
 <dl class="group kv"><div><dt>Running now</dt><dd>${
     running === null || running === undefined
       ? "unknown"
-      : `${running.count}${environment.containerBudget === 0 ? " running, no budget" : ` of ${environment.containerBudget}`}${running.holders.length === 0 ? "" : `: ${running.holders.map((holder) => `<code>${escapeHtml(holder)}</code>`).join(", ")}`}`
+      : `${running.count}<span data-running-budget>${environment.containerBudget === 0 ? " running, no budget" : ` of ${environment.containerBudget}`}</span>${running.holders.length === 0 ? "" : `: ${running.holders.map((holder) => `<code>${escapeHtml(holder)}</code>`).join(", ")}`}`
   }</dd></div></dl>
 <h3 class="sub-head">Cost at worst</h3>
 <p class="section-desc">Cloudflare's Workers Paid list prices, every vCPU busy the whole hour. Memory and disk are billed while a Container runs, CPU only while it works, so a real hour costs less.</p>

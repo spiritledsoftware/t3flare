@@ -22,6 +22,10 @@ export const AUDIT_API_PATH = "/_t3flare/settings/api/audit";
 export const KEPT_PLACEHOLDER = "Set, not shown. Type to replace it";
 /** A stored secret Variable's placeholder once renamed or turned plain: its value must be typed again. */
 export const RETYPE_PLACEHOLDER = "Type the value again";
+/** A stored secret this credentials key does not open: its placeholder and inline note; page.ts renders them too. */
+export const UNREADABLE_PLACEHOLDER = "Cannot be opened: type its value again";
+export const UNREADABLE_NOTE =
+  "This secret cannot be opened (the credentials key changed or is missing), so no Container gets it. Leave it untouched to keep it as stored, remove it, or type its value again.";
 
 /**
  * How often the page reads a running Test base build (SPI-1334). Fixed: how fresh the page's view of a test is, not
@@ -95,6 +99,12 @@ const busy = (element, on) => {
   element.setAttribute("aria-busy", on ? "true" : "false");
   element.disabled = on;
 };
+const el = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className !== undefined) node.className = className;
+  return node;
+};
 // A POST's { response } when it is ok, else { error }: the refusal or the failure to reach the panel, as text.
 const request = async (path, body) => {
   try {
@@ -148,7 +158,8 @@ const serializeForm = (form) => {
         parts.push("var:" + n + "|" + v + "|" + s + "|" + st);
       }
     } else if (keepDisabled || !field.disabled) {
-      parts.push(field.dataset.setting + "=" + (field.type === "checkbox" ? field.checked : field.value));
+      const value = field.type === "checkbox" ? field.checked : field.validity && field.validity.badInput ? "\\x01bad" : field.value;
+      parts.push(field.dataset.setting + "=" + value);
     }
   }
   return parts.join("\\0");
@@ -159,8 +170,10 @@ const updateFormDirty = (form) => {
   if (dirty) dirtyForms.add(form);
   else dirtyForms.delete(form);
   const save = form.querySelector("[data-save]");
+  const discard = form.querySelector("[data-discard]");
   const note = form.querySelector("[data-save-note]");
   if (save !== null) save.disabled = !dirty;
+  if (discard !== null) discard.disabled = !dirty;
   if (note !== null) note.textContent = dirty ? "Unsaved changes" : "";
   return dirty;
 };
@@ -179,8 +192,10 @@ const markFormClean = (form, savedText) => {
   formClean.set(form, serializeForm(form));
   dirtyForms.delete(form);
   const save = form.querySelector("[data-save]");
+  const discard = form.querySelector("[data-discard]");
   const note = form.querySelector("[data-save-note]");
   if (save !== null) save.disabled = true;
+  if (discard !== null) discard.disabled = true;
   if (note !== null) note.textContent = savedText ?? "";
 };
 window.addEventListener("beforeunload", (event) => {
@@ -560,20 +575,23 @@ const settingsOf = (form) => {
   }
   return settings;
 };
+const variableControllers = new WeakMap();
 for (const list of document.querySelectorAll('[data-kind="variables"]')) {
   const rows = list.querySelector("[data-variable-rows]");
   const setByT3flare = new Set((list.dataset.setByT3flare ?? "").split(" "));
   const reserved = (list.dataset.reservedPrefixes ?? "").split(" ").filter((prefix) => prefix !== "");
   const noted = (name) => setByT3flare.has(name) || reserved.some((prefix) => name.startsWith(prefix));
   const changed = () => list.dispatchEvent(new Event("input", { bubbles: true }));
-  // A stored secret's box: kept while the row has its stored name and Secret on (the mark comes back with them), else
-  // required, since its value is not on the page.
+  // A stored secret's box (readable or unreadable): kept while the row has its stored name and Secret on, so an
+  // untouched secret never blocks edits to other Variables. Renamed or turned plain, its value must be typed again.
   const sync = (row) => {
     const box = row.querySelector("[data-variable-value]");
     const stored = row.dataset.variableStored !== undefined;
+    const unreadable = row.hasAttribute("data-variable-unreadable");
     const keeps = keepsStored(row);
-    if (stored) box.placeholder = keeps ? ${JSON.stringify(KEPT_PLACEHOLDER)} : ${JSON.stringify(RETYPE_PLACEHOLDER)};
-    box.required = row.hasAttribute("data-variable-unreadable") || (stored && !keeps);
+    if (stored) box.placeholder = keeps ? (unreadable ? ${JSON.stringify(UNREADABLE_PLACEHOLDER)} : ${JSON.stringify(KEPT_PLACEHOLDER)}) : ${JSON.stringify(RETYPE_PLACEHOLDER)};
+    else box.placeholder = "value";
+    box.required = stored && !keeps;
   };
   const wire = (row) => {
     const name = row.querySelector("[data-variable-name]");
@@ -593,6 +611,41 @@ for (const list of document.querySelectorAll('[data-kind="variables"]')) {
     wire(row);
     row.querySelector("[data-variable-name]").focus();
     changed();
+  });
+  variableControllers.set(list, {
+    snapshot: () =>
+      [...rows.querySelectorAll("[data-variable]")].map((row) => ({
+        name: row.querySelector("[data-variable-name]").value,
+        value: row.querySelector("[data-variable-value]").value,
+        secret: row.querySelector("[data-variable-secret]").checked,
+        stored: row.dataset.variableStored,
+        unreadable: row.hasAttribute("data-variable-unreadable"),
+      })),
+    restore: (saved) => {
+      rows.replaceChildren();
+      for (const item of saved) {
+        const row = list.querySelector("[data-variable-template]").content.firstElementChild.cloneNode(true);
+        const nameInput = row.querySelector("[data-variable-name]");
+        const valueBox = row.querySelector("[data-variable-value]");
+        const secretBox = row.querySelector("[data-variable-secret]");
+        const note = row.querySelector("[data-variable-note]");
+        nameInput.value = item.name;
+        valueBox.value = item.value;
+        secretBox.checked = item.secret;
+        row.classList.toggle("is-secret", item.secret);
+        if (item.stored !== undefined) row.dataset.variableStored = item.stored;
+        if (item.unreadable) {
+          row.setAttribute("data-variable-unreadable", "");
+          const warn = el("p", ${JSON.stringify(UNREADABLE_NOTE)}, "hint variable-note variable-unreadable");
+          warn.setAttribute("role", "note");
+          row.append(warn);
+        }
+        note.hidden = !noted(item.name.trim());
+        rows.append(row);
+        wire(row);
+        sync(row);
+      }
+    },
   });
 }
 // A ports field (SPI-1364) is checked where it is typed, as the API checks it, so a bad list is shown at the field. An
@@ -630,14 +683,29 @@ const showContextual = (form) => {
     for (const input of wrap.querySelectorAll("[data-setting]")) input.disabled = !holds;
   }
 };
+const snapshotEnvironmentForm = (form) => {
+  const fields = new Map();
+  const variables = new Map();
+  for (const input of form.querySelectorAll("[data-setting]")) {
+    if (input.dataset.kind === "variables") {
+      const ctrl = variableControllers.get(input);
+      if (ctrl !== undefined) variables.set(input, ctrl.snapshot());
+    } else {
+      fields.set(input.dataset.setting, input.type === "checkbox" ? input.checked : input.value);
+    }
+  }
+  return { fields, variables };
+};
 for (const form of document.querySelectorAll("form[data-environment]")) {
   const save = form.querySelector("[data-save]");
+  const discard = form.querySelector("[data-discard]");
   // The cost table follows the size and budget inputs before a save: the budget column, the current row, the summary.
   const size = form.querySelector('[data-setting="containerSize"]');
   const budget = form.querySelector('[data-setting="containerBudget"]');
   form.addEventListener("input", () => showContextual(form));
   form.addEventListener("change", () => showContextual(form));
   watchUnsaved(form);
+  let savedBaseline = snapshotEnvironmentForm(form);
   const resource = (key) => Number(form.querySelector('[data-setting="' + key + '"]')?.value);
   // The custom row is priced from the resources as typed, before a save.
   const priceCustom = () => {
@@ -680,6 +748,28 @@ for (const form of document.querySelectorAll("form[data-environment]")) {
       : "With these settings, at most $" + (Number(current.dataset.perHour) * count).toFixed(2) + " an hour: " + containers + " of " + current.dataset.size + ", every vCPU busy.";
   };
   for (const input of [size, budget, ...form.querySelectorAll("[data-custom-resource] [data-setting]")]) if (input !== null) { input.addEventListener("input", cost); input.addEventListener("change", cost); }
+  if (discard !== null) {
+    discard.addEventListener("click", () => {
+      if (save !== null && save.getAttribute("aria-busy") === "true") return;
+      for (const input of form.querySelectorAll("[data-setting]")) {
+        if (input.dataset.kind === "variables") {
+          const ctrl = variableControllers.get(input);
+          const savedRows = savedBaseline.variables.get(input);
+          if (ctrl !== undefined && savedRows !== undefined) ctrl.restore(savedRows);
+        } else {
+          const value = savedBaseline.fields.get(input.dataset.setting);
+          if (input.type === "checkbox") input.checked = Boolean(value);
+          else input.value = typeof value === "string" ? value : "";
+          if (input.dataset.kind === "ports") input.setCustomValidity(portsProblem(input));
+        }
+      }
+      showContextual(form);
+      if (size !== null || budget !== null) cost();
+      const setupBox = form.querySelector("#environment-imageSetup");
+      if (setupBox !== null) setupBox.dispatchEvent(new Event("input", { bubbles: false }));
+      markFormClean(form, "");
+    });
+  }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!form.reportValidity()) return;
@@ -690,17 +780,31 @@ for (const form of document.querySelectorAll("form[data-environment]")) {
       notify("err", error.message);
       return;
     }
+    if (discard !== null) discard.disabled = true;
     const response = await post("/_t3flare/settings/api/environment", { settings }, save);
-    if (response === undefined) return;
+    if (response === undefined) {
+      updateFormDirty(form);
+      return;
+    }
     busy(save, false);
     const answer = await response.json().catch(() => undefined);
     if (answer && typeof answer.revision === "number") setRevision("environment", answer.revision);
+    if (Object.prototype.hasOwnProperty.call(settings, "containerBudget")) {
+      const runningBudget = document.querySelector("[data-running-budget]");
+      const resolvedBudget = answer && answer.resolved && typeof answer.resolved.containerBudget === "number" ? answer.resolved.containerBudget : settings.containerBudget;
+      if (runningBudget !== null && typeof resolvedBudget === "number")
+        runningBudget.textContent = resolvedBudget === 0 ? " running, no budget" : " of " + resolvedBudget;
+    }
     for (const row of form.querySelectorAll("[data-variable]")) {
       const name = row.querySelector("[data-variable-name]").value.trim();
       const valueBox = row.querySelector("[data-variable-value]");
       const secret = row.querySelector("[data-variable-secret]").checked;
       if (name === "" && valueBox.value === "" && row.dataset.variableStored === undefined) { row.remove(); continue; }
-      if (secret && name !== "") {
+      const keptUnreadable = row.hasAttribute("data-variable-unreadable") && keepsStored(row) && valueBox.value === "";
+      if (keptUnreadable) {
+        valueBox.placeholder = ${JSON.stringify(UNREADABLE_PLACEHOLDER)};
+        valueBox.required = false;
+      } else if (secret && name !== "") {
         row.dataset.variableStored = name;
         row.removeAttribute("data-variable-unreadable");
         row.querySelector(".variable-unreadable")?.remove();
@@ -710,10 +814,12 @@ for (const form of document.querySelectorAll("form[data-environment]")) {
       } else {
         delete row.dataset.variableStored;
         row.removeAttribute("data-variable-unreadable");
+        row.querySelector(".variable-unreadable")?.remove();
         valueBox.placeholder = "value";
         valueBox.required = false;
       }
     }
+    savedBaseline = snapshotEnvironmentForm(form);
     markFormClean(form, answer && answer.unchanged ? "No changes" : "Saved");
   });
 }
@@ -799,12 +905,6 @@ for (const form of document.querySelectorAll("form[data-extension]")) {
   });
 }
 // Environment skills (SPI-1148): every answer is built with textContent and createElement, never as HTML.
-const el = (tag, text, className) => {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (className !== undefined) node.className = className;
-  return node;
-};
 const formatBytes = (bytes, sep = " ") => (bytes < 1024 ? bytes + sep + "B" : bytes < 1048576 ? (bytes / 1024).toFixed(1) + sep + "KiB" : (bytes / 1048576).toFixed(1) + sep + "MiB");
 const show = (out, ...nodes) => { out.replaceChildren(...nodes); };
 const failed = (out, text) => show(out, el("p", text, "err"));

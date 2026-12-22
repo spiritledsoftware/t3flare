@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { AccessCaller } from "../src/access.ts";
 import { credentialBroker } from "../src/credentials/broker.ts";
-import { sealedStore } from "../src/credentials/sealed.ts";
+import { sealedStore, valueSealer } from "../src/credentials/sealed.ts";
 import { endpointStore } from "../src/endpoints/store.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { REDIRECT_SCRIPT } from "../src/harness/page.ts";
@@ -18,6 +18,7 @@ import { WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
 import { CSRF_HEADER, handleHarness, type HarnessDeps } from "../src/harness/panel.ts";
 import { SETTINGS_SLUGS, settingsPagePath } from "../src/harness/paths.ts";
 import { harnessStore } from "../src/harness/store.ts";
+import { readVariables } from "../src/harness/variableSeal.ts";
 import { CREDENTIALS_KEY, settingsFixture } from "./settingsFixture.ts";
 import { record, t3Tables, viewDeps } from "./fixtures/workspaces.ts";
 
@@ -361,5 +362,73 @@ describe("Settings panel security", () => {
       deps,
     );
     expect(retired.status).toBe(404);
+  });
+
+  it("applies partial Environment sub-card payloads and preserves untouched unreadable secrets across all cards", async () => {
+    const { store } = setup({ kind: "service-token" });
+    const oldSealer = valueSealer(CREDENTIALS_KEY);
+    const rotatedSealer = valueSealer("d".repeat(64));
+    const postEnv = (settings: Record<string, unknown>, variableSealer = rotatedSealer) =>
+      handleHarness(
+        new Request(`https://${HOST}/_t3flare/settings/api/environment`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ settings }),
+        }),
+        { caller: { kind: "service-token" }, host: HOST, store, now: () => NOW, variableSealer },
+      );
+
+    // Seed one secret + one plain Variable under the old credentials key.
+    expect(
+      (
+        await postEnv(
+          {
+            variables: [
+              { name: "OLD_SECRET", value: "s3cr3t-value", secret: true },
+              { name: "PLAIN_A", value: "one", secret: false },
+            ],
+          },
+          oldSealer,
+        )
+      ).status,
+    ).toBe(200);
+    const originalSealed = (
+      store.loadEnvironment().settings.variables as ReadonlyArray<{ name: string; sealed?: unknown }>
+    ).find((entry) => entry.name === "OLD_SECRET")!.sealed;
+    expect(originalSealed).toBeDefined();
+
+    // Under the rotated key, OLD_SECRET is unreadable.
+    expect(await readVariables(store.loadEnvironment(), rotatedSealer)).toEqual([
+      expect.objectContaining({ name: "OLD_SECRET", secret: true, valueRedacted: true, unreadable: true }),
+      { name: "PLAIN_A", value: "one", secret: false },
+    ]);
+
+    // Partial payloads from Compute, Setup, and Lifecycle never send `variables` and are never blocked.
+    expect((await postEnv({ containerSize: "standard-4", containerBudget: 2, previewPorts: [3000] })).status).toBe(200);
+    expect((await postEnv({ imageSetup: "echo build", rebuildEveryDays: 7, builderInBudget: true })).status).toBe(200);
+    expect((await postEnv({ turnLimitMinutes: 45, parkAfterMinutes: 15, graceDays: 14 })).status).toBe(200);
+
+    // Editing other Variables on the Variables & Secrets card (even with no credentials key at all) keeps the
+    // untouched unreadable secret's sealed blob intact via `valueRedacted: true`.
+    const varRes = await postEnv(
+      {
+        variables: [
+          { name: "OLD_SECRET", value: "", secret: true, valueRedacted: true },
+          { name: "PLAIN_B", value: "two", secret: false },
+        ],
+      },
+      valueSealer(undefined),
+    );
+    expect(varRes.status).toBe(200);
+
+    const finalStored = store.loadEnvironment();
+    expect(finalStored.settings.containerSize).toBe("standard-4");
+    expect(finalStored.settings.imageSetup).toBe("echo build");
+    expect(finalStored.settings.turnLimitMinutes).toBe(45);
+    expect(finalStored.settings.graceDays).toBe(14);
+    expect(finalStored.settings.variables).toEqual([
+      { name: "OLD_SECRET", value: "", secret: true, sealed: originalSealed },
+      { name: "PLAIN_B", value: "two", secret: false },
+    ]);
   });
 });

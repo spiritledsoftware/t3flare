@@ -3,10 +3,18 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off
 import { Script } from "node:vm";
 
-import { EMPTY_HARNESS, resolveHarness } from "@t3flare/harness-registry";
+import {
+  EMPTY_ENVIRONMENT,
+  EMPTY_HARNESS,
+  ENVIRONMENT_SETTINGS,
+  resolveEnvironment,
+  resolveHarness,
+} from "@t3flare/harness-registry";
 import { describe, expect, it } from "vitest";
 
 import {
+  ENVIRONMENT_CARD_KEYS,
+  type EnvironmentCardId,
   escapeHtml,
   type McpRow,
   REDIRECT_SCRIPT,
@@ -243,5 +251,54 @@ describe("harness page security", () => {
     expect(SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(WORKSPACES_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(REDIRECT_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  });
+
+  it("partitions every ENVIRONMENT_SETTINGS key across the 4 independent Environment sub-cards without blocking on unreadable secrets", () => {
+    const cardIds: ReadonlyArray<EnvironmentCardId> = ["compute", "variables", "setup", "lifecycle"];
+    const mapped = cardIds.flatMap((id) => ENVIRONMENT_CARD_KEYS[id]);
+    const allKeys = Object.keys(ENVIRONMENT_SETTINGS);
+    expect(new Set(mapped).size).toBe(mapped.length);
+    expect([...mapped].sort()).toEqual([...allKeys].sort());
+
+    const html = renderPage(
+      fixturePage({
+        environment: {
+          ...resolveEnvironment(EMPTY_ENVIRONMENT),
+          variables: [
+            { name: "PLAIN_VAR", value: "ok", secret: false },
+            {
+              name: "OLD_SECRET",
+              value: "",
+              secret: true,
+              valueRedacted: true,
+              fingerprint: "deadbeef",
+              unreadable: true,
+            },
+          ],
+        },
+      }),
+      "environment",
+    );
+    const body = markup(html);
+    const forms = [...body.matchAll(/<form\b[^>]*data-environment-card="([^"]+)"[^>]*>([\s\S]*?)<\/form>/g)];
+    expect(forms.map((match) => match[1])).toEqual(cardIds);
+
+    for (const [, cardId, formBody] of forms) {
+      const settings = [...formBody!.matchAll(/data-setting="([^"]+)"/g)].map((match) => match[1]!);
+      expect([...settings].sort(), cardId).toEqual([...ENVIRONMENT_CARD_KEYS[cardId as EnvironmentCardId]].sort());
+      expect(formBody, cardId).toContain("data-save");
+      expect(formBody, cardId).toContain("data-discard");
+    }
+
+    // Failed Base build deep link target stays intact.
+    expect(body).toContain('id="environment-imageSetup"');
+
+    // Unreadable secret keeps its stored marker and is NOT `required`, so it never blocks editing other Variables.
+    const unreadableMatch = body.match(
+      /<div class="variable is-secret"[^>]*data-variable-unreadable[^>]*>[\s\S]*?<\/textarea>/,
+    );
+    expect(unreadableMatch).not.toBeNull();
+    expect(unreadableMatch![0]).toContain('data-variable-stored="OLD_SECRET"');
+    expect(unreadableMatch![0]).not.toMatch(/<textarea[^>]*\brequired\b/);
   });
 });
