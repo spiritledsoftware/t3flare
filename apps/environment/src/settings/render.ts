@@ -32,6 +32,7 @@ import {
 } from "@t3flare/harness-registry";
 import type { McpTierChange } from "@t3flare/harness-registry";
 import { jsonTextBytes, jsonTextPrefix } from "@t3flare/session-protocol";
+import type { SkillAgentScope } from "@t3flare/skills";
 
 import { CHANGE_RECORD_BYTES } from "./changes.ts";
 
@@ -407,6 +408,9 @@ const shown = (value: unknown): string =>
 export const sizeText = (bytes: number): string =>
   bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
 
+/** A skill's agent scope as text on cards, diffs, and the Change page (#368). */
+export const skillScopeText = (scope: SkillAgentScope): string => (scope === "all" ? "all agents" : scope.join(", "));
+
 /** One item as text lines. */
 const itemText = (item: ChangeItem): Array<string> => {
   switch (item.kind) {
@@ -450,10 +454,12 @@ const itemText = (item: ChangeItem): Array<string> => {
       return [
         `- Start an OAuth sign-in to ${item.server}${item.url === "" ? "" : ` at ${item.url}`}, in the owner's browser on the Change page.`,
       ];
-    case "skills":
+    case "skills": {
+      const scopeNote =
+        item.op === "install" && item.agents !== undefined ? ` (agents: ${skillScopeText(item.agents)})` : "";
       return [
         item.op === "install"
-          ? `- Install from ${item.source} at ${item.commit}${item.ref === null ? "" : ` (${item.ref})`}:`
+          ? `- Install from ${item.source} at ${item.commit}${item.ref === null ? "" : ` (${item.ref})`}${scopeNote}:`
           : `- Update ${item.skills[0]?.name ?? "a skill"} from ${item.repo} at ${item.from ?? "?"} to ${item.commit}:`,
         ...item.skills.map((skill) => {
           const desc = skill.description.trim();
@@ -461,9 +467,14 @@ const itemText = (item: ChangeItem): Array<string> => {
           return `  ${skill.name} (${skill.path === "" ? "the repo's root" : skill.path}): ${skill.files} files, ${sizeText(skill.bytes)}${summary}${skill.problems.length === 0 ? "" : `; cannot be installed: ${skill.problems.join("; ")}`}`;
         }),
       ];
+    }
     case "skill":
       return [
         `- ${item.op === "enable" ? "Enable" : item.op === "disable" ? "Disable" : "Remove"} the Environment skill ${item.name}${item.repo === undefined ? "" : ` (from ${item.repo}${item.commit === undefined ? "" : ` at ${item.commit.slice(0, 7)}`})`}.`,
+      ];
+    case "skill-agents":
+      return [
+        `- Change agent scope of the Environment skill ${item.name}${item.repo === undefined ? "" : ` (from ${item.repo}${item.commit === undefined ? "" : ` at ${item.commit.slice(0, 7)}`})`}: ${skillScopeText(item.before)} to ${skillScopeText(item.after)}.`,
       ];
     case "purge":
       return [

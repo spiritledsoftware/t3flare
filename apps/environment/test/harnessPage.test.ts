@@ -35,6 +35,7 @@ const NO_SKILLS: SkillsView = {
 const SKILL: SkillsView["skills"][number] = {
   name: "grill-me",
   description: "Grill the plan.",
+  agents: "all",
   repo: "mattpocock/skills",
   path: "skills/grill-me",
   ref: null,

@@ -198,6 +198,7 @@ export const fixturePage = (overrides: Partial<PageInput> = {}): PageInput => ({
       {
         name: "grill-me",
         description: "Grill the user about a plan until each branch of its design tree is settled.",
+        agents: "all",
         repo: "mattpocock/skills",
         path: "skills/grill-me",
         ref: null,
@@ -210,6 +211,7 @@ export const fixturePage = (overrides: Partial<PageInput> = {}): PageInput => ({
       {
         name: "tdd",
         description: "Test-driven development: red, green, then refactor at agreed seams.",
+        agents: ["durable", "codex", "claude"],
         repo: "mattpocock/skills",
         path: "skills/tdd",
         ref: "main",

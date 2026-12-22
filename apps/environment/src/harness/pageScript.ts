@@ -1,8 +1,20 @@
 // The Settings page's one script (ADR-0026), allowed by its SHA-256 hash in the CSP, so it is a constant. It only turns
 // the page's controls into calls to the panel's JSON API (with the CSRF token from the page's meta tag) and shows their
 // progress and outcome. It writes server answers with `textContent`, never as HTML. Without it the page still reads.
+import { SKILL_AGENTS, type SkillAgent } from "@t3flare/skills";
+
 import { ENDPOINTS_SCRIPT } from "./pageEndpoints.ts";
 import { WORKSPACES_SCRIPT } from "./pageWorkspaces.ts";
+
+/** Canonical human-readable labels for `SKILL_AGENTS` on the Skills page (#368). */
+export const SKILL_AGENT_LABELS: Readonly<Record<SkillAgent, string>> = {
+  durable: "Durable",
+  codex: "Codex",
+  pi: "Pi",
+  claude: "Claude",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+};
 
 /** Each entity's name in the audit log; one this page does not know shows as stored. page.ts renders it too. */
 export const ENTITY_LABELS: Readonly<Record<string, string>> = {
@@ -910,7 +922,59 @@ for (const form of document.querySelectorAll("form[data-extension]")) {
     markFormClean(form, "Saved");
   });
 }
-// Environment skills (SPI-1148): every answer is built with textContent and createElement, never as HTML.
+// Environment skills (SPI-1148, #368): every answer is built with textContent and createElement, never as HTML.
+const skillAgents = ${JSON.stringify(SKILL_AGENTS)};
+const skillAgentLabels = ${JSON.stringify(SKILL_AGENT_LABELS)};
+const formatScopeLabel = (scope) => (scope === "all" ? "All agents" : scope.map((id) => skillAgentLabels[id] ?? id).join(", "));
+const parseStoredScope = (raw) => (raw === "all" || raw === "" ? "all" : raw.split(",").filter(Boolean));
+const readScopePicker = (picker) => {
+  const allBox = picker.querySelector("input[data-scope-all]");
+  if (allBox !== null && allBox.checked) return "all";
+  return skillAgents.filter((id) => picker.querySelector('input[data-scope-agent="' + id + '"]')?.checked === true);
+};
+const writeScopePicker = (picker, scope) => {
+  const allBox = picker.querySelector("input[data-scope-all]");
+  const isAll = scope === "all";
+  const selected = new Set(isAll ? [] : scope);
+  if (allBox !== null) allBox.checked = isAll;
+  for (const box of picker.querySelectorAll("input[data-scope-agent]")) box.checked = !isAll && selected.has(box.dataset.scopeAgent);
+};
+const renderScopeBadges = (container, scope) => {
+  if (scope === "all") {
+    container.replaceChildren(el("span", "All agents", "tag tag-scope-all"));
+    return;
+  }
+  container.replaceChildren(...scope.map((id) => el("span", skillAgentLabels[id] ?? id, "tag tag-scope")));
+};
+const wireScopePicker = (picker, emptyMessage) => {
+  const allBox = picker.querySelector("input[data-scope-all]");
+  const agentBoxes = [...picker.querySelectorAll("input[data-scope-agent]")];
+  const errEl = picker.querySelector("[data-scope-error]");
+  const syncError = () => {
+    const scope = readScopePicker(picker);
+    const empty = Array.isArray(scope) && scope.length === 0;
+    if (errEl !== null) {
+      errEl.textContent = empty ? emptyMessage : "";
+      errEl.hidden = !empty;
+    }
+    return !empty;
+  };
+  if (allBox !== null) {
+    allBox.addEventListener("change", () => {
+      if (allBox.checked) {
+        for (const box of agentBoxes) box.checked = false;
+      }
+      syncError();
+    });
+  }
+  for (const box of agentBoxes) {
+    box.addEventListener("change", () => {
+      if (box.checked && allBox !== null) allBox.checked = false;
+      syncError();
+    });
+  }
+  return { syncError };
+};
 const formatBytes = (bytes, sep = " ") => (bytes < 1024 ? bytes + sep + "B" : bytes < 1048576 ? (bytes / 1024).toFixed(1) + sep + "KiB" : (bytes / 1048576).toFixed(1) + sep + "MiB");
 const show = (out, ...nodes) => { out.replaceChildren(...nodes); };
 const failed = (out, text) => show(out, el("p", text, "err"));
@@ -922,6 +986,8 @@ const getJson = async (path) => {
 const preview = document.querySelector("[data-skill-preview]");
 const installing = document.querySelector("form[data-skill-install]");
 if (installing !== null && preview !== null) {
+  const installPicker = installing.querySelector("[data-scope-picker]");
+  const installPickerCtrl = installPicker === null ? null : wireScopePicker(installPicker, "Select at least one agent, or leave All agents checked and disable the skill after installing.");
   installing.addEventListener("submit", async (event) => {
     event.preventDefault();
     const source = installing.querySelector("[name=source]").value.trim();
@@ -960,16 +1026,61 @@ if (installing !== null && preview !== null) {
     install.addEventListener("click", async () => {
       const folders = picks.filter((box) => box.checked).map((box) => box.value);
       if (folders.length === 0) { notify("err", "Pick at least one skill."); return; }
-      const done = await post("/_t3flare/settings/api/skills/install", { source, commit: answer.commit, folders }, install);
+      const agents = installPicker === null ? "all" : readScopePicker(installPicker);
+      if (Array.isArray(agents) && agents.length === 0) {
+        installPickerCtrl?.syncError();
+        notify("err", "Select at least one agent before installing.");
+        return;
+      }
+      const installed = await post("/_t3flare/settings/api/skills/install", { source, commit: answer.commit, folders, agents }, install);
       busy(install, false);
-      if (done === undefined) return;
-      const result = await done.json();
+      if (installed === undefined) return;
+      const result = await installed.json();
       const lines = result.results.map((entry) => entry.name + ": " + (entry.error === undefined ? entry.action : entry.error));
       notify(result.results.every((entry) => entry.error === undefined) ? "ok" : "err", lines.join(" · "));
       if (result.results.some((entry) => entry.error === undefined)) setTimeout(done, 1500);
     });
     nodes.push(install);
     show(preview, ...nodes);
+  });
+}
+for (const editor of document.querySelectorAll("[data-skill-scope-editor]")) {
+  const name = editor.dataset.skillScopeEditor;
+  const toggle = document.querySelector('button[data-skill-scope-toggle="' + CSS.escape(name) + '"]');
+  const badges = document.querySelector('[data-skill-scope-badges="' + CSS.escape(name) + '"]');
+  const picker = editor.querySelector("[data-scope-picker]");
+  const saveBtn = editor.querySelector("[data-scope-save]");
+  const cancelBtn = editor.querySelector("[data-scope-cancel]");
+  if (picker === null) continue;
+  const ctrl = wireScopePicker(picker, "Select at least one agent, or use the enable/disable switch above to turn this skill off for every agent.");
+  const closeEditor = () => {
+    writeScopePicker(picker, parseStoredScope(editor.dataset.skillScope || "all"));
+    ctrl.syncError();
+    editor.hidden = true;
+    toggle?.setAttribute("aria-expanded", "false");
+  };
+  toggle?.addEventListener("click", () => {
+    if (editor.hidden) {
+      writeScopePicker(picker, parseStoredScope(editor.dataset.skillScope || "all"));
+      ctrl.syncError();
+      editor.hidden = false;
+      toggle.setAttribute("aria-expanded", "true");
+    } else {
+      closeEditor();
+    }
+  });
+  cancelBtn?.addEventListener("click", closeEditor);
+  saveBtn?.addEventListener("click", async () => {
+    const agents = readScopePicker(picker);
+    if (!ctrl.syncError() || (Array.isArray(agents) && agents.length === 0)) return;
+    const response = await post("/_t3flare/settings/api/skills/agents", { name, agents }, saveBtn);
+    busy(saveBtn, false);
+    if (response === undefined) return;
+    editor.dataset.skillScope = agents === "all" ? "all" : agents.join(",");
+    if (badges !== null) renderScopeBadges(badges, agents);
+    editor.hidden = true;
+    toggle?.setAttribute("aria-expanded", "false");
+    notify("ok", name + ": agent scope set to " + formatScopeLabel(agents) + ".");
   });
 }
 const outOf = (name) => document.querySelector('[data-skill-out="' + CSS.escape(name) + '"]');
@@ -1139,7 +1250,7 @@ for (const button of document.querySelectorAll("button[data-skill-remove]")) {
     const list = document.querySelector("[data-skill-list]");
     if (list !== null && list.querySelectorAll("[data-skill-row]").length === 0) {
       const empty = el("div", undefined, "empty");
-      empty.append(el("h3", "No Environment skills"), el("p", "Install one from GitHub below. Durable agents in every Project get it at their next turn."));
+      empty.append(el("h3", "No Environment skills"), el("p", "Install one from GitHub below. Agents in its scope across every Project get it at their next turn."));
       list.replaceChildren(empty);
       document.querySelector(".head-actions")?.remove();
     }

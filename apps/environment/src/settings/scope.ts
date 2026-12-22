@@ -25,6 +25,8 @@ import {
   type Variable,
 } from "@t3flare/harness-registry";
 
+import type { SkillAgentScope } from "@t3flare/skills";
+
 import { canonicalJson } from "../mcp/canonical.ts";
 import type { EnvironmentSkillRow, SkillStore } from "../skills/store.ts";
 import type { ChangeRecord } from "./changes.ts";
@@ -319,12 +321,13 @@ export const scopeForTools = (stored: StoredHarness, change: ToolsChange): Chang
   return { touchedKeys, beforeSnapshots, proposedSnapshots };
 };
 
-/** Touched key and before/proposed snapshot for a named skill operation (`enable`, `disable`, `remove`, `update`). */
+/** Touched key and before/proposed snapshot for a named skill operation (`enable`, `disable`, `remove`, `update`, `set_agents`). */
 export const scopeForNamedSkill = (
   store: Pick<SkillStore, "get">,
   input:
     | { readonly op: "enable" | "disable" | "remove"; readonly name: string }
-    | { readonly op: "update"; readonly name: string; readonly commit: string },
+    | { readonly op: "update"; readonly name: string; readonly commit: string }
+    | { readonly op: "set_agents"; readonly name: string; readonly agents: SkillAgentScope },
 ): ChangeScope => {
   const key = `skill:${input.name}`;
   const row = store.get(input.name);
@@ -334,6 +337,8 @@ export const scopeForNamedSkill = (
     proposed = null;
   } else if (input.op === "update") {
     proposed = row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), commit: input.commit };
+  } else if (input.op === "set_agents") {
+    proposed = row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), agents: input.agents };
   } else {
     proposed =
       row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), enabled: input.op === "enable" };
@@ -365,7 +370,7 @@ export const scopeForSkillsItem = (
       commit: item.commit,
       digest: skill.digest,
       enabled: existing === undefined ? true : existing.enabled,
-      agents: existing === undefined ? "all" : existing.agents,
+      agents: item.agents ?? (existing === undefined ? "all" : existing.agents),
     };
   }
   return { touchedKeys: [...new Set(touchedKeys)].sort(), beforeSnapshots, proposedSnapshots };

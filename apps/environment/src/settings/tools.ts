@@ -17,6 +17,7 @@ import {
   OFFERED_PRESETS,
   type ToolClass,
 } from "@t3flare/harness-registry";
+import { SKILL_AGENTS } from "@t3flare/skills";
 
 export interface SettingsTool {
   readonly name: string;
@@ -88,6 +89,19 @@ const replacePending = {
   description:
     "Optional open pending change id(s) of yours (chg_…) to atomically withdraw and replace when this write overlaps them.",
 };
+
+const SKILL_AGENTS_SCHEMA = {
+  anyOf: [
+    { type: "string", const: "all" },
+    {
+      type: "array",
+      minItems: 1,
+      uniqueItems: true,
+      items: { type: "string", enum: [...SKILL_AGENTS] },
+    },
+  ],
+  description: `Agent scope: "all" (every agent, including future ones) or a non-empty array of ${SKILL_AGENTS.join(", ")}. To turn a skill off for every agent, use op "disable" instead of an empty array.`,
+} as const;
 
 /** One setting's schema as JSON Schema. */
 const fieldJson = (schema: EnvironmentFieldSchema): Record<string, unknown> => {
@@ -185,7 +199,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
     name: "list_skills",
     class: "read",
     description:
-      "Lists the Environment skills with the Environment skills revision (independent of Environment settings). Name a skill to read its SKILL.md and its files.",
+      "Lists the Environment skills (including each skill's agents scope) with the Environment skills revision (independent of Environment settings). Name a skill to read its SKILL.md, agents scope, and its files.",
     inputSchema: { type: "object", properties: { name: { type: "string" } }, additionalProperties: false },
   },
   {
@@ -315,17 +329,18 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
   {
     name: "change_skills",
     class: "write",
-    description: `Changes the Environment skills (using their own revision from list_skills, independent of Environment settings): op install (source, the previewed 40-hex commit, folders), update (name, commit from check_skill_updates), enable, disable or remove (name). ${ASKED_NOTE}`,
+    description: `Changes the Environment skills (using their own revision from list_skills, independent of Environment settings): op install (source, the previewed 40-hex commit, folders, optional agents defaulting to "all"), update (name, commit from check_skill_updates), set_agents (name, agents: "all" or a non-empty array of ${SKILL_AGENTS.join(", ")}; narrowing is free, widening is asked), enable, disable or remove (name). ${ASKED_NOTE}`,
     inputSchema: {
       type: "object",
       required: ["expectedRevision", "op"],
       properties: {
         expectedRevision: expectedRevision("Environment skills", "list_skills"),
-        op: { type: "string", enum: ["install", "update", "enable", "disable", "remove"] },
+        op: { type: "string", enum: ["install", "update", "set_agents", "enable", "disable", "remove"] },
         source: { type: "string" },
         commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         folders: { type: "array", items: { type: "string" } },
         name: { type: "string" },
+        agents: SKILL_AGENTS_SCHEMA,
         replacePending,
       },
       additionalProperties: false,

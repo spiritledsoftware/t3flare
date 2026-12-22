@@ -17,6 +17,7 @@ import {
   purgeDueText,
   shownCallArgs,
   sizeText,
+  skillScopeText,
 } from "../settings/render.ts";
 import type { ChangeItem, ShownSkill, ShownVariableValue } from "../settings/types.ts";
 import { fileUrl } from "../skills/api.ts";
@@ -112,7 +113,11 @@ const itemBlock = (item: ChangeItem, needsSecret: boolean): string => {
     case "skills":
       return `<div class="change-block"><h3>${item.op === "install" ? "Install Environment skills" : "Update an Environment skill"}</h3><dl class="kv"><div><dt>Source</dt><dd><code>${visibleHtml(item.source)}</code></dd></div><div><dt>Repository</dt><dd><code>${visibleHtml(item.repo)}</code></dd></div>${
         item.ref === null ? "" : `<div><dt>Ref</dt><dd><code>${visibleHtml(item.ref)}</code></dd></div>`
-      }${item.from === undefined ? "" : `<div><dt>Kept at</dt><dd><code>${visibleHtml(item.from)}</code></dd></div>`}<div><dt>Commit</dt><dd><a href="${escapeHtml(`https://github.com/${item.repo}/tree/${item.commit}`)}" rel="noopener noreferrer" target="_blank"><code>${visibleHtml(item.commit)}</code></a></dd></div></dl></div>${item.skills
+      }${item.from === undefined ? "" : `<div><dt>Kept at</dt><dd><code>${visibleHtml(item.from)}</code></dd></div>`}${
+        item.op === "install" && item.agents !== undefined
+          ? `<div><dt>Agents</dt><dd>${value(skillScopeText(item.agents))}</dd></div>`
+          : ""
+      }<div><dt>Commit</dt><dd><a href="${escapeHtml(`https://github.com/${item.repo}/tree/${item.commit}`)}" rel="noopener noreferrer" target="_blank"><code>${visibleHtml(item.commit)}</code></a></dd></div></dl></div>${item.skills
         .map((skill) => skillBlock(item.repo, item.commit, skill))
         .join("")}`;
     case "skill":
@@ -121,6 +126,12 @@ const itemBlock = (item: ChangeItem, needsSecret: boolean): string => {
           ? ""
           : `<p class="desc">From <code>${visibleHtml(item.repo)}</code>${item.commit === undefined ? "" : ` at <code>${visibleHtml(item.commit.slice(0, 7))}</code>`}</p>`
       }</div>`;
+    case "skill-agents":
+      return `<div class="change-block"><h3>Change agent scope of the Environment skill ${visibleHtml(item.name)}</h3>${
+        item.repo === undefined
+          ? ""
+          : `<p class="desc">From <code>${visibleHtml(item.repo)}</code>${item.commit === undefined ? "" : ` at <code>${visibleHtml(item.commit.slice(0, 7))}</code>`}</p>`
+      }<dl class="kv"><div><dt>Before</dt><dd>${value(skillScopeText(item.before))}</dd></div><div><dt>After</dt><dd>${value(skillScopeText(item.after))}</dd></div></dl></div>`;
     case "purge":
       return `<div class="change-block"><h3>Purge <code>${visibleHtml(item.id)}</code> now</h3><dl class="kv"><div><dt>Workspace</dt><dd>${item.workspaceKind === "project" ? "a project's" : "a Worktree Workspace"}, ${visibleHtml(item.title)}, ${visibleHtml(item.status)}</dd></div><div><dt>Worktree Workspaces with it</dt><dd>${
         item.worktrees.length === 0

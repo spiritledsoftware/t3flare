@@ -172,6 +172,10 @@ export const panelPreview = async (options: PreviewOptions) => {
       ),
       "skills/tdd/SKILL.md": skillMd("tdd", "Test-driven development: red, green, then refactor at agreed seams."),
       "skills/tdd/reference.md": "Red, green, refactor.\n",
+      "skills/code-review/SKILL.md": skillMd(
+        "code-review",
+        "Review branch changes against coding standards and originating spec.",
+      ),
     });
     const actor = { caller: `owner:${PREVIEW_SUBJECT}` };
     const installed = await changeSkills(
@@ -189,6 +193,14 @@ export const panelPreview = async (options: PreviewOptions) => {
     const disabled = await changeSkills(fixture.deps.ops, "/enable", { name: "tdd", enabled: false }, { actor });
     if (disabled.status !== 200)
       throw new Error(`the preview's tdd skill could not be disabled: ${JSON.stringify(disabled)}`);
+    const scoped = await changeSkills(
+      fixture.deps.ops,
+      "/agents",
+      { name: "tdd", agents: ["durable", "codex", "claude"] },
+      { actor },
+    );
+    if (scoped.status !== 200)
+      throw new Error(`the preview's tdd skill could not be scoped: ${JSON.stringify(scoped)}`);
   });
 
   // The simulated Builder (ADR-0047 §4–§8): its records are made here, the panel keeps them as it keeps the real one's.

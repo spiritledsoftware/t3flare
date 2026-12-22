@@ -90,7 +90,13 @@ import {
 } from "../harness/variableSeal.ts";
 import { isSecretRefObject, parseSecretRefInput, type SecretRefConsumer, type SecretRefInput } from "./secretRefs.ts";
 import { canonicalJson } from "../mcp/canonical.ts";
-import { sha256Hex } from "@t3flare/skills";
+import {
+  normalizeSkillAgentScope,
+  sha256Hex,
+  SKILL_AGENTS,
+  type SkillAgentScope,
+  skillAgentScopeProblem,
+} from "@t3flare/skills";
 import { previewAtCommit, viewSkill } from "../skills/api.ts";
 import { parseSkillSource } from "../skills/source.ts";
 import { type EndpointCaller, OFF_MESSAGE, type OwnCaller, type ThreadModes } from "./caller.ts";
@@ -626,6 +632,29 @@ const digestsOf = (shown: ChangeView | undefined): Readonly<Record<string, strin
     : undefined;
 };
 
+const parseSkillAgentsArg = (
+  raw: unknown,
+  required: boolean,
+): { readonly ok: true; readonly agents: SkillAgentScope } | { readonly ok: false; readonly error: string } => {
+  if (raw === undefined) {
+    return required
+      ? {
+          ok: false,
+          error: `set_agents requires agents: "all" or a non-empty array of ${SKILL_AGENTS.join(", ")}. To turn a skill off for every agent, use op "disable" instead.`,
+        }
+      : { ok: true, agents: "all" };
+  }
+  if (Array.isArray(raw) && raw.length === 0) {
+    return {
+      ok: false,
+      error: `agents cannot be an empty array; use op "disable" to turn a skill off for every agent, or pass "all" or a non-empty array of ${SKILL_AGENTS.join(", ")}.`,
+    };
+  }
+  const problem = skillAgentScopeProblem(raw);
+  if (problem !== undefined) return { ok: false, error: `agents ${problem}` };
+  return { ok: true, agents: normalizeSkillAgentScope(raw as SkillAgentScope) };
+};
+
 const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, unknown>>): PlanOrRefusal => {
   const skills = deps.ops.skills;
   if (skills === undefined) return { refused: "The Environment skills are not available here." };
@@ -634,7 +663,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
   const name = stringArg(args, "name");
   const row = name === undefined ? undefined : skills.store.get(name);
   const skillsRun =
-    (route: "/install" | "/update" | "/remove" | "/enable", body: Record<string, unknown>) =>
+    (route: "/install" | "/update" | "/remove" | "/enable" | "/agents", body: Record<string, unknown>) =>
     async (options: OpOptions, extra?: { readonly shown?: ChangeView }): Promise<RunResult> => {
       const digests = digestsOf(extra?.shown);
       const answer = await changeSkills(
@@ -652,6 +681,8 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
             : undefined;
         if (results !== undefined && results.length > 0 && results.every((result) => result.error !== undefined))
           return { ok: false, error: results.map((result) => `${result.name}: ${result.error}`).join("; ") };
+        if ("json" in answer && (answer.json as { readonly action?: string }).action === "unchanged")
+          return { ok: true, unchanged: true };
         return { ok: true };
       }
       const error = "text" in answer ? answer.text : json(answer.json);
@@ -675,7 +706,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
   const preview = async (
     input: { readonly source: string; readonly commit: string; readonly folders: ReadonlyArray<string> },
     op: "install" | "update",
-    from?: string,
+    extra: { readonly from?: string; readonly agents?: SkillAgentScope } = {},
   ): Promise<Described> => {
     const found = await previewAtCommit({ reader: skills.reader, now: deps.ops.now }, input);
     if (!found.ok) return { refused: found.error };
@@ -693,7 +724,8 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
           repo: found.preview.repo,
           ref: found.preview.ref,
           commit: input.commit,
-          ...(from === undefined ? {} : { from }),
+          ...(extra.from === undefined ? {} : { from: extra.from }),
+          ...(extra.agents === undefined ? {} : { agents: extra.agents }),
           skills: shownSkills(found.preview.skills),
         },
       ],
@@ -712,13 +744,16 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
         !args.folders.every((folder) => typeof folder === "string")
       )
         return { refused: "install names at least one folder from the preview" };
+      const parsedAgents = parseSkillAgentsArg(args.agents, false);
+      if (!parsedAgents.ok) return { refused: parsedAgents.error };
       const folders = args.folders as ReadonlyArray<string>;
+      const agents = parsedAgents.agents;
       return planned(
         tierOf({ entity: "skills", change: { op: "install" } }),
-        // The folders as a set: their order and repeats install nothing different (SPI-1201 review).
-        { op, source: canonicalSkillSource(source), commit, folders: [...new Set(folders)].sort() },
-        () => preview({ source, commit, folders }, "install"),
-        skillsRun("/install", { source, commit, folders }),
+        // The folders as a set and the normalized agent scope: order and repeats install nothing different.
+        { op, source: canonicalSkillSource(source), commit, folders: [...new Set(folders)].sort(), agents },
+        () => preview({ source, commit, folders }, "install", { agents }),
+        skillsRun("/install", { source, commit, folders, agents }),
         { network: true },
       );
     }
@@ -731,9 +766,34 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
       return planned(
         tierOf({ entity: "skills", change: { op: "update", name: row.name } }),
         { op, name: row.name, commit },
-        () => preview({ source, commit, folders: [row.path] }, "update", row.commit),
+        () => preview({ source, commit, folders: [row.path] }, "update", { from: row.commit }),
         skillsRun("/update", { name, commit }),
         { network: true, scope: scopeForNamedSkill(skills.store, { op: "update", name: row.name, commit }) },
+      );
+    }
+    case "set_agents": {
+      if (row === undefined) return { refused: `No Environment skill is named ${name ?? ""}.` };
+      const parsedAgents = parseSkillAgentsArg(args.agents, true);
+      if (!parsedAgents.ok) return { refused: parsedAgents.error };
+      const agents = parsedAgents.agents;
+      return planned(
+        tierOf({ entity: "skills", change: { op: "set_agents", name: row.name, before: row.agents, after: agents } }),
+        { op, name: row.name, agents },
+        async (): Promise<Described> => ({
+          items: [
+            {
+              kind: "skill-agents",
+              name: row.name,
+              before: row.agents,
+              after: agents,
+              repo: row.repo,
+              commit: row.commit,
+            },
+          ],
+          lines: [],
+        }),
+        skillsRun("/agents", { name: row.name, agents }),
+        { scope: scopeForNamedSkill(skills.store, { op: "set_agents", name: row.name, agents }) },
       );
     }
     case "remove":
@@ -762,7 +822,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
       );
     }
     default:
-      return { refused: "op is install, update, enable, disable or remove" };
+      return { refused: "op is install, update, set_agents, enable, disable or remove" };
   }
 };
 

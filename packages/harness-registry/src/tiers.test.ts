@@ -184,6 +184,56 @@ describe("tierOf fail-closed authorization boundaries", () => {
     expect(tierOf({ entity: "skills", change: { op: "enable", name: "a", enabled: true } }).tier).toBe("asked");
     expect(tierOf({ entity: "skills", change: { op: "enable", name: "a", enabled: false } }).tier).toBe("free");
     expect(tierOf({ entity: "skills", change: { op: "remove", name: "a" } }).tier).toBe("free");
+
+    // Per-agent skill scope (#368): narrowing is free, widening or sideways is asked, identical is unchanged.
+    expect(
+      tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: "all", after: ["durable", "claude"] } })
+        .tier,
+    ).toBe("free");
+    // Explicit list of all six still narrows from `"all"` (future agents are excluded).
+    expect(
+      tierOf({
+        entity: "skills",
+        change: {
+          op: "set_agents",
+          name: "a",
+          before: "all",
+          after: ["durable", "codex", "pi", "claude", "opencode", "antigravity"],
+        },
+      }).tier,
+    ).toBe("free");
+    expect(
+      tierOf({
+        entity: "skills",
+        change: { op: "set_agents", name: "a", before: ["durable", "codex", "claude"], after: ["durable", "claude"] },
+      }).tier,
+    ).toBe("free");
+    expect(
+      tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: ["durable"], after: "all" } }).tier,
+    ).toBe("asked");
+    expect(
+      tierOf({
+        entity: "skills",
+        change: { op: "set_agents", name: "a", before: ["durable"], after: ["durable", "claude"] },
+      }).tier,
+    ).toBe("asked");
+    // Sideways move adds an agent that did not previously see the skill -> asked.
+    expect(
+      tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: ["durable"], after: ["codex"] } }).tier,
+    ).toBe("asked");
+    expect(
+      tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: "all", after: "all" } }).tier,
+    ).toBe("unchanged");
+    expect(
+      tierOf({
+        entity: "skills",
+        change: { op: "set_agents", name: "a", before: ["durable", "codex"], after: ["codex", "durable"] },
+      }).tier,
+    ).toBe("unchanged");
+    // Malformed empty scope fails closed to asked.
+    expect(tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: "all", after: [] } }).tier).toBe(
+      "asked",
+    );
   });
 
   it("judges the Environment settings' narrowing directions (#364): shrinking and clearing free, widening asked", () => {

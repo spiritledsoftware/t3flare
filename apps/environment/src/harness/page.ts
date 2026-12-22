@@ -62,6 +62,7 @@ import {
   ELICITATION_MODES,
   type ElicitationMode,
 } from "@t3flare/harness-registry";
+import { SKILL_AGENTS, type SkillAgentScope } from "@t3flare/skills";
 
 import { CONTAINER_PRICES, type ContainerCostTable, containerCostTable } from "./containerCost.ts";
 import { OWNER_MODES, type OwnerMode } from "../settings/changes.ts";
@@ -91,6 +92,7 @@ import {
   NO_BUDGET_HEAD,
   noBudgetNow,
   SCRIPT,
+  SKILL_AGENT_LABELS,
   UNREADABLE_NOTE,
   UNREADABLE_PLACEHOLDER,
 } from "./pageScript.ts";
@@ -1113,6 +1115,7 @@ export interface SkillsView {
   readonly skills: ReadonlyArray<{
     readonly name: string;
     readonly description: string;
+    readonly agents: SkillAgentScope;
     readonly repo: string;
     readonly path: string;
     readonly ref: string | null;
@@ -1133,38 +1136,77 @@ export interface SkillsView {
   readonly unauthenticated: boolean;
 }
 
-/** One kept skill: its source at its commit, its switch, and its actions; the script fills its output area. */
+const skillScopeBadges = (agents: SkillAgentScope): string =>
+  agents === "all"
+    ? '<span class="tag tag-scope-all">All agents</span>'
+    : agents
+        .map((agent) => `<span class="tag tag-scope">${escapeHtml(SKILL_AGENT_LABELS[agent] ?? agent)}</span>`)
+        .join("");
+
+const scopePicker = (input: {
+  readonly legend: string;
+  readonly agents: SkillAgentScope;
+  readonly hint: string;
+  readonly hiddenLegend?: boolean;
+}): string => {
+  const isAll = input.agents === "all";
+  const selected = new Set<string>(isAll ? [] : input.agents);
+  const agentChips = SKILL_AGENTS.map(
+    (agent) =>
+      `<label class="scope-chip"><input type="checkbox" value="${agent}" data-scope-agent="${agent}"${selected.has(agent) ? " checked" : ""}><span>${SKILL_AGENT_LABELS[agent]}</span></label>`,
+  ).join("");
+  return `<fieldset class="scope-picker" data-scope-picker><legend${input.hiddenLegend === true ? ' class="sr"' : ""}>${escapeHtml(input.legend)}</legend><div class="scope-chips"><label class="scope-chip scope-chip-all"><input type="checkbox" data-scope-all${isAll ? " checked" : ""}><span>All agents</span></label><span class="scope-sep" aria-hidden="true"></span>${agentChips}</div><p class="hint">${escapeHtml(input.hint)}</p><p class="desc scope-err" data-scope-error role="alert" hidden></p></fieldset>`;
+};
+
+/** One kept skill: its source at its commit, its agent scope, its switch, and its actions; the script fills its output area. */
 const skillRow = (skill: SkillsView["skills"][number]): string => {
   const id = escapeHtml(`skill-${skill.name}`);
+  const scopeId = escapeHtml(`skill-scope-${skill.name}`);
   const name = escapeHtml(skill.name);
+  const scopeValue = escapeHtml(skill.agents === "all" ? "all" : skill.agents.join(","));
   const where = `${skill.repo}${skill.path === "" ? "" : `/${skill.path}`}`;
   return `<div class="row" data-skill-row="${name}" data-skill-bytes="${skill.bytes}"><div><div class="row-title"><h3 id="${id}">${name}</h3><span class="ident">${escapeHtml(skill.commit.slice(0, 7))}</span><span class="pill" data-skill-disabled-pill${skill.enabled ? " hidden" : ""}>Disabled</span></div>
 <p class="desc">${escapeHtml(skill.description)}</p>
-<p class="desc">From <code>${escapeHtml(where)}</code>${skill.ref === null ? " on the default branch" : ` at <code>${escapeHtml(skill.ref)}</code>`}, ${plural(skill.files, "file", "files")}, ${sizeText(skill.bytes)}, saved ${time(skill.savedAt)}.</p></div>
+<p class="desc">From <code>${escapeHtml(where)}</code>${skill.ref === null ? " on the default branch" : ` at <code>${escapeHtml(skill.ref)}</code>`}, ${plural(skill.files, "file", "files")}, ${sizeText(skill.bytes)}, saved ${time(skill.savedAt)}.</p>
+<div class="skill-scope" aria-label="Agent scope"><span class="skill-scope-label">Agents</span><div class="skill-scope-badges" data-skill-scope-badges="${name}">${skillScopeBadges(skill.agents)}</div></div></div>
 <div class="row-control"><input type="checkbox" class="switch" role="switch" data-skill-enable="${name}" aria-labelledby="${id}"${skill.enabled ? " checked" : ""}></div>
-<div class="skill-extra"><div class="skill-actions"><button type="button" class="btn btn-sm" data-skill-view="${name}">${icon("play")}View</button><button type="button" class="btn btn-sm" data-skill-check="${name}">Check for updates</button><span class="spacer"></span><button type="button" class="btn btn-sm btn-danger" data-skill-remove="${name}" aria-label="Remove ${name}">${icon("trash")}Remove</button></div><div class="skill-out" data-skill-out="${name}" aria-live="polite"></div></div></div>`;
+<div class="skill-extra"><div class="skill-actions"><button type="button" class="btn btn-sm" data-skill-scope-toggle="${name}" aria-expanded="false" aria-controls="${scopeId}">Edit scope</button><button type="button" class="btn btn-sm" data-skill-view="${name}">${icon("play")}View</button><button type="button" class="btn btn-sm" data-skill-check="${name}">Check for updates</button><span class="spacer"></span><button type="button" class="btn btn-sm btn-danger" data-skill-remove="${name}" aria-label="Remove ${name}">${icon("trash")}Remove</button></div><div class="skill-scope-editor" id="${scopeId}" data-skill-scope-editor="${name}" data-skill-scope="${scopeValue}" hidden>${scopePicker(
+    {
+      legend: `Agent scope for ${skill.name}`,
+      agents: skill.agents,
+      hint: "All agents includes future agents automatically; choosing specific agents limits this skill to only those checked.",
+      hiddenLegend: true,
+    },
+  )}<div class="scope-editor-actions"><button type="button" class="btn btn-sm btn-primary" data-scope-save="${name}">Save scope</button><button type="button" class="btn btn-sm btn-ghost" data-scope-cancel="${name}">Cancel</button></div></div><div class="skill-out" data-skill-out="${name}" aria-live="polite"></div></div></div>`;
 };
 
 /**
- * The Environment skills (SPI-1148, ADR-0033): installed from GitHub for every Project, pinned to a commit, changed only
- * here. The install form's preview is the confirmation; the script renders it, and every answer, as text.
+ * The Environment skills (SPI-1148, ADR-0033, #362, #368): installed from GitHub for every Project, scoped to all
+ * agents by default or a chosen subset, pinned to a commit. The install form's preview is the confirmation; the script
+ * renders it, and every answer, as text.
  */
 const skillsSection = (view: SkillsView | undefined): string => {
   if (view === undefined) return "";
   const { totals } = view;
   const list =
     view.skills.length === 0
-      ? `<div class="empty"><span class="empty-icon">${icon("skills")}</span><h3>No Environment skills</h3><p>Install one from GitHub below. Durable agents in every Project get it at their next turn.</p></div>`
+      ? `<div class="empty"><span class="empty-icon">${icon("skills")}</span><h3>No Environment skills</h3><p>Install one from GitHub below. Agents in its scope across every Project get it at their next turn.</p></div>`
       : view.skills.map(skillRow).join("\n");
   return `<section id="skills" aria-labelledby="skills-title">
 <div class="section-head"><h1 id="skills-title">${icon("skills")}Skills</h1>${view.skills.length === 0 ? "" : '<div class="head-actions"><button type="button" class="btn btn-sm btn-primary" data-skill-update-all hidden>Update all</button><button type="button" class="btn btn-sm" data-skill-check="">Check all for updates</button></div>'}</div>
-<p class="section-desc">Environment skills, offered to Durable agents in every Project and served read-only in every Workspace at <code>/workspace/.agents/skills</code>. Each is pinned to the commit it was installed at, and beats a Repo skill of the same name. A change applies at each thread's next turn; the composer shows it at once. Repo skills load from each Workspace's own files, switched in <a href="${settingsPagePath("extensions")}">Extensions</a>.</p>
+<p class="section-desc">Environment skills, installed across every Project and scoped to all agents by default or a chosen subset (Durable and CLI agents alike). Each agent sees only the enabled skills in its scope, served read-only in every Workspace at <code>/workspace/.t3flare/skills/&lt;agent&gt;</code>. Each skill is pinned to the commit it was installed at and beats a Repo skill of the same name. A change applies at each thread's next turn; the composer shows it at once. Repo skills load from each Workspace's own files, switched in <a href="${settingsPagePath("extensions")}">Extensions</a>.</p>
 <p class="section-desc" data-skill-totals data-skill-max-bytes="${totals.maxBytes}">${plural(totals.count, "skill", "skills")} (${totals.enabled} enabled, ${totals.disabled} disabled); ${sizeText(totals.bytes)} of ${sizeText(totals.maxBytes)}${totals.disabled === 0 ? "" : `, ${sizeText(totals.disabledBytes)} of it disabled`}. Disabled skills count toward the limit.</p>
 ${view.unauthenticated ? `<div class="callout callout-warn" role="note">${icon("warn")}<div><strong>Reads from GitHub are unauthenticated</strong><p>No repository with the GitHub App is a Project here, so public repos are read from GitHub's shared limit of 60 an hour for this Worker's address. Install the GitHub App on a repository and add it as a Project to read with its own limit.</p></div></div>` : ""}
 <div class="group" data-skill-list>${list}</div>
 <form class="group add" id="install-skill" data-skill-install autocomplete="off" aria-labelledby="install-title">
-<div class="row"><div><div class="row-title"><h3 id="install-title">Install from GitHub</h3></div><p class="desc">Preview shows the skills the source holds at its latest commit; pick them and install. Private repos need the GitHub App installed on them.</p></div></div>
-<div class="form-body"><div class="field wide"><label for="install-source">Source</label><input id="install-source" name="source" type="text" required placeholder="owner/repo, owner/repo@skill, or https://github.com/owner/repo/tree/ref/path" autocapitalize="none" spellcheck="false"></div></div>
+<div class="row"><div><div class="row-title"><h3 id="install-title">Install from GitHub</h3></div><p class="desc">Preview shows the skills the source holds at its latest commit; pick them, choose their agent scope, and install. Private repos need the GitHub App installed on them.</p></div></div>
+<div class="form-body"><div class="field wide"><label for="install-source">Source</label><input id="install-source" name="source" type="text" required placeholder="owner/repo, owner/repo@skill, or https://github.com/owner/repo/tree/ref/path" autocapitalize="none" spellcheck="false"></div><div class="field wide">${scopePicker(
+    {
+      legend: "Agent scope",
+      agents: "all",
+      hint: "Applied to each skill installed from this preview. All agents includes future agents automatically.",
+    },
+  )}</div></div>
 <div class="form-foot"><p></p><button type="submit" class="btn btn-primary">Preview</button></div>
 <div class="skill-out" data-skill-preview aria-live="polite"></div>
 </form>

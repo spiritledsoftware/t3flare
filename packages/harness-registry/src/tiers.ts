@@ -60,10 +60,19 @@ export type TierVerdict =
 /** Settings-server changes judged by `mcpTier`. */
 export type McpTierChange = McpChange;
 
-/** The Environment skills' operations (ADR-0033), as a tier sees them. */
+/** An Environment skill's agent scope (`"all"` or a non-empty list of canonical agent IDs, #362/#368). */
+export type SkillAgentScopeTier = "all" | ReadonlyArray<string>;
+
+/** The Environment skills' operations (ADR-0033, #368), as a tier sees them. */
 export type SkillsTierChange =
   | { readonly op: "install" | "update" | "remove"; readonly name?: string }
-  | { readonly op: "enable"; readonly name: string; readonly enabled: boolean };
+  | { readonly op: "enable"; readonly name: string; readonly enabled: boolean }
+  | {
+      readonly op: "set_agents";
+      readonly name: string;
+      readonly before: SkillAgentScopeTier;
+      readonly after: SkillAgentScopeTier;
+    };
 
 export type TierInput =
   | {
@@ -403,6 +412,11 @@ const environmentTier = (stored: StoredEnvironment, change: EnvironmentChange): 
   return verdictOf(applied.changed.map((key) => environmentPart(key, before, after)));
 };
 
+const shownSkillScope = (scope: SkillAgentScopeTier): string => (scope === "all" ? "all agents" : scope.join(", "));
+
+const isValidScopeTier = (scope: unknown): scope is SkillAgentScopeTier =>
+  scope === "all" || (Array.isArray(scope) && scope.length > 0 && scope.every((id) => typeof id === "string"));
+
 const skillsTier = (change: SkillsTierChange): TierVerdict => {
   const name = change.name === undefined ? "skills" : change.name;
   switch (change.op) {
@@ -417,6 +431,40 @@ const skillsTier = (change: SkillsTierChange): TierVerdict => {
       return verdictOf([
         change.enabled ? { asked: true, reason: `${name}: enabled` } : { asked: false, reason: `${name}: disabled` },
       ]);
+    case "set_agents": {
+      if (!isValidScopeTier(change.before) || !isValidScopeTier(change.after))
+        return { tier: "asked", reasons: [`${name}: invalid agent scope`] };
+      if (change.before === "all" && change.after === "all") return verdictOf([]);
+      // `"all"` is distinct from listing every current agent (includes future agents too): moving from `"all"` to any
+      // explicit non-empty subset narrows (`free`), and moving from any subset to `"all"` widens (`asked`).
+      if (change.before === "all") {
+        return verdictOf([
+          {
+            asked: false,
+            reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (narrowed)`,
+          },
+        ]);
+      }
+      if (change.after === "all") {
+        return verdictOf([
+          {
+            asked: true,
+            reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (widened)`,
+          },
+        ]);
+      }
+      const beforeSet = new Set(change.before);
+      const afterSet = new Set(change.after);
+      const allInBefore = [...afterSet].every((id) => beforeSet.has(id));
+      if (allInBefore && afterSet.size === beforeSet.size) return verdictOf([]);
+      const narrowed = allInBefore && afterSet.size < beforeSet.size;
+      return verdictOf([
+        {
+          asked: !narrowed,
+          reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (${narrowed ? "narrowed" : "widened"})`,
+        },
+      ]);
+    }
     default:
       return { tier: "asked", reasons: ["an operation this registry does not know"] };
   }

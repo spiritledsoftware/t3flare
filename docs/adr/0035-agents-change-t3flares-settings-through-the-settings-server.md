@@ -456,3 +456,18 @@ owner-only approval, plan-mode refusal, and secret redaction intact:
    `proposedValue`). The owner can either dismiss (`decline` or `withdraw`) or approve with `applyOver: true` to re-plan
    and apply over the moved value (`appliedOver: true`). `POST /_t3flare/settings/api/changes/approve-all` approves open
    changes sequentially, silently rebasing disjoint ones and reporting any out-of-band conflicts without closing them.
+
+## Refinement (#368, 2026-12-22): per-agent Environment skill scoping in `list_skills` and `change_skills`
+
+Exposes #362's per-agent Environment skill scope (`"all"` or a non-empty subset of `SKILL_AGENTS`) through the Settings
+server:
+
+- `list_skills` (summary list and single-skill view) returns each skill's `agents` scope alongside the independent
+  `skills` revision.
+- `change_skills` accepts optional `agents` (default `"all"`) on `install` and adds `op: "set_agents"` (`name`,
+  `agents`), rejecting empty arrays (`[]`) with guidance to use `op: "disable"`.
+- `skillsTier` judges `set_agents` by direction (§3): narrowing scope (`"all"` to any explicit non-empty subset, since
+  `"all"` also admits future agents, or removing agents from a subset) is `free`; widening or moving sideways (adding
+  any agent not previously in scope, or expanding to `"all"`) is `asked`.
+- Normalized `agents` participates in canonical change hashing, `shown` diff rendering (both text and the Change page),
+  and `touchedKeys`/`beforeSnapshots` conflict detection and silent rebase.

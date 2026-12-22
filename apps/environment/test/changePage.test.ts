@@ -72,6 +72,7 @@ const EVERY_KIND: ReadonlyArray<ChangeItem> = [
     repo: "o/r",
     ref: HOSTILE,
     commit: "a".repeat(40),
+    agents: ["durable", "claude"],
     skills: [
       {
         name: HOSTILE,
@@ -87,6 +88,14 @@ const EVERY_KIND: ReadonlyArray<ChangeItem> = [
     ],
   },
   { kind: "skill", op: "remove", name: HOSTILE, repo: "o/r", commit: "b".repeat(40) },
+  {
+    kind: "skill-agents",
+    name: HOSTILE,
+    before: ["durable"],
+    after: "all",
+    repo: HOSTILE,
+    commit: "b".repeat(40),
+  },
 ];
 
 /** Every `<script` in `html`: only the page's own, once. */

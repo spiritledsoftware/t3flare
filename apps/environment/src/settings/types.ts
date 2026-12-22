@@ -2,6 +2,7 @@
 // in changes.ts, rendered by render.ts and harness/changePage.ts) and why it needs the Change page (`PageReason`). Types
 // only, so the modules that build, keep and render a change import each other's shapes without a cycle.
 import type { NeedsPage } from "@t3flare/harness-registry";
+import type { SkillAgentScope } from "@t3flare/skills";
 
 import type { WorkspaceStatus } from "../agents/workspaceView.ts";
 
@@ -82,12 +83,22 @@ export type ChangeItem =
       readonly commit: string;
       /** An update's kept commit. */
       readonly from?: string;
+      /** An install's target agent scope (#368). */
+      readonly agents?: SkillAgentScope;
       readonly skills: ReadonlyArray<ShownSkill>;
     }
   | {
       readonly kind: "skill";
       readonly op: "enable" | "disable" | "remove";
       readonly name: string;
+      readonly repo?: string;
+      readonly commit?: string;
+    }
+  | {
+      readonly kind: "skill-agents";
+      readonly name: string;
+      readonly before: SkillAgentScope;
+      readonly after: SkillAgentScope;
       readonly repo?: string;
       readonly commit?: string;
     }
