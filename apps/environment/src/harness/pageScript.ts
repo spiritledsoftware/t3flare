@@ -122,9 +122,77 @@ const post = async (path, body, control) => {
   busy(control, false);
   return undefined;
 };
+const setRevision = (kind, value) => {
+  if (typeof value !== "number") return;
+  for (const node of document.querySelectorAll("[data-" + kind + "-revision]")) node.textContent = String(value);
+};
+const dirtyForms = new Set();
+const formClean = new WeakMap();
+const serializeForm = (form) => {
+  const parts = [];
+  if (form.hasAttribute("data-grace") || form.hasAttribute("data-endpoint-form")) {
+    for (const field of form.querySelectorAll("input, select, textarea")) {
+      if (field.type === "submit" || field.type === "button") continue;
+      parts.push((field.name || field.id || "") + "=" + (field.type === "checkbox" || field.type === "radio" ? field.checked : field.value));
+    }
+    return parts.join("\\0");
+  }
+  for (const field of form.querySelectorAll("[data-setting]")) {
+    if (field.dataset.kind === "variables") {
+      for (const row of field.querySelectorAll("[data-variable]")) {
+        const n = row.querySelector("[data-variable-name]").value;
+        const v = row.querySelector("[data-variable-value]").value;
+        const s = row.querySelector("[data-variable-secret]").checked;
+        const st = row.dataset.variableStored ?? "";
+        parts.push("var:" + n + "|" + v + "|" + s + "|" + st);
+      }
+    } else if (!field.disabled) {
+      parts.push(field.dataset.setting + "=" + (field.type === "checkbox" ? field.checked : field.value));
+    }
+  }
+  return parts.join("\\0");
+};
+const updateFormDirty = (form) => {
+  const dirty = serializeForm(form) !== formClean.get(form);
+  if (dirty) dirtyForms.add(form);
+  else dirtyForms.delete(form);
+  const save = form.querySelector("[data-save]");
+  const note = form.querySelector("[data-save-note]");
+  if (save !== null) save.disabled = !dirty;
+  if (note !== null) note.textContent = dirty ? "Unsaved changes" : "";
+  return dirty;
+};
+const trackFormDirty = (form) => {
+  formClean.set(form, serializeForm(form));
+  const onEdit = (event) => {
+    const target = event.target;
+    if (target instanceof Element && (target.hasAttribute("data-enabled") || target.hasAttribute("data-tool-exposure"))) return;
+    updateFormDirty(form);
+  };
+  form.addEventListener("input", onEdit);
+  form.addEventListener("change", onEdit);
+  return () => updateFormDirty(form);
+};
+const markFormClean = (form, savedText) => {
+  formClean.set(form, serializeForm(form));
+  dirtyForms.delete(form);
+  const save = form.querySelector("[data-save]");
+  const note = form.querySelector("[data-save-note]");
+  if (save !== null) save.disabled = true;
+  if (note !== null) note.textContent = savedText ?? "";
+};
+window.addEventListener("beforeunload", (event) => {
+  if (dirtyForms.size === 0) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+const initSelect = (select) => { select.dataset.savedValue = select.value; };
+const commitSelect = (select) => { select.dataset.savedValue = select.value; };
+const revertSelect = (select) => { select.value = select.dataset.savedValue ?? select.querySelector("option[selected]")?.value ?? ""; };
 // A reload keeps each Advanced (ADR-0049 §6) open that was open, so a value saved there shows where it was typed.
 const OPEN_ADVANCED = "t3flare-open-advanced";
 const done = () => {
+  dirtyForms.clear();
   try {
     sessionStorage.setItem(OPEN_ADVANCED, JSON.stringify([...document.querySelectorAll("details[data-advanced][open]")].map((details) => details.id)));
   } catch {}
@@ -256,56 +324,197 @@ for (const block of document.querySelectorAll("[data-base-test-block]")) {
 for (const button of document.querySelectorAll("button[data-mcp]")) {
   button.addEventListener("click", async () => {
     const change = JSON.parse(button.dataset.mcp);
-    if (await post("/_t3flare/settings/api/mcp", change, button)) done();
+    const response = await post("/_t3flare/settings/api/mcp", change, button);
+    if (response === undefined) return;
+    busy(button, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+    const group = button.closest(".server-access");
+    if (group !== null) {
+      for (const sibling of group.querySelectorAll("button[data-mcp]")) {
+        const active = sibling === button;
+        sibling.classList.toggle("btn-primary", active);
+        sibling.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    }
+    const card = button.closest("article");
+    const pill = card?.querySelector("[data-server-status-pill]");
+    if (pill !== null && pill !== undefined) {
+      const mode = button.dataset.accessValue;
+      pill.className = mode === "off" ? "pill" : "pill pill-ok";
+      pill.textContent = mode === "off" ? "Disabled" : mode === "read" ? "Read-only" : "Read-write";
+    }
   });
 }
 for (const select of document.querySelectorAll("select[data-mcp-exposure]")) {
+  initSelect(select);
   select.addEventListener("change", async () => {
     const server = select.dataset.mcpExposure;
     const change = select.dataset.tool === undefined
       ? { op: "server", server, exposure: select.value }
       : { op: "server", server, toolExposure: { [select.dataset.tool]: select.value === "" ? null : select.value } };
-    if (await post("/_t3flare/settings/api/mcp", change, select)) done();
-    else select.value = select.querySelector("option[selected]").value;
+    const response = await post("/_t3flare/settings/api/mcp", change, select);
+    if (response === undefined) { revertSelect(select); return; }
+    busy(select, false);
+    commitSelect(select);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+    if (select.dataset.tool === undefined) {
+      for (const toolSel of document.querySelectorAll('select[data-mcp-exposure="' + CSS.escape(server) + '"][data-tool]')) {
+        const inherit = toolSel.querySelector('option[value=""]');
+        if (inherit !== null) inherit.textContent = "Server's (" + select.value + ")";
+      }
+    }
   });
 }
+const fallbackText = (exposure, codemodeOff, searchOff) => {
+  if (exposure === "codemode" && codemodeOff) return "Code mode is hidden: offered " + (searchOff ? "direct" : "deferred") + ".";
+  if (exposure === "deferred" && searchOff) return "Tool search is hidden: offered direct.";
+  return "";
+};
+const syncToolsUi = () => {
+  const codemodeSel = document.querySelector('select[data-tool-exposure="codemode"]:not([data-t3])');
+  const searchSel = document.querySelector('select[data-tool-exposure="tool_search"]:not([data-t3])');
+  const codemodeOff = codemodeSel !== null && codemodeSel.value === "hidden";
+  const searchOff = searchSel !== null && searchSel.value === "hidden";
+  const t3DefaultSel = document.querySelector('select[data-tool-exposure=""][data-t3]');
+  const t3Default = t3DefaultSel !== null ? t3DefaultSel.value : "direct";
+  for (const form of document.querySelectorAll("form[data-extension]")) {
+    const toolSelects = [...form.querySelectorAll("select[data-tool-exposure]:not([data-t3])")];
+    if (toolSelects.length === 0) continue;
+    const on = toolSelects.some((sel) => sel.value !== "hidden");
+    const pill = form.querySelector("[data-extension-pill]");
+    if (pill !== null) {
+      pill.className = on ? "pill pill-ok" : "pill";
+      pill.textContent = on ? "On" : "Off";
+      if (on) pill.removeAttribute("title");
+      else pill.setAttribute("title", "Every tool hidden");
+    }
+    const offNote = form.querySelector("[data-off-note]");
+    if (offNote !== null) offNote.hidden = on;
+    for (const adv of form.querySelectorAll("details[data-requires-on]")) {
+      adv.hidden = !on;
+      for (const input of adv.querySelectorAll("[data-setting]")) input.disabled = !on;
+    }
+    for (const wrap of form.querySelectorAll("[data-shown-tool]")) {
+      const needed = form.querySelector('select[data-tool-exposure="' + CSS.escape(wrap.dataset.shownTool) + '"]:not([data-t3])');
+      const holds = needed !== null && needed.value !== "hidden";
+      wrap.hidden = !holds;
+      for (const input of wrap.querySelectorAll("[data-setting]")) input.disabled = !holds;
+    }
+    for (const sel of toolSelects) {
+      const fb = form.querySelector('[data-tool-fallback="' + CSS.escape(sel.dataset.toolExposure) + '"]');
+      if (fb === null) continue;
+      const note = fallbackText(sel.value, codemodeOff, searchOff);
+      fb.textContent = note;
+      fb.hidden = note === "";
+    }
+    if (!dirtyForms.has(form)) formClean.set(form, serializeForm(form));
+  }
+  for (const sel of document.querySelectorAll("select[data-tool-exposure][data-t3]")) {
+    const name = sel.dataset.toolExposure;
+    if (name === "") continue;
+    const noteEl = document.querySelector('[data-t3-note="' + CSS.escape(name) + '"]');
+    const asksDirect = noteEl !== null && noteEl.dataset.t3AsksDirect === "1";
+    const inherit = sel.querySelector('option[value=""]');
+    if (inherit !== null && !asksDirect) inherit.textContent = "Default (" + t3Default + ")";
+    if (noteEl !== null) {
+      const effective = sel.value === "" ? (asksDirect ? "direct" : t3Default) : sel.value;
+      const parts = [];
+      if (noteEl.dataset.t3DirectOnly === "1") parts.push("Waits: never code mode only.");
+      const fb = fallbackText(effective, codemodeOff, searchOff);
+      if (fb !== "") parts.push(fb);
+      const text = parts.join(" ");
+      noteEl.textContent = text;
+      noteEl.hidden = text === "";
+    }
+  }
+};
 // A tool's Exposure (built-in, or t3's: a tool's, or "" for the card's default), saved at once; "" clears a tool's own.
 for (const select of document.querySelectorAll("select[data-tool-exposure]")) {
+  initSelect(select);
   select.addEventListener("change", async () => {
     const tool = select.dataset.toolExposure;
     const value = select.value === "" ? null : select.value;
     const change = select.dataset.t3 === undefined ? { tools: { [tool]: value } } : tool === "" ? { t3: { exposure: value } } : { t3: { tools: { [tool]: value } } };
-    if (await post("/_t3flare/settings/api/tools", change, select)) done();
-    else select.value = select.querySelector("option[selected]").value;
+    const response = await post("/_t3flare/settings/api/tools", change, select);
+    if (response === undefined) { revertSelect(select); return; }
+    busy(select, false);
+    commitSelect(select);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+    syncToolsUi();
   });
 }
 for (const button of document.querySelectorAll("button[data-tools-preset]")) {
   button.addEventListener("click", async () => {
     const preset = button.dataset.toolsPreset;
-    if (!confirm("Apply the " + preset + " preset? Every tool that is not hidden takes its Exposure, t3's and the Settings server's too; hidden tools, and code-mode-only ones, stay as they are.")) return;
-    if (await post("/_t3flare/settings/api/tools", { preset }, button)) done();
+    const response = await post("/_t3flare/settings/api/tools", { preset }, button);
+    if (response === undefined) return;
+    busy(button, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+    const resolved = answer?.resolved;
+    if (resolved && resolved.tools) {
+      for (const sel of document.querySelectorAll("select[data-tool-exposure]:not([data-t3])")) {
+        const next = resolved.tools[sel.dataset.toolExposure];
+        if (typeof next === "string") { sel.value = next; commitSelect(sel); }
+      }
+    }
+    if (resolved && resolved.t3) {
+      const def = document.querySelector('select[data-tool-exposure=""][data-t3]');
+      if (def !== null && typeof resolved.t3.exposure === "string") { def.value = resolved.t3.exposure; commitSelect(def); }
+      for (const sel of document.querySelectorAll("select[data-tool-exposure][data-t3]")) {
+        const name = sel.dataset.toolExposure;
+        if (name === "") continue;
+        const own = resolved.t3.tools && Object.prototype.hasOwnProperty.call(resolved.t3.tools, name) ? resolved.t3.tools[name] : "";
+        sel.value = typeof own === "string" ? own : "";
+        commitSelect(sel);
+      }
+    }
+    syncToolsUi();
+    notify("ok", "Applied the " + preset + " preset.");
   });
 }
 // Agent elicitation mode for the built-in Settings server (model, browser, native).
 for (const select of document.querySelectorAll("select[data-agent-elicitation-mode]")) {
+  initSelect(select);
   select.addEventListener("change", async () => {
     const body = { op: "server", server: "settings", elicitationMode: select.value };
-    if (await post("/_t3flare/settings/api/mcp", body, select)) done();
-    else select.value = select.querySelector("option[selected]").value;
+    const response = await post("/_t3flare/settings/api/mcp", body, select);
+    if (response === undefined) { revertSelect(select); return; }
+    busy(select, false);
+    commitSelect(select);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
   });
 }
 // The Owner clients' modes (ADR-0035's 2026-11-15 refinement): set here alone, at the client's next request.
 for (const select of document.querySelectorAll("select[data-client-mode]")) {
+  initSelect(select);
   select.addEventListener("change", async () => {
     const body = { key: select.dataset.clientKey, clientName: select.dataset.clientName, mode: select.value };
-    if (await post("/_t3flare/settings/api/mcp/clients", body, select)) done();
-    else select.value = select.querySelector("option[selected]").value;
+    const response = await post("/_t3flare/settings/api/mcp/clients", body, select);
+    if (response === undefined) { revertSelect(select); return; }
+    busy(select, false);
+    commitSelect(select);
   });
 }
 for (const button of document.querySelectorAll("button[data-client-remove]")) {
   button.addEventListener("click", async () => {
-    if (!confirm("Forget the client " + button.dataset.clientName + "? It is listed again, in browser, at its next request.")) return;
-    if (await post("/_t3flare/settings/api/mcp/clients", { key: button.dataset.clientKey, clientName: button.dataset.clientName, remove: true }, button)) done();
+    const response = await post("/_t3flare/settings/api/mcp/clients", { key: button.dataset.clientKey, clientName: button.dataset.clientName, remove: true }, button);
+    if (response === undefined) return;
+    const details = button.closest("details[data-owner-clients]");
+    const row = button.closest("tr");
+    const tbody = row?.parentElement;
+    if (row !== null) row.remove();
+    const remaining = tbody ? tbody.querySelectorAll("tr").length : 0;
+    const countSpan = details?.querySelector("summary > span");
+    if (countSpan !== null && countSpan !== undefined) countSpan.textContent = remaining + (remaining === 1 ? " client" : " clients");
+    if (remaining === 0 && details !== null) {
+      const wrap = details.querySelector(".table-wrap");
+      if (wrap !== null) wrap.replaceWith(el("p", "No Owner client has called yet.", "empty-tools"));
+    }
   });
 }
 // A Variables list's rows as [{ name, value, secret }]; a row with neither a name nor a value is skipped. A stored
@@ -397,16 +606,7 @@ for (const input of document.querySelectorAll('[data-kind="ports"]')) {
   input.addEventListener("input", check);
   check();
 }
-const watchUnsaved = (form) => {
-  const save = form.querySelector("[data-save]");
-  const note = form.querySelector("[data-save-note]");
-  for (const input of form.querySelectorAll("[data-setting]")) {
-    input.addEventListener("input", () => {
-      if (save !== null) save.disabled = false;
-      if (note !== null) note.textContent = "Unsaved changes";
-    });
-  }
-};
+const watchUnsaved = (form) => trackFormDirty(form);
 // A contextual setting (ADR-0049 §6) shows while its condition holds, as the inputs it names change: one of them
 // holding a value (a custom size's resources while the Container size is custom), or one having
 // text (a setup's time limit while it has a script). Hidden, it is disabled, so a save never sends it.
@@ -423,12 +623,12 @@ const showContextual = (form) => {
 };
 for (const form of document.querySelectorAll("form[data-environment]")) {
   const save = form.querySelector("[data-save]");
-  watchUnsaved(form);
   // The cost table follows the size and budget inputs before a save: the budget column, the current row, the summary.
   const size = form.querySelector('[data-setting="containerSize"]');
   const budget = form.querySelector('[data-setting="containerBudget"]');
   form.addEventListener("input", () => showContextual(form));
   form.addEventListener("change", () => showContextual(form));
+  watchUnsaved(form);
   const resource = (key) => Number(form.querySelector('[data-setting="' + key + '"]')?.value);
   // The custom row is priced from the resources as typed, before a save.
   const priceCustom = () => {
@@ -481,12 +681,36 @@ for (const form of document.querySelectorAll("form[data-environment]")) {
       notify("err", error.message);
       return;
     }
-    if (await post("/_t3flare/settings/api/environment", { settings }, save)) done();
+    const response = await post("/_t3flare/settings/api/environment", { settings }, save);
+    if (response === undefined) return;
+    busy(save, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("environment", answer.revision);
+    for (const row of form.querySelectorAll("[data-variable]")) {
+      const name = row.querySelector("[data-variable-name]").value.trim();
+      const valueBox = row.querySelector("[data-variable-value]");
+      const secret = row.querySelector("[data-variable-secret]").checked;
+      if (name === "" && valueBox.value === "" && row.dataset.variableStored === undefined) { row.remove(); continue; }
+      if (secret && name !== "") {
+        row.dataset.variableStored = name;
+        row.removeAttribute("data-variable-unreadable");
+        row.querySelector(".variable-unreadable")?.remove();
+        valueBox.value = "";
+        valueBox.placeholder = ${JSON.stringify(KEPT_PLACEHOLDER)};
+        valueBox.required = false;
+      } else {
+        delete row.dataset.variableStored;
+        row.removeAttribute("data-variable-unreadable");
+        valueBox.placeholder = "value";
+        valueBox.required = false;
+      }
+    }
+    markFormClean(form, answer && answer.unchanged ? "No changes" : "Saved");
   });
 }
 // The Settings server's limits (SPI-1322): every limit posted as one change to its entry; one at its value moves nothing.
 // Only the limits typed over are posted, so one save never pins the rest: a limit left alone keeps following t3flare's
-// default. A save reloads onto the Limits section, open, so the saved values show where they were typed.
+// default.
 for (const form of document.querySelectorAll("form[data-mcp-limits]")) {
   const save = form.querySelector("[data-save]");
   const section = form.closest("details");
@@ -506,30 +730,58 @@ for (const form of document.querySelectorAll("form[data-mcp-limits]")) {
       notify("err", error.message);
       return;
     }
-    if (Object.keys(limits).length === 0) { notify("ok", "Nothing to save: every limit is as it was."); return; }
-    if (await post("/_t3flare/settings/api/mcp", { op: "server", server: form.dataset.mcpLimits, limits }, save)) {
-      if (section !== null && section.id !== "") history.replaceState(null, "", "#" + section.id);
-      done();
-    }
+    if (Object.keys(limits).length === 0) { notify("ok", "Nothing to save: every limit is as it was."); markFormClean(form); return; }
+    const response = await post("/_t3flare/settings/api/mcp", { op: "server", server: form.dataset.mcpLimits, limits }, save);
+    if (response === undefined) return;
+    busy(save, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+    for (const input of form.querySelectorAll("[data-setting]")) input.defaultValue = input.value;
+    markFormClean(form, "Saved");
   });
 }
 for (const form of document.querySelectorAll("form[data-extension]")) {
   const save = form.querySelector("[data-save]");
-  const send = async (control) => {
+  const extra = form.querySelector("[data-extension-extra]");
+  const switched = form.querySelector("[data-enabled]");
+  const syncExtensionExtra = (on) => {
+    if (extra === null) return;
+    extra.hidden = !on;
+    for (const wrap of extra.querySelectorAll("[data-shown-extension]")) {
+      wrap.hidden = !on;
+      for (const input of wrap.querySelectorAll("[data-setting]")) input.disabled = !on;
+    }
+    for (const adv of extra.querySelectorAll("details[data-requires-on]")) {
+      adv.hidden = !on;
+      for (const input of adv.querySelectorAll("[data-setting]")) input.disabled = !on;
+    }
+  };
+  if (switched !== null) {
+    switched.addEventListener("change", async () => {
+      const on = switched.checked;
+      const response = await post("/_t3flare/settings/api/extensions", { extension: form.dataset.extension, enabled: on }, switched);
+      if (response === undefined) { switched.checked = !on; return; }
+      busy(switched, false);
+      const answer = await response.json().catch(() => undefined);
+      if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+      syncExtensionExtra(on);
+      if (!on || !dirtyForms.has(form)) markFormClean(form);
+    });
+  }
+  watchUnsaved(form);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!form.reportValidity()) return;
     const change = { extension: form.dataset.extension };
     const settings = settingsOf(form);
     if (Object.keys(settings).length > 0) change.settings = settings;
-    const enabled = form.querySelector("[data-enabled]");
-    if (enabled !== null) change.enabled = enabled.checked;
-    if (await post("/_t3flare/settings/api/extensions", change, control)) done();
-    else if (control !== save && enabled !== null) enabled.checked = !enabled.checked;
-  };
-  const switched = form.querySelector("[data-enabled]");
-  if (switched !== null) switched.addEventListener("change", () => send(switched));
-  watchUnsaved(form);
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (form.reportValidity()) send(save);
+    if (switched !== null) change.enabled = switched.checked;
+    const response = await post("/_t3flare/settings/api/extensions", change, save);
+    if (response === undefined) return;
+    busy(save, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
+    markFormClean(form, "Saved");
   });
 }
 // Environment skills (SPI-1148): every answer is built with textContent and createElement, never as HTML.
@@ -594,7 +846,7 @@ if (installing !== null && preview !== null) {
       const result = await done.json();
       const lines = result.results.map((entry) => entry.name + ": " + (entry.error === undefined ? entry.action : entry.error));
       notify(result.results.every((entry) => entry.error === undefined) ? "ok" : "err", lines.join(" · "));
-      if (result.results.some((entry) => entry.error === undefined)) setTimeout(() => location.reload(), 1500);
+      if (result.results.some((entry) => entry.error === undefined)) setTimeout(done, 1500);
     });
     nodes.push(install);
     show(preview, ...nodes);
@@ -625,7 +877,7 @@ const reloadWhenNoneLeft = () => {
   showFoundUpdates();
   if (!updatedInPlace || foundUpdates.size > 0) return;
   reloading = true;
-  setTimeout(() => location.reload(), 1500);
+  setTimeout(done, 1500);
 };
 // Runs one check or update under the lock; false when another holds it.
 const withSkillsLock = async (work) => {
@@ -732,17 +984,59 @@ for (const button of document.querySelectorAll("button[data-skill-check]")) {
     else if (answer.note !== undefined) notify("ok", answer.note);
   }));
 }
+const formatSize = (bytes) => (bytes < 1024 ? bytes + " B" : bytes < 1048576 ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / 1048576).toFixed(1) + " MiB");
+const syncSkillTotals = () => {
+  const rows = [...document.querySelectorAll("[data-skill-row]")];
+  const count = rows.length;
+  let enabled = 0, bytes = 0, disabledBytes = 0;
+  for (const row of rows) {
+    const size = Number(row.dataset.skillBytes || 0);
+    const on = row.querySelector("input[data-skill-enable]")?.checked === true;
+    bytes += size;
+    if (on) enabled += 1;
+    else disabledBytes += size;
+  }
+  const disabled = count - enabled;
+  const totals = document.querySelector("[data-skill-totals]");
+  if (totals !== null) {
+    const maxBytes = Number(totals.dataset.skillMaxBytes || 0);
+    totals.textContent = count + (count === 1 ? " skill" : " skills") + " (" + enabled + " enabled, " + disabled + " disabled); " + formatSize(bytes) + " of " + formatSize(maxBytes) + (disabled === 0 ? "" : ", " + formatSize(disabledBytes) + " of it disabled") + ". Disabled skills count toward the limit.";
+  }
+  const sideCount = document.querySelector("[data-skills-count]");
+  if (sideCount !== null) sideCount.textContent = String(count);
+};
 for (const button of document.querySelectorAll("button[data-skill-remove]")) {
   button.addEventListener("click", async () => {
     const name = button.dataset.skillRemove;
-    if (!confirm("Remove the Environment skill " + name + "? Agents lose it at their next turn.")) return;
-    if (await post("/_t3flare/settings/api/skills/remove", { name }, button)) done();
+    const response = await post("/_t3flare/settings/api/skills/remove", { name }, button);
+    if (response === undefined) return;
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("environment", answer.revision);
+    foundUpdates.delete(name);
+    showFoundUpdates();
+    const row = button.closest("[data-skill-row]");
+    if (row !== null) row.remove();
+    syncSkillTotals();
+    const list = document.querySelector("[data-skill-list]");
+    if (list !== null && list.querySelectorAll("[data-skill-row]").length === 0) {
+      const empty = el("div", undefined, "empty");
+      empty.append(el("h3", "No Environment skills"), el("p", "Install one from GitHub below. Durable agents in every Project get it at their next turn."));
+      list.replaceChildren(empty);
+      document.querySelector(".head-actions")?.remove();
+    }
   });
 }
 for (const input of document.querySelectorAll("input[data-skill-enable]")) {
   input.addEventListener("change", async () => {
-    if (await post("/_t3flare/settings/api/skills/enable", { name: input.dataset.skillEnable, enabled: input.checked }, input)) done();
-    else input.checked = !input.checked;
+    const enabled = input.checked;
+    const response = await post("/_t3flare/settings/api/skills/enable", { name: input.dataset.skillEnable, enabled }, input);
+    if (response === undefined) { input.checked = !enabled; return; }
+    busy(input, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("environment", answer.revision);
+    const pill = input.closest("[data-skill-row]")?.querySelector("[data-skill-disabled-pill]");
+    if (pill !== null && pill !== undefined) pill.hidden = enabled;
+    syncSkillTotals();
   });
 }
 const format = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -813,16 +1107,9 @@ if (older !== null && auditRows !== null) {
     }
   });
 }
-const links = new Map([...document.querySelectorAll(".nav a")].map((link) => [link.getAttribute("href").slice(1), link]));
-const mark = (id) => { for (const [key, link] of links) { if (key === id) link.setAttribute("aria-current", "location"); else link.removeAttribute("aria-current"); } };
-if ("IntersectionObserver" in window) {
-  const seen = new Set();
-  const observer = new IntersectionObserver((entries) => {
-    for (const entry of entries) { if (entry.isIntersecting) seen.add(entry.target.id); else seen.delete(entry.target.id); }
-    const first = [...links.keys()].find((id) => seen.has(id));
-    if (first !== undefined) mark(first);
-  }, { rootMargin: "-20% 0px -60% 0px" });
-  for (const id of links.keys()) { const section = document.getElementById(id); if (section !== null) observer.observe(section); }
+const activeNav = document.querySelector(".nav a[aria-current=page]");
+if (activeNav !== null && activeNav.closest(".nav")?.scrollWidth > activeNav.closest(".nav")?.clientWidth) {
+  activeNav.scrollIntoView({ inline: "center", block: "nearest" });
 }` +
   ENDPOINTS_SCRIPT +
   WORKSPACES_SCRIPT;

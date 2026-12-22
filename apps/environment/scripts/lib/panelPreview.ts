@@ -115,6 +115,17 @@ const seededWorkspaces = (now: number, sweep: () => SweepSettings): WorkspacesAp
   const refuse = async (): Promise<never> => {
     throw new Error(`${NOT_IN_PREVIEW}${NOT_IN_PREVIEW_WORKSPACES}`);
   };
+  const previewUsage: Readonly<
+    Record<
+      string,
+      { readonly bytes: number; readonly containerRunning: boolean; readonly startedFrom?: "base" | "image" }
+    >
+  > = {
+    live: { bytes: 44_564_480, containerRunning: true, startedFrom: "base" },
+    acme: { bytes: 18_874_368, containerRunning: false },
+    ".wt/acme/feat-a": { bytes: 4_194_304, containerRunning: false },
+    ".wt/acme/feat-b": { bytes: 524_288, containerRunning: false },
+  };
   return {
     deps: {
       ...viewDeps(rows, { sql, purgingSince: now - 20 * DAY }),
@@ -122,11 +133,11 @@ const seededWorkspaces = (now: number, sweep: () => SweepSettings): WorkspacesAp
       settings: sweep,
       purge: refuse,
       restore: refuse,
-      stop: refuse,
+      stop: async () => undefined,
       audit: () => undefined,
       now: () => now,
     },
-    usage: refuse,
+    usage: async (id) => previewUsage[id] ?? { bytes: 0, containerRunning: false },
     runSweep: refuse,
   };
 };

@@ -85,8 +85,33 @@ import { clientNameOf, isOwnerMode, type OwnerClients } from "../settings/client
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
 import { renderChangePage, renderGonePage } from "./changePage.ts";
 import { CHANGE_SCRIPT } from "./changePageScript.ts";
-import { CHANGES_API_PATH, CHANGES_PATH, changePagePath, SETTINGS_PAGE_PATH } from "./paths.ts";
-import { pageCsp, renderPage, testBuildView } from "./page.ts";
+import {
+  CHANGES_API_PATH,
+  CHANGES_PATH,
+  changePagePath,
+  isSettingsSlug,
+  SETTINGS_PAGE_PATH,
+  type SettingsSlug,
+  settingsPagePath,
+} from "./paths.ts";
+import {
+  pageCsp,
+  REDIRECT_SCRIPT,
+  renderAuditPage,
+  renderChangesPage,
+  renderEndpointsPage,
+  renderEnvironmentPage,
+  renderExtensionsPage,
+  renderRedirectShim,
+  renderSettingsServerPage,
+  renderSkillsPage,
+  renderStatusPage,
+  renderToolsPage,
+  renderWorkspacesPage,
+  type ShellMeta,
+  SWITCHED_EXTENSIONS_COUNT,
+  testBuildView,
+} from "./page.ts";
 import { AUDIT_API_PATH, TOKEN_PATH } from "./pageScript.ts";
 import { type AuditActor, auditWorkspace, type HarnessStore } from "./store.ts";
 
@@ -291,45 +316,99 @@ const auditOfPage = (page: ReturnType<typeof auditPage>) => ({
   ...(page.before === undefined ? {} : { auditBefore: page.before }),
 });
 
-/** The panel's answer to `request`. */
-export const handleHarness = async (request: Request, deps: HarnessDeps): Promise<Response> => {
-  const url = new URL(request.url);
-  const path = url.pathname;
-  if (request.method === "GET") {
-    if (path === SETTINGS_PAGE_PATH || path === `${SETTINGS_PAGE_PATH}/`) {
-      const subject = deps.caller.kind === "owner" ? deps.caller.subject : "";
-      const csrf = subject === "" ? "" : await csrfToken(deps.store.csrfKey(), subject, deps.now?.() ?? Date.now());
-      const storedEnvironment = deps.store.loadEnvironment();
-      // A secret Variable as set, or as unreadable when this credentials key does not open it (ADR-0046).
-      const environment = await resolvedForRead(storedEnvironment, deps.variableSealer);
-      const testBuild = await refreshedTestRecord(deps.store, deps.readTestBase);
-      const html = renderPage({
-        resolved: resolveHarness(deps.store.load()),
-        environment,
-        costs: containerCostTable(environment),
-        running: await runningContainers(deps),
-        csrf,
-        ...auditOfPage(auditPage(deps.store, { limit: AUDIT_PAGE })),
+/** Lightweight sidebar audit count without copying or rendering the full log on non-audit routes. */
+const lightweightAuditCount = (store: HarnessStore): string => {
+  const slice = store.auditLog(AUDIT_PAGE + 1);
+  return slice.length > AUDIT_PAGE ? `${AUDIT_PAGE}+` : String(slice.length);
+};
+
+/** Renders one of the 10 dedicated Settings routes, loading only the active route's data plus lightweight sidebar counts. */
+const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<string> => {
+  const subject = deps.caller.kind === "owner" ? deps.caller.subject : "";
+  const now = deps.now?.() ?? Date.now();
+  const csrf = subject === "" ? "" : await csrfToken(deps.store.csrfKey(), subject, now);
+  const storedHarness = deps.store.load();
+  const storedEnvironment = deps.store.loadEnvironment();
+  const openChangesCount = deps.changes === undefined ? undefined : deps.changes.list().length;
+  const auditData = slug === "audit" ? auditPage(deps.store, { limit: AUDIT_PAGE }) : undefined;
+  const auditCount =
+    auditData !== undefined
+      ? `${auditData.entries.length}${auditData.before === undefined ? "" : "+"}`
+      : lightweightAuditCount(deps.store);
+  const meta: ShellMeta = {
+    csrf,
+    harnessRevision: storedHarness.revision,
+    environmentRevision: storedEnvironment.revision,
+    hasOpenChanges: deps.changes !== undefined,
+    hasSkills: deps.skills !== undefined,
+    hasEndpoints: deps.endpoints !== undefined,
+    hasWorkspaces: deps.workspaces !== undefined,
+    hasSettingsServer: true,
+    counts: {
+      ...(openChangesCount === undefined ? {} : { openChanges: openChangesCount }),
+      ...(deps.skills === undefined ? {} : { skills: deps.skills.store.list().length }),
+      tools: BUILTIN_TOOLS.length,
+      extensions: SWITCHED_EXTENSIONS_COUNT,
+      ...(deps.endpoints === undefined ? {} : { endpoints: deps.endpoints.store.load().endpoints.length }),
+      ...(deps.workspaces === undefined ? {} : { workspaces: deps.workspaces.deps.registry.list().length }),
+      audit: auditCount,
+    },
+  };
+  switch (slug) {
+    case "status":
+      return renderStatusPage(meta, {
         status: harnessStatus(deps),
         ...(deps.store.lastBaseBuild() === undefined ? {} : { baseBuild: deps.store.lastBaseBuild()! }),
         ...(deps.rebuildBase === undefined ? {} : { canRebuild: true }),
+      });
+    case "changes":
+      return renderChangesPage(
+        meta,
+        deps.changes === undefined
+          ? {}
+          : { openChanges: deps.changes.list().map((record) => openChangeSummary(record, undefined)) },
+      );
+    case "environment": {
+      // A secret Variable as set, or as unreadable when this credentials key does not open it (ADR-0046).
+      const environment = await resolvedForRead(storedEnvironment, deps.variableSealer);
+      const testBuild = await refreshedTestRecord(deps.store, deps.readTestBase);
+      return renderEnvironmentPage(meta, {
+        environment,
+        costs: containerCostTable(environment),
+        running: await runningContainers(deps),
         ...(testBuild === undefined ? {} : { testBuild }),
         ...(deps.testBase === undefined ? {} : { canTest: true }),
-        mcp: await mcpOverview(deps),
+      });
+    }
+    case "skills":
+      return renderSkillsPage(meta, deps.skills === undefined ? {} : { skills: skillsOverview(deps.skills) });
+    case "tools":
+      return renderToolsPage(meta, {
+        resolved: resolveHarness(storedHarness),
         ...(deps.store.lastT3Tools() === undefined ? {} : { t3Tools: deps.store.lastT3Tools()! }),
-        ...(deps.skills === undefined ? {} : { skills: skillsOverview(deps.skills) }),
-        ...(deps.endpoints === undefined ? {} : { endpoints: await endpointsOverview(deps.endpoints) }),
-        ...(deps.changes === undefined
-          ? {}
-          : { openChanges: deps.changes.list().map((record) => openChangeSummary(record, undefined)) }),
-        // A failed read is the section's error, not the page's (ADR-0044 §1): the rest of the page still serves.
-        ...(deps.workspaces === undefined
+      });
+    case "extensions":
+      return renderExtensionsPage(meta, { resolved: resolveHarness(storedHarness) });
+    case "endpoints":
+      return renderEndpointsPage(
+        meta,
+        deps.endpoints === undefined ? {} : { endpoints: await endpointsOverview(deps.endpoints) },
+      );
+    case "workspaces":
+      // A failed read is the section's error, not the page's (ADR-0044 §1): the shell still serves.
+      return renderWorkspacesPage(
+        meta,
+        deps.workspaces === undefined
           ? {}
           : {
-              workspaces: await workspacesView(deps.workspaces.deps, deps.now?.() ?? Date.now()).catch(
-                (error: unknown) => ({ error: String(error) }),
-              ),
-            }),
+              workspaces: await workspacesView(deps.workspaces.deps, now).catch((error: unknown) => ({
+                error: String(error),
+              })),
+            },
+      );
+    case "settings-server":
+      return renderSettingsServerPage(meta, {
+        mcp: await mcpOverview(deps),
         ...(deps.clients === undefined && deps.ownerEndpoint === undefined
           ? {}
           : {
@@ -340,15 +419,28 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
               },
             }),
       });
-      return new Response(html, {
+    case "audit":
+      return renderAuditPage(meta, auditOfPage(auditData!));
+  }
+};
+
+/** The panel's answer to `request`. */
+export const handleHarness = async (request: Request, deps: HarnessDeps): Promise<Response> => {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (request.method === "GET") {
+    if (path === SETTINGS_PAGE_PATH || path === `${SETTINGS_PAGE_PATH}/`) {
+      const hasOpenChanges = (deps.changes?.list().length ?? 0) > 0;
+      const defaultTarget = settingsPagePath(hasOpenChanges ? "changes" : "status");
+      return new Response(renderRedirectShim(defaultTarget), {
         headers: {
           ...SECURITY_HEADERS,
           "content-type": "text/html; charset=utf-8",
-          "content-security-policy": await pageCsp(),
+          "content-security-policy": await pageCsp(REDIRECT_SCRIPT),
         },
       });
     }
-    if (path.startsWith(`${CHANGES_PATH}/`) && deps.changes !== undefined) {
+    if (path.startsWith(`${CHANGES_PATH}/`) && path.length > `${CHANGES_PATH}/`.length && deps.changes !== undefined) {
       const id = path.slice(`${CHANGES_PATH}/`.length);
       const subject = deps.caller.kind === "owner" ? deps.caller.subject : "";
       const csrf = subject === "" ? "" : await csrfToken(deps.store.csrfKey(), subject, deps.now?.() ?? Date.now());
@@ -367,6 +459,18 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
           ...SECURITY_HEADERS,
           "content-type": "text/html; charset=utf-8",
           "content-security-policy": await pageCsp(CHANGE_SCRIPT),
+        },
+      });
+    }
+    const relative = path.startsWith(`${SETTINGS_PAGE_PATH}/`) ? path.slice(`${SETTINGS_PAGE_PATH}/`.length) : "";
+    const slug = relative.endsWith("/") ? relative.slice(0, -1) : relative;
+    if (slug !== "" && !slug.includes("/") && isSettingsSlug(slug)) {
+      const html = await renderRoute(slug, deps);
+      return new Response(html, {
+        headers: {
+          ...SECURITY_HEADERS,
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": await pageCsp(),
         },
       });
     }
@@ -549,7 +653,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       endpointsRoute === ENDPOINTS_PATHS.discover
         ? await endpointsDiscover(endpoints, body)
         : endpointsRoute === ENDPOINTS_PATHS.signIn
-          ? await endpointsSignIn(endpoints, body, audit)
+          ? await endpointsSignIn({ ...endpoints, now: () => deps.now?.() ?? Date.now() }, body, audit)
           : await endpointsChange(endpoints, body, audit),
     );
   }

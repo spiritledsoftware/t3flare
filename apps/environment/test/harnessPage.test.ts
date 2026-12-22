@@ -6,9 +6,17 @@ import { Script } from "node:vm";
 import { EMPTY_HARNESS, resolveHarness } from "@t3flare/harness-registry";
 import { describe, expect, it } from "vitest";
 
-import { escapeHtml, type McpRow, renderPage, type SkillsView } from "../src/harness/page.ts";
+import {
+  escapeHtml,
+  type McpRow,
+  REDIRECT_SCRIPT,
+  renderPage,
+  renderRedirectShim,
+  type SkillsView,
+} from "../src/harness/page.ts";
 import { SCRIPT } from "../src/harness/pageScript.ts";
-import { WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
+import { OPEN_CHANGES_PATH, SETTINGS_SLUGS, settingsPagePath } from "../src/harness/paths.ts";
+import { WORKSPACE_USAGE_CONCURRENCY, WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
 import { FIXTURE_NOW, FIXTURE_WORKSPACES, fixturePage } from "./fixtures/harnessPage.ts";
 
 const NO_SKILLS: SkillsView = {
@@ -95,24 +103,29 @@ const balance = (tags: ReadonlyArray<Tag>): string => {
 const HOSTILE = `"><img src=x onerror=alert(1)>'&<script>`;
 
 describe("harness page security", () => {
-  const html = renderPage(fixturePage());
-  const tags = tagsOf(html);
-
-  it("stays within its CSP: one script, one stylesheet, no style attribute, no inline handler, nothing fetched", () => {
-    expect(balance(tags)).toBe("balanced");
-    expect(html.match(/<script/g)).toHaveLength(1);
-    expect(html.match(/<style/g)).toHaveLength(1);
-    for (const tag of tags) {
+  it("stays within its CSP across all 10 routes and the redirect shim: one script, one stylesheet, no inline handlers or styles", () => {
+    const pages = [
+      ...SETTINGS_SLUGS.map((slug) => [slug, renderPage(fixturePage(), slug)] as const),
+      ["redirect-shim", renderRedirectShim(settingsPagePath("status"))] as const,
+    ];
+    for (const [label, html] of pages) {
+      const tags = tagsOf(html);
+      expect(balance(tags), label).toBe("balanced");
+      expect(html.match(/<script/g), label).toHaveLength(1);
+      expect(html.match(/<style/g), label).toHaveLength(1);
+      for (const tag of tags) {
+        expect(
+          Object.keys(tag.attrs).filter((name) => name === "style" || /^on/i.test(name)),
+          `${label}:${tag.name}`,
+        ).toEqual([]);
+        if (tag.name === "use") expect(tag.attrs.href, label).toMatch(/^#i-/);
+        expect(["img", "iframe", "object", "embed"]).not.toContain(tag.name);
+      }
       expect(
-        Object.keys(tag.attrs).filter((name) => name === "style" || /^on/i.test(name)),
-        tag.name,
-      ).toEqual([]);
-      if (tag.name === "use") expect(tag.attrs.href).toMatch(/^#i-/);
-      expect(["img", "iframe", "object", "embed"]).not.toContain(tag.name);
+        tags.filter((tag) => tag.name === "link").map((tag) => [tag.attrs.rel, tag.attrs.href?.slice(0, 19)]),
+        label,
+      ).toEqual([["icon", "data:image/svg+xml,"]]);
     }
-    expect(
-      tags.filter((tag) => tag.name === "link").map((tag) => [tag.attrs.rel, tag.attrs.href?.slice(0, 19)]),
-    ).toEqual([["icon", "data:image/svg+xml,"]]);
   });
 
   it("escapes hostile strings in every server-supplied Settings server, Owner client, audit, status, skill, and Workspace field", () => {
@@ -133,7 +146,7 @@ describe("harness page security", () => {
       refused: [{ tool: HOSTILE, reason: HOSTILE }],
     };
     const [acme] = FIXTURE_WORKSPACES.rows;
-    const page = renderPage({
+    const hostileInput = {
       resolved: resolveHarness(EMPTY_HARNESS),
       csrf: HOSTILE,
       mcp: [row],
@@ -144,7 +157,7 @@ describe("harness page security", () => {
           {
             key: `other-${HOSTILE}`,
             clientName: HOSTILE,
-            mode: "browser",
+            mode: "browser" as const,
             firstSeen: FIXTURE_NOW,
             lastSeen: FIXTURE_NOW,
           },
@@ -153,7 +166,7 @@ describe("harness page security", () => {
       audit: [
         {
           at: FIXTURE_NOW,
-          entity: "harness",
+          entity: "harness" as const,
           caller: HOSTILE,
           action: HOSTILE,
           target: HOSTILE,
@@ -187,36 +200,79 @@ describe("harness page security", () => {
             confirmName: HOSTILE,
             references: [HOSTILE],
             lastError: HOSTILE,
-            planned: { action: "skip", why: HOSTILE },
+            planned: { action: "skip" as const, why: HOSTILE },
             worktrees: [],
           },
         ],
       },
-    });
-    expect(page).not.toContain("<img");
-    expect(page.match(/<script/g)).toHaveLength(1);
-    expect(page).toContain(escapeHtml(HOSTILE));
-    expect(page).toContain('id="settings-server"');
-    expect(page).toContain("data-agent-elicitation-mode");
-    const parsed = tagsOf(page);
-    expect(balance(parsed)).toBe("balanced");
-    expect(parsed.some((tag) => Object.keys(tag.attrs).some((name) => /^on/i.test(name)))).toBe(false);
+    };
+    for (const slug of ["settings-server", "audit", "status", "skills", "workspaces"] as const) {
+      const page = renderPage(hostileInput, slug);
+      expect(page, slug).not.toContain("<img");
+      expect(page.match(/<script/g), slug).toHaveLength(1);
+      expect(page, slug).toContain(escapeHtml(HOSTILE));
+      const parsed = tagsOf(page);
+      expect(balance(parsed), slug).toBe("balanced");
+      expect(
+        parsed.some((tag) => Object.keys(tag.attrs).some((name) => /^on/i.test(name))),
+        slug,
+      ).toBe(false);
+    }
+    const settingsServerPage = renderPage(hostileInput, "settings-server");
+    expect(settingsServerPage).toContain('id="settings-server"');
+    expect(settingsServerPage).toContain("data-agent-elicitation-mode");
 
-    // When no Settings server row or Owner clients view is given, omit both the section and its nav link.
-    const withoutSettings = renderPage({
-      resolved: resolveHarness(EMPTY_HARNESS),
-      csrf: "ok",
-      mcp: [],
-      audit: [],
-      status: {},
-    });
-    expect(withoutSettings).not.toContain('href="#settings-server"');
+    // When no Settings server row or Owner clients view is given, omit its nav link on other pages.
+    const withoutSettings = renderPage(
+      {
+        resolved: resolveHarness(EMPTY_HARNESS),
+        csrf: "ok",
+        mcp: [],
+        audit: [],
+        status: {},
+      },
+      "status",
+    );
+    expect(withoutSettings).not.toContain(`href="${settingsPagePath("settings-server")}"`);
     expect(withoutSettings).not.toContain('id="settings-server"');
   });
 
-  it("writes every answer in the page script as text (never HTML) and parses as valid JS", () => {
+  it("links cross-page targets to dedicated routes and keeps active sidebar state server-rendered", () => {
+    expect(OPEN_CHANGES_PATH).toBe("/_t3flare/settings/changes");
+    const failedStatus = renderPage(
+      fixturePage({
+        baseBuild: {
+          key: "k",
+          revision: 1,
+          imageDigest: "sha256:x",
+          state: "failed",
+          good: null,
+          failure: { at: FIXTURE_NOW, phase: "running", message: "exit 1", exitCode: 1, output: "boom" },
+          at: FIXTURE_NOW,
+        },
+      }),
+      "status",
+    );
+    expect(failedStatus).toContain(`href="${settingsPagePath("environment")}#environment-imageSetup"`);
+    expect(failedStatus).toContain(`href="${settingsPagePath("status")}" aria-current="page"`);
+    expect(failedStatus.match(/aria-current="page"/g)).toHaveLength(1);
+  });
+
+  it("writes every answer in the scripts as text (never HTML), parses as valid JS, drops scroll-spy and reversible confirms, and bounds parallel usage fetches", () => {
     expect(() => new Script(SCRIPT)).not.toThrow();
+    expect(() => new Script(REDIRECT_SCRIPT)).not.toThrow();
     expect(SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(WORKSPACES_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    expect(REDIRECT_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    expect(SCRIPT).not.toContain("IntersectionObserver");
+    expect(SCRIPT).toContain("beforeunload");
+    expect(WORKSPACE_USAGE_CONCURRENCY).toBeGreaterThan(1);
+    expect(WORKSPACES_SCRIPT).toContain(`Math.min(${WORKSPACE_USAGE_CONCURRENCY}`);
+    // Reversible actions must not prompt with window.confirm().
+    expect(SCRIPT).not.toContain("Apply the ");
+    expect(SCRIPT).not.toContain("Forget the client ");
+    expect(SCRIPT).not.toContain("Remove the Environment skill ");
+    expect(WORKSPACES_SCRIPT).not.toContain('confirm("Restore ');
+    expect(SCRIPT).not.toContain('confirm("Sign ');
   });
 });

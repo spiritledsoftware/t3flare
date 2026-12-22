@@ -12,10 +12,11 @@ import fs from "node:fs";
 import { parseArgs } from "node:util";
 
 import { renderPage } from "../src/harness/page.ts";
+import { isSettingsSlug, type SettingsSlug } from "../src/harness/paths.ts";
 import { fixturePage } from "../test/fixtures/harnessPage.ts";
 import { DEFAULT_PREVIEW_PORT, servePreview } from "./lib/panelPreview.ts";
 
-const USAGE = `usage: panel-preview.ts serve [--port <n>]   (default port ${DEFAULT_PREVIEW_PORT})\n       panel-preview.ts <out.html> [empty]`;
+const USAGE = `usage: panel-preview.ts serve [--port <n>]   (default port ${DEFAULT_PREVIEW_PORT})\n       panel-preview.ts <out.html> [empty|<slug>]`;
 
 const [first, ...rest] = process.argv.slice(2);
 if (first === "serve") {
@@ -33,6 +34,8 @@ if (first === "serve") {
   console.error(USAGE);
   process.exit(2);
 } else {
-  fs.writeFileSync(first, renderPage(fixturePage(rest[0] === "empty" ? { mcp: [], audit: [] } : {})));
-  console.log(`wrote ${first}`);
+  const empty = rest.includes("empty");
+  const slug: SettingsSlug = rest.find(isSettingsSlug) ?? "status";
+  fs.writeFileSync(first, renderPage(fixturePage(empty ? { mcp: [], audit: [] } : {}), slug));
+  console.log(`wrote ${first} (${slug})`);
 }

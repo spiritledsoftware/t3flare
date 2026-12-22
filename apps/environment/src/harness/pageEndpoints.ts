@@ -41,6 +41,8 @@ export interface EndpointsView {
   readonly signIns?: Readonly<Record<string, SignInStatus>>;
   readonly presets: ReadonlyArray<EndpointPreset>;
   readonly apis: ReadonlyArray<EndpointApi>;
+  /** Sign-in vendors whose terms the Owner has already acknowledged in this Environment. */
+  readonly acknowledgedTerms?: ReadonlyArray<SignIn>;
 }
 
 type Escape = (text: string) => string;
@@ -152,7 +154,7 @@ const signInCard = (escape: Escape, endpoint: EndpointsView["endpoints"][number]
     .join("");
   const action =
     endpoint.signIn?.signedIn === true
-      ? `<button type="button" class="btn btn-sm" data-sign-in-out="${escape(endpoint.id)}" data-sign-in-title="${escape(signIn.title)}"${
+      ? `<button type="button" class="btn btn-sm" data-sign-in-out="${escape(endpoint.id)}" data-sign-in-kind="${escape(kind)}" data-sign-in-label="${escape(endpoint.label)}" data-sign-in-title="${escape(signIn.title)}"${
           signIn.revocation === null ? "" : ` data-sign-in-revocation="${escape(signIn.revocation)}"`
         }>Sign out</button>`
       : `<button type="button" class="btn btn-sm btn-primary" data-sign-in-again="${escape(endpoint.id)}" data-sign-in-kind="${escape(kind)}" data-sign-in-label="${escape(endpoint.label)}">Sign in with ${escape(signIn.title)}</button>`;
@@ -184,18 +186,19 @@ const signInForm = (escape: Escape, view: EndpointsView, kind: SignIn): string =
     device !== null
       ? `<div class="field wide" data-sign-in-step hidden><p class="desc"><a data-sign-in-link target="_blank" rel="noopener noreferrer">${escape(device.link)}</a></p><p class="desc">Enter this code there: <code class="ident" data-sign-in-code></code></p></div>`
       : `<div class="field wide" data-sign-in-step${waitingHere ? "" : " hidden"}><p class="desc"><a data-sign-in-link target="_blank" rel="noopener noreferrer" hidden>Open the ${escape(signIn.title)} sign-in</a></p><label for="${at("paste")}">What the sign-in gave you</label><textarea id="${at("paste")}" name="pasted" rows="3" spellcheck="false" placeholder="${escape(signIn.paste?.placeholder ?? "")}"></textarea><p class="hint">It holds a one-time code: paste it here only.</p></div>`;
+  const acknowledged = view.acknowledgedTerms?.includes(kind) === true;
   const steps = device?.instructions ?? signIn.paste?.instructions ?? "";
   const how = device?.how ?? "Start, open the link and approve, then paste what it gives you back here.";
-  return `<form class="group add" id="${at("form")}" data-sign-in-form data-sign-in-kind="${escape(kind)}"${device !== null ? " data-sign-in-device" : ""} data-sign-in-steps="${escape(steps)}" autocomplete="off" aria-labelledby="${at("title")}">
+  return `<form class="group add" id="${at("form")}" data-sign-in-form data-sign-in-kind="${escape(kind)}"${device !== null ? " data-sign-in-device" : ""}${acknowledged ? ' data-sign-in-acknowledged="1"' : ""} data-sign-in-steps="${escape(steps)}" autocomplete="off" aria-labelledby="${at("title")}">
 <div class="row"><div><div class="row-title"><h3 id="${at("title")}">Sign in with ${escape(signIn.title)}</h3></div><p class="desc">${escape(signIn.about)} ${how}</p>
 <div class="callout callout-warn" role="note">${icon("warn")}<div><strong>${escape(signIn.noteTitle)}</strong><p>${escape(signIn.note)}</p></div></div></div></div>
 <div class="form-body">${notes}
 <div class="field"><label for="${at("id")}">Id</label><input id="${at("id")}" name="id" type="text" required pattern="[a-z0-9](?:[a-z0-9\\-]{0,30}[a-z0-9])?" value="${escape(waiting[0]?.[0] ?? kind)}" autocapitalize="none" spellcheck="false"></div>
 <div class="field"><label for="${at("label")}">Label</label><input id="${at("label")}" name="label" type="text" value="${escape(signIn.title)}"></div>
 ${step}
-<div class="field wide"><div class="inline-field sign-in-terms"><input id="${at("terms")}" name="acknowledgedTerms" type="checkbox" data-sign-in-terms><label for="${at("terms")}">${escape(signIn.terms.acknowledgement)} <a href="${escape(signIn.terms.docs)}" target="_blank" rel="noopener noreferrer">What ${escape(signIn.terms.vendor)}'s terms say</a></label></div></div>
+<div class="field wide"><div class="inline-field sign-in-terms"><input id="${at("terms")}" name="acknowledgedTerms" type="checkbox" data-sign-in-terms${acknowledged ? " checked" : ""}><label for="${at("terms")}">${escape(signIn.terms.acknowledgement)} <a href="${escape(signIn.terms.docs)}" target="_blank" rel="noopener noreferrer">What ${escape(signIn.terms.vendor)}'s terms say</a>${acknowledged ? ' <span class="ident">(remembered)</span>' : ""}</label></div></div>
 </div>
-<div class="form-foot"><p data-sign-in-note aria-live="polite"></p><button type="button" class="btn" data-sign-in-start disabled>Start sign-in</button><button type="button" class="btn btn-primary" data-sign-in-finish>${escape(device?.check ?? "Finish sign-in")}</button></div>
+<div class="form-foot"><p data-sign-in-note aria-live="polite"></p><button type="button" class="btn" data-sign-in-start${acknowledged ? "" : " disabled"}>Start sign-in</button><button type="button" class="btn btn-primary" data-sign-in-finish>${escape(device?.check ?? "Finish sign-in")}</button></div>
 </form>`;
 };
 
@@ -238,7 +241,7 @@ export const endpointsSection = (escape: Escape, view: EndpointsView | undefined
       ? `<div class="group"><div class="empty"><span class="empty-icon">${icon("key")}</span><h3>No Model endpoints</h3><p>Add one below. Its models show in Pi Durable's picker as endpoint/model at once, and reach a running thread at its next turn.</p></div></div>`
       : view.endpoints.map((endpoint) => endpointCard(escape, endpoint)).join("\n");
   return `<section id="endpoints" aria-labelledby="endpoints-title">
-<div class="section-head"><h2 id="endpoints-title">${icon("key")}Model endpoints</h2><a class="btn btn-sm" href="#endpoint-form">${icon("plus")}Add endpoint</a></div>
+<div class="section-head"><h1 id="endpoints-title">${icon("key")}Model endpoints</h1><a class="btn btn-sm" href="#endpoint-form">${icon("plus")}Add endpoint</a></div>
 <p class="section-desc">Your own ways to reach models: an API pi-ai speaks, at a base URL, with an API key. Every agent's picker lists each endpoint's models whose API it speaks, grouped by endpoint. Revision ${view.revision}.</p>
 ${missingKey}<div class="stack">${list}
 ${SIGN_INS.map((kind) => signInForm(escape, view, kind)).join("\n")}
@@ -288,13 +291,14 @@ if (endpointForm !== null) {
     headers: headersOf(),
     models: input("models").value.split("\\n").map((line) => line.trim()).filter((line) => line !== ""),
   });
+  const syncEndpointDirty = trackFormDirty(endpointForm);
   for (const button of document.querySelectorAll("button[data-endpoint-preset]")) {
-    button.addEventListener("click", () => fill(JSON.parse(button.dataset.endpointPreset), false));
+    button.addEventListener("click", () => { fill(JSON.parse(button.dataset.endpointPreset), false); syncEndpointDirty(); });
   }
   for (const button of document.querySelectorAll("button[data-endpoint-edit]")) {
-    button.addEventListener("click", () => { fill(JSON.parse(button.dataset.endpointEdit), true); endpointForm.scrollIntoView(); input("label").focus(); });
+    button.addEventListener("click", () => { fill(JSON.parse(button.dataset.endpointEdit), true); syncEndpointDirty(); endpointForm.scrollIntoView(); input("label").focus(); });
   }
-  endpointForm.querySelector("[data-endpoint-reset]").addEventListener("click", () => fill({ api: "openai-completions" }, false));
+  endpointForm.querySelector("[data-endpoint-reset]").addEventListener("click", () => { fill({ api: "openai-completions" }, false); markFormClean(endpointForm); });
   const discover = endpointForm.querySelector("[data-endpoint-discover]");
   discover.addEventListener("click", async () => {
     let endpoint;
@@ -336,10 +340,11 @@ for (const form of document.querySelectorAll("form[data-sign-in-form]")) {
   const link = form.querySelector("[data-sign-in-link]");
   const device = form.dataset.signInDevice !== undefined;
   const finish = form.querySelector("[data-sign-in-finish]");
-  // Start only once the owner has acknowledged the vendor's terms; the Environment refuses a start without it too.
+  // Start only once the owner has acknowledged the vendor's terms (or the Environment already remembered it).
   const terms = form.querySelector("[data-sign-in-terms]");
   const startButton = form.querySelector("button[data-sign-in-start]");
-  const syncTerms = () => { startButton.disabled = !terms.checked; };
+  const isAcked = () => terms.checked || form.dataset.signInAcknowledged === "1";
+  const syncTerms = () => { startButton.disabled = !isAcked(); };
   terms.addEventListener("change", syncTerms);
   syncTerms();
   // A device sign-in: the Environment is asked at the vendor's interval whether the owner approved, until the code lapses.
@@ -367,9 +372,13 @@ for (const form of document.querySelectorAll("form[data-sign-in-form]")) {
     }, intervalMs);
   };
   const start = async (id, label, control) => {
-    if (!terms.checked) { syncTerms(); note.textContent = "Tick the acknowledgement first."; return; }
+    if (!isAcked()) { syncTerms(); note.textContent = "Tick the acknowledgement first."; return; }
     note.textContent = "Starting…";
     const answer = await signInStep({ op: "start", id, signIn: kind, label, acknowledgedTerms: true }, control);
+    if (answer !== undefined) {
+      form.dataset.signInAcknowledged = "1";
+      terms.checked = true;
+    }
     syncTerms();
     if (answer === undefined) { note.textContent = ""; return; }
     field("id").value = id;
@@ -388,9 +397,9 @@ for (const form of document.querySelectorAll("form[data-sign-in-form]")) {
   signInForms.set(kind, (id, label) => {
     field("id").value = id;
     field("label").value = label;
-    note.textContent = terms.checked ? "Start the sign-in for " + id + "." : "Tick the acknowledgement, then Start the sign-in for " + id + ".";
+    note.textContent = isAcked() ? "Start the sign-in for " + id + "." : "Tick the acknowledgement, then Start the sign-in for " + id + ".";
     form.scrollIntoView();
-    (terms.checked ? startButton : terms).focus();
+    (isAcked() ? startButton : terms).focus();
   });
   startButton.addEventListener("click", (event) => {
     if (!form.reportValidity()) return;
@@ -408,12 +417,24 @@ for (const button of document.querySelectorAll("article button[data-sign-in-agai
 for (const button of document.querySelectorAll("button[data-sign-in-out]")) {
   button.addEventListener("click", async () => {
     const id = button.dataset.signInOut;
-    const revocation = button.dataset.signInRevocation;
-    if (!confirm("Sign " + id + " out of " + button.dataset.signInTitle + "? Its running turns stop, and " + (revocation ? "its tokens are deleted here. " + revocation : "its sign-in is revoked where the vendor allows."))) return;
+    const kind = button.dataset.signInKind;
+    const label = button.dataset.signInLabel;
+    const title = button.dataset.signInTitle;
     const answer = await signInStep({ op: "sign-out", id }, button);
     if (answer === undefined) return;
     notify(answer.revoked ? "ok" : "err", answer.revoked ? "Signed out; the vendor revoked the sign-in." : answer.revocation ? "Signed out here. " + answer.revocation : "Signed out here, but the vendor did not confirm the revocation: disconnect t3flare in your account's settings.");
-    setTimeout(done, 1500);
+    const card = button.closest("article");
+    if (card !== null) {
+      for (const fact of card.querySelectorAll(".facts > div")) {
+        const dt = fact.querySelector("dt")?.textContent;
+        if (dt === "Account") fact.querySelector("dd").replaceChildren(el("span", "not signed in", "pill pill-warn"));
+        else if (dt === "Token") fact.remove();
+      }
+      const again = el("button", "Sign in with " + title, "btn btn-sm btn-primary");
+      again.type = "button";
+      again.addEventListener("click", () => signInForms.get(kind)?.(id, label));
+      button.replaceWith(again);
+    }
   });
 }
 for (const button of document.querySelectorAll("button[data-endpoint-remove]")) {

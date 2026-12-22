@@ -37,7 +37,7 @@ svg.i{width:1rem;height:1rem;flex:none;fill:none;stroke:currentColor;stroke-widt
 .skip{position:absolute;left:.75rem;top:-3rem;z-index:20;padding:.5rem .75rem;border-radius:var(--radius);background:var(--card);border:1px solid var(--border);text-decoration:none}
 .skip:focus{top:.75rem}
 .shell{display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);min-height:100vh;background:linear-gradient(to right,var(--sidebar) calc(var(--side-w) - 1px),var(--border) 0 var(--side-w),transparent 0)}
-.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:1.25rem;padding:1rem .75rem;background:var(--sidebar);border-right:1px solid var(--border)}
+.side{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;flex-direction:column;gap:1.25rem;padding:1rem .75rem;background:var(--sidebar);border-right:1px solid var(--border)}
 .brand{display:flex;align-items:center;gap:.625rem;padding:.25rem .5rem}
 .brand-mark{display:grid;place-items:center;width:1.75rem;height:1.75rem;flex:none;border-radius:var(--radius);background:radial-gradient(60% 60% at 50% 50%,rgb(255 122 26/28%),transparent 70%),#000;box-shadow:inset 0 0 0 1px rgb(255 255 255/8%)}
 .brand-mark svg.flare{width:1.25rem;height:1.25rem;filter:drop-shadow(0 0 3px rgb(255 140 40/75%))}
@@ -45,13 +45,16 @@ svg.i{width:1rem;height:1rem;flex:none;fill:none;stroke:currentColor;stroke-widt
 .brand div>span{display:block;font-size:.75rem;color:var(--muted-fg);line-height:1.25}
 .wordmark-flare{background:linear-gradient(90deg,#FF7A1A,#FFB547);-webkit-background-clip:text;background-clip:text;color:transparent}
 a.brand{align-self:flex-start;padding:0;color:inherit;text-decoration:none}
-.nav{display:flex;flex-direction:column;gap:2px}
+.nav{display:flex;flex-direction:column;gap:.875rem}
+.nav-group{display:flex;flex-direction:column;gap:2px}
+.nav-group-label{padding:0 .625rem .25rem;font-size:.6875rem;font-weight:550;letter-spacing:.04em;text-transform:uppercase;color:var(--muted-fg)}
 .nav a{display:flex;align-items:center;gap:.625rem;min-height:2rem;padding:.375rem .625rem;border-radius:var(--radius);color:var(--fg);text-decoration:none;font-weight:450;transition:background-color .15s}
 .nav a svg.i{color:var(--muted-fg)}
 .nav a:hover{background:var(--hover)}
 .nav a[aria-current]{background:var(--selected);box-shadow:var(--shadow),inset 0 0 0 1px var(--border);font-weight:550}
 .nav a[aria-current] svg.i{color:var(--primary)}
 .nav .count{margin-left:auto;font-size:.6875rem;color:var(--muted-fg);font-variant-numeric:tabular-nums}
+.nav .count-alert{color:var(--warn);font-weight:600}
 .nav .flag{margin-left:auto;width:.5rem;height:.5rem;border-radius:50%;background:var(--err-dot)}
 .side-foot{margin-top:auto;padding:.5rem;font-size:.75rem;color:var(--muted-fg)}
 .side-foot strong{color:var(--fg);font-weight:550;font-variant-numeric:tabular-nums}
@@ -63,7 +66,9 @@ main{min-width:0;padding:2.5rem 2rem 4rem}
 .chip{display:inline-flex;align-items:center;gap:.375rem;height:1.5rem;padding:0 .5rem;border-radius:999px;border:1px solid var(--border);background:var(--card);font-size:.75rem;color:var(--muted-fg);white-space:nowrap;font-variant-numeric:tabular-nums}
 .chip strong{color:var(--fg);font-weight:550}
 section{display:flex;flex-direction:column;gap:.625rem;scroll-margin-top:1.5rem}
-.section-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:0 .25rem}
+.section-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;padding:0 .25rem}
+.section-head h1{display:flex;align-items:center;gap:.5rem;font-size:1.25rem;font-weight:600;letter-spacing:-.01em;min-height:1.75rem}
+.section-head h1 svg.i{width:1.125rem;height:1.125rem;color:var(--muted-fg)}
 .section-head h2{display:flex;align-items:center;gap:.5rem;font-size:1rem;font-weight:600;min-height:1.75rem}
 .section-head h2 svg.i{color:var(--muted-fg)}
 .section-desc{padding:0 .25rem;margin-top:-.25rem;font-size:.75rem;color:var(--muted-fg);max-width:42rem}
@@ -298,6 +303,8 @@ pre.status-output{margin:0;padding:.5rem .75rem;border-radius:var(--radius);back
 .side{position:sticky;top:0;z-index:10;height:auto;flex-direction:column;gap:.5rem;padding:.625rem .75rem .5rem;border-right:0;border-bottom:1px solid var(--border);background:color-mix(in oklab,var(--sidebar) 94%,transparent);backdrop-filter:saturate(1.1) blur(12px)}
 .brand{padding:0 .25rem}
 .nav{flex-direction:row;gap:.25rem;overflow-x:auto;scrollbar-width:none;margin:0 -.75rem;padding:0 .75rem .125rem}
+.nav-group{display:contents}
+.nav-group-label{display:none}
 .nav::-webkit-scrollbar{display:none}
 .nav a{flex:none;min-height:2.25rem;padding:.375rem .75rem}
 .nav .count,.nav .flag{margin-left:.125rem}

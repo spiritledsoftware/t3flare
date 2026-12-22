@@ -31,6 +31,8 @@ import {
   type ModelEndpoint,
   type ModelEndpoints,
   sameTarget,
+  SIGN_INS,
+  type SignIn,
   validateEndpoint,
 } from "@t3flare/models/endpoints";
 import { knownModel } from "@t3flare/models/known";
@@ -44,6 +46,8 @@ import type { KvStorage } from "../harness/keys.ts";
 const CLAUDE_OAUTH_TOKEN_MARK = "sk-ant-oat";
 
 export const ENDPOINTS_KEY = "t3flare:endpoints:settings";
+/** Per-vendor terms acknowledgement timestamps (`Record<SignIn, number>`): remembered once per vendor across sign-ins. */
+export const TERMS_ACK_KEY = "t3flare:endpoints:terms-acknowledged";
 
 /** The sealed name of an endpoint's API key. */
 export const endpointKeyName = (id: string): string => `endpoint/${id}/api-key`;
@@ -95,6 +99,10 @@ export interface EndpointStore {
    * (`changed` otherwise, as for an endpoint that is gone).
    */
   credential(request: EndpointCredentialRequest): Promise<EndpointCredential>;
+  /** Sign-in vendors whose terms the Owner has already acknowledged in this Environment. */
+  acknowledgedTerms(): ReadonlyArray<SignIn>;
+  /** Remembers that the Owner acknowledged `kind`'s vendor terms, so later sign-ins do not re-prompt. */
+  acknowledgeTerms(kind: SignIn, at?: number): void;
 }
 
 /** Each model with its metadata, pi-ai's where its catalog knows the model (the owner's own fields win). */
@@ -261,6 +269,25 @@ export const endpointStore = (
       return apiKey === undefined
         ? { apiKey: null, ...(keyMark(endpointId).set ? { unreadable: true } : {}) }
         : { apiKey };
+    },
+    acknowledgedTerms: () => {
+      const stored = kv.get<Record<string, unknown>>(TERMS_ACK_KEY);
+      if (stored === undefined || stored === null || typeof stored !== "object") return [];
+      return Object.entries(stored)
+        .filter(
+          ([kind, at]) =>
+            (SIGN_INS as ReadonlyArray<string>).includes(kind) && typeof at === "number" && Number.isFinite(at),
+        )
+        .map(([kind]) => kind as SignIn);
+    },
+    acknowledgeTerms: (kind, at = 0) => {
+      const stored = kv.get<Record<string, number>>(TERMS_ACK_KEY);
+      const next: Record<string, number> =
+        stored !== undefined && stored !== null && typeof stored === "object" ? { ...stored } : {};
+      if (typeof next[kind] !== "number") {
+        next[kind] = at;
+        kv.put(TERMS_ACK_KEY, next);
+      }
     },
   };
 };

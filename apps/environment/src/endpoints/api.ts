@@ -61,6 +61,7 @@ export interface EndpointsApiDeps {
   readonly signedOut?: (endpointId: string) => Promise<void>;
   /** An endpoint was removed: what is kept of it elsewhere goes too (its limit readings, SPI-1174). */
   readonly removed?: (endpointId: string) => void;
+  readonly now?: () => number;
 }
 
 export type EndpointsAnswer =
@@ -119,6 +120,7 @@ export const endpointsOverview = async (deps: Pick<EndpointsApiDeps, "store" | "
         }),
     presets: ENDPOINT_PRESETS,
     apis: ENDPOINT_APIS,
+    acknowledgedTerms: deps.store.acknowledgedTerms(),
   };
 };
 
@@ -373,9 +375,10 @@ export const endpointsSignIn = async (
     if (!isSignInKind(body.signIn)) return { status: 400, text: `signIn is one of ${SIGN_INS.join(", ")}` };
     if (saved !== undefined && saved.auth !== body.signIn)
       return { status: 400, text: `the endpoint ${id} is another sign-in: pick another id` };
-    // The owner's acknowledgement that complying with the vendor's terms is theirs: the panel's checkbox, required here
-    // too, so no start skips it.
-    if (body.acknowledgedTerms !== true) {
+    // The owner's acknowledgement that complying with the vendor's terms is theirs: remembered once per vendor in
+    // storage so subsequent sign-ins with the same vendor do not re-prompt.
+    const alreadyAcknowledged = deps.store.acknowledgedTerms().includes(body.signIn);
+    if (body.acknowledgedTerms !== true && !alreadyAcknowledged) {
       const { title, terms } = SIGN_IN_KINDS[body.signIn];
       return {
         status: 400,
@@ -384,8 +387,12 @@ export const endpointsSignIn = async (
     }
     try {
       const { authorizeUrl, device } = await signIns.start(id, body.signIn);
+      if (!alreadyAcknowledged) deps.store.acknowledgeTerms(body.signIn, deps.now?.() ?? 1);
       audit({ action: "endpoint.sign-in.start", target: id, after: { signIn: body.signIn, acknowledgedTerms: true } });
-      return { status: 200, json: { ok: true, authorizeUrl, ...(device === undefined ? {} : { device }) } };
+      return {
+        status: 200,
+        json: { ok: true, authorizeUrl, acknowledgedTerms: true, ...(device === undefined ? {} : { device }) },
+      };
     } catch (error) {
       return { status: 400, text: error instanceof Error ? error.message : "the sign-in could not start" };
     }

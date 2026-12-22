@@ -1,16 +1,25 @@
 // Settings panel security invariants: CSRF token & expiry, Origin/Sec-Fetch-Site/Content-Type guards,
-// HTTP method safety, hash-only CSP matching SCRIPT/STYLE, write-only secrets, and SSRF URL refusal.
+// HTTP method safety, hash-only CSP matching SCRIPT/STYLE, per-sidebar-item SSR routing, per-page data fetching,
+// vendor-terms persistence, and write-only secrets.
 // @effect-diagnostics nodeBuiltinImport:off
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
 
 import type { AccessCaller } from "../src/access.ts";
+import { credentialBroker } from "../src/credentials/broker.ts";
+import { sealedStore } from "../src/credentials/sealed.ts";
+import { endpointStore } from "../src/endpoints/store.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
+import { REDIRECT_SCRIPT } from "../src/harness/page.ts";
 import { SCRIPT } from "../src/harness/pageScript.ts";
 import { STYLE } from "../src/harness/pageStyle.ts";
 import { WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
-import { CSRF_HEADER, handleHarness } from "../src/harness/panel.ts";
+import { CSRF_HEADER, handleHarness, type HarnessDeps } from "../src/harness/panel.ts";
+import { SETTINGS_SLUGS, settingsPagePath } from "../src/harness/paths.ts";
 import { harnessStore } from "../src/harness/store.ts";
+import { CREDENTIALS_KEY, settingsFixture } from "./settingsFixture.ts";
+import { record, t3Tables, viewDeps } from "./fixtures/workspaces.ts";
 
 const HOST = "t3-admin.example.dev";
 const NOW = Date.UTC(2026, 10, 12, 10, 30);
@@ -93,18 +102,219 @@ describe("Settings panel security", () => {
     ).toBe(405);
   });
 
-  it("serves hash-only CSP matching SCRIPT and STYLE with no 'self' or unsafe-inline and frame-ancestors 'none'", async () => {
+  it("serves hash-only CSP matching SCRIPT and STYLE across all 10 routes and returns 404 for unknown slugs", async () => {
     const { deps } = setup();
-    const response = await handleHarness(new Request(`https://${HOST}/_t3flare/settings`), deps);
-    expect(response.status).toBe(200);
-    const csp = response.headers.get("content-security-policy") ?? "";
-    expect(csp).toContain(`script-src 'sha256-${createHash("sha256").update(SCRIPT).digest("base64")}'`);
-    expect(csp).toContain(`style-src 'sha256-${createHash("sha256").update(STYLE).digest("base64")}'`);
-    expect(csp).toContain("frame-ancestors 'none'");
-    expect(csp).not.toContain("script-src 'self'");
-    expect(csp).not.toContain("unsafe-inline");
+    const expectedScriptHash = `script-src 'sha256-${createHash("sha256").update(SCRIPT).digest("base64")}'`;
+    const expectedStyleHash = `style-src 'sha256-${createHash("sha256").update(STYLE).digest("base64")}'`;
+
+    for (const slug of SETTINGS_SLUGS) {
+      const response = await handleHarness(new Request(`https://${HOST}${settingsPagePath(slug)}`), deps);
+      expect(response.status, slug).toBe(200);
+      const csp = response.headers.get("content-security-policy") ?? "";
+      expect(csp, slug).toContain(expectedScriptHash);
+      expect(csp, slug).toContain(expectedStyleHash);
+      expect(csp, slug).toContain("frame-ancestors 'none'");
+      expect(csp, slug).not.toContain("script-src 'self'");
+      expect(csp, slug).not.toContain("unsafe-inline");
+      const html = await response.text();
+      expect(html, slug).toContain(`<script>${SCRIPT}</script>`);
+      expect(html, slug).toContain(`href="${settingsPagePath(slug)}" aria-current="page"`);
+      expect(html.match(/aria-current="page"/g), slug).toHaveLength(1);
+    }
     expect(SCRIPT).toContain(WORKSPACES_SCRIPT);
-    expect(await response.text()).toContain(`<script>${SCRIPT}</script>`);
+
+    const unknown = await handleHarness(new Request(`https://${HOST}/_t3flare/settings/does-not-exist`), deps);
+    expect(unknown.status).toBe(404);
+  });
+
+  it("redirects /_t3flare/settings to /status when no open changes exist, /changes when open changes exist, and maps legacy #hash links", async () => {
+    const run = settingsFixture();
+    try {
+      const noChanges = await handleHarness(new Request(`https://${HOST}/_t3flare/settings`), run.panel());
+      expect(noChanges.status).toBe(200);
+      const csp = noChanges.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain(`script-src 'sha256-${createHash("sha256").update(REDIRECT_SCRIPT).digest("base64")}'`);
+      const noChangesHtml = await noChanges.text();
+      expect(noChangesHtml).toContain('meta name="t3flare-default" content="/_t3flare/settings/status"');
+      expect(noChangesHtml).toContain('content="0;url=/_t3flare/settings/status"');
+
+      // Evaluate REDIRECT_SCRIPT against legacy #hash fragments and plain root.
+      const resolveHash = (hash: string, defaultPath: string): string => {
+        let redirected = "";
+        runInNewContext(REDIRECT_SCRIPT, {
+          location: { hash, replace: (to: string) => void (redirected = to) },
+          document: { querySelector: () => ({ getAttribute: () => defaultPath }) },
+        });
+        return redirected;
+      };
+      expect(resolveHash("", "/_t3flare/settings/status")).toBe("/_t3flare/settings/status");
+      expect(resolveHash("#skills", "/_t3flare/settings/status")).toBe("/_t3flare/settings/skills");
+      expect(resolveHash("#environment", "/_t3flare/settings/status")).toBe("/_t3flare/settings/environment");
+      expect(resolveHash("#environment-imageSetup", "/_t3flare/settings/status")).toBe(
+        "/_t3flare/settings/environment#environment-imageSetup",
+      );
+      expect(resolveHash("#settings-server", "/_t3flare/settings/status")).toBe("/_t3flare/settings/settings-server");
+      expect(resolveHash("#unknown", "/_t3flare/settings/status")).toBe("/_t3flare/settings/status");
+
+      // Once an open change exists, the default target switches to /_t3flare/settings/changes.
+      await run.call(run.durable(), "change_environment", { expectedRevision: 0, settings: { containerBudget: 4 } });
+      const withChanges = await handleHarness(new Request(`https://${HOST}/_t3flare/settings`), run.panel());
+      const withChangesHtml = await withChanges.text();
+      expect(withChangesHtml).toContain('meta name="t3flare-default" content="/_t3flare/settings/changes"');
+      expect(resolveHash("", "/_t3flare/settings/changes")).toBe("/_t3flare/settings/changes");
+      expect(resolveHash("#skills", "/_t3flare/settings/changes")).toBe("/_t3flare/settings/skills");
+    } finally {
+      run.dispose();
+    }
+  });
+
+  it("loads only the active route's heavy data plus lightweight sidebar counts", async () => {
+    const { kv, store } = setup();
+    const sealed = sealedStore(kv, CREDENTIALS_KEY, () => NOW);
+    const epStore = endpointStore(kv, sealed);
+    await epStore.save(
+      {
+        id: "openai",
+        label: "OpenAI",
+        api: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        auth: "api-key",
+        headers: {},
+        models: [{ id: "gpt-5" }],
+      },
+      { apiKey: "sk-test-123" },
+    );
+    const keyStatusSpy = vi.spyOn(epStore, "keyStatus");
+    const budgetSpy = vi.fn(async () => ({ max: 4, leases: [] }));
+    const terminalsSpy = vi.fn(async () => 0);
+    const readTestBaseSpy = vi.fn(async () => ({
+      test: true as const,
+      key: null,
+      state: "none" as const,
+      good: null,
+      at: NOW,
+    }));
+    const sql = t3Tables();
+    const wsDeps = { ...viewDeps([record({ id: "live", createdAt: NOW })], { sql }), terminals: terminalsSpy };
+    const deps: HarnessDeps = {
+      caller: owner,
+      host: HOST,
+      store,
+      now: () => NOW,
+      budget: budgetSpy,
+      readTestBase: readTestBaseSpy,
+      endpoints: { store: epStore, discover: async () => ({ ok: true, models: [] }) },
+      workspaces: {
+        deps: {
+          ...wsDeps,
+          purge: async () => {
+            throw new Error("unused");
+          },
+          restore: async () => undefined,
+          stop: async () => undefined,
+          audit: () => undefined,
+          now: () => NOW,
+        },
+        usage: async () => ({ bytes: 0, containerRunning: false }),
+        runSweep: async () => {
+          throw new Error("unused");
+        },
+      },
+    };
+
+    // Status page must render sidebar counts (1 endpoint, 1 workspace) without invoking other pages' heavy reads.
+    const statusRes = await handleHarness(new Request(`https://${HOST}/_t3flare/settings/status`), deps);
+    expect(statusRes.status).toBe(200);
+    const statusHtml = await statusRes.text();
+    expect(statusHtml).toContain("data-endpoints-count>1</span>");
+    expect(statusHtml).toContain("data-workspaces-count>1</span>");
+    expect(budgetSpy).not.toHaveBeenCalled();
+    expect(terminalsSpy).not.toHaveBeenCalled();
+    expect(keyStatusSpy).not.toHaveBeenCalled();
+
+    // Environment page calls budget, still never touches workspaces or endpoint keyStatus.
+    await handleHarness(new Request(`https://${HOST}/_t3flare/settings/environment`), deps);
+    expect(budgetSpy).toHaveBeenCalledTimes(1);
+    expect(terminalsSpy).not.toHaveBeenCalled();
+    expect(keyStatusSpy).not.toHaveBeenCalled();
+
+    // Workspaces page calls terminals, still never touches endpoint keyStatus.
+    await handleHarness(new Request(`https://${HOST}/_t3flare/settings/workspaces`), deps);
+    expect(terminalsSpy).toHaveBeenCalledTimes(1);
+    expect(keyStatusSpy).not.toHaveBeenCalled();
+
+    // Endpoints page inspects keys, without re-calling budget or terminals.
+    await handleHarness(new Request(`https://${HOST}/_t3flare/settings/endpoints`), deps);
+    expect(keyStatusSpy).toHaveBeenCalledTimes(1);
+    expect(budgetSpy).toHaveBeenCalledTimes(1);
+    expect(terminalsSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("remembers vendor-terms acknowledgement once per vendor across sign-ins", async () => {
+    const { kv, store } = setup({ kind: "service-token" });
+    const sealed = sealedStore(kv, CREDENTIALS_KEY, () => NOW);
+    const fakeVendor = {
+      start: async () => ({
+        authorizeUrl: "https://auth.example.test/authorize",
+        pending: { state: "s", verifier: "v", nonce: "n", startedAt: NOW },
+      }),
+      complete: async () => ({ ok: false as const, problem: "unused" }),
+      refresh: async () => ({ ok: false as const, refused: false, problem: "unused" }),
+      revoke: async () => ({ confirmed: true }),
+    };
+    const signIns = credentialBroker({
+      kv,
+      sealed,
+      vendors: { chatgpt: fakeVendor, copilot: fakeVendor },
+      now: () => NOW,
+    });
+    const epStore = endpointStore(kv, sealed, signIns);
+    const deps: HarnessDeps = {
+      caller: { kind: "service-token" },
+      host: HOST,
+      store,
+      now: () => NOW,
+      endpoints: { store: epStore, signIns, discover: async () => ({ ok: true, models: [] }) },
+    };
+    const startSignIn = (body: Record<string, unknown>) =>
+      handleHarness(
+        new Request(`https://${HOST}/_t3flare/settings/api/endpoints/sign-in`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        deps,
+      );
+
+    // First ChatGPT start without acknowledgement is refused.
+    expect((await startSignIn({ op: "start", id: "chatgpt", signIn: "chatgpt", label: "ChatGPT" })).status).toBe(400);
+
+    // Acknowledging once persists per vendor.
+    const first = await startSignIn({
+      op: "start",
+      id: "chatgpt",
+      signIn: "chatgpt",
+      label: "ChatGPT",
+      acknowledgedTerms: true,
+    });
+    expect(first.status).toBe(200);
+    expect(epStore.acknowledgedTerms()).toEqual(["chatgpt"]);
+
+    // Re-starting ChatGPT later does not require re-sending acknowledgedTerms; Copilot still does.
+    expect((await startSignIn({ op: "start", id: "chatgpt", signIn: "chatgpt", label: "ChatGPT" })).status).toBe(200);
+    expect((await startSignIn({ op: "start", id: "copilot", signIn: "copilot", label: "Copilot" })).status).toBe(400);
+
+    // Endpoints page renders ChatGPT's terms checkbox pre-checked and remembered, while Copilot's remains unchecked.
+    const html = await (await handleHarness(new Request(`https://${HOST}/_t3flare/settings/endpoints`), deps)).text();
+    expect(html).toContain(
+      'id="sign-in-chatgpt-form" data-sign-in-form data-sign-in-kind="chatgpt" data-sign-in-acknowledged="1"',
+    );
+    expect(html).toContain(
+      'id="sign-in-chatgpt-terms" name="acknowledgedTerms" type="checkbox" data-sign-in-terms checked',
+    );
+    expect(html).not.toContain(
+      'id="sign-in-copilot-terms" name="acknowledgedTerms" type="checkbox" data-sign-in-terms checked',
+    );
   });
 
   it("saves the Settings server's agent elicitation mode and rejects unknown modes or retired Direct MCP routes", async () => {

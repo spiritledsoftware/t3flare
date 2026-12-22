@@ -71,7 +71,7 @@ import type { AuditEntry } from "./store.ts";
 
 import { brand, FAVICON } from "./pageBrand.ts";
 import { ICON_SPRITE, icon, type IconName } from "./pageIcons.ts";
-import { changePagePath } from "./paths.ts";
+import { changePagePath, SETTINGS_PAGE_PATH, SETTINGS_SLUGS, type SettingsSlug, settingsPagePath } from "./paths.ts";
 import {
   budgetNote,
   ENTITY_LABELS,
@@ -85,6 +85,65 @@ import {
 import { endpointsSection, type EndpointsView } from "./pageEndpoints.ts";
 import { workspacesSection, type WorkspacesSectionInput } from "./pageWorkspaces.ts";
 import { STYLE } from "./pageStyle.ts";
+
+/**
+ * Legacy `#<section>` redirect shim script served on `GET /_t3flare/settings` (hash-pinned in CSP):
+ * maps known `#hash` deep links to `/_t3flare/settings/<slug>` (preserving sub-anchors where relevant),
+ * and falls back to the server-chosen default route (`/changes` when open changes exist, else `/status`).
+ */
+export const REDIRECT_SCRIPT = `"use strict";
+const routes = {
+  status: "/_t3flare/settings/status",
+  changes: "/_t3flare/settings/changes",
+  environment: "/_t3flare/settings/environment",
+  skills: "/_t3flare/settings/skills",
+  tools: "/_t3flare/settings/tools",
+  extensions: "/_t3flare/settings/extensions",
+  endpoints: "/_t3flare/settings/endpoints",
+  workspaces: "/_t3flare/settings/workspaces",
+  "settings-server": "/_t3flare/settings/settings-server",
+  audit: "/_t3flare/settings/audit",
+};
+const prefixes = [
+  ["environment-", "/_t3flare/settings/environment"],
+  ["skill-", "/_t3flare/settings/skills"],
+  ["install-skill", "/_t3flare/settings/skills"],
+  ["endpoint-", "/_t3flare/settings/endpoints"],
+  ["sign-in-", "/_t3flare/settings/endpoints"],
+  ["srv-", "/_t3flare/settings/settings-server"],
+  ["mcp-t3-code", "/_t3flare/settings/tools"],
+  ["ext-", "/_t3flare/settings/extensions"],
+  ["grace-", "/_t3flare/settings/workspaces"],
+];
+const raw = location.hash.slice(1);
+let target = document.querySelector('meta[name="t3flare-default"]').getAttribute("content");
+if (raw !== "") {
+  if (Object.prototype.hasOwnProperty.call(routes, raw)) {
+    target = routes[raw];
+  } else {
+    for (const [prefix, dest] of prefixes) {
+      if (raw === prefix || raw.startsWith(prefix)) {
+        target = dest + "#" + raw;
+        break;
+      }
+    }
+  }
+}
+location.replace(target);`;
+
+/** Lightweight HTML redirect shim for `GET /_t3flare/settings`, honoring legacy `#hash` deep links. */
+export const renderRedirectShim = (defaultPath: string): string => {
+  const safe = escapeHtml(defaultPath);
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="t3flare-default" content="${safe}">
+<meta http-equiv="refresh" content="0;url=${safe}">
+<title>Settings · t3flare</title>${FAVICON}<style>${STYLE}</style></head>
+<body><main class="change-main" id="main"><p>Redirecting to <a href="${safe}">Settings</a>…</p></main>
+<script>${REDIRECT_SCRIPT}</script>
+</body></html>`;
+};
 
 /** `text` safe in HTML, with every control and format character shown as `\u{…}` (a hostile value is inert). */
 export const visibleHtml = (text: string): string => escapeHtml(visible(text));
@@ -237,24 +296,45 @@ const lockedSettings = (entry: ExtensionEntry, current: ResolvedHarness["extensi
 };
 
 /**
- * An extension's settings by disclosure (ADR-0049 §6): those the row shows (visible ones, and contextual ones while
- * their condition holds: a switch or an Exposure saves at once and the page reloads, so the server draws them), and its
- * Advanced ones. A contextual one not shown is not in the form, so a save leaves its stored value as it is.
+ * An extension's settings by disclosure (ADR-0049 §6): visible ones, contextual ones (rendered with their condition so
+ * in-place toggles reveal/hide them without a reload; hidden ones are disabled so saves never send them), and Advanced
+ * ones.
  */
 const extensionFields = (
   entry: ExtensionEntry,
   current: ResolvedHarness["extensions"][string] | undefined,
   state: { readonly enabled: boolean; readonly toolOn: (tool: string) => boolean },
-): { readonly shown: ReadonlyArray<string>; readonly advanced: ReadonlyArray<string> } => {
+): {
+  readonly shown: ReadonlyArray<string>;
+  readonly advanced: ReadonlyArray<string>;
+  readonly hasVisible: boolean;
+} => {
   const shown: Array<string> = [];
   const advanced: Array<string> = [];
+  let hasVisible = false;
   for (const [key, setting] of Object.entries(entry.settings)) {
-    const drawn = () => field(entry.id, key, setting, current?.settings[key]);
-    if (setting.disclosure === "advanced") advanced.push(drawn());
-    else if (setting.disclosure === "visible" || conditionHolds(setting.disclosure.contextual, {}, state))
-      shown.push(drawn());
+    if (setting.disclosure === "advanced") {
+      advanced.push(field(entry.id, key, setting, current?.settings[key], !state.enabled));
+    } else if (setting.disclosure === "visible") {
+      hasVisible = true;
+      shown.push(field(entry.id, key, setting, current?.settings[key], false));
+    } else {
+      const cond = setting.disclosure.contextual;
+      const holds = conditionHolds(cond, {}, state);
+      const attr =
+        "toolOn" in cond
+          ? ` data-shown-tool="${escapeHtml(cond.toolOn)}"`
+          : "extensionOn" in cond
+            ? " data-shown-extension"
+            : "";
+      const drawn = field(entry.id, key, setting, current?.settings[key], !holds).replace(
+        /^<(div|fieldset) class="field"/,
+        (_, tag: string) => `<${tag} class="field"${attr}${holds ? "" : " hidden"}`,
+      );
+      shown.push(drawn);
+    }
   }
-  return { shown, advanced };
+  return { shown, advanced, hasVisible };
 };
 
 const SAVE = `<div class="save"><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div>`;
@@ -267,6 +347,7 @@ const extensionSettings = (
   entry: ExtensionEntry,
   shown: ReadonlyArray<string>,
   advanced: ReadonlyArray<string>,
+  advancedHidden = false,
 ): string => {
   const inside = shown.length === 0;
   const collapsed = advancedSettings(
@@ -274,6 +355,7 @@ const extensionSettings = (
     advanced.length,
     `<div class="fields">${advanced.join("")}</div>${inside ? SAVE : ""}`,
     entry.title,
+    advancedHidden,
   );
   return `${shown.length === 0 ? "" : `<div class="fields">${shown.join("")}</div>`}${collapsed}${inside ? "" : SAVE}`;
 };
@@ -291,26 +373,24 @@ const extensionRow = (resolved: ResolvedHarness, entry: ExtensionEntry): string 
     entry.default === "always"
       ? `<span class="state">${icon("check")}Always on</span>`
       : `<input type="checkbox" class="switch" role="switch" data-enabled aria-labelledby="${titleId}"${current?.enabled === true ? " checked" : ""}>`;
-  const enabled = current?.enabled === true;
+  const enabled = entry.default === "always" || current?.enabled === true;
   const fields = extensionFields(entry, current, { enabled, toolOn: () => false });
-  // A switched-off extension's settings follow its switch: its Advanced ones too, which tune a feature not in use.
-  const shown = fields.shown;
-  const advanced = entry.default === "always" || enabled ? fields.advanced : [];
   const extra =
-    shown.length + advanced.length === 0
+    fields.shown.length + fields.advanced.length === 0
       ? ""
-      : `<div class="row-extra">${extensionSettings(entry, shown, advanced)}</div>`;
+      : `<div class="row-extra" data-extension-extra${enabled ? "" : " hidden"}>${extensionSettings(entry, fields.shown, fields.advanced, !enabled)}</div>`;
   return `<form class="row" data-extension="${escapeHtml(entry.id)}" aria-labelledby="${titleId}" novalidate>${head}<div class="row-control">${control}</div>${extra}</form>`;
 };
 
 /** The extensions with no tools of their own: a switch each, or locked on. Those with tools are in the Tools section. */
 const SWITCHED = EXTENSIONS.filter((entry) => entry.tools === undefined);
+export const SWITCHED_EXTENSIONS_COUNT = SWITCHED.length;
 
 const extensionsSection = (resolved: ResolvedHarness): string => {
   const adjustable = SWITCHED.filter((entry) => entry.locked === undefined);
   const core = SWITCHED.filter((entry) => entry.locked !== undefined);
   return `<section id="extensions" aria-labelledby="extensions-title">
-<div class="section-head"><h2 id="extensions-title">${icon("extensions")}Extensions</h2></div>
+<div class="section-head"><h1 id="extensions-title">${icon("extensions")}Extensions</h1></div>
 <p class="section-desc">What Pi Durable's harness does beside offering tools. A switch saves at once; a setting saves with its Save button.</p>
 <div class="group">${adjustable.map((entry) => extensionRow(resolved, entry)).join("\n")}</div>
 <h3 class="sub-head">Core, always on</h3>
@@ -364,9 +444,7 @@ const toolExposureSelect = (input: {
 
 const toolRow = (name: string, exposure: Exposure, allowed: ReadonlyArray<Exposure>, tools: ResolvedTools): string => {
   const note = fallbackNote(exposure, tools);
-  return `<tr><td class="tool" data-label="Tool"><code>${escapeHtml(name)}</code></td><td class="exp" data-label="Exposure"><div>${toolExposureSelect({ tool: name, current: exposure, allowed, label: `${name} exposure` })}</div>${
-    note === "" ? "" : `<span class="src">${escapeHtml(note)}</span>`
-  }</td></tr>`;
+  return `<tr><td class="tool" data-label="Tool"><code>${escapeHtml(name)}</code></td><td class="exp" data-label="Exposure"><div>${toolExposureSelect({ tool: name, current: exposure, allowed, label: `${name} exposure` })}</div><span class="src" data-tool-fallback="${escapeHtml(name)}"${note === "" ? " hidden" : ""}>${escapeHtml(note)}</span></td></tr>`;
 };
 
 /** One extension with tools: its tools' Exposures (each saved at once), and its settings (saved with Save). */
@@ -381,23 +459,19 @@ const toolsRow = (resolved: ResolvedHarness, tools: ResolvedTools, entry: Extens
     enabled: on,
     toolOn: (tool) => (tools.tools[tool] ?? "hidden") !== "hidden",
   });
-  // With every tool hidden the extension is off, as a switched-off one is: its Advanced settings follow it.
-  const shown = fields.shown;
-  const advanced = on ? fields.advanced : [];
-  // Off, the row says why its Advanced settings are gone, and that its shown ones (if any) do nothing meanwhile.
+  const offText =
+    fields.hasVisible && fields.advanced.length > 0
+      ? "these settings do nothing, and its Advanced settings stay hidden, until a tool is offered."
+      : fields.hasVisible
+        ? "these settings do nothing until a tool is offered."
+        : "its Advanced settings show once a tool is offered.";
   const offNote =
-    on || shown.length + fields.advanced.length === 0
+    fields.shown.length + fields.advanced.length === 0
       ? ""
-      : `<p class="desc off-note">Every tool is hidden, so the extension is off: ${
-          shown.length === 0
-            ? "its Advanced settings show once a tool is offered."
-            : fields.advanced.length === 0
-              ? "these settings do nothing until a tool is offered."
-              : "these settings do nothing, and its Advanced settings stay hidden, until a tool is offered."
-        }</p>`;
-  const save = `${offNote}${shown.length + advanced.length === 0 ? "" : extensionSettings(entry, shown, advanced)}`;
+      : `<p class="desc off-note" data-off-note${on ? " hidden" : ""}>Every tool is hidden, so the extension is off: ${offText}</p>`;
+  const save = `${offNote}${fields.shown.length + fields.advanced.length === 0 ? "" : extensionSettings(entry, fields.shown, fields.advanced, !on)}`;
   return `<form class="row" data-extension="${escapeHtml(entry.id)}" aria-labelledby="${titleId}" novalidate><div><div class="row-title"><h3 id="${titleId}">${escapeHtml(entry.title)}</h3><span class="ident">${escapeHtml(entry.id)}</span></div>
-<p class="desc">${escapeHtml(entry.description)}</p></div><div class="row-control">${on ? `<span class="pill pill-ok">On</span>` : `<span class="pill" title="Every tool hidden">Off</span>`}</div>
+<p class="desc">${escapeHtml(entry.description)}</p></div><div class="row-control"><span class="pill${on ? " pill-ok" : ""}" data-extension-pill${on ? "" : ' title="Every tool hidden"'}>${on ? "On" : "Off"}</span></div>
 <div class="row-extra"><div class="table-wrap tools-wide"><table class="stacked tools-table"><thead><tr><th scope="col">Tool</th><th scope="col">Exposure</th></tr></thead><tbody>${rows}</tbody></table></div>${save}</div></form>`;
 };
 
@@ -417,7 +491,7 @@ const toolsSection = (resolved: ResolvedHarness, t3: string): string => {
     )
     .join("");
   return `<section id="tools" aria-labelledby="tools-title">
-<div class="section-head"><h2 id="tools-title">${icon("extensions")}Tools</h2><div class="presets" role="group" aria-label="Presets"><span>Preset</span>${presets}</div></div>
+<div class="section-head"><h1 id="tools-title">${icon("extensions")}Tools</h1><div class="presets" role="group" aria-label="Presets"><span>Preset</span>${presets}</div></div>
 <p class="section-desc">How each Pi Durable tool reaches the model: <strong>direct</strong> (in every request), <strong>deferred</strong> (loaded by tool_search; scripts call it any time), <strong>codemode</strong> (code mode's scripts only) or <strong>hidden</strong>. An extension runs while any of its tools is not hidden: hiding codemode turns code mode off, hiding web_search turns searching off. Third-party MCP servers are configured in T3 Code's <strong>Settings → Tools</strong>.</p>
 <div class="stack"><div class="group">${EXTENSIONS.filter((entry) => entry.tools !== undefined)
     .map((entry) => toolsRow(resolved, tools, entry))
@@ -452,7 +526,7 @@ const t3Card = (resolved: ResolvedHarness, listing: T3ToolListing | undefined): 
           inherit,
           label: `${tool.name} exposure`,
         },
-      )}</div>${note === "" ? "" : `<span class="src">${escapeHtml(note)}</span>`}</td></tr>`;
+      )}</div><span class="src" data-t3-note="${escapeHtml(tool.name)}"${T3_DIRECT_ONLY.has(tool.name) ? ' data-t3-direct-only="1"' : ""}${tool.asksForDirect ? ' data-t3-asks-direct="1"' : ""}${note === "" ? " hidden" : ""}>${escapeHtml(note)}</span></td></tr>`;
     })
     .join("");
   const reads = (listing?.tools ?? []).filter((tool) => tool.readOnly).length;
@@ -532,10 +606,10 @@ const contextualField = (
  * A section's Advanced settings (ADR-0049 §6), collapsed: `count` settings in `body`. The script opens it when a field
  * inside it is invalid at a save, so the browser can show where.
  */
-const advancedSettings = (id: string, count: number, body: string, of: string): string =>
+const advancedSettings = (id: string, count: number, body: string, of: string, hidden = false): string =>
   count === 0
     ? ""
-    : `<details class="advanced" data-advanced id="${escapeHtml(id)}-advanced"><summary>${icon("chevron")}Advanced <span>· ${plural(count, "setting", "settings")}</span><span class="sr"> of ${escapeHtml(of)}</span></summary><div class="advanced-body">${body}</div></details>`;
+    : `<details class="advanced" data-advanced data-requires-on id="${escapeHtml(id)}-advanced"${hidden ? " hidden" : ""}><summary>${icon("chevron")}Advanced <span>· ${plural(count, "setting", "settings")}</span><span class="sr"> of ${escapeHtml(of)}</span></summary><div class="advanced-body">${body}</div></details>`;
 
 const containers = (count: number) => `${count} ${count === 1 ? "Container" : "Containers"}`;
 
@@ -621,7 +695,7 @@ const environmentSection = (
     {
       id: "containers",
       title: "Containers",
-      ident: `revision ${environment.revision}`,
+      ident: `revision <span data-environment-revision>${environment.revision}</span>`,
       desc: "Their size, how long one may sit idle, how long open Terminals keep it running, how many may run at once, and how long a clone or a checkpoint may run.",
       keys: containers,
     },
@@ -716,7 +790,7 @@ const environmentSection = (
   );
   const save = `<div class="row"><div class="save"><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div></div>`;
   return `<section id="environment" aria-labelledby="environment-title">
-<div class="section-head"><h2 id="environment-title">${icon("container")}Environment</h2></div>
+<div class="section-head"><h1 id="environment-title">${icon("container")}Environment</h1></div>
 <p class="section-desc">What every Workspace's Container gets, how long its commands may run, its Terminals and previews, and what t3flare keeps and for how long. A change applies at each Workspace's next Container start unless its setting says otherwise; a running Container keeps what it started with, and a lower budget stops none.</p>
 <form class="group" data-environment aria-labelledby="environment-title" novalidate>${rows.map((row) => rowIn(row, false)).join("")}${listRows.join("")}${advancedBlock}${save}</form>
 <dl class="group kv"><div><dt>Running now</dt><dd>${
@@ -790,15 +864,15 @@ const exposureSelect = (row: McpRow, current: string, tool?: string): string => 
 
 /** The server's state as one pill: off, listed, failing, or not listed yet. */
 const statusPill = (row: McpRow): string => {
-  if (!row.setting.enabled) return '<span class="pill">Disabled</span>';
+  if (!row.setting.enabled) return '<span class="pill" data-server-status-pill>Disabled</span>';
   if (row.setting.kind === "settings")
     return row.setting.writes === false
-      ? '<span class="pill pill-ok">Read-only</span>'
-      : '<span class="pill pill-ok">Read-write</span>';
-  if (row.status === "ok") return '<span class="pill pill-ok">Connected</span>';
-  if (row.status === "failed") return '<span class="pill pill-err">Error</span>';
-  if (row.status === "never") return '<span class="pill">Not listed yet</span>';
-  return `<span class="pill">${escapeHtml(row.status)}</span>`;
+      ? '<span class="pill pill-ok" data-server-status-pill>Read-only</span>'
+      : '<span class="pill pill-ok" data-server-status-pill>Read-write</span>';
+  if (row.status === "ok") return '<span class="pill pill-ok" data-server-status-pill>Connected</span>';
+  if (row.status === "failed") return '<span class="pill pill-err" data-server-status-pill>Error</span>';
+  if (row.status === "never") return '<span class="pill" data-server-status-pill>Not listed yet</span>';
+  return `<span class="pill" data-server-status-pill>${escapeHtml(row.status)}</span>`;
 };
 
 const toolsTable = (row: McpRow): string => {
@@ -831,7 +905,7 @@ const settingsAccess = (row: McpRow): string => {
   return `<div class="server-access" role="group" aria-label="${escapeHtml(row.name)} access">${choices
     .map(
       ([value, label, change]) =>
-        `<button type="button" class="btn btn-sm${value === current ? " btn-primary" : ""}" aria-pressed="${value === current}" data-mcp="${escapeHtml(JSON.stringify(change))}">${label}</button>`,
+        `<button type="button" class="btn btn-sm${value === current ? " btn-primary" : ""}" aria-pressed="${value === current}" data-access-value="${value}" data-mcp="${escapeHtml(JSON.stringify(change))}">${label}</button>`,
     )
     .join("")}</div>`;
 };
@@ -954,7 +1028,7 @@ const settingsServerSection = (rows: ReadonlyArray<McpRow>, owner?: OwnerClients
   const settingsRow = rows.find((row) => row.setting.kind === "settings");
   if (settingsRow === undefined && owner === undefined) return "";
   return `<section id="settings-server" aria-labelledby="settings-server-title">
-<div class="section-head"><h2 id="settings-server-title">${icon("server")}Settings server</h2></div>
+<div class="section-head"><h1 id="settings-server-title">${icon("server")}Settings server</h1></div>
 <p class="section-desc">Controls t3flare's built-in <code>settings</code> MCP server (access, agent elicitation mode, rate limits, and external Owner clients). Manage third-party MCP servers in T3 Code's <strong>Settings → Tools</strong>.</p>
 <div class="stack">${settingsRow !== undefined ? settingsServerCard(settingsRow, owner) : ""}</div>
 </section>`;
@@ -992,7 +1066,7 @@ const skillRow = (skill: SkillsView["skills"][number]): string => {
   const id = escapeHtml(`skill-${skill.name}`);
   const name = escapeHtml(skill.name);
   const where = `${skill.repo}${skill.path === "" ? "" : `/${skill.path}`}`;
-  return `<div class="row" data-skill-row="${name}"><div><div class="row-title"><h3 id="${id}">${name}</h3><span class="ident">${escapeHtml(skill.commit.slice(0, 7))}</span>${skill.enabled ? "" : '<span class="pill">Disabled</span>'}</div>
+  return `<div class="row" data-skill-row="${name}" data-skill-bytes="${skill.bytes}"><div><div class="row-title"><h3 id="${id}">${name}</h3><span class="ident">${escapeHtml(skill.commit.slice(0, 7))}</span><span class="pill" data-skill-disabled-pill${skill.enabled ? " hidden" : ""}>Disabled</span></div>
 <p class="desc">${escapeHtml(skill.description)}</p>
 <p class="desc">From <code>${escapeHtml(where)}</code>${skill.ref === null ? " on the default branch" : ` at <code>${escapeHtml(skill.ref)}</code>`}, ${plural(skill.files, "file", "files")}, ${sizeText(skill.bytes)}, saved ${time(skill.savedAt)}.</p></div>
 <div class="row-control"><input type="checkbox" class="switch" role="switch" data-skill-enable="${name}" aria-labelledby="${id}"${skill.enabled ? " checked" : ""}></div>
@@ -1011,11 +1085,11 @@ const skillsSection = (view: SkillsView | undefined): string => {
       ? `<div class="empty"><span class="empty-icon">${icon("skills")}</span><h3>No Environment skills</h3><p>Install one from GitHub below. Durable agents in every Project get it at their next turn.</p></div>`
       : view.skills.map(skillRow).join("\n");
   return `<section id="skills" aria-labelledby="skills-title">
-<div class="section-head"><h2 id="skills-title">${icon("skills")}Skills</h2>${view.skills.length === 0 ? "" : '<div class="head-actions"><button type="button" class="btn btn-sm btn-primary" data-skill-update-all hidden>Update all</button><button type="button" class="btn btn-sm" data-skill-check="">Check all for updates</button></div>'}</div>
-<p class="section-desc">Environment skills, offered to Durable agents in every Project and served read-only in every Workspace at <code>/workspace/.agents/skills</code>. Each is pinned to the commit it was installed at, and beats a Repo skill of the same name. A change applies at each thread's next turn; the composer shows it at once. Repo skills load from each Workspace's own files, switched by the Skills extension above.</p>
-<p class="section-desc" data-skill-totals>${plural(totals.count, "skill", "skills")} (${totals.enabled} enabled, ${totals.disabled} disabled); ${sizeText(totals.bytes)} of ${sizeText(totals.maxBytes)}${totals.disabled === 0 ? "" : `, ${sizeText(totals.disabledBytes)} of it disabled`}. Disabled skills count toward the limit.</p>
+<div class="section-head"><h1 id="skills-title">${icon("skills")}Skills</h1>${view.skills.length === 0 ? "" : '<div class="head-actions"><button type="button" class="btn btn-sm btn-primary" data-skill-update-all hidden>Update all</button><button type="button" class="btn btn-sm" data-skill-check="">Check all for updates</button></div>'}</div>
+<p class="section-desc">Environment skills, offered to Durable agents in every Project and served read-only in every Workspace at <code>/workspace/.agents/skills</code>. Each is pinned to the commit it was installed at, and beats a Repo skill of the same name. A change applies at each thread's next turn; the composer shows it at once. Repo skills load from each Workspace's own files, switched in <a href="${settingsPagePath("extensions")}">Extensions</a>.</p>
+<p class="section-desc" data-skill-totals data-skill-max-bytes="${totals.maxBytes}">${plural(totals.count, "skill", "skills")} (${totals.enabled} enabled, ${totals.disabled} disabled); ${sizeText(totals.bytes)} of ${sizeText(totals.maxBytes)}${totals.disabled === 0 ? "" : `, ${sizeText(totals.disabledBytes)} of it disabled`}. Disabled skills count toward the limit.</p>
 ${view.unauthenticated ? `<div class="callout callout-warn" role="note">${icon("warn")}<div><strong>Reads from GitHub are unauthenticated</strong><p>No repository with the GitHub App is a Project here, so public repos are read from GitHub's shared limit of 60 an hour for this Worker's address. Install the GitHub App on a repository and add it as a Project to read with its own limit.</p></div></div>` : ""}
-<div class="group">${list}</div>
+<div class="group" data-skill-list>${list}</div>
 <form class="group add" id="install-skill" data-skill-install autocomplete="off" aria-labelledby="install-title">
 <div class="row"><div><div class="row-title"><h3 id="install-title">Install from GitHub</h3></div><p class="desc">Preview shows the skills the source holds at its latest commit; pick them and install. Private repos need the GitHub App installed on them.</p></div></div>
 <div class="form-body"><div class="field wide"><label for="install-source">Source</label><input id="install-source" name="source" type="text" required placeholder="owner/repo, owner/repo@skill, or https://github.com/owner/repo/tree/ref/path" autocapitalize="none" spellcheck="false"></div></div>
@@ -1137,11 +1211,11 @@ const baseBuildBlock = (record: BaseBuildRecord | undefined, canRebuild: boolean
     canRebuild && record?.nothingToBuild !== true
       ? `<button type="button" class="btn btn-sm" data-base-rebuild aria-describedby="base-rebuild-hint"${record?.state === "building" ? " disabled" : ""}>${icon("play")}Rebuild</button>`
       : "";
-  // A failed build's fix is the script: a way to it (the Image setup's field, in the Environment section).
+  // A failed build's fix is the script: link straight to the Image setup field on the Environment route.
   const edit =
     record?.failure === undefined
       ? ""
-      : `<p class="desc"><a href="#environment-imageSetup" data-jump>Edit the Image setup</a>; saving it builds again.</p>`;
+      : `<p class="desc"><a href="${settingsPagePath("environment")}#environment-imageSetup">Edit the Image setup</a>; saving it builds again.</p>`;
   const hint =
     button === ""
       ? ""
@@ -1164,7 +1238,7 @@ const statusSection = (
     )
     .join("");
   return `<section id="status" aria-labelledby="status-title">
-<div class="section-head"><h2 id="status-title">${icon("status")}Status</h2></div>
+<div class="section-head"><h1 id="status-title">${icon("status")}Status</h1></div>
 ${baseBuildBlock(baseBuild, canRebuild)}
 <dl class="group kv">${rows}</dl>
 </section>`;
@@ -1186,7 +1260,7 @@ const auditSection = (audit: ReadonlyArray<AuditEntry>, before?: number): string
             : `<div class="audit-more"><button type="button" class="btn btn-sm" data-audit-older data-before="${before}">Show older changes</button><span class="save-note" data-audit-note tabindex="-1" aria-live="polite"></span></div>`
         }`;
   return `<section id="audit" aria-labelledby="audit-title">
-<div class="section-head"><h2 id="audit-title">${icon("audit")}Audit log</h2></div>
+<div class="section-head"><h1 id="audit-title">${icon("audit")}Audit log</h1></div>
 <p class="section-desc" data-audit-desc>${before === undefined ? "Every change kept" : `The latest ${audit.length} changes`}, newest first${before === undefined ? "." : "; older ones load below."}</p>
 <div class="group">${body}</div>
 </section>`;
@@ -1220,11 +1294,276 @@ const openChangesSection = (rows: ReadonlyArray<OpenChangeRow>): string => {
           )
           .join("")}</tbody></table></div>`;
   return `<section id="changes" aria-labelledby="changes-title">
-<div class="section-head"><h2 id="changes-title">Open changes</h2></div>
+<div class="section-head"><h1 id="changes-title">${icon("alert")}Open changes</h1></div>
 <p class="section-desc">Changes agents asked for that wait for your answer, here or on their card. The first answer wins.</p>
 <div class="group">${body}</div>
 </section>`;
 };
+
+/** Lightweight sidebar counts and metadata needed by every Settings route without loading other pages' full data. */
+export interface SidebarCounts {
+  readonly openChanges?: number;
+  readonly skills?: number;
+  readonly tools?: number;
+  readonly extensions?: number;
+  readonly endpoints?: number;
+  readonly workspaces?: number;
+  readonly audit?: string;
+}
+
+export interface ShellMeta {
+  readonly csrf: string;
+  readonly harnessRevision: number;
+  readonly environmentRevision: number;
+  readonly counts: SidebarCounts;
+  readonly hasOpenChanges?: boolean;
+  readonly hasSkills?: boolean;
+  readonly hasEndpoints?: boolean;
+  readonly hasWorkspaces?: boolean;
+  readonly hasSettingsServer?: boolean;
+}
+
+const PAGE_TITLES: Readonly<Record<SettingsSlug, string>> = {
+  status: "Status",
+  changes: "Open changes",
+  environment: "Environment",
+  skills: "Skills",
+  tools: "Tools",
+  extensions: "Extensions",
+  endpoints: "Model endpoints",
+  workspaces: "Workspaces",
+  "settings-server": "Settings server",
+  audit: "Audit log",
+};
+
+const navLink = (slug: SettingsSlug, activeSlug: SettingsSlug, label: string, name: IconName, after = "") =>
+  `<a href="${settingsPagePath(slug)}"${slug === activeSlug ? ' aria-current="page"' : ""}>${icon(name)}${label}${after}</a>`;
+
+const unavailableSection = (slug: SettingsSlug, iconName: IconName, heading: string, detail: string): string =>
+  `<section id="${slug}" aria-labelledby="${slug}-title">
+<div class="section-head"><h1 id="${slug}-title">${icon(iconName)}${heading}</h1></div>
+<div class="group"><div class="empty"><span class="empty-icon">${icon(iconName)}</span><h3>Not configured</h3><p>${escapeHtml(detail)}</p></div></div>
+</section>`;
+
+/** The shared Settings shell around one active route's body HTML. */
+export const renderShell = (activeSlug: SettingsSlug, meta: ShellMeta, bodyHtml: string): string => {
+  const { counts } = meta;
+  const openChangesItem =
+    meta.hasOpenChanges === false && activeSlug !== "changes"
+      ? ""
+      : navLink(
+          "changes",
+          activeSlug,
+          "Open changes",
+          "alert",
+          counts.openChanges === undefined
+            ? ""
+            : `<span class="count${counts.openChanges > 0 ? " count-alert" : ""}" data-open-changes-count>${counts.openChanges}</span>`,
+        );
+  const skillsItem =
+    meta.hasSkills === false && activeSlug !== "skills"
+      ? ""
+      : navLink(
+          "skills",
+          activeSlug,
+          "Skills",
+          "skills",
+          counts.skills === undefined ? "" : `<span class="count" data-skills-count>${counts.skills}</span>`,
+        );
+  const endpointsItem =
+    meta.hasEndpoints === false && activeSlug !== "endpoints"
+      ? ""
+      : navLink(
+          "endpoints",
+          activeSlug,
+          "Model endpoints",
+          "key",
+          counts.endpoints === undefined ? "" : `<span class="count" data-endpoints-count>${counts.endpoints}</span>`,
+        );
+  const workspacesItem =
+    meta.hasWorkspaces === false && activeSlug !== "workspaces"
+      ? ""
+      : navLink(
+          "workspaces",
+          activeSlug,
+          "Workspaces",
+          "folder",
+          counts.workspaces === undefined
+            ? ""
+            : `<span class="count" data-workspaces-count>${counts.workspaces}</span>`,
+        );
+  const settingsServerItem =
+    meta.hasSettingsServer === false && activeSlug !== "settings-server"
+      ? ""
+      : navLink("settings-server", activeSlug, "Settings server", "server");
+  const overviewLinks = [navLink("status", activeSlug, "Status", "status"), openChangesItem].filter(Boolean).join("\n");
+  const agentLinks = [
+    navLink("environment", activeSlug, "Environment", "container"),
+    skillsItem,
+    navLink(
+      "tools",
+      activeSlug,
+      "Tools",
+      "extensions",
+      `<span class="count">${counts.tools ?? BUILTIN_TOOLS.length}</span>`,
+    ),
+    navLink(
+      "extensions",
+      activeSlug,
+      "Extensions",
+      "extensions",
+      `<span class="count">${counts.extensions ?? SWITCHED.length}</span>`,
+    ),
+    endpointsItem,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const opsLinks = [
+    workspacesItem,
+    settingsServerItem,
+    navLink(
+      "audit",
+      activeSlug,
+      "Audit log",
+      "audit",
+      counts.audit === undefined ? "" : `<span class="count" data-audit-count>${escapeHtml(counts.audit)}</span>`,
+    ),
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="t3flare-csrf" content="${escapeHtml(meta.csrf)}">
+<title>${PAGE_TITLES[activeSlug]} · Settings · t3flare</title>${FAVICON}<style>${STYLE}</style></head>
+<body>${ICON_SPRITE}
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell">
+<aside class="side">
+${brand(SETTINGS_PAGE_PATH)}
+<nav class="nav" aria-label="Sections">
+<div class="nav-group"><div class="nav-group-label">Overview</div>${overviewLinks}</div>
+<div class="nav-group"><div class="nav-group-label">Agent &amp; Runtime</div>${agentLinks}</div>
+<div class="nav-group"><div class="nav-group-label">Operations</div>${opsLinks}</div>
+</nav>
+<p class="side-foot">Harness revision <strong data-harness-revision>${meta.harnessRevision}</strong>, applied at each thread's next turn. Environment revision <strong data-environment-revision>${meta.environmentRevision}</strong>: each setting applies when it says, most at each Container's next start; Environment skills at each thread's next turn.</p>
+</aside>
+<main id="main" tabindex="-1"><div class="content">
+<div id="result" class="notice" role="status" aria-live="polite" hidden><span class="notice-ico-ok">${icon("check")}</span><span class="notice-ico-err">${icon("alert")}</span><p class="msg"></p><button type="button" class="btn btn-ghost btn-sm" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>
+${bodyHtml}
+</div></main>
+</div>
+<script>${SCRIPT}</script>
+</body></html>`;
+};
+
+export const renderStatusPage = (
+  meta: ShellMeta,
+  input: {
+    readonly status: Readonly<Record<string, string | number | null>>;
+    readonly baseBuild?: BaseBuildRecord;
+    readonly canRebuild?: boolean;
+  },
+): string => renderShell("status", meta, statusSection(input.status, input.baseBuild, input.canRebuild === true));
+
+export const renderChangesPage = (
+  meta: ShellMeta,
+  input: { readonly openChanges?: ReadonlyArray<OpenChangeRow> },
+): string =>
+  renderShell(
+    "changes",
+    meta,
+    input.openChanges === undefined
+      ? unavailableSection("changes", "alert", "Open changes", "Open changes are not enabled on this Environment.")
+      : openChangesSection(input.openChanges),
+  );
+
+export const renderEnvironmentPage = (
+  meta: ShellMeta,
+  input: {
+    readonly environment: ResolvedEnvironment;
+    readonly costs?: ContainerCostTable;
+    readonly running?: { readonly count: number; readonly holders: ReadonlyArray<string> } | null;
+    readonly testBuild?: BaseBuildRecord;
+    readonly canTest?: boolean;
+  },
+): string =>
+  renderShell(
+    "environment",
+    meta,
+    environmentSection(input.environment, input.costs ?? containerCostTable(input.environment), input.running, {
+      ...(input.testBuild === undefined ? {} : { record: input.testBuild }),
+      canTest: input.canTest === true,
+    }),
+  );
+
+export const renderSkillsPage = (meta: ShellMeta, input: { readonly skills?: SkillsView }): string =>
+  renderShell(
+    "skills",
+    meta,
+    input.skills === undefined
+      ? unavailableSection("skills", "skills", "Skills", "Environment skills are not configured on this Environment.")
+      : skillsSection(input.skills),
+  );
+
+export const renderToolsPage = (
+  meta: ShellMeta,
+  input: { readonly resolved: ResolvedHarness; readonly t3Tools?: T3ToolListing },
+): string => renderShell("tools", meta, toolsSection(input.resolved, t3Card(input.resolved, input.t3Tools)));
+
+export const renderExtensionsPage = (meta: ShellMeta, input: { readonly resolved: ResolvedHarness }): string =>
+  renderShell("extensions", meta, extensionsSection(input.resolved));
+
+export const renderEndpointsPage = (meta: ShellMeta, input: { readonly endpoints?: EndpointsView }): string =>
+  renderShell(
+    "endpoints",
+    meta,
+    input.endpoints === undefined
+      ? unavailableSection(
+          "endpoints",
+          "key",
+          "Model endpoints",
+          "Model endpoints are not configured on this Environment.",
+        )
+      : endpointsSection(escapeHtml, input.endpoints),
+  );
+
+export const renderWorkspacesPage = (
+  meta: ShellMeta,
+  input: { readonly workspaces?: WorkspacesSectionInput },
+): string =>
+  renderShell(
+    "workspaces",
+    meta,
+    input.workspaces === undefined
+      ? unavailableSection("workspaces", "folder", "Workspaces", "Workspaces are not configured on this Environment.")
+      : workspacesSection(escapeHtml, time, input.workspaces),
+  );
+
+export const renderSettingsServerPage = (
+  meta: ShellMeta,
+  input: { readonly mcp?: ReadonlyArray<McpRow>; readonly ownerClients?: OwnerClientsView },
+): string => {
+  const section = settingsServerSection(input.mcp ?? [], input.ownerClients);
+  return renderShell(
+    "settings-server",
+    meta,
+    section === ""
+      ? unavailableSection(
+          "settings-server",
+          "server",
+          "Settings server",
+          "The Settings server is not configured on this Environment.",
+        )
+      : section,
+  );
+};
+
+export const renderAuditPage = (
+  meta: ShellMeta,
+  input: { readonly audit: ReadonlyArray<AuditEntry>; readonly auditBefore?: number },
+): string => renderShell("audit", meta, auditSection(input.audit, input.auditBefore));
 
 export interface PageInput {
   readonly mcp?: ReadonlyArray<McpRow>;
@@ -1261,48 +1600,73 @@ export interface PageInput {
   readonly workspaces?: WorkspacesSectionInput;
 }
 
-const navItem = (id: string, label: string, name: IconName, after = "") =>
-  `<a href="#${id}">${icon(name)}${label}${after}</a>`;
-
-/** The whole page. */
-export const renderPage = (input: PageInput): string => {
+/** Renders one Settings route from a full `PageInput` (used by local file preview and tests). */
+export const renderPage = (input: PageInput, activeSlug: SettingsSlug = "status"): string => {
   const rows = input.mcp ?? [];
-  const settingsSection = settingsServerSection(rows, input.ownerClients);
-  const revision = String(input.resolved.revision);
   const environment = input.environment ?? resolveEnvironment(EMPTY_ENVIRONMENT);
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
-<meta name="t3flare-csrf" content="${escapeHtml(input.csrf)}">
-<title>Settings · t3flare</title>${FAVICON}<style>${STYLE}</style></head>
-<body>${ICON_SPRITE}
-<a class="skip" href="#main">Skip to content</a>
-<div class="shell">
-<aside class="side">
-${brand()}
-<nav class="nav" aria-label="Sections">
-${input.openChanges === undefined ? "" : `${navItem("changes", "Open changes", "alert", `<span class="count">${input.openChanges.length}</span>`)}\n`}${navItem("tools", "Tools", "extensions", `<span class="count">${BUILTIN_TOOLS.length}</span>`)}
-${navItem("extensions", "Extensions", "extensions", `<span class="count">${SWITCHED.length}</span>`)}
-${settingsSection === "" ? "" : `${navItem("settings-server", "Settings server", "server")}\n`}${input.endpoints === undefined ? "" : `${navItem("endpoints", "Model endpoints", "key", `<span class="count">${input.endpoints.endpoints.length}</span>`)}\n`}${navItem("environment", "Environment", "container")}
-${input.workspaces === undefined ? "" : `${navItem("workspaces", "Workspaces", "folder", "error" in input.workspaces ? "" : `<span class="count">${input.workspaces.rows.reduce((sum, row) => sum + 1 + row.worktrees.length, 0)}</span>`)}\n`}${navItem("skills", "Skills", "skills")}
-${navItem("status", "Status", "status")}
-${navItem("audit", "Audit log", "audit", `<span class="count" data-audit-count>${input.audit.length}${input.auditBefore === undefined ? "" : "+"}</span>`)}
-</nav>
-<p class="side-foot">Harness revision <strong>${revision}</strong>, applied at each thread's next turn. Environment revision <strong>${environment.revision}</strong>: each setting applies when it says, most at each Container's next start; Environment skills at each thread's next turn.</p>
-</aside>
-<main id="main" tabindex="-1"><div class="content">
-<header class="page-head"><div><h1>Settings</h1><p>t3flare's own settings for this Cloud Environment: the Harness settings (Pi Durable's tools, extensions, and the built-in Settings server, applied at each thread's next turn) and the Environment settings (what every Container and agent gets, most applied at each Container's next start). Manage third-party MCP servers in T3 Code's Settings → Tools.</p></div><span class="chip">Revision <strong>${revision}</strong></span></header>
-<div id="result" class="notice" role="status" aria-live="polite" hidden><span class="notice-ico-ok">${icon("check")}</span><span class="notice-ico-err">${icon("alert")}</span><p class="msg"></p><button type="button" class="btn btn-ghost btn-sm" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>
-${input.openChanges === undefined ? "" : `${openChangesSection(input.openChanges)}\n`}${toolsSection(input.resolved, t3Card(input.resolved, input.t3Tools))}
-${extensionsSection(input.resolved)}
-${settingsSection}
-${endpointsSection(escapeHtml, input.endpoints)}${environmentSection(environment, input.costs ?? containerCostTable(environment), input.running, { ...(input.testBuild === undefined ? {} : { record: input.testBuild }), canTest: input.canTest === true })}
-${workspacesSection(escapeHtml, time, input.workspaces)}
-${skillsSection(input.skills)}
-${statusSection(input.status, input.baseBuild, input.canRebuild === true)}
-${auditSection(input.audit, input.auditBefore)}
-</div></main>
-</div>
-<script>${SCRIPT}</script>
-</body></html>`;
+  const hasSettingsServer = rows.some((row) => row.setting.kind === "settings") || input.ownerClients !== undefined;
+  const meta: ShellMeta = {
+    csrf: input.csrf,
+    harnessRevision: input.resolved.revision,
+    environmentRevision: environment.revision,
+    hasOpenChanges: input.openChanges !== undefined,
+    hasSkills: input.skills !== undefined,
+    hasEndpoints: input.endpoints !== undefined,
+    hasWorkspaces: input.workspaces !== undefined,
+    hasSettingsServer,
+    counts: {
+      ...(input.openChanges === undefined ? {} : { openChanges: input.openChanges.length }),
+      ...(input.skills === undefined ? {} : { skills: input.skills.skills.length }),
+      tools: BUILTIN_TOOLS.length,
+      extensions: SWITCHED.length,
+      ...(input.endpoints === undefined ? {} : { endpoints: input.endpoints.endpoints.length }),
+      ...(input.workspaces === undefined || "error" in input.workspaces
+        ? {}
+        : { workspaces: input.workspaces.rows.reduce((sum, row) => sum + 1 + row.worktrees.length, 0) }),
+      audit: `${input.audit.length}${input.auditBefore === undefined ? "" : "+"}`,
+    },
+  };
+  switch (activeSlug) {
+    case "status":
+      return renderStatusPage(meta, {
+        status: input.status,
+        ...(input.baseBuild === undefined ? {} : { baseBuild: input.baseBuild }),
+        ...(input.canRebuild === undefined ? {} : { canRebuild: input.canRebuild }),
+      });
+    case "changes":
+      return renderChangesPage(meta, input.openChanges === undefined ? {} : { openChanges: input.openChanges });
+    case "environment":
+      return renderEnvironmentPage(meta, {
+        environment,
+        ...(input.costs === undefined ? {} : { costs: input.costs }),
+        ...(input.running === undefined ? {} : { running: input.running }),
+        ...(input.testBuild === undefined ? {} : { testBuild: input.testBuild }),
+        ...(input.canTest === undefined ? {} : { canTest: input.canTest }),
+      });
+    case "skills":
+      return renderSkillsPage(meta, input.skills === undefined ? {} : { skills: input.skills });
+    case "tools":
+      return renderToolsPage(meta, {
+        resolved: input.resolved,
+        ...(input.t3Tools === undefined ? {} : { t3Tools: input.t3Tools }),
+      });
+    case "extensions":
+      return renderExtensionsPage(meta, { resolved: input.resolved });
+    case "endpoints":
+      return renderEndpointsPage(meta, input.endpoints === undefined ? {} : { endpoints: input.endpoints });
+    case "workspaces":
+      return renderWorkspacesPage(meta, input.workspaces === undefined ? {} : { workspaces: input.workspaces });
+    case "settings-server":
+      return renderSettingsServerPage(meta, {
+        ...(input.mcp === undefined ? {} : { mcp: input.mcp }),
+        ...(input.ownerClients === undefined ? {} : { ownerClients: input.ownerClients }),
+      });
+    case "audit":
+      return renderAuditPage(meta, {
+        audit: input.audit,
+        ...(input.auditBefore === undefined ? {} : { auditBefore: input.auditBefore }),
+      });
+  }
 };
+
+export { SETTINGS_SLUGS };
