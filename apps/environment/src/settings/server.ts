@@ -323,15 +323,15 @@ const getSettings = async (
         writes: settingsEntry?.writes ?? true,
         elicitationMode: settingsServerElicitationModeOf(stored),
       },
-      // The Settings server's own limits (SPI-1322): its entry's settings, every change to them asked, each with where the
-      // page shows it.
+      // The Settings server's own limits (SPI-1322): its entry's settings, judged by direction (#364: setting or
+      // lowering one free, turning one off or raising it asked), each with where the page shows it.
       settingsServerLimits: SETTINGS_SERVER_LIMIT_KEYS.map((key) => ({
         key,
         title: SETTINGS_SERVER_LIMITS[key].title,
         description: SETTINGS_SERVER_LIMITS[key].description,
         value: settingsServerLimitsOf(stored)[key],
         schema: SETTINGS_SERVER_LIMITS[key].schema,
-        tier: "asked",
+        tier: SETTINGS_SERVER_LIMITS[key].tier ?? "asked",
         ...disclosureReport({ settingsServer: key }),
       })),
     });
@@ -720,8 +720,8 @@ const planSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unkn
 };
 
 /**
- * The Base snapshot's Rebuild (ADR-0047 §5, SPI-1332): free, in every mode's own way (a full-access thread runs it, any
- * other asks on the free card), with no revision: it builds the settings already saved.
+ * The Base snapshot's Rebuild (ADR-0047 §5, SPI-1332): free, applied at once in every mode outside plan (#364), with no
+ * revision: it builds the settings already saved.
  */
 const planRebuildBase = (deps: SettingsServerDeps): PlanOrRefusal => {
   const rebuild = deps.rebuildBase;
@@ -1258,7 +1258,9 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   // The Settings server's limits as stored now (SPI-1322, the changes table's `limits`), read once for this call: both
   // checks below judge by the same.
   const limits = deps.changes.limits();
-  const capped = capRefusal(deps.changes, caller, hash, deps.ops.now(), openListOf(deps), limits);
+  const capped = capRefusal(deps.changes, caller, hash, deps.ops.now(), openListOf(deps), limits, (entity) =>
+    revisionOf(deps, entity),
+  );
   if (capped !== undefined) return capAnswer(capped);
   // Its record is one row (SPI-1365): a change too large to keep is refused before it opens.
   const tooLarge = changeArgsProblem(input.args);
@@ -1302,7 +1304,9 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   };
   const again = reused();
   if (again !== undefined) return again;
-  const raced = capRefusal(deps.changes, caller, hash, now, openListOf(deps), limits);
+  const raced = capRefusal(deps.changes, caller, hash, now, openListOf(deps), limits, (entity) =>
+    revisionOf(deps, entity),
+  );
   if (raced !== undefined) return capAnswer(raced);
   deps.changes.insert(record);
   log("settings-change", { outcome: "open", change: id, tier: "asked", mode, needsPage: needsPage ?? null });
@@ -1765,11 +1769,10 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
   const prepared = await prepareWrite(deps, tool, args, log);
   if (prepared.kind === "result") return result(prepared.answer);
   const { planned, expected } = prepared;
-  // Own agents outside `full-access` elicit even `free` writes via the configured elicitation mode (never a blocking card).
-  const ownModes =
-    caller.door === "own" ? deps.modes({ door: "own", thread: caller.thread, agent: caller.agent }) : undefined;
-  const mustAsk = planned.verdict.tier !== "free" || (caller.door === "own" && ownModes?.runtimeMode !== "full-access");
-  if (mustAsk) return ownerAsk(deps, input, planned, expected);
+  // Only an `asked` change waits for the owner (#364): a `free` narrowing change applies at once for t3flare's own
+  // agents in every runtime mode outside plan (which `callerWriteBar` above already refused, with the modes the
+  // Environment's own record tells), as it always has for an Owner client.
+  if (planned.verdict.tier !== "free") return ownerAsk(deps, input, planned, expected);
   // Off (0, the default, SPI-1386): never hit, and not counted.
   const applied = deps.changes.limits().appliedPerHour;
   const capKey = capKeyOf(caller.door, caller.key);

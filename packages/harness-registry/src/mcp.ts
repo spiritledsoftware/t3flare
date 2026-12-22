@@ -173,21 +173,24 @@ const MAX_LOOKBACK_MINUTES = MAX_TIMED_MINUTES;
 
 /**
  * A limit of the Settings server that is off (0, no limit) by default (SPI-1386), at most `maximum` when set; `off` says
- * what off does where "no limit" does not say it all.
+ * what off does where "no limit" does not say it all. Setting one, or lowering it, narrows what callers may do; turning
+ * it off, or raising it, widens (#364, superseding plan D5's asked-in-either-direction for them).
  */
 const offLimit = (title: string, description: string, maximum: number, off?: string) =>
   ({
     title,
     description: `${description} Empty or 0 is off${off === undefined ? "" : `: ${off}`}.`,
     schema: { type: "integer", minimum: 0, maximum, default: 0, off: true },
+    tier: "down-free",
     disclosure: "advanced",
   }) as const;
 
 /**
  * The Settings server's limits (SPI-1322, plan D16): how often a caller (an own agent's thread, or an Owner client's
- * Access identity) may ask, change and read through it. Options on its own entry, so every change to them is asked,
- * in either direction (plan D5). Each applies at the caller's next request; what is already recorded is judged by the
- * new values. The per-hour windows themselves are fixed: they are the unit the keys name. Each is off by default
+ * Access identity) may ask, change and read through it. Options on its own entry: setting or lowering one narrows what
+ * callers may do and is free; turning one off, or raising it, widens and is asked (#364, superseding plan D5's
+ * asked-in-either-direction for them). Each applies at the caller's next request; what is already recorded is judged by
+ * the new values. The per-hour windows themselves are fixed: they are the unit the keys name. Each is off by default
  * (SPI-1386: a cloud-only guardrail is opt-in), so an agent asks and changes as often as the Owner allows by answering;
  * an off limit's count is never read.
  */

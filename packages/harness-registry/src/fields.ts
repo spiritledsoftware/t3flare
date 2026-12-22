@@ -85,9 +85,12 @@ export type EnvironmentValue =
 /**
  * A setting's Change tier rule (ADR-0035 §3, plan D5): `free` in either direction; `down-free` free when a boolean is
  * set to false or an integer lowered, asked the other way; `up-free` free when an integer is raised, asked when it is
- * lowered (ADR-0043 §6: the Grace, which destroys sooner when shorter). Absent: every change to it is asked.
+ * lowered (ADR-0043 §6: the Grace, which destroys sooner when shorter). The #364 refinements: `size-free`, the
+ * Container size, free when it shrinks (every resource at most, one less; `tiers.ts` judges it against the resolved
+ * custom resources); `removal-free`, Variables, free when the change only removes; `clear-free`, a file setting, free
+ * when it is cleared to empty. Absent: every change to it is asked.
  */
-export type SettingTier = "free" | "down-free" | "up-free";
+export type SettingTier = "free" | "down-free" | "up-free" | "size-free" | "removal-free" | "clear-free";
 
 /**
  * What shows a contextual setting (ADR-0049 §6): `equals`, one of `settings` (its group's own) holding that value (a

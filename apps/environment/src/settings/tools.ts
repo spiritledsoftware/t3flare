@@ -37,7 +37,7 @@ const PURGE_NOTE =
  * Instructions for callers of the Settings Streamable HTTP MCP endpoint (`/_t3flare/mcp` and `/mcp/up/settings`).
  */
 export const settingsOwnerInstructions = (): string =>
-  `${SETTINGS_SCOPE} Every settings write names the expectedRevision it read. ${PURGE_NOTE} A change that narrows what agents have or can do applies at once in full access (and for Owner clients); one that widens it waits for the owner's approval in the configured elicitation mode. Do not repeat a declined change.`;
+  `${SETTINGS_SCOPE} Every settings write names the expectedRevision it read. ${PURGE_NOTE} A change that narrows what agents have or can do applies at once in every mode outside plan (and for Owner clients); one that widens it waits for the owner's approval in the configured elicitation mode. Do not repeat a declined change against the same settings; once they have moved, it may be asked again.`;
 
 /**
  * What a caller is told besides, by its Elicitation mode (plan D12): the mode the owner set on the

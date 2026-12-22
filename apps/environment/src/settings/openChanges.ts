@@ -50,7 +50,10 @@ export interface CapRefusal {
  * Why `caller` may not open an asked change of `hash` now (plan D16), or undefined. `openList` is the panel's Open
  * changes list, named by the per-hour cap's refusal. `limits` are the Settings server's (SPI-1322), as stored
  * now: the counts already recorded are judged by them. A limit that is off (0, SPI-1386) is never hit, and the table is
- * not read for it.
+ * not read for it. `revisionOf` reads an entity's current revision: a decline only refuses the same change while the
+ * settings it was asked against still stand, so once the entity's revision has moved the stale decline is ignored
+ * (#364) — without it, or without the record's expected revision, the repeat holds (fails closed). The Workspaces' and
+ * the Base snapshot's revision is a constant, so a declined Purge or Rebuild keeps its repeat.
  */
 export const capRefusal = (
   changes: SettingsChanges,
@@ -59,6 +62,7 @@ export const capRefusal = (
   now: number,
   openList?: string,
   limits: SettingsServerLimits = changes.limits(),
+  revisionOf?: (entity: ChangeRecord["entity"]) => number,
 ): CapRefusal | undefined => {
   const capKey = capKeyOf(caller.door, caller.key);
   const perCaller = caller.door === "own" ? limits.openPerThread : limits.openPerOwner;
@@ -100,7 +104,17 @@ export const capRefusal = (
   // the declined repeat too (SPI-1322 review). Not read at all when the repeat and the lock are both off (SPI-1393).
   const recent = repeatMs === 0 && lockMs === 0 ? [] : changes.closedBy(capKey, now - changes.keptMs());
   if (
-    recent.some((record) => record.hash === hash && record.state === "declined" && record.closed!.at > now - repeatMs)
+    recent.some(
+      (record) =>
+        record.hash === hash &&
+        record.state === "declined" &&
+        record.closed!.at > now - repeatMs &&
+        // #364: the owner declined this change against the settings as they were; once they have moved, that refusal
+        // is of a state that no longer exists, so a retry is allowed to ask again.
+        (revisionOf === undefined ||
+          record.expectedRevision === undefined ||
+          revisionOf(record.entity) === record.expectedRevision),
+    )
   ) {
     return {
       reason: "declined-repeat",

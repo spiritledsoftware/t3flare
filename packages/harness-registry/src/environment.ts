@@ -800,6 +800,8 @@ export const ENVIRONMENT_SETTINGS = {
       values: CONTAINER_SIZE_NAMES,
       default: DEFAULT_CONTAINER_SIZE,
     },
+    // A smaller size narrows what a Container gets; `tiers.ts` judges shrinking against the resolved resources (#364).
+    tier: "size-free",
     disclosure: "visible",
   },
   customVcpu: {
@@ -811,6 +813,8 @@ export const ENVIRONMENT_SETTINGS = {
       minimum: CUSTOM_SIZE_MINIMUMS.vcpu,
       default: CONTAINER_SIZES[DEFAULT_CONTAINER_SIZE].resources.vcpu,
     },
+    // Shrinking the custom size narrows what a Container gets (#364); raising it widens.
+    tier: "down-free",
     disclosure: { contextual: { settings: ["containerSize"], equals: CUSTOM_SIZE } },
   },
   customMemoryMib: {
@@ -822,6 +826,8 @@ export const ENVIRONMENT_SETTINGS = {
       whole: true,
       default: CONTAINER_SIZES[DEFAULT_CONTAINER_SIZE].resources.memoryMib,
     },
+    // Shrinking the custom size narrows what a Container gets (#364); raising it widens.
+    tier: "down-free",
     disclosure: { contextual: { settings: ["containerSize"], equals: CUSTOM_SIZE } },
   },
   customDiskMb: {
@@ -833,6 +839,8 @@ export const ENVIRONMENT_SETTINGS = {
       whole: true,
       default: CONTAINER_SIZES[DEFAULT_CONTAINER_SIZE].resources.diskMb,
     },
+    // Shrinking the custom size narrows what a Container gets (#364); raising it widens.
+    tier: "down-free",
     disclosure: { contextual: { settings: ["containerSize"], equals: CUSTOM_SIZE } },
   },
   containerIdleMinutes: {
@@ -915,6 +923,8 @@ export const ENVIRONMENT_SETTINGS = {
     title: "Variables",
     description: `NAME=value pairs every command in a Workspace starts with: agents' commands, Terminals and CLI agents. A Secret one's value is stored sealed and never shown again, but every agent and command in a Workspace can read it, as on stock t3. Anything t3flare, t3, mise's [env] or the command itself sets wins over them. Each NAME=value is at most ${MAX_ENV_STRING_BYTES / 1024} KiB and all of them together at most ${MAX_VARIABLES_BYTES / 1024 / 1024} MiB, Linux's limits on a command's environment with room left for the command itself. Applies at each Workspace's next Container start.`,
     schema: { type: "variables", default: [] },
+    // Removing Variables narrows what commands start with; adding or changing them widens (#364).
+    tier: "removal-free",
     disclosure: "visible",
   },
   globalMiseConfig: {
@@ -922,6 +932,8 @@ export const ENVIRONMENT_SETTINGS = {
     description:
       "A mise.toml every Container's commands get, under a repository's own and over the image's base tools. Laid down and installed at each Workspace's next Container start; a running Container keeps what it started with. Kept only if git and gh still run under it. Left empty, mise uses your dotfiles' ~/.config/mise/config.toml instead, if git and gh still run under that; the Dotfiles toggles don't change this. disable_tools and disable_backends are ignored. Agents can read this file: put no secret in it, [env] included.",
     schema: { type: "file", maxBytes: MAX_GLOBAL_MISE_BYTES, default: "" },
+    // Clearing it narrows; any other change puts new text in front of agents (#364).
+    tier: "clear-free",
     disclosure: "visible",
   },
   globalMiseInstallMinutes: {
@@ -940,6 +952,8 @@ export const ENVIRONMENT_SETTINGS = {
     description:
       "A bash script run once in every new Container before its first command, after the Global mise config: as root in / with HOME=/root and the Variables. Commands, Terminals and CLI agents wait for it. Status shows its exit and the end of its output, secret Variables blanked. Applies at each Workspace's next Container start.",
     schema: { type: "file", maxBytes: MAX_SETUP_BYTES, default: "" },
+    // Clearing it narrows; any other change puts new code in front of every new Container (#364).
+    tier: "clear-free",
     disclosure: "visible",
   },
   containerSetupMinutes: {
@@ -987,6 +1001,8 @@ export const ENVIRONMENT_SETTINGS = {
     description:
       "A bash script run once, as root with HOME=/root and every Variable (secret ones included), on the Workspace image after the Global mise config is laid down; its result is the Base snapshot. Once saved, a change builds a new one in the Builder, as a deploy and Rebuild do. Whatever it writes, a secret included, is in every Workspace's Container until the next Base build. Empty with no Global mise config, there is nothing to build.",
     schema: { type: "file", maxBytes: MAX_SETUP_BYTES, default: "" },
+    // Clearing it narrows; any other change puts new code in front of every new Container (#364).
+    tier: "clear-free",
     disclosure: "visible",
   },
   imageSetupMinutes: {
@@ -1012,6 +1028,8 @@ export const ENVIRONMENT_SETTINGS = {
     description:
       "The Builder's Container starts at the Container size. On, it waits for room under the Container budget before it starts, and holds one place while it runs. Off, it runs beside the budget's Containers.",
     schema: { type: "boolean", default: false },
+    // Taking the Builder out of the budget widens what may run beside it; putting it in narrows (#364).
+    tier: "down-free",
     row: "imageSetup",
     disclosure: "advanced",
   },
@@ -1019,6 +1037,8 @@ export const ENVIRONMENT_SETTINGS = {
     title: "Rebuild every (days)",
     description: `Builds the Base snapshot again this many days after the last good one, so the Image setup's downloads stay current. 0 is off. At most ${MAX_REBUILD_DAYS}: a Base snapshot expires 30 days after it was made or a Container last started from it, and this schedule counts from when it was made. It also comes early enough for a failed rebuild and its retry to finish before the snapshot expires, though, for that reason, never sooner than one build after the last: with very long time limits, rebuilds then follow one another, and a failed one can outlast the snapshot.`,
     schema: { type: "integer", minimum: 0, maximum: MAX_REBUILD_DAYS, default: 0 },
+    // A shorter interval builds less often, so it narrows; lengthening widens (#364).
+    tier: "down-free",
     row: "imageSetup",
     disclosure: "advanced",
   },
@@ -1169,7 +1189,7 @@ export const ENVIRONMENT_SETTINGS = {
     title: "Container preview ports",
     description: `Empty: a preview browser can open a dev server on any Container port except ${RESERVED_CONTAINER_PORTS.join(" and ")}, which t3flare uses itself, as a browser on your own machine opens any localhost port. A page open in that browser can then also reach every other server listening on 0.0.0.0 in the Workspace's Container. To allow only some ports, list them, separated by commas or spaces: at most ${MAX_PREVIEW_PORTS}, the most one preview browser can route on Cloudflare. Applies to preview browsers opened after the change.`,
     // Named constraints: Browser Run's eight hosts (`MAX_PREVIEW_PORTS`), t3flare's own ports (`RESERVED_CONTAINER_PORTS`).
-    // No tier, deliberately: which Container ports a browser may reach is asked either way (ADR-0035 §3).
+    // No tier, deliberately: which Container ports a browser may reach is asked either way (ADR-0035 §3, kept by #364).
     schema: {
       type: "ports",
       maxCount: MAX_PREVIEW_PORTS,

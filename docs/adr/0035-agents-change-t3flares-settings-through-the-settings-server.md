@@ -372,3 +372,29 @@ Supersedes §9's Change-page-only forcing (`needsPage`: `secret`, `skills`, `ove
    streams for 45 s. `resume` is listed whenever writes are listed, returns the settled outcome cleanly (`isError: false`)
    for already-closed changes, and both `resume` and `requestState`/form retries tolerate Elicitation mode switches
    without hard-refusing `other-mode` while preserving mode and caller boundaries.
+
+## Refinement (#364, 2026-12-22): narrowing writes are free in every non-plan mode, a decline follows the state it refused, and a body's null is its absence
+
+Owner-approved friction relaxations; every real safety boundary stands (the access switch, plan-mode refusal, the
+owner-only answer, single-answer atomicity, the revision CAS, secret sealing, the strict schemas).
+
+1. **§4's "outside full access every write asks" is narrowed to asked changes.** A `free` change now applies at once for
+   t3flare's own agents in every runtime mode outside plan (`auto`, `auto-accept-edits`, `approval-required`), as it
+   always has in `full-access` and for Owner clients. Plan mode still refuses every write, and the modes are still the
+   Environment's own record, never the caller's word.
+2. **§3's direction rule reaches the narrowing changes it missed.** Free, by direction:
+   - a shrunk Container size (every resource at most the before one's, one less) and shrunk custom size resources;
+   - Variables removed (only removals; adding or changing one still puts new text in front of commands);
+   - `containerSetup`, `imageSetup` and `globalMiseConfig` cleared to empty (any other change is new text or code);
+   - `builderInBudget` turned on, and `rebuildEveryDays` shortened or turned off;
+   - `change_skills` `remove` (disable already was); `install`, `update` and `enable` stay asked;
+   - the Settings server's own entry (superseding plan D5's "asked in either direction" for it, and the SPI-1322
+     refinement's for the limits): turning it or its writes off, hiding its tools, and setting or lowering a limit are
+     free; widening it, and a change of its Elicitation mode, are asked. A preset rewriting the entry stays asked.
+   - `previewPorts` stays asked in both directions, as ADR-0035 §3 always had it.
+3. **A body's explicit `null` is its absence.** The change APIs (the panel's, and the decoders they share) take an
+   optional field sent as `null` as omitted rather than refusing it; a non-null value that does not fit is refused as
+   strictly as before. A `toolExposure` value's own `null` keeps its meaning (back to the server's Exposure).
+4. **A decline refuses only the state it refused.** The Declined repeat ignores a decline once the entity's revision has
+   moved since the change was asked, so a legitimate retry against the new state is not stuck behind the old refusal.
+   The Workspaces' and the Base snapshot's revision never moves, so a declined Purge or Rebuild keeps its repeat.

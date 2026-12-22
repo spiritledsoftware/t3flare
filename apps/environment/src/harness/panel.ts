@@ -673,16 +673,18 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
   if (options === undefined) return refused(400, EXPECTED_REVISION);
   if (path === `${SETTINGS_PAGE_PATH}/api/environment`) {
     const settings = body?.settings;
-    if (settings === null || typeof settings !== "object" || Array.isArray(settings))
+    if (settings === undefined || settings === null) return refused(400, "the body is one change: { settings: { … } }");
+    if (typeof settings !== "object" || Array.isArray(settings))
       return refused(400, "the body is one change: { settings: { … } }");
     return answer(await changeEnvironment(ops, settings as Record<string, unknown>, options));
   }
   if (path === `${SETTINGS_PAGE_PATH}/api/tools`) {
     if (body === undefined) return refused(400, "the body is one change: { preset?, tools?, t3? }");
+    // A field sent explicitly as `null` is as its absence (#364); the registry still refuses what is left.
     const { preset, tools, t3 } = changeOf(body);
     if (
-      (tools !== undefined && (tools === null || typeof tools !== "object")) ||
-      (t3 !== undefined && (t3 === null || typeof t3 !== "object"))
+      (tools !== undefined && tools !== null && (typeof tools !== "object" || Array.isArray(tools))) ||
+      (t3 !== undefined && t3 !== null && (typeof t3 !== "object" || Array.isArray(t3)))
     )
       return refused(400, "tools and t3 are objects");
     // SAFETY: `applyToolsChange` judges each field as unknown input (the preset, every Exposure, every tool name), and
@@ -691,9 +693,9 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       changeTools(
         ops,
         {
-          ...(preset === undefined ? {} : { preset }),
-          ...(tools === undefined ? {} : { tools }),
-          ...(t3 === undefined ? {} : { t3 }),
+          ...(preset === undefined || preset === null ? {} : { preset }),
+          ...(tools === undefined || tools === null ? {} : { tools }),
+          ...(t3 === undefined || t3 === null ? {} : { t3 }),
         } as ToolsChange,
         options,
       ),
