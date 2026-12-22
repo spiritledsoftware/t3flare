@@ -69,11 +69,16 @@ export interface LiveState {
 }
 
 /**
- * Whether two touched keys overlap: exact match, or one is a parent scope of the other (for example `ext:advisor`
+ * Whether two touched keys overlap: exact match, one is a parent scope of the other (for example `ext:advisor`
  * overlaps `ext:advisor.correctiveTurns`, while `ext:advisor.correctiveTurns` and `ext:advisor.reviewTimeoutSeconds`
- * remain disjoint).
+ * remain disjoint), or the full `t3:tools` override map against any `t3:tool:*` entry.
  */
-export const keysOverlap = (a: string, b: string): boolean => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
+export const keysOverlap = (a: string, b: string): boolean =>
+  a === b ||
+  a.startsWith(`${b}.`) ||
+  b.startsWith(`${a}.`) ||
+  (a === "t3:tools" && b.startsWith("t3:tool:")) ||
+  (b === "t3:tools" && a.startsWith("t3:tool:"));
 
 /** Unique sorted keys in `proposed` that overlap any key in `existing`. */
 export const overlappingKeysOf = (
@@ -95,7 +100,7 @@ const variableSnapshot = (variable: Variable | undefined): unknown =>
       ? { secret: true, fingerprint: variable.fingerprint ?? "" }
       : { secret: false, value: variable.value };
 
-/** Secret-safe snapshot of one kept Environment skill (metadata & digest, never file bodies). */
+/** Secret-safe snapshot of one kept Environment skill (metadata, digest and agent scope, never file bodies). */
 const skillSnapshot = (row: EnvironmentSkillRow | undefined): unknown =>
   row === undefined
     ? null
@@ -106,6 +111,7 @@ const skillSnapshot = (row: EnvironmentSkillRow | undefined): unknown =>
         commit: row.commit,
         digest: row.digest,
         enabled: row.enabled,
+        agents: row.agents,
       };
 
 /** Synchronously reads the canonical secret-safe snapshot for a single touched key from live state. */
@@ -134,6 +140,7 @@ export const snapshotForKey = (key: string, state: LiveState): unknown => {
     return ownEntry(resolveHarness(state.harness).tools, name) ?? null;
   }
   if (key === "t3:exposure") return resolveHarness(state.harness).t3.exposure;
+  if (key === "t3:tools") return state.harness.global.t3?.tools ?? {};
   if (key.startsWith("t3:tool:")) {
     const name = key.slice("t3:tool:".length);
     return ownEntry(state.harness.global.t3?.tools, name) ?? null;
@@ -146,6 +153,7 @@ export const snapshotForKey = (key: string, state: LiveState): unknown => {
   return null;
 };
 
+/** Caps displayed string values in conflict diffs so large setup/mise files stay readable and bounded in API/MCP responses. */
 const CONFLICT_STRING_MAX = 1024;
 
 /**
@@ -251,16 +259,11 @@ export const scopeForTools = (stored: StoredHarness, change: ToolsChange): Chang
   const keys = new Set<string>();
 
   if (change.preset !== undefined) {
-    for (const tool of BUILTIN_TOOLS) {
-      if (
-        beforeResolved.tools[tool.name] !== "hidden" ||
-        beforeResolved.tools[tool.name] !== afterResolved.tools[tool.name] ||
-        Object.hasOwn(change.tools ?? {}, tool.name)
-      ) {
-        keys.add(`tool:${tool.name}`);
-      }
-    }
+    // Include every built-in tool (hidden ones too) and the full `t3:tools` map so an out-of-band unhide or new
+    // `t3.tools` override is detected as a conflict instead of being silently overwritten by `withPreset`.
+    for (const tool of BUILTIN_TOOLS) keys.add(`tool:${tool.name}`);
     keys.add("t3:exposure");
+    keys.add("t3:tools");
     for (const name of new Set([
       ...Object.keys(stored.global.t3?.tools ?? {}),
       ...Object.keys(applied.harness.global.t3?.tools ?? {}),
@@ -339,6 +342,7 @@ export const scopeForSkillsItem = (
       commit: item.commit,
       digest: skill.digest,
       enabled: existing === undefined ? true : existing.enabled,
+      agents: existing === undefined ? "all" : existing.agents,
     };
   }
   return { touchedKeys: [...new Set(touchedKeys)].sort(), beforeSnapshots, proposedSnapshots };
@@ -378,38 +382,93 @@ export const inspectRecordConflicts = (
 };
 
 /**
- * Rebases a `change_environment` call's `variables` onto the live `StoredEnvironment`, applying ONLY the variable names
- * listed in `touchedKeys` (`env:var:<name>`) so concurrent disjoint variable edits or secret rotations are never
- * clobbered on rebase or `applyOver`.
+ * Narrows a stored change's arguments to ONLY the keys present in `touchedKeys` (and merges touched `env:var:*` entries
+ * onto live Variables), guaranteeing `applyOpenChange` can never clobber an out-of-band edit to an unchanged key that
+ * was omitted from `touchedKeys` (#366).
  */
-export const rebaseEnvironmentArgs = (
+export const rebaseArgsForTool = (
+  tool: string,
   args: Readonly<Record<string, unknown>>,
   touchedKeys: ReadonlyArray<string> | undefined,
-  live: StoredEnvironment,
+  live: LiveState,
 ): Readonly<Record<string, unknown>> => {
   if (touchedKeys === undefined) return args;
-  const rawSettings = isRecord(args.settings) ? args.settings : undefined;
-  if (rawSettings === undefined || !Object.hasOwn(rawSettings, "variables")) return args;
-  const touchedVarNames = touchedKeys
-    .filter((key) => key.startsWith("env:var:"))
-    .map((key) => key.slice("env:var:".length));
-  if (touchedVarNames.length === 0) {
-    const { variables: _omitted, ...restSettings } = rawSettings;
-    return { ...args, settings: restSettings };
+  const touched = new Set(touchedKeys);
+
+  if (tool === "change_environment") {
+    const rawSettings = isRecord(args.settings) ? args.settings : undefined;
+    if (rawSettings === undefined) return args;
+    const filtered: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(rawSettings)) {
+      if (key === "variables") continue;
+      if (touched.has(`env:${key}`)) filtered[key] = value;
+    }
+    const touchedVarNames = touchedKeys
+      .filter((key) => key.startsWith("env:var:"))
+      .map((key) => key.slice("env:var:".length));
+    if (touchedVarNames.length > 0 && Object.hasOwn(rawSettings, "variables")) {
+      const liveMap = new Map<string, unknown>(
+        fitStoredVariables(live.environment.settings.variables).map((variable) => [variable.name, variable]),
+      );
+      const proposedList = Array.isArray(rawSettings.variables) ? rawSettings.variables : [];
+      const proposedByName = new Map<string, unknown>();
+      for (const entry of proposedList) {
+        if (isRecord(entry) && typeof entry.name === "string") proposedByName.set(entry.name, entry);
+      }
+      for (const name of touchedVarNames) {
+        if (proposedByName.has(name)) liveMap.set(name, proposedByName.get(name)!);
+        else liveMap.delete(name);
+      }
+      filtered.variables = [...liveMap.values()];
+    }
+    return { ...args, settings: filtered };
   }
-  const liveMap = new Map<string, unknown>(
-    fitStoredVariables(live.settings.variables).map((variable) => [variable.name, variable]),
-  );
-  const proposedList = Array.isArray(rawSettings.variables) ? rawSettings.variables : [];
-  const proposedByName = new Map<string, unknown>();
-  for (const entry of proposedList) {
-    if (isRecord(entry) && typeof entry.name === "string") proposedByName.set(entry.name, entry);
+
+  if (tool === "change_extension") {
+    const extension = typeof args.extension === "string" ? args.extension : undefined;
+    if (extension === undefined) return args;
+    const out: Record<string, unknown> = { ...args };
+    if (!touched.has(`ext:${extension}`)) delete out.enabled;
+    if (isRecord(args.settings)) {
+      const filteredSettings: Record<string, unknown> = {};
+      for (const [settingKey, value] of Object.entries(args.settings)) {
+        if (touched.has(`ext:${extension}.${settingKey}`)) filteredSettings[settingKey] = value;
+      }
+      if (Object.keys(filteredSettings).length > 0) out.settings = filteredSettings;
+      else delete out.settings;
+    }
+    return out;
   }
-  for (const name of touchedVarNames) {
-    if (proposedByName.has(name)) liveMap.set(name, proposedByName.get(name)!);
-    else liveMap.delete(name);
+
+  if (tool === "change_tools") {
+    // A `preset` write tracks every built-in tool, `t3:exposure`, `t3:tools`, and `settings-server`, so it replays whole.
+    if (args.preset !== undefined && args.preset !== null) return args;
+    const out: Record<string, unknown> = { ...args };
+    if (isRecord(args.tools)) {
+      const filteredTools: Record<string, unknown> = {};
+      for (const [name, value] of Object.entries(args.tools)) {
+        if (touched.has(`tool:${name}`)) filteredTools[name] = value;
+      }
+      if (Object.keys(filteredTools).length > 0) out.tools = filteredTools;
+      else delete out.tools;
+    }
+    if (isRecord(args.t3)) {
+      const filteredT3: Record<string, unknown> = {};
+      if (args.t3.exposure !== undefined && touched.has("t3:exposure")) filteredT3.exposure = args.t3.exposure;
+      if (isRecord(args.t3.tools)) {
+        const filteredT3Tools: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(args.t3.tools)) {
+          if (touched.has(`t3:tool:${name}`)) filteredT3Tools[name] = value;
+        }
+        if (Object.keys(filteredT3Tools).length > 0) filteredT3.tools = filteredT3Tools;
+      }
+      if (Object.keys(filteredT3).length > 0) out.t3 = filteredT3;
+      else delete out.t3;
+    }
+    return out;
   }
-  return { ...args, settings: { ...rawSettings, variables: [...liveMap.values()] } };
+
+  return args;
 };
 
 /** Concise, secret-safe summary of an open change for overlap conflict errors. */

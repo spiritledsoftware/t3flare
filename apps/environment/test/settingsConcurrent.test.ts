@@ -2,7 +2,7 @@
 // Environment variable merging), overlapping pending-change detection + cancel_change + atomic replacePending,
 // out-of-band moved-key conflict resolution (stay open, applyOver, dismiss, batch approve-all), secret redaction in
 // before-snapshots & conflict diffs, SQLite ALTER TABLE migration, and single-change atomic CAS preservation.
-import { EMPTY_HARNESS, fitStoredVariables } from "@t3flare/harness-registry";
+import { EMPTY_HARNESS, fitStoredVariables, resolveEnvironment, resolveHarness } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { csrfToken } from "../src/harness/csrf.ts";
@@ -244,6 +244,112 @@ describe("#366: disjoint pending changes silently rebase without 409 moved", () 
     });
     expect(f.skills.store.list().map((s) => s.name)).toEqual(["alpha", "beta"]);
   });
+
+  it("never clobbers out-of-band edits to unchanged keys passed alongside changed keys during rebase", async () => {
+    const f = world();
+    const agent = f.durable("thread-no-clobber");
+
+    // 1. Extension: enable advisor first; agent passes unchanged `enabled: true` alongside `correctiveTurns: 4`.
+    expect(
+      (await panelPost(f, "/_t3flare/settings/api/extensions", { extension: "advisor", enabled: true })).status,
+    ).toBe(200);
+    expect(resolveHarness(f.store.load()).extensions.advisor?.enabled).toBe(true);
+    const extId = structured(
+      await f.call(agent, "change_extension", {
+        expectedRevision: 1,
+        extension: "advisor",
+        enabled: true,
+        settings: { correctiveTurns: 4 },
+      }),
+    ).requestId as string;
+
+    // Owner disables advisor out-of-band (security narrowing).
+    expect(
+      (await panelPost(f, "/_t3flare/settings/api/extensions", { extension: "advisor", enabled: false })).status,
+    ).toBe(200);
+    expect(resolveHarness(f.store.load()).extensions.advisor?.enabled).toBe(false);
+
+    // Approving the pending setting edit rebases cleanly WITHOUT re-enabling advisor!
+    expect(structured(await f.resume(agent, extId, { action: "accept" }))).toMatchObject({
+      status: "applied",
+      rebased: true,
+    });
+    const afterExt = resolveHarness(f.store.load()).extensions.advisor;
+    expect(afterExt?.enabled).toBe(false);
+    expect(afterExt?.settings.correctiveTurns).toBe(4);
+
+    // 2. Environment: unchanged current `containerSize` alongside `containerBudget: 5` must not revert an out-of-band shrink.
+    const currentSize = resolveEnvironment(f.store.loadEnvironment()).containerSize;
+    const envId = structured(
+      await f.call(agent, "change_environment", {
+        expectedRevision: 0,
+        settings: { containerSize: currentSize, containerBudget: 5 },
+      }),
+    ).requestId as string;
+    expect(
+      (await panelPost(f, "/_t3flare/settings/api/environment", { settings: { containerSize: "standard-1" } })).status,
+    ).toBe(200);
+    expect(structured(await f.resume(agent, envId, { action: "accept" }))).toMatchObject({
+      status: "applied",
+      rebased: true,
+    });
+    expect(f.store.loadEnvironment().settings.containerSize).toBe("standard-1");
+    expect(f.store.loadEnvironment().settings.containerBudget).toBe(5);
+
+    // 3. Tools: unchanged `bash: "direct"` alongside `web_search: "direct"` must not unhide bash hidden out-of-band.
+    const revBeforeTools = f.store.load().revision;
+    const toolsId = structured(
+      await f.call(agent, "change_tools", {
+        expectedRevision: revBeforeTools,
+        tools: { bash: "direct", web_search: "direct" },
+      }),
+    ).requestId as string;
+    expect((await panelPost(f, "/_t3flare/settings/api/tools", { tools: { bash: "hidden" } })).status).toBe(200);
+    expect(structured(await f.resume(agent, toolsId, { action: "accept" }))).toMatchObject({
+      status: "applied",
+      rebased: true,
+    });
+    const resolvedTools = resolveHarness(f.store.load()).tools;
+    expect(resolvedTools.bash).toBe("hidden");
+    expect(resolvedTools.web_search).toBe("direct");
+  });
+
+  it("preset tracks hidden built-in tools and the full t3.tools override map against out-of-band edits", async () => {
+    const f = world();
+    const agent = f.durable("thread-preset-conflicts");
+
+    // Hide `bash` first, then open a `preset: "everything"` change against that revision.
+    expect((await panelPost(f, "/_t3flare/settings/api/tools", { tools: { bash: "hidden" } })).status).toBe(200);
+    const rev1 = f.store.load().revision;
+    const preset1 = structured(await f.call(agent, "change_tools", { expectedRevision: rev1, preset: "everything" }))
+      .requestId as string;
+
+    // Out-of-band unhide of previously hidden `bash` must trigger conflict instead of being silently overwritten.
+    expect((await panelPost(f, "/_t3flare/settings/api/tools", { tools: { bash: "deferred" } })).status).toBe(200);
+    const unhideConflict = await panelPost(f, `${CHANGES_API_PATH}/${preset1}`, { action: "approve" });
+    expect(unhideConflict.status).toBe(409);
+    expect(await unhideConflict.json()).toMatchObject({
+      status: "conflict",
+      conflicts: [{ key: "tool:bash", expectedBefore: "hidden", currentValue: "deferred" }],
+    });
+    expect(f.deps.changes.get(preset1)?.state).toBe("open");
+    expect((await panelPost(f, `${CHANGES_API_PATH}/${preset1}`, { action: "withdraw" })).status).toBe(200);
+
+    // Out-of-band addition of a new `t3.tools` override must trigger conflict on `t3:tools`.
+    const rev2 = f.store.load().revision;
+    const preset2 = structured(await f.call(agent, "change_tools", { expectedRevision: rev2, preset: "everything" }))
+      .requestId as string;
+    expect(
+      (await panelPost(f, "/_t3flare/settings/api/tools", { t3: { tools: { t3_custom: "deferred" } } })).status,
+    ).toBe(200);
+    const t3Conflict = await panelPost(f, `${CHANGES_API_PATH}/${preset2}`, { action: "approve" });
+    expect(t3Conflict.status).toBe(409);
+    expect(await t3Conflict.json()).toMatchObject({
+      status: "conflict",
+      conflicts: [{ key: "t3:tools", expectedBefore: {}, currentValue: { t3_custom: "deferred" } }],
+    });
+    expect(f.deps.changes.get(preset2)?.state).toBe("open");
+  });
 });
 
 describe("#366: overlapping pending changes, cancel_change, and atomic replacePending", () => {
@@ -440,10 +546,8 @@ describe("#366: out-of-band conflict resolution and secret redaction", () => {
       }),
     ).requestId as string;
 
-    // Stored SQLite row (record, touched_keys, before_snapshots) must NEVER contain plaintext secrets.
-    const rawRows = f.sql
-      .exec(`SELECT record, touched_keys, before_snapshots FROM ${CHANGES_TABLE} WHERE id = ?`, changeId)
-      .toArray();
+    // Stored SQLite row must NEVER contain plaintext secrets.
+    const rawRows = f.sql.exec(`SELECT record FROM ${CHANGES_TABLE} WHERE id = ?`, changeId).toArray();
     const rawDump = JSON.stringify(rawRows);
     expect(rawDump).not.toContain(initialSecret);
     expect(rawDump).not.toContain(agentSecret);
@@ -484,69 +588,71 @@ describe("#366: out-of-band conflict resolution and secret redaction", () => {
   });
 });
 
-describe("#366: SQLite schema migration and single-change atomic CAS on rebase", () => {
-  it("migrates legacy t3flare_settings_changes tables via ALTER TABLE without data loss", () => {
+describe("#366: approve-all validation, legacy records, and single-change atomic CAS on rebase", () => {
+  it("rejects malformed or non-object JSON on approve-all without approving any open change, while accepting empty body", async () => {
+    const f = world();
+    const agent = f.durable("thread-batch-val");
+    const changeId = structured(
+      await f.call(agent, "change_environment", { expectedRevision: 0, settings: { containerBudget: 4 } }),
+    ).requestId as string;
+
+    const sendRaw = async (rawBody: string) =>
+      handleHarness(
+        new Request(`https://${HOST}${CHANGES_API_PATH}/approve-all`, {
+          method: "POST",
+          headers: await panelHeaders(f),
+          body: rawBody,
+        }),
+        f.panel(),
+      );
+
+    expect((await sendRaw("{bad json")).status).toBe(400);
+    expect((await sendRaw("[]")).status).toBe(400);
+    expect((await sendRaw("null")).status).toBe(400);
+    expect(f.deps.changes.get(changeId)?.state).toBe("open");
+    expect(f.store.loadEnvironment().revision).toBe(0);
+
+    // Empty body is cleanly accepted as `{}` and approves open changes.
+    const emptyOk = await sendRaw("");
+    expect(emptyOk.status).toBe(200);
+    expect(await emptyOk.json()).toMatchObject({ applied: [changeId], conflicts: [], failed: [] });
+    expect(f.store.loadEnvironment().settings.containerBudget).toBe(4);
+  });
+
+  it("loads legacy ChangeRecords without touchedKeys alongside scoped records cleanly", () => {
     const sql = nodeSqlStorage();
-    // Create the pre-#366 schema without touched_keys or before_snapshots.
-    sql.exec(
-      `CREATE TABLE ${CHANGES_TABLE} (id TEXT PRIMARY KEY, caller_key TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, record TEXT NOT NULL)`,
-    );
+    const store = settingsChanges(sql, { now: () => NOW });
     const legacyId = newChangeId();
     const legacyRecord = {
       id: legacyId,
-      entity: "environment",
+      entity: "environment" as const,
       expectedRevision: 0,
       tool: "change_environment",
       args: { expectedRevision: 0, settings: { containerBudget: 4 } },
       hash: "legacy-hash",
-      tier: "asked",
-      mode: "model",
-      caller: { door: "own", key: "t1", principal: "agent", thread: "t1" },
+      tier: "asked" as const,
+      mode: "model" as const,
+      caller: { door: "own" as const, key: "t1", principal: "agent" as const, thread: "t1" },
       createdAt: NOW,
       expiresAt: NOW + 60_000,
-      state: "open",
+      state: "open" as const,
     };
-    sql.exec(
-      `INSERT INTO ${CHANGES_TABLE} (id, caller_key, hash, state, created_at, closed_at, record) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      legacyId,
-      "own:t1",
-      "legacy-hash",
-      "open",
-      NOW,
-      null,
-      JSON.stringify(legacyRecord),
-    );
-
-    const store = settingsChanges(sql, { now: () => NOW });
-    // Existing legacy row survives migration and new rows populate touched_keys & before_snapshots columns.
-    expect(store.get(legacyId)?.id).toBe(legacyId);
-    const cols = sql
-      .exec<{ name: string }>(`PRAGMA table_info(${CHANGES_TABLE})`)
-      .toArray()
-      .map((row) => row.name);
-    expect(cols).toContain("touched_keys");
-    expect(cols).toContain("before_snapshots");
+    store.insert(legacyRecord);
+    expect(store.get(legacyId)?.touchedKeys).toBeUndefined();
 
     const freshId = newChangeId();
     store.insert({
       ...legacyRecord,
       id: freshId,
-      entity: "environment",
-      tier: "asked",
-      mode: "model",
-      caller: { door: "own", key: "t1", principal: "agent", thread: "t1" },
-      state: "open",
       touchedKeys: ["env:containerBudget"],
       beforeSnapshots: { "env:containerBudget": 3 },
+      proposedSnapshots: { "env:containerBudget": 4 },
     });
-    const [row] = sql
-      .exec<{ touched_keys: string; before_snapshots: string }>(
-        `SELECT touched_keys, before_snapshots FROM ${CHANGES_TABLE} WHERE id = ?`,
-        freshId,
-      )
-      .toArray();
-    expect(JSON.parse(row!.touched_keys)).toEqual(["env:containerBudget"]);
-    expect(JSON.parse(row!.before_snapshots)).toEqual({ "env:containerBudget": 3 });
+    expect(store.get(freshId)).toMatchObject({
+      touchedKeys: ["env:containerBudget"],
+      beforeSnapshots: { "env:containerBudget": 3 },
+      proposedSnapshots: { "env:containerBudget": 4 },
+    });
   });
 
   it("preserves single-change open -> applying atomic CAS during concurrent rebased approvals", async () => {

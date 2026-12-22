@@ -83,6 +83,7 @@ import { confirmNameOf, sweepPreview, workspacesView } from "../agents/workspace
 import { isChangeId } from "../settings/changes.ts";
 import { clientNameOf, isOwnerMode, type OwnerClients } from "../settings/clients.ts";
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
+import type { OutOfBandConflict } from "../settings/scope.ts";
 import { renderChangePage, renderGonePage } from "./changePage.ts";
 import { CHANGE_SCRIPT } from "./changePageScript.ts";
 import {
@@ -616,7 +617,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     return refused(403, why);
   }
   if (approveAllRoute && deps.changes !== undefined)
-    return approveAllChanges(deps.changes, await bodyOf(request), deps.caller);
+    return approveAllChanges(deps.changes, await optionalBodyOf(request), deps.caller);
   if (changeRoute !== undefined && deps.changes !== undefined)
     return answerChange(deps.changes, changeRoute, await bodyOf(request), deps.caller);
   if (clientsRoute && deps.clients !== undefined) return changeClient(deps, deps.clients, await bodyOf(request));
@@ -714,10 +715,21 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
 const answererOf = (caller: AccessCaller): Answerer =>
   caller.kind === "owner" ? { kind: "owner", subject: caller.subject } : { kind: "service-token" };
 
+const conflictPayload = (conflict: OutOfBandConflict, error: string) => ({
+  status: "conflict" as const,
+  reason: conflict.kind,
+  error,
+  changeId: conflict.changeId,
+  entity: conflict.entity,
+  expectedRevision: conflict.expectedRevision,
+  currentRevision: conflict.currentRevision,
+  conflicts: conflict.conflicts,
+});
+
 /**
  * The Change page's answer (plan D10, #366): approve, decline or withdraw Open change `id` as the identity the panel
- * admitted. Supports `applyOver` (or alias `forceOverlap`) to explicitly apply over out-of-band edits; otherwise an
- * out-of-band conflict returns HTTP 409 JSON with the moved-key diff while keeping the change `open`.
+ * admitted. Supports `applyOver` to explicitly apply over out-of-band edits; otherwise an out-of-band conflict returns
+ * HTTP 409 JSON with the moved-key diff while keeping the change `open`.
  */
 const answerChange = async (
   changes: ChangesApi,
@@ -732,9 +744,7 @@ const answerChange = async (
     return refused(400, "value is the header's value, a string");
   if (body.applyOver !== undefined && typeof body.applyOver !== "boolean")
     return refused(400, "applyOver is true or false");
-  if (body.forceOverlap !== undefined && typeof body.forceOverlap !== "boolean")
-    return refused(400, "forceOverlap is true or false");
-  const applyOver = body.applyOver === true || body.forceOverlap === true;
+  const applyOver = body.applyOver === true;
   const answered = await changes.answer(id, {
     answerer: answererOf(caller),
     action: body.action,
@@ -742,21 +752,7 @@ const answerChange = async (
     ...(applyOver && body.action === "approve" ? { applyOver: true } : {}),
   });
   if (!answered.ok) {
-    if (answered.conflict !== undefined) {
-      return json(
-        {
-          status: "conflict",
-          reason: answered.conflict.kind,
-          error: answered.error,
-          changeId: answered.conflict.changeId,
-          entity: answered.conflict.entity,
-          expectedRevision: answered.conflict.expectedRevision,
-          currentRevision: answered.conflict.currentRevision,
-          conflicts: answered.conflict.conflicts,
-        },
-        409,
-      );
-    }
+    if (answered.conflict !== undefined) return json(conflictPayload(answered.conflict, answered.error), 409);
     return refused(answered.status, answered.error);
   }
   const { outcome } = answered;
@@ -777,24 +773,24 @@ const answerChange = async (
  */
 const approveAllChanges = async (
   changes: ChangesApi,
-  body: Record<string, unknown> | undefined,
+  parsed:
+    | { readonly ok: true; readonly body: Record<string, unknown> }
+    | { readonly ok: false; readonly error: string },
   caller: AccessCaller,
 ): Promise<Response> => {
-  if (body !== undefined) {
-    if (body.applyOver !== undefined && typeof body.applyOver !== "boolean")
-      return refused(400, "applyOver is true or false");
-    if (body.forceOverlap !== undefined && typeof body.forceOverlap !== "boolean")
-      return refused(400, "forceOverlap is true or false");
-    if (
-      body.ids !== undefined &&
-      (!Array.isArray(body.ids) || !body.ids.every((id) => typeof id === "string" && isChangeId(id)))
-    )
-      return refused(400, "ids is an array of change ids");
-  }
-  const applyOver = body?.applyOver === true || body?.forceOverlap === true;
+  if (!parsed.ok) return refused(400, parsed.error);
+  const { body } = parsed;
+  if (body.applyOver !== undefined && typeof body.applyOver !== "boolean")
+    return refused(400, "applyOver is true or false");
+  if (
+    body.ids !== undefined &&
+    (!Array.isArray(body.ids) || !body.ids.every((id) => typeof id === "string" && isChangeId(id)))
+  )
+    return refused(400, "ids is an array of change ids");
+  const applyOver = body.applyOver === true;
   const answerer = answererOf(caller);
   const targetIds: ReadonlyArray<string> =
-    body?.ids !== undefined
+    body.ids !== undefined
       ? [...new Set(body.ids as ReadonlyArray<string>)]
       : changes
           .list()
@@ -828,18 +824,10 @@ const approveAllChanges = async (
         ...(outcome.error === undefined ? {} : { error: outcome.error }),
         ...(outcome.rebased === true ? { rebased: true } : {}),
         ...(outcome.appliedOver === true ? { appliedOver: true } : {}),
+        ...(answered.authorizationUrl === undefined ? {} : { authorizationUrl: answered.authorizationUrl }),
       });
     } else if (answered.conflict !== undefined) {
-      const entry = {
-        changeId: id,
-        status: "conflict",
-        reason: answered.conflict.kind,
-        error: answered.error,
-        entity: answered.conflict.entity,
-        expectedRevision: answered.conflict.expectedRevision,
-        currentRevision: answered.conflict.currentRevision,
-        conflicts: answered.conflict.conflicts,
-      };
+      const entry = conflictPayload(answered.conflict, answered.error);
       conflicts.push(entry);
       results.push(entry);
     } else {
@@ -958,6 +946,25 @@ const bodyOf = async (request: Request): Promise<Record<string, unknown> | undef
       : undefined;
   } catch {
     return undefined;
+  }
+};
+
+/** Parses an optional JSON object body: accepts an empty body or `{}`, and refuses malformed or non-object JSON. */
+const optionalBodyOf = async (
+  request: Request,
+): Promise<
+  { readonly ok: true; readonly body: Record<string, unknown> } | { readonly ok: false; readonly error: string }
+> => {
+  const text = (await request.text()).trim();
+  if (text === "") return { ok: true, body: {} };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { ok: true, body: parsed as Record<string, unknown> };
+    }
+    return { ok: false, error: "the body is a JSON object" };
+  } catch {
+    return { ok: false, error: "the body is malformed JSON" };
   }
 };
 

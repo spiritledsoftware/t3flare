@@ -354,7 +354,7 @@ export const settingsChanges = (
     const record = fitChangeRecord(whole);
     if (record === undefined) throw new Error("the change's record does not fit one row");
     sql.exec(
-      `INSERT OR REPLACE INTO ${CHANGES_TABLE} (id, caller_key, hash, state, created_at, closed_at, record, touched_keys, before_snapshots) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO ${CHANGES_TABLE} (id, caller_key, hash, state, created_at, closed_at, record) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       record.id,
       capKeyOf(record.caller.door, record.caller.key),
       record.hash,
@@ -362,8 +362,6 @@ export const settingsChanges = (
       record.createdAt,
       record.closed?.at ?? null,
       JSON.stringify(record),
-      record.touchedKeys === undefined ? null : JSON.stringify(record.touchedKeys),
-      record.beforeSnapshots === undefined ? null : JSON.stringify(record.beforeSnapshots),
     );
   };
   const rows = (where: string, ...params: Array<unknown>): Array<ChangeRecord> =>
@@ -386,17 +384,8 @@ export const settingsChanges = (
   const prepare = () => {
     if (!ready) {
       sql.exec(
-        `CREATE TABLE IF NOT EXISTS ${CHANGES_TABLE} (id TEXT PRIMARY KEY, caller_key TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, record TEXT NOT NULL, touched_keys TEXT, before_snapshots TEXT)`,
+        `CREATE TABLE IF NOT EXISTS ${CHANGES_TABLE} (id TEXT PRIMARY KEY, caller_key TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, record TEXT NOT NULL)`,
       );
-      // Safe idempotent migration for existing DO SQLite tables created before #366.
-      const columns = new Set(
-        sql
-          .exec<{ name: string }>(`PRAGMA table_info(${CHANGES_TABLE})`)
-          .toArray()
-          .map((row) => String(row.name)),
-      );
-      if (!columns.has("touched_keys")) sql.exec(`ALTER TABLE ${CHANGES_TABLE} ADD COLUMN touched_keys TEXT`);
-      if (!columns.has("before_snapshots")) sql.exec(`ALTER TABLE ${CHANGES_TABLE} ADD COLUMN before_snapshots TEXT`);
       sql.exec(`CREATE INDEX IF NOT EXISTS ${CHANGES_TABLE}_caller ON ${CHANGES_TABLE} (caller_key, state, closed_at)`);
       sql.exec(`CREATE INDEX IF NOT EXISTS ${CHANGES_TABLE}_hash ON ${CHANGES_TABLE} (hash)`);
       sql.exec(

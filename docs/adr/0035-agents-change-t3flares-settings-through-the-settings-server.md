@@ -432,16 +432,16 @@ owner-only approval, plan-mode refusal, and secret redaction intact:
    settings' revision. `list_skills` and `GET /_t3flare/settings/api/skills` report the `skills` revision, and
    `change_skills` checks and bumps only the `skills` revision; Environment setting changes never contend with skill
    changes.
-2. **Touched scope and secret-safe before-snapshots on `ChangeRecord`.** `t3flare_settings_changes` stores each Open
-   change's exact `touchedKeys` (`env:<key>`, `env:var:<name>`, `ext:<id>`, `ext:<id>.<key>`, `tool:<name>`,
-   `t3:exposure`, `t3:tool:<name>`, `settings-server`, `skill:<name>`, `workspace:<id>`) and canonical `beforeSnapshots`
-   (HMAC fingerprints for secret Variables, never plaintext secrets or sealed ciphertexts), with an idempotent
-   `ALTER TABLE` migration for existing databases.
+2. **Touched scope and secret-safe before-snapshots on `ChangeRecord`.** Each Open change's JSON record in
+   `t3flare_settings_changes` stores its exact `touchedKeys` (`env:<key>`, `env:var:<name>`, `ext:<id>`,
+   `ext:<id>.<key>`, `tool:<name>`, `t3:exposure`, `t3:tools`, `t3:tool:<name>`, `settings-server`, `skill:<name>`,
+   `workspace:<id>`) and canonical `beforeSnapshots` (HMAC fingerprints for secret Variables, never plaintext secrets or
+   sealed ciphertexts), while legacy rows without scope metadata still fall back cleanly to `"moved"`.
 3. **Silent rebase for disjoint pending changes.** When `answerOpenChange` approves a change whose `expectedRevision`
    is behind the entity's current revision, it inspects live state for `record.touchedKeys` only. If none of the touched
-   keys moved, it silently rebases `expectedRevision` to the current revision, merges touched Environment variables onto
-   live variables without clobbering concurrent variable edits, applies cleanly, and records `rebased: true` in the
-   audit entry.
+   keys moved, it silently rebases `expectedRevision` to the current revision, restricts replayed arguments strictly to
+   `record.touchedKeys` (merging only touched Environment variables onto live variables so unchanged fields or
+   concurrent edits are never clobbered), applies cleanly, and records `rebased: true` in the audit entry.
 4. **Overlapping pending change detection, `cancel_change`, and atomic `replacePending`.** When a caller submits a
    write whose touched keys overlap one or more of its own already-open pending changes, unless `replacePending`
    explicitly names those open change IDs, the server returns a structured `conflict` error (`id`, `summary`,

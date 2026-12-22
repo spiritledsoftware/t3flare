@@ -394,7 +394,7 @@ export const RESUME_TOOL: SettingsTool = {
   name: "resume",
   class: "write",
   description:
-    "Answers a change that waits for approval (a write's approval-required result): requestId from that result, and response.action accept (applies it; pass response.content.applyOver: true if the user confirms applying over an out-of-band conflict), decline (refuses it; do not ask again) or cancel (withdraws it). Call it only with the user's answer.",
+    "Answers a change that waits for approval (a write's approval-required result): requestId from that result, and response.action accept (applies it; pass response.content.applyOver: true if the owner confirms applying over an out-of-band conflict), decline (refuses it; do not ask again) or cancel (withdraws it). Call it only with the owner's answer.",
   inputSchema: {
     type: "object",
     required: ["requestId", "response"],

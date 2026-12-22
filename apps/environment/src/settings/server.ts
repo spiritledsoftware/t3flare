@@ -134,7 +134,7 @@ import {
   overlappingKeysOf,
   pendingChangeSummary,
   type PendingOverlap,
-  rebaseEnvironmentArgs,
+  rebaseArgsForTool,
   scopeForEnvironment,
   scopeForExtension,
   scopeForNamedSkill,
@@ -1017,10 +1017,9 @@ export const applyOpenChange = async (
   // So may he have hidden its tool (SPI-1195 review): a hidden tool applies nothing, on either door.
   if (hiddenTools(deps)(record.tool)) return { ok: false, error: HIDDEN_SINCE_REFUSAL(record.tool) };
   const rawArgs = (record.args ?? {}) as Readonly<Record<string, unknown>>;
-  const effectiveArgs =
-    record.tool === "change_environment" && input.rebased === true
-      ? rebaseEnvironmentArgs(rawArgs, record.touchedKeys, deps.ops.store.loadEnvironment())
-      : rawArgs;
+  // Restrict replay to keys checked in `touchedKeys` (and merge touched `env:var:*` entries onto live Variables) so an
+  // unchanged key passed alongside a changed one can never clobber an out-of-band edit or security narrowing (#366).
+  const effectiveArgs = rebaseArgsForTool(record.tool, rawArgs, record.touchedKeys, liveStateOf(deps));
   // A Purge is planned again too: a reference that appeared since the ask refuses it, naming the reference (ADR-0044 §5).
   const planned = await planWrite(deps, record.tool, effectiveArgs);
   if ("refused" in planned) return { ok: false, error: planned.refused };
@@ -1353,7 +1352,7 @@ const overlapConflictAnswer = (
   );
   return written(
     "conflict",
-    `Not changed: this write overlaps ${overlaps.length === 1 ? "an already-open pending change" : `${overlaps.length} already-open pending changes`}:\n${lines.join("\n")}\nOffer the user the choice to cancel the pending change with cancel_change (requestId: ${JSON.stringify(ids[0])}) or replace it by retrying this write with replacePending: ${JSON.stringify(ids)}.`,
+    `Not changed: this write overlaps ${overlaps.length === 1 ? "an already-open pending change" : `${overlaps.length} already-open pending changes`}:\n${lines.join("\n")}\nOffer the owner the choice to cancel the pending change with cancel_change (requestId: ${JSON.stringify(ids[0])}) or replace it by retrying this write with replacePending: ${JSON.stringify(ids)}.`,
     {
       reason: "overlap",
       conflicts: overlaps,
@@ -1369,7 +1368,7 @@ const outOfBandConflictAnswer = (conflict: OutOfBandConflict, error: string): Se
   );
   return written(
     "conflict",
-    `Not applied (change ${conflict.changeId} stays open): ${error}.\n${lines.join("\n")}\nAsk the user whether to dismiss it (decline or cancel) or apply over the current value (resume with response: { action: "accept", content: { applyOver: true } }, or approve on the Change page with applyOver: true).`,
+    `Not applied (change ${conflict.changeId} stays open): ${error}.\n${lines.join("\n")}\nAsk the owner whether to dismiss it (decline or cancel) or apply over the current value (resume with response: { action: "accept", content: { applyOver: true } }, or approve on the Change page with applyOver: true).`,
     {
       reason: conflict.kind,
       changeId: conflict.changeId,
@@ -2440,12 +2439,15 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
     !freeAnswer.isError &&
     freeAnswer.structured?.status === "applied"
   ) {
+    const withdrawn: Array<string> = [];
     for (const oldId of replaceIds) {
-      closeOpenChange(answerDepsOf(deps), oldId, "withdrawn", "agent");
+      if (closeOpenChange(answerDepsOf(deps), oldId, "withdrawn", "agent")?.state === "withdrawn") {
+        withdrawn.push(oldId);
+      }
     }
     return result({
       ...freeAnswer,
-      structured: { ...freeAnswer.structured, replacedPending: replaceIds },
+      ...(withdrawn.length === 0 ? {} : { structured: { ...freeAnswer.structured, replacedPending: withdrawn } }),
     });
   }
   return result(freeAnswer);
@@ -2667,8 +2669,7 @@ export const ownerResume = async (
     return ownerOutcome((await withdrawOwnerChange(deps, target.id, "agent")) ?? outcomeOf(target), target);
   const responseObj = objectArg(args.response);
   const contentObj = objectArg(responseObj?.content);
-  const applyOver =
-    contentObj?.applyOver === true || contentObj?.forceOverlap === true || responseObj?.applyOver === true;
+  const applyOver = contentObj?.applyOver === true || responseObj?.applyOver === true;
   return answerOwnerChange(deps, target, caller, "agent", action, applyOver ? { applyOver: true } : {});
 };
 
