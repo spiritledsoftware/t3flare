@@ -8,7 +8,6 @@
 // Turn limit).
 import {
   type ChatAttachment,
-  type ModelSelection,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
@@ -33,6 +32,7 @@ import {
   type AcpAdapterOptions,
   type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
+import { collectSessionConfigOptionValues, findModelConfigOption } from "@t3tools/provider-acp/server/runtimeModel";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +41,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
 
 import {
   extractClaudeSubagentUpdate,
@@ -299,6 +300,55 @@ export interface AcpFlavorOptions {
   readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
 }
 
+/**
+ * Applies a Claude Code model selection over ACP. Direct Claude CLI sign-in sessions may advertise only family aliases
+ * (`sonnet`, `opus`, `haiku`) while accepting exact bundled catalog IDs (`claude-*`), so those catalog IDs are sent
+ * with `allowUnlistedValue: true` and judged by `claude-agent-acp`. Relay sessions and non-catalog IDs stay gated to
+ * advertised values.
+ */
+const applyClaudeModelSelection = (
+  options: Pick<AcpFlavorOptions, "modelEndpoints" | "directSignedIn" | "version">,
+): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
+  Effect.fn("AcpCliDriver.applyClaudeModelSelection")(function* ({ runtime, startResult, modelSelection }) {
+    const requestedModel = claudeModelId(modelSelection.model, options.modelEndpoints?.(), {
+      directSignedIn: options.directSignedIn?.() === true,
+      ...(options.version === undefined ? {} : { version: options.version }),
+    });
+    if (requestedModel.length === 0) return undefined;
+    const session = yield* CliSpawn;
+    const allowUnlistedValue =
+      session?.directCliSignIn === true && isClaudeVersionedModel(requestedModel, options.version);
+    const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
+    if (modelOption !== undefined) {
+      const isListed = collectSessionConfigOptionValues(modelOption).includes(requestedModel);
+      if (!isListed && !allowUnlistedValue) {
+        if (requestedModel === "default" || requestedModel === "auto") return undefined;
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+          "The requested model is not available in this session.",
+        );
+      }
+      yield* runtime.setConfigOption(modelOption.id, requestedModel, {
+        allowUnlistedValue: !isListed && allowUnlistedValue,
+      });
+      return requestedModel;
+    }
+    const modelState = startResult.sessionSetupResult.models;
+    if (modelState != null) {
+      const isListed = modelState.availableModels.some((entry) => entry.modelId === requestedModel);
+      if (!isListed && !allowUnlistedValue) {
+        if (requestedModel === "default" || requestedModel === "auto") return undefined;
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+          "The requested model is not available in this session.",
+        );
+      }
+      if (modelState.currentModelId !== requestedModel) {
+        yield* runtime.setSessionModel(requestedModel);
+      }
+      return requestedModel;
+    }
+    return undefined;
+  });
+
 /** The flavor: plan §3.2's table, back to t3's own modes (owner, 2026-11-12). Every runtime is wrapped (`guardedRuntime`). */
 export const acpFlavor = (
   cli: AcpCli,
@@ -364,16 +414,7 @@ export const acpFlavor = (
   extractSubagentSessionEvent: extractAcpSubagentSessionEvent,
   ...(cli === "claude"
     ? {
-        // Claude ACP advertises family aliases but accepts exact IDs. Only an explicit direct catalog choice can
-        // go beyond those advertised values.
-        canSetUnlistedModel: (model: string, selection: ModelSelection) =>
-          Effect.map(
-            CliSpawn,
-            (session) =>
-              session?.directCliSignIn === true &&
-              selection.model === model &&
-              isClaudeVersionedModel(model, options.version),
-          ),
+        applyModelSelection: applyClaudeModelSelection(options),
         extractSubagentUpdate: extractClaudeSubagentUpdate,
         isProvisionalSubagentTool: isClaudeProvisionalSubagentTool,
       }

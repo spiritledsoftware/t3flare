@@ -18,10 +18,9 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
 import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts";
@@ -147,7 +146,6 @@ const makeHarness = Effect.fn("makeHarness")(function* (
   cli: AcpCli,
   build: (cwd: string) => Script,
   options: {
-    readonly makeAdapter?: typeof makeAcpAdapter;
     readonly flavor?: Pick<AcpFlavorOptions, "directSignedIn" | "version">;
   } = {},
 ) {
@@ -186,7 +184,7 @@ const makeHarness = Effect.fn("makeHarness")(function* (
   });
   const driver = ProviderDriverKind.make(cli === "claude" ? "claudeAgent" : "opencode");
   const instanceId = ProviderInstanceId.make(cli === "claude" ? "claudeAgent" : "opencode");
-  const adapter = yield* (options.makeAdapter ?? makeAcpAdapter)({
+  const adapter = yield* makeAcpAdapter({
     instanceId,
     flavor: acpFlavor(cli, driver, { ...options.flavor, spawn }),
     selfInvocation: { command: "none", entrypoint: undefined },
@@ -259,41 +257,6 @@ describe("Claude Code's direct ACP model IDs", () => {
   const SONNET = "claude-sonnet-5-5";
   const OPUS = "claude-opus-5-5";
   const HAIKU = "claude-haiku-5-5";
-  let makePatchedAdapter: typeof makeAcpAdapter;
-
-  beforeAll(async () => {
-    // Vitest loads the pinned source. Materialize the same adapter the Worker bundles.
-    const t3 = path.resolve(import.meta.dirname, "../../../t3code");
-    const packageRoot = path.join(t3, "packages/provider-acp");
-    const relative = "packages/provider-acp/src/server/adapter.ts";
-    const original = path.join(t3, relative);
-    const patch = path.resolve(
-      import.meta.dirname,
-      "../../../patches/0012-claude-over-acp-accepts-exact-model-ids.patch",
-    );
-    const dist = path.resolve(import.meta.dirname, "../dist");
-    fs.mkdirSync(dist, { recursive: true });
-    const work = fs.mkdtempSync(path.join(dist, "patch-0012-"));
-    try {
-      const file = path.join(work, relative);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.copyFileSync(original, file);
-      execFileSync("git", ["init", "-q", work]);
-      execFileSync("git", ["apply", patch], { cwd: work });
-      fs.symlinkSync(path.join(packageRoot, "node_modules"), path.join(work, "node_modules"), "dir");
-      const source = fs
-        .readFileSync(file, "utf8")
-        .replace(
-          /from "(\.\.?\/[^"]+)"/g,
-          (_, specifier: string) => `from ${JSON.stringify(path.resolve(path.dirname(original), specifier))}`,
-        );
-      fs.writeFileSync(file, source);
-      makePatchedAdapter = ((await import(/* @vite-ignore */ file)) as { makeAcpAdapter: typeof makeAcpAdapter })
-        .makeAcpAdapter;
-    } finally {
-      fs.rmSync(work, { recursive: true, force: true });
-    }
-  });
 
   const script = (): Script => {
     const sessionNew = CLAUDE.sessionNew();
@@ -318,7 +281,6 @@ describe("Claude Code's direct ACP model IDs", () => {
 
   const setup = Effect.fn("setupDirectClaude")(function* (model: string, directCliSignIn: boolean, version?: string) {
     const { adapter, instanceId, cwd, agentLog } = yield* makeHarness("claude", script, {
-      makeAdapter: makePatchedAdapter,
       flavor: { directSignedIn: () => true, ...(version === undefined ? {} : { version }) },
     });
     const threadId = ThreadId.make("claude-model");
@@ -389,7 +351,7 @@ describe("Claude Code's direct ACP model IDs", () => {
     { model: SONNET, direct: false, outcome: "Failure" },
     { model: SONNET, direct: true, version: "2.1.0", outcome: "Failure" },
     { model: "claude-unknown-model", direct: true, outcome: "Failure" },
-    { model: "anthropic/unknown", direct: true, outcome: "Failure" },
+    { model: "deleted/claude-sonnet-5-5", direct: true, outcome: "Failure" },
     { model: "default", direct: true, outcome: "Success" },
   ])("keeps normal validation for $model (direct=$direct, version=$version)", ({ model, direct, version, outcome }) =>
     test(
