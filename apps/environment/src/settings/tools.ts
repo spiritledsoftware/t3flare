@@ -41,7 +41,7 @@ const SECRET_REF_NOTE =
  * Instructions for callers of the Settings Streamable HTTP MCP endpoint (`/_t3flare/mcp` and `/mcp/up/settings`).
  */
 export const settingsOwnerInstructions = (): string =>
-  `${SETTINGS_SCOPE} Every settings write names the expectedRevision it read. ${PURGE_NOTE} ${SECRET_REF_NOTE} A change that narrows what agents have or can do applies at once in every mode outside plan (and for Owner clients); one that widens it waits for the owner's approval in the configured elicitation mode. Do not repeat a declined change against the same settings; once they have moved, it may be asked again.`;
+  `${SETTINGS_SCOPE} Every settings write names the expectedRevision it read (Harness, Environment, and Environment skills each keep an independent revision). ${PURGE_NOTE} ${SECRET_REF_NOTE} A change that narrows what agents have or can do applies at once in every mode outside plan (and for Owner clients); one that widens it waits for the owner's approval in the configured elicitation mode. Disjoint pending changes can wait concurrently and rebase cleanly on approval. If a write overlaps one of your open pending changes, offer the owner to cancel the pending change with cancel_change or replace it by retrying with replacePending. Do not repeat a declined change against the same settings; once they have moved, it may be asked again.`;
 
 /**
  * What a caller is told besides, by its Elicitation mode (plan D12): the mode the owner set on the
@@ -58,10 +58,10 @@ export const OWNER_MODE_INSTRUCTIONS = {
 const ASKED_NOTE =
   "Changes that widen what agents have or can do (the Change tier `asked`) wait for the owner's approval before they apply; turning things down is `free`.";
 
-const expectedRevision = (entity: string) => ({
+const expectedRevision = (entity: string, reader = "get_settings") => ({
   type: "integer",
   minimum: 0,
-  description: `The ${entity} revision you read (get_settings or a write's result); a moved one is refused with the current revision.`,
+  description: `The ${entity} revision you read (${reader} or a write's result); a moved one is refused with the current revision.`,
 });
 
 /** JSON Schema for a one-use T3 Code `secretRef` value (with optional `prefix` prepended server-side). */
@@ -81,6 +81,13 @@ const SECRET_REF_SCHEMA = {
   },
   additionalProperties: false,
 } as const;
+
+const replacePending = {
+  type: "array",
+  items: { type: "string" },
+  description:
+    "Optional open pending change id(s) of yours (chg_…) to atomically withdraw and replace when this write overlaps them.",
+};
 
 /** One setting's schema as JSON Schema. */
 const fieldJson = (schema: EnvironmentFieldSchema): Record<string, unknown> => {
@@ -178,7 +185,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
     name: "list_skills",
     class: "read",
     description:
-      "Lists the Environment skills with the Environment revision. Name a skill to read its SKILL.md and its files.",
+      "Lists the Environment skills with the Environment skills revision (independent of Environment settings). Name a skill to read its SKILL.md and its files.",
     inputSchema: { type: "object", properties: { name: { type: "string" } }, additionalProperties: false },
   },
   {
@@ -246,6 +253,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
           description:
             "Some of the extension's settings, by name; get_settings lists each one's limits. Secret extension settings accept { secretRef, prefix? } from request_secret or a direct string value.",
         },
+        replacePending,
       },
       additionalProperties: false,
     },
@@ -275,6 +283,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
           },
           additionalProperties: false,
         },
+        replacePending,
       },
       additionalProperties: false,
     },
@@ -298,6 +307,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
           ),
           additionalProperties: false,
         },
+        replacePending,
       },
       additionalProperties: false,
     },
@@ -305,17 +315,32 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
   {
     name: "change_skills",
     class: "write",
-    description: `Changes the Environment skills (their revision is the Environment settings'): op install (source, the previewed 40-hex commit, folders), update (name, commit from check_skill_updates), enable, disable or remove (name). ${ASKED_NOTE}`,
+    description: `Changes the Environment skills (using their own revision from list_skills, independent of Environment settings): op install (source, the previewed 40-hex commit, folders), update (name, commit from check_skill_updates), enable, disable or remove (name). ${ASKED_NOTE}`,
     inputSchema: {
       type: "object",
       required: ["expectedRevision", "op"],
       properties: {
-        expectedRevision: expectedRevision("Environment"),
+        expectedRevision: expectedRevision("Environment skills", "list_skills"),
         op: { type: "string", enum: ["install", "update", "enable", "disable", "remove"] },
         source: { type: "string" },
         commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         folders: { type: "array", items: { type: "string" } },
         name: { type: "string" },
+        replacePending,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cancel_change",
+    class: "write",
+    description:
+      "Withdraws an open pending settings change of yours (for example, to resolve an overlap conflict before submitting a new change). Pass requestId (or changeId).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        requestId: { type: "string", description: "The pending change's id (chg_…)." },
+        changeId: { type: "string", description: "Alias for requestId (chg_…)." },
       },
       additionalProperties: false,
     },
@@ -369,7 +394,7 @@ export const RESUME_TOOL: SettingsTool = {
   name: "resume",
   class: "write",
   description:
-    "Answers a change that waits for approval (a write's approval-required result): requestId from that result, and response.action accept (applies it), decline (refuses it; do not ask again) or cancel (withdraws it). Call it only with the user's answer.",
+    "Answers a change that waits for approval (a write's approval-required result): requestId from that result, and response.action accept (applies it; pass response.content.applyOver: true if the user confirms applying over an out-of-band conflict), decline (refuses it; do not ask again) or cancel (withdraws it). Call it only with the user's answer.",
   inputSchema: {
     type: "object",
     required: ["requestId", "response"],
@@ -378,7 +403,15 @@ export const RESUME_TOOL: SettingsTool = {
       response: {
         type: "object",
         required: ["action"],
-        properties: { action: { enum: ["accept", "decline", "cancel"] }, content: { type: "object" } },
+        properties: {
+          action: { enum: ["accept", "decline", "cancel"] },
+          content: {
+            type: "object",
+            properties: {
+              applyOver: { type: "boolean" },
+            },
+          },
+        },
       },
     },
   },

@@ -210,7 +210,7 @@ export const renderChangePage = (
       ? ["Bound to", "nothing referencing it when it is approved: read again then"]
       : [
           "Revision",
-          `${view?.entity === "environment" ? "Environment" : "Harness"} settings at ${record.expectedRevision ?? "?"}`,
+          `${view?.entity === "skills" ? "Environment skills" : view?.entity === "environment" ? "Environment settings" : "Harness settings"} at ${record.expectedRevision ?? "?"}`,
         ],
     ["Asked at", time(record.createdAt)],
     ...(open

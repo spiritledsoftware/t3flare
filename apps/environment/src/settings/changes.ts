@@ -144,6 +144,12 @@ export interface ChangeRecord {
    * after, not after its expiry, which is a week out. Absent (a row from before): its expiry.
    */
   readonly applyingAt?: number;
+  /** Exact keys/items touched by this change (#366), e.g. `env:containerSize`, `env:var:FOO`, `ext:advisor`, `tool:web_search`, `skill:my-skill`. */
+  readonly touchedKeys?: ReadonlyArray<string>;
+  /** Canonical before-values (or HMAC fingerprints for secrets; never plaintext secrets) for each key in `touchedKeys` (#366). */
+  readonly beforeSnapshots?: Readonly<Record<string, unknown>>;
+  /** Canonical proposed values (or HMAC fingerprints for secrets; never plaintext secrets) for each key in `touchedKeys` (#366). */
+  readonly proposedSnapshots?: Readonly<Record<string, unknown>>;
   readonly state: ChangeState;
   /** `cut`: a `native` stream the client ended unanswered withdrew it (plan D12). */
   readonly closed?: {
@@ -152,6 +158,9 @@ export interface ChangeRecord {
     readonly revision?: number;
     readonly error?: string;
     readonly cut?: true;
+    readonly rebased?: true;
+    readonly rebasedFrom?: number;
+    readonly appliedOver?: true;
   };
 }
 
@@ -309,6 +318,9 @@ export const closedLine = (record: ChangeRecord): Record<string, unknown> => ({
   ...(record.closed?.revision === undefined ? {} : { revision: record.closed.revision }),
   ...(record.closed?.error === undefined ? {} : { error: scrubUrls(record.closed.error) }),
   ...(record.closed?.cut === true ? { cut: true } : {}),
+  ...(record.closed?.rebased === true ? { rebased: true } : {}),
+  ...(record.closed?.rebasedFrom === undefined ? {} : { rebasedFrom: record.closed.rebasedFrom }),
+  ...(record.closed?.appliedOver === true ? { appliedOver: true } : {}),
 });
 
 /** How the changes table runs: its clock, its log, how long an asked change waits, and the Settings server's limits. */
@@ -342,7 +354,7 @@ export const settingsChanges = (
     const record = fitChangeRecord(whole);
     if (record === undefined) throw new Error("the change's record does not fit one row");
     sql.exec(
-      `INSERT OR REPLACE INTO ${CHANGES_TABLE} (id, caller_key, hash, state, created_at, closed_at, record) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO ${CHANGES_TABLE} (id, caller_key, hash, state, created_at, closed_at, record, touched_keys, before_snapshots) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       record.id,
       capKeyOf(record.caller.door, record.caller.key),
       record.hash,
@@ -350,6 +362,8 @@ export const settingsChanges = (
       record.createdAt,
       record.closed?.at ?? null,
       JSON.stringify(record),
+      record.touchedKeys === undefined ? null : JSON.stringify(record.touchedKeys),
+      record.beforeSnapshots === undefined ? null : JSON.stringify(record.beforeSnapshots),
     );
   };
   const rows = (where: string, ...params: Array<unknown>): Array<ChangeRecord> =>
@@ -372,8 +386,17 @@ export const settingsChanges = (
   const prepare = () => {
     if (!ready) {
       sql.exec(
-        `CREATE TABLE IF NOT EXISTS ${CHANGES_TABLE} (id TEXT PRIMARY KEY, caller_key TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, record TEXT NOT NULL)`,
+        `CREATE TABLE IF NOT EXISTS ${CHANGES_TABLE} (id TEXT PRIMARY KEY, caller_key TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, record TEXT NOT NULL, touched_keys TEXT, before_snapshots TEXT)`,
       );
+      // Safe idempotent migration for existing DO SQLite tables created before #366.
+      const columns = new Set(
+        sql
+          .exec<{ name: string }>(`PRAGMA table_info(${CHANGES_TABLE})`)
+          .toArray()
+          .map((row) => String(row.name)),
+      );
+      if (!columns.has("touched_keys")) sql.exec(`ALTER TABLE ${CHANGES_TABLE} ADD COLUMN touched_keys TEXT`);
+      if (!columns.has("before_snapshots")) sql.exec(`ALTER TABLE ${CHANGES_TABLE} ADD COLUMN before_snapshots TEXT`);
       sql.exec(`CREATE INDEX IF NOT EXISTS ${CHANGES_TABLE}_caller ON ${CHANGES_TABLE} (caller_key, state, closed_at)`);
       sql.exec(`CREATE INDEX IF NOT EXISTS ${CHANGES_TABLE}_hash ON ${CHANGES_TABLE} (hash)`);
       sql.exec(

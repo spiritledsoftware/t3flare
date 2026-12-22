@@ -29,6 +29,7 @@ import {
   type SettingsChanges,
   strikeWindowMs,
 } from "./changes.ts";
+import type { MovedKeyConflict, OutOfBandConflict } from "./scope.ts";
 import { MAX_BLOB_READS } from "../skills/checks.ts";
 
 /** A closed change's outcome, as a held call and an answerer read it. Never an authorization URL. */
@@ -37,6 +38,9 @@ export interface ChangeOutcome {
   readonly revision?: number;
   readonly error?: string;
   readonly by?: ClosedBy;
+  readonly rebased?: true;
+  readonly rebasedFrom?: number;
+  readonly appliedOver?: true;
 }
 
 /** A cap's refusal: why, in words for the agent, and the open change it names when one is open. */
@@ -63,10 +67,14 @@ export const capRefusal = (
   openList?: string,
   limits: SettingsServerLimits = changes.limits(),
   revisionOf?: (entity: ChangeRecord["entity"]) => number,
+  excludingIds?: ReadonlySet<string>,
 ): CapRefusal | undefined => {
   const capKey = capKeyOf(caller.door, caller.key);
   const perCaller = caller.door === "own" ? limits.openPerThread : limits.openPerOwner;
-  const mine = perCaller === 0 ? [] : changes.openBy(capKey);
+  const mine =
+    perCaller === 0
+      ? []
+      : changes.openBy(capKey).filter((record) => excludingIds === undefined || !excludingIds.has(record.id));
   if (perCaller !== 0 && mine.length >= perCaller) {
     const [first] = mine;
     return {
@@ -181,6 +189,9 @@ export const outcomeOf = (record: ChangeRecord): ChangeOutcome => ({
   ...(record.closed?.revision === undefined ? {} : { revision: record.closed.revision }),
   ...(record.closed?.error === undefined ? {} : { error: record.closed.error }),
   ...(record.closed?.by === undefined ? {} : { by: record.closed.by }),
+  ...(record.closed?.rebased === true ? { rebased: true as const } : {}),
+  ...(record.closed?.rebasedFrom === undefined ? {} : { rebasedFrom: record.closed.rebasedFrom }),
+  ...(record.closed?.appliedOver === true ? { appliedOver: true as const } : {}),
 });
 
 // ── Answers ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -195,9 +206,11 @@ export type Answerer =
 export interface AnswerInput {
   readonly by: AnsweredBy;
   readonly answerer: Answerer;
-  readonly action: "approve" | "decline";
+  readonly action: "approve" | "decline" | "withdraw";
   /** A header value typed on the Change page (plan D10): straight to the secret store, never kept or logged. */
   readonly secret?: string;
+  /** When true, explicitly apply over out-of-band edits to touched keys (#366). */
+  readonly applyOver?: boolean;
 }
 
 /** What applying an Open change answered. `authorizationUrl` is a sign-in's, for the page's own response only. */
@@ -210,10 +223,21 @@ export interface AnswerDeps {
   readonly now: () => number;
   /** The entity's current revision. */
   readonly revisionOf: (entity: ChangeRecord["entity"]) => number;
-  /** Applies the change through the ops with its expected revision. */
+  /**
+   * Synchronously inspects `record.touchedKeys` against live state (#366). Returns `undefined` for legacy rows without
+   * scope metadata, an empty array when all touched keys are unchanged (safe to silently rebase), or the redacted
+   * moved-key conflicts.
+   */
+  readonly inspectConflicts?: (record: ChangeRecord) => ReadonlyArray<MovedKeyConflict> | undefined;
+  /** Applies the change through the ops with its (possibly rebased) expected revision. */
   readonly apply: (
     record: ChangeRecord,
-    input: { readonly by: AnsweredBy; readonly secret?: string },
+    input: {
+      readonly by: AnsweredBy;
+      readonly secret?: string;
+      readonly rebased?: true;
+      readonly appliedOver?: true;
+    },
   ) => Promise<ApplyResult>;
   readonly log?: (event: Record<string, unknown>) => void;
   /** Told each close after its waiters are settled, with the closed state (SPI-1404). A throw is logged, never raised. */
@@ -222,12 +246,13 @@ export interface AnswerDeps {
 
 export type AnswerResult =
   | { readonly ok: true; readonly outcome: ChangeOutcome; readonly authorizationUrl?: string }
-  /** Refused: nothing changed. `closed` is the change's outcome when it was already closed. */
+  /** Refused: nothing changed. `closed` is the change's outcome when already closed; `conflict` when touched keys moved out-of-band (#366). */
   | {
       readonly ok: false;
       readonly status: 400 | 403 | 404 | 409;
       readonly error: string;
       readonly closed?: ChangeOutcome;
+      readonly conflict?: OutOfBandConflict;
     };
 
 /** Why `answer` may not answer `record` (plan D8's table), or undefined. */
@@ -313,25 +338,58 @@ export const answerOpenChange = async (deps: AnswerDeps, id: string, answer: Ans
   if (problem !== undefined)
     return { ok: false, status: problem.startsWith("this change needs") ? 400 : 403, error: problem };
   const now = deps.now();
-  if (answer.action === "decline") {
-    const outcome = closeAs(deps, record, ["open"], "declined", { at: now, by: answer.by });
+  if (answer.action === "decline" || answer.action === "withdraw") {
+    const state = answer.action === "decline" ? "declined" : "withdrawn";
+    const outcome = closeAs(deps, record, ["open"], state, { at: now, by: answer.by });
     return outcome === undefined
       ? { ok: false, status: 409, error: "this change was answered first elsewhere" }
       : { ok: true, outcome };
   }
+  const conflictError = (conflicts: ReadonlyArray<MovedKeyConflict>, currentRevision: number): AnswerResult => ({
+    ok: false,
+    status: 409,
+    error: `${conflicts.length === 1 ? "1 touched setting" : `${conflicts.length} touched settings`} changed since this change was asked: ${conflicts.map((entry) => entry.key).join(", ")}`,
+    conflict: {
+      kind: "out-of-band",
+      changeId: record.id,
+      entity: record.entity,
+      expectedRevision: record.expectedRevision ?? 0,
+      currentRevision,
+      conflicts,
+    },
+  });
   const current = deps.revisionOf(record.entity);
+  let effectiveExpected = record.expectedRevision;
+  let rebased = false;
+  let appliedOver = false;
   if (current !== record.expectedRevision) {
-    const outcome = closeAs(deps, record, ["open"], "moved", {
-      at: now,
-      by: answer.by,
-      revision: current,
-      error: `the settings moved to revision ${current} since it was asked`,
-    });
-    return outcome === undefined
-      ? { ok: false, status: 409, error: "this change was answered first elsewhere" }
-      : { ok: true, outcome };
+    const conflicts = deps.inspectConflicts?.(record);
+    if (conflicts === undefined) {
+      // Legacy record without touched-key scope metadata: keep previous moved-revision refusal.
+      const outcome = closeAs(deps, record, ["open"], "moved", {
+        at: now,
+        by: answer.by,
+        revision: current,
+        error: `the settings moved to revision ${current} since it was asked`,
+      });
+      return outcome === undefined
+        ? { ok: false, status: 409, error: "this change was answered first elsewhere" }
+        : { ok: true, outcome };
+    }
+    if (conflicts.length > 0 && answer.applyOver !== true) {
+      // Out-of-band conflict (#366): keep the change `open` and return the exact moved-key diff.
+      return conflictError(conflicts, current);
+    }
+    effectiveExpected = current;
+    rebased = true;
+    if (conflicts.length > 0) appliedOver = true;
   }
-  const applying: ChangeRecord = { ...record, state: "applying", applyingAt: now };
+  const applying: ChangeRecord = {
+    ...record,
+    state: "applying",
+    applyingAt: now,
+    ...(effectiveExpected === undefined ? {} : { expectedRevision: effectiveExpected }),
+  };
   if (!deps.changes.replace(id, ["open"], applying))
     return { ok: false, status: 409, error: "this change was answered first elsewhere" };
   let applied: ApplyResult;
@@ -339,13 +397,39 @@ export const answerOpenChange = async (deps: AnswerDeps, id: string, answer: Ans
     applied = await deps.apply(applying, {
       by: answer.by,
       ...(answer.secret === undefined ? {} : { secret: answer.secret }),
+      ...(rebased ? { rebased: true as const } : {}),
+      ...(appliedOver ? { appliedOver: true as const } : {}),
     });
   } catch (error) {
     applied = { ok: false, error: String(error) };
   }
   const at = deps.now();
+  if (
+    !applied.ok &&
+    applied.moved !== undefined &&
+    deps.inspectConflicts !== undefined &&
+    record.touchedKeys !== undefined
+  ) {
+    // Another change landed while this async apply ran: revert to `open` instead of permanently bricking it.
+    const reverted = deps.changes.replace(id, ["applying"], record);
+    if (reverted) {
+      const conflicts = deps.inspectConflicts(record) ?? [];
+      if (conflicts.length > 0) return conflictError(conflicts, applied.moved);
+      return {
+        ok: false,
+        status: 409,
+        error: `another change completed concurrently (revision ${applied.moved}); approve again to rebase`,
+      };
+    }
+  }
   const outcome = applied.ok
-    ? closeAs(deps, applying, ["applying"], "applied", { at, by: answer.by, revision: applied.revision })
+    ? closeAs(deps, applying, ["applying"], "applied", {
+        at,
+        by: answer.by,
+        revision: applied.revision,
+        ...(rebased ? { rebased: true as const, rebasedFrom: record.expectedRevision } : {}),
+        ...(appliedOver ? { appliedOver: true as const } : {}),
+      })
     : applied.moved !== undefined
       ? closeAs(deps, applying, ["applying"], "moved", {
           at,
@@ -437,11 +521,19 @@ export const closeOrSettle = async (
 };
 
 /** An Open change as a caller's `get_status` lists it and the panel's Open changes list shows it: never a secret. */
-export const openChangeSummary = (record: ChangeRecord, url: string | undefined) => ({
+export const openChangeSummary = (
+  record: ChangeRecord,
+  url: string | undefined,
+  conflicts?: ReadonlyArray<MovedKeyConflict>,
+) => ({
   changeId: record.id,
+  entity: record.entity,
+  ...(record.expectedRevision === undefined ? {} : { expectedRevision: record.expectedRevision }),
   tool: record.tool,
   subject: record.shown?.subject ?? record.entity,
   reasons: record.shown?.reasons ?? [],
+  ...(record.touchedKeys === undefined ? {} : { touchedKeys: record.touchedKeys }),
+  ...(conflicts !== undefined && conflicts.length > 0 ? { conflicts } : {}),
   state: record.state,
   mode: record.mode ?? null,
   ...(record.needsPage === undefined ? {} : { needsPage: record.needsPage }),
@@ -461,6 +553,8 @@ export interface ChangesApi {
   readonly get: (id: string) => ChangeRecord | undefined;
   /** The page's answer, by the identity the panel admitted. */
   readonly answer: (id: string, input: Omit<AnswerInput, "by">) => Promise<AnswerResult>;
+  /** Current out-of-band conflicts for an open change against live state (#366). */
+  readonly conflictsOf?: (record: ChangeRecord) => ReadonlyArray<MovedKeyConflict> | undefined;
   /** How long a closed change is kept (`SettingsChanges.keptMs`, SPI-1316): the gone page names it. */
   readonly keptMs: () => number;
 }

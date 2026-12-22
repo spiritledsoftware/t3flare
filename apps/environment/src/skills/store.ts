@@ -1,13 +1,14 @@
 // @effect-diagnostics globalConsole:off
 // The Environment skills the Environment DO keeps (SPI-1148, ADR-0033): one row per Skill (its Skill source, commit,
-// digest, switch and agent scope, #362), one row per file (its text, GitHub's blob SHA, its size and SHA-256), and the
-// hash of the enabled set's mounted view, projected per agent. Part of the Environment settings entity (ADR-0032):
-// every change bumps that entity's revision and is audited with `entity: "environment"`, never with file content.
+// digest, switch and agent scope, #362), one row per file (its text, GitHub's blob SHA, its size and SHA-256), the hash
+// of the enabled set's mounted view (projected per agent), and its own durable revision counter in
+// `t3flare_env_skill_meta` (#366), independent of the Environment settings' revision. Every change bumps only the skills
+// revision and is audited with `entity: "skills"`, never with file content.
 //
-// A change is one synchronous block (`transactionSync`): the revision is checked unmoved, the limits are checked against
-// the rows as they are, then the rows, the set's hash, the revision and the audit entry are written. The set's hash is
-// made before it, from the files' SHA-256s (no content read), against the revision read then; a moved revision makes it
-// again. So two installs cannot interleave.
+// A change is one synchronous block (`transactionSync`): the skills revision is checked unmoved, the limits are checked
+// against the rows as they are, then the rows, the set's hash, the skills revision and the audit entry are written.
+// The set's hash is made before it, from the files' SHA-256s (no content read), against the revision read then; a moved
+// revision makes it again. So two installs cannot interleave.
 import * as NodeCrypto from "node:crypto";
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 import {
@@ -88,7 +89,7 @@ export type ChangeAnswer =
       readonly revision: number;
       readonly hash: string;
     }
-  /** `moved`: the change named the revision it expected and the Environment settings are at `revision` (plan D15). */
+  /** `moved`: the change named the revision it expected and the Environment skills are at `revision` (plan D15, #366). */
   | { readonly ok: false; readonly error: string; readonly moved?: { readonly revision: number } };
 
 /** A Workspace that refused or could not mount a set (plan §4.5). */
@@ -260,6 +261,13 @@ export const skillStore = (options: SkillStoreOptions) => {
     const [row] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash'").toArray();
     return row === undefined ? EMPTY_SKILL_SET_HASH : str(row.value);
   };
+  /** The Environment skills' own durable revision counter (#366), independent of Environment settings; starts at 0. */
+  const revision = (): number => {
+    const [row] = sql.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'revision'").toArray();
+    if (row === undefined) return 0;
+    const parsed = Number(str(row.value));
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  };
 
   /**
    * The enabled, in-scope skills' files' SHA-256s by their path under the mount (#362: `<agent>/<name>/<path>`, one
@@ -310,7 +318,7 @@ export const skillStore = (options: SkillStoreOptions) => {
         before.ref === source.ref &&
         sameScope(before.agents, change.agents)
       ) {
-        return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
+        return { ok: true, action: "unchanged", revision: revision(), hash: hash() };
       }
       const problem = setProblem(
         list().map((row) => ({ name: row.name, bytes: row.bytes })),
@@ -359,13 +367,13 @@ export const skillStore = (options: SkillStoreOptions) => {
       if (before === undefined) return { ok: false, error: `no Environment skill is named ${change.name}` };
       if (change.kind === "enable") {
         if (before.enabled === change.enabled)
-          return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
+          return { ok: true, action: "unchanged", revision: revision(), hash: hash() };
         sql.exec("UPDATE t3flare_env_skills SET enabled = ? WHERE name = ?", change.enabled ? 1 : 0, change.name);
         action = change.enabled ? "skill-enable" : "skill-disable";
       } else {
         // #362: an installed skill's agent scope, which the set's hash covers, so every Workspace remounts at once.
         if (sameScope(before.agents, change.agents))
-          return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
+          return { ok: true, action: "unchanged", revision: revision(), hash: hash() };
         sql.exec("UPDATE t3flare_env_skills SET agents = ? WHERE name = ?", scopeToDb(change.agents), change.name);
         action = "skill-scope";
       }
@@ -379,13 +387,15 @@ export const skillStore = (options: SkillStoreOptions) => {
       HASH_VERSION_KEY,
       HASH_VERSION,
     );
-    const environment = harness.loadEnvironment();
-    const revision = environment.revision + 1;
-    harness.saveEnvironment({ ...environment, revision });
+    const nextRevision = revision() + 1;
+    sql.exec(
+      "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('revision', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      String(nextRevision),
+    );
     const name = change.kind === "install" ? change.skill.name : change.name;
     const entry: AuditEntry = {
       ...actor,
-      entity: "environment",
+      entity: "skills",
       at,
       action,
       target: name,
@@ -393,7 +403,7 @@ export const skillStore = (options: SkillStoreOptions) => {
       after: auditView(get(name)),
     };
     harness.audit(entry);
-    return { ok: true, action, revision, hash: next };
+    return { ok: true, action, revision: nextRevision, hash: next };
   };
 
   return {
@@ -403,6 +413,8 @@ export const skillStore = (options: SkillStoreOptions) => {
     content,
     /** The enabled set's hash: what a turn carries (plan §4.2). */
     hash,
+    /** The Environment skills' own durable revision counter (#366), separate from Environment settings. */
+    revision,
     /** The enabled set with every file's text, keyed `<name>/<path>`, and each skill's scope (#362): what a Workspace takes. */
     set: (): SkillSet => {
       const files: Record<string, string> = {};
@@ -448,28 +460,28 @@ export const skillStore = (options: SkillStoreOptions) => {
           ? { ...change, agents: normalizeSkillAgentScope(change.agents) }
           : change;
       if (expectedRevision !== undefined) {
-        const moved = (revision: number): ChangeAnswer => ({
+        const moved = (current: number): ChangeAnswer => ({
           ok: false,
-          error: `the Environment settings are at revision ${revision}, not ${expectedRevision}; read them again`,
-          moved: { revision },
+          error: `the Environment skills are at revision ${current}, not ${expectedRevision}; read them again`,
+          moved: { revision: current },
         });
-        const now = harness.loadEnvironment().revision;
+        const now = revision();
         if (now !== expectedRevision) return moved(now);
         const next = await skillSetHash({}, digestsAfter(scoped));
         return options.transactionSync(() => {
-          const revision = harness.loadEnvironment().revision;
-          return revision === expectedRevision ? write(scoped, next, actor, at) : moved(revision);
+          const current = revision();
+          return current === expectedRevision ? write(scoped, next, actor, at) : moved(current);
         });
       }
       for (let attempt = 0; attempt < 3; attempt++) {
-        const revision = harness.loadEnvironment().revision;
+        const current = revision();
         const next = await skillSetHash({}, digestsAfter(scoped));
         const answer = options.transactionSync(() =>
-          harness.loadEnvironment().revision === revision ? write(scoped, next, actor, at) : undefined,
+          revision() === current ? write(scoped, next, actor, at) : undefined,
         );
         if (answer !== undefined) return answer;
       }
-      return { ok: false, error: "the Environment settings kept changing while this change was made; try again" };
+      return { ok: false, error: "the Environment skills kept changing while this change was made; try again" };
     },
     /** A Workspace that refused or could not mount the set `hash` (plan §4.5): kept until it takes one. */
     noteRefusal: (refusal: SkillSetRefusal): void => {

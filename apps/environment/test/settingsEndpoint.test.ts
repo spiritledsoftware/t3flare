@@ -386,7 +386,7 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
           "tools/call",
           {
             name: "change_skills",
-            arguments: { expectedRevision: 2, op: "install", source: "o/r", commit, folders: ["skills/alpha"] },
+            arguments: { expectedRevision: 0, op: "install", source: "o/r", commit, folders: ["skills/alpha"] },
           },
           { query: "?elicitation_mode=model", id: 6 },
         ),
@@ -518,7 +518,7 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
       await endpoint(
         modern("tools/call", {
           name: "change_environment",
-          arguments: { expectedRevision: 0, settings: { containerBudget: 5 } },
+          arguments: { expectedRevision: 0, settings: { containerSize: "standard-4" } },
         }),
       ),
     );
@@ -534,7 +534,7 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
       await endpoint(
         modern("tools/call", {
           name: "change_environment",
-          arguments: { expectedRevision: 0, settings: { containerBudget: 5 } },
+          arguments: { expectedRevision: 0, settings: { containerSize: "standard-4" } },
         }),
       ),
     );
@@ -549,7 +549,7 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
           "tools/call",
           {
             name: "change_environment",
-            arguments: { expectedRevision: 0, settings: { containerBudget: 5 } },
+            arguments: { expectedRevision: 0, settings: { containerSize: "standard-4" } },
           },
           { query: "?elicitation_mode=model" },
         ),

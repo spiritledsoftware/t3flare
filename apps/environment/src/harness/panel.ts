@@ -262,6 +262,7 @@ export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills">) => {
     "last taken by a Session (revision)": read?.revision ?? null,
     "last taken by a Session (at)": read === undefined ? null : new Date(read.at).toISOString(),
     "Environment settings revision": deps.store.loadEnvironment().revision,
+    ...(deps.skills === undefined ? {} : { "Environment skills revision": deps.skills.store.revision() }),
     "last taken by a Workspace (revision)": environmentRead?.revision ?? null,
     "last taken by a Workspace (at)": environmentRead === undefined ? null : new Date(environmentRead.at).toISOString(),
     // The last lay-down across all Workspaces (SPI-1150, ADR-0032's Global mise config refinement): a file not laid down shows here.
@@ -487,10 +488,17 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       });
     }
     if (path === CHANGES_API_PATH && deps.changes !== undefined) {
+      const changes = deps.changes;
       return json({
-        changes: deps.changes
+        changes: changes
           .list()
-          .map((record) => openChangeSummary(record, `https://${deps.host}${changePagePath(record.id)}`)),
+          .map((record) =>
+            openChangeSummary(
+              record,
+              `https://${deps.host}${changePagePath(record.id)}`,
+              changes.conflictsOf?.(record),
+            ),
+          ),
       });
     }
     if (path === `${SETTINGS_PAGE_PATH}/api/settings`) {
@@ -577,8 +585,9 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     deps.endpoints === undefined
       ? undefined
       : Object.values(ENDPOINTS_PATHS).find((route) => path === `${SETTINGS_PAGE_PATH}${route}`);
+  const approveAllRoute = path === `${CHANGES_API_PATH}/approve-all` && deps.changes !== undefined;
   const changeRoute =
-    path.startsWith(`${CHANGES_API_PATH}/`) && deps.changes !== undefined
+    !approveAllRoute && path.startsWith(`${CHANGES_API_PATH}/`) && deps.changes !== undefined
       ? path.slice(`${CHANGES_API_PATH}/`.length)
       : undefined;
   const clientsRoute = path === CLIENTS_API_PATH && deps.clients !== undefined;
@@ -592,6 +601,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     !routes.includes(path) &&
     (skillsRoute === undefined || deps.skills === undefined) &&
     endpointsRoute === undefined &&
+    !approveAllRoute &&
     changeRoute === undefined &&
     !clientsRoute &&
     workspacesRoute === undefined &&
@@ -605,6 +615,8 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     console.log(JSON.stringify({ t3flare: "harness-refused", reason: why, caller: deps.caller.kind }));
     return refused(403, why);
   }
+  if (approveAllRoute && deps.changes !== undefined)
+    return approveAllChanges(deps.changes, await bodyOf(request), deps.caller);
   if (changeRoute !== undefined && deps.changes !== undefined)
     return answerChange(deps.changes, changeRoute, await bodyOf(request), deps.caller);
   if (clientsRoute && deps.clients !== undefined) return changeClient(deps, deps.clients, await bodyOf(request));
@@ -699,10 +711,13 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
   return answer(await changeExtension(ops, decoded.change, options));
 };
 
+const answererOf = (caller: AccessCaller): Answerer =>
+  caller.kind === "owner" ? { kind: "owner", subject: caller.subject } : { kind: "service-token" };
+
 /**
- * The Change page's answer (plan D10): approve or decline Open change `id` as the identity the panel admitted. The
- * header value goes from the body to the apply alone; the answer never carries it. A sign-in's authorization URL is in
- * this answer alone.
+ * The Change page's answer (plan D10, #366): approve, decline or withdraw Open change `id` as the identity the panel
+ * admitted. Supports `applyOver` (or alias `forceOverlap`) to explicitly apply over out-of-band edits; otherwise an
+ * out-of-band conflict returns HTTP 409 JSON with the moved-key diff while keeping the change `open`.
  */
 const answerChange = async (
   changes: ChangesApi,
@@ -711,25 +726,130 @@ const answerChange = async (
   caller: AccessCaller,
 ): Promise<Response> => {
   if (!isChangeId(id)) return refused(404, "no such change");
-  if (body === undefined || (body.action !== "approve" && body.action !== "decline"))
-    return refused(400, "the body is { action: approve | decline, value? }");
+  if (body === undefined || (body.action !== "approve" && body.action !== "decline" && body.action !== "withdraw"))
+    return refused(400, "the body is { action: approve | decline | withdraw, value?, applyOver? }");
   if (body.value !== undefined && typeof body.value !== "string")
     return refused(400, "value is the header's value, a string");
-  const answerer: Answerer =
-    caller.kind === "owner" ? { kind: "owner", subject: caller.subject } : { kind: "service-token" };
+  if (body.applyOver !== undefined && typeof body.applyOver !== "boolean")
+    return refused(400, "applyOver is true or false");
+  if (body.forceOverlap !== undefined && typeof body.forceOverlap !== "boolean")
+    return refused(400, "forceOverlap is true or false");
+  const applyOver = body.applyOver === true || body.forceOverlap === true;
   const answered = await changes.answer(id, {
-    answerer,
+    answerer: answererOf(caller),
     action: body.action,
     ...(typeof body.value === "string" && body.action === "approve" ? { secret: body.value } : {}),
+    ...(applyOver && body.action === "approve" ? { applyOver: true } : {}),
   });
-  if (!answered.ok) return refused(answered.status, answered.error);
+  if (!answered.ok) {
+    if (answered.conflict !== undefined) {
+      return json(
+        {
+          status: "conflict",
+          reason: answered.conflict.kind,
+          error: answered.error,
+          changeId: answered.conflict.changeId,
+          entity: answered.conflict.entity,
+          expectedRevision: answered.conflict.expectedRevision,
+          currentRevision: answered.conflict.currentRevision,
+          conflicts: answered.conflict.conflicts,
+        },
+        409,
+      );
+    }
+    return refused(answered.status, answered.error);
+  }
   const { outcome } = answered;
   return json({
     status: outcome.state,
     ...(outcome.revision === undefined ? {} : { revision: outcome.revision }),
     ...(outcome.error === undefined ? {} : { error: outcome.error }),
+    ...(outcome.rebased === true ? { rebased: true } : {}),
+    ...(outcome.appliedOver === true ? { appliedOver: true } : {}),
     ...(answered.authorizationUrl === undefined ? {} : { authorizationUrl: answered.authorizationUrl }),
   });
+};
+
+/**
+ * Batch approval hook (`POST /_t3flare/settings/api/changes/approve-all`, #366/#367): approves open changes sequentially
+ * (disjoint pending changes silently rebase and apply; any change with an out-of-band conflict stays `open` and is
+ * returned in `conflicts` unless `applyOver: true` is passed).
+ */
+const approveAllChanges = async (
+  changes: ChangesApi,
+  body: Record<string, unknown> | undefined,
+  caller: AccessCaller,
+): Promise<Response> => {
+  if (body !== undefined) {
+    if (body.applyOver !== undefined && typeof body.applyOver !== "boolean")
+      return refused(400, "applyOver is true or false");
+    if (body.forceOverlap !== undefined && typeof body.forceOverlap !== "boolean")
+      return refused(400, "forceOverlap is true or false");
+    if (
+      body.ids !== undefined &&
+      (!Array.isArray(body.ids) || !body.ids.every((id) => typeof id === "string" && isChangeId(id)))
+    )
+      return refused(400, "ids is an array of change ids");
+  }
+  const applyOver = body?.applyOver === true || body?.forceOverlap === true;
+  const answerer = answererOf(caller);
+  const targetIds: ReadonlyArray<string> =
+    body?.ids !== undefined
+      ? [...new Set(body.ids as ReadonlyArray<string>)]
+      : changes
+          .list()
+          .filter((record) => record.state === "open")
+          .map((record) => record.id);
+
+  const applied: Array<string> = [];
+  const conflicts: Array<Record<string, unknown>> = [];
+  const failed: Array<Record<string, unknown>> = [];
+  const results: Array<Record<string, unknown>> = [];
+
+  for (const id of targetIds) {
+    const answered = await changes.answer(id, {
+      answerer,
+      action: "approve",
+      ...(applyOver ? { applyOver: true } : {}),
+    });
+    if (answered.ok) {
+      const { outcome } = answered;
+      if (outcome.state === "applied") applied.push(id);
+      else
+        failed.push({
+          changeId: id,
+          status: outcome.state,
+          ...(outcome.error === undefined ? {} : { error: outcome.error }),
+        });
+      results.push({
+        changeId: id,
+        status: outcome.state,
+        ...(outcome.revision === undefined ? {} : { revision: outcome.revision }),
+        ...(outcome.error === undefined ? {} : { error: outcome.error }),
+        ...(outcome.rebased === true ? { rebased: true } : {}),
+        ...(outcome.appliedOver === true ? { appliedOver: true } : {}),
+      });
+    } else if (answered.conflict !== undefined) {
+      const entry = {
+        changeId: id,
+        status: "conflict",
+        reason: answered.conflict.kind,
+        error: answered.error,
+        entity: answered.conflict.entity,
+        expectedRevision: answered.conflict.expectedRevision,
+        currentRevision: answered.conflict.currentRevision,
+        conflicts: answered.conflict.conflicts,
+      };
+      conflicts.push(entry);
+      results.push(entry);
+    } else {
+      const entry = { changeId: id, status: "refused", httpStatus: answered.status, error: answered.error };
+      failed.push(entry);
+      results.push(entry);
+    }
+  }
+
+  return json({ applied, conflicts, failed, results });
 };
 
 /**

@@ -36,8 +36,8 @@ export interface SkillsApiDeps {
   readonly caller: string | AuditActor;
   readonly now: () => number;
   /**
-   * The Environment settings' revision the change was made against (plan D15): a write refuses a moved one with 409 and
-   * never retries. An install of several skills expects it of the first, then each next one the revision the last left.
+   * The Environment skills' revision the change was made against (plan D15, #366): a write refuses a moved one with 409
+   * and never retries. An install of several skills expects it of the first, then each next one the revision the last left.
    */
   readonly expectedRevision?: number;
 }
@@ -66,6 +66,7 @@ export const skillsOverview = (deps: Pick<SkillsApiDeps, "store" | "unauthentica
   const bytes = skills.reduce((sum, skill) => sum + skill.bytes, 0);
   const disabledBytes = skills.filter((skill) => !skill.enabled).reduce((sum, skill) => sum + skill.bytes, 0);
   return {
+    revision: deps.store.revision(),
     skills,
     totals: {
       count: skills.length,
@@ -233,7 +234,7 @@ const install = async (deps: SkillsApiDeps, body: Record<string, unknown>): Prom
   }
   for (const refused of fetched.refused)
     results.push({ name: refused.path.split("/").at(-1) || source.name, path: refused.path, error: refused.message });
-  return ok({ commit, results, hash: deps.store.hash() });
+  return ok({ commit, results, hash: deps.store.hash(), revision: deps.store.revision() });
 };
 
 /** The kept skills' files' blob SHAs, as an update check compares them. */
@@ -342,6 +343,7 @@ const update = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promi
       .map(([path]) => path)
       .sort(),
     removed: [...before.keys()].filter((path) => !after.has(path)).sort(),
+    revision: answer.revision,
     hash: answer.hash,
   });
 };

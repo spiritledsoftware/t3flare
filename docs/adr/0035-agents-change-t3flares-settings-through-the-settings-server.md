@@ -420,3 +420,39 @@ Agents can pass `{ secretRef, prefix? }` (matching stock `t3_mcp_server_update`)
    the variable name or extension/key) before planning, hashing, Open change storage, or audit logging; `applyOpenChange`
    applies the already-sealed value without re-consuming the ref. Direct string values remain accepted for `native` and
    external Owner clients, and `{ secretRef }` is refused on non-secret fields.
+
+## Refinement (#366, 2026-12-22): separate skills revision, key-scoped rebase, overlap resolution, and out-of-band conflicts
+
+Refines §6 and §10 so concurrent non-blocking elicitations across disjoint keys and between Environment settings and
+Environment skills never contend or brick each other, while keeping single-change atomic CAS (`open -> applying`),
+owner-only approval, plan-mode refusal, and secret redaction intact:
+
+1. **Separate `skills` revision counter.** Environment skills keep their own durable revision counter in
+   `t3flare_env_skill_meta` (`key = 'revision'`, starting at 0 for upgraded databases) independent of Environment
+   settings' revision. `list_skills` and `GET /_t3flare/settings/api/skills` report the `skills` revision, and
+   `change_skills` checks and bumps only the `skills` revision; Environment setting changes never contend with skill
+   changes.
+2. **Touched scope and secret-safe before-snapshots on `ChangeRecord`.** `t3flare_settings_changes` stores each Open
+   change's exact `touchedKeys` (`env:<key>`, `env:var:<name>`, `ext:<id>`, `ext:<id>.<key>`, `tool:<name>`,
+   `t3:exposure`, `t3:tool:<name>`, `settings-server`, `skill:<name>`, `workspace:<id>`) and canonical `beforeSnapshots`
+   (HMAC fingerprints for secret Variables, never plaintext secrets or sealed ciphertexts), with an idempotent
+   `ALTER TABLE` migration for existing databases.
+3. **Silent rebase for disjoint pending changes.** When `answerOpenChange` approves a change whose `expectedRevision`
+   is behind the entity's current revision, it inspects live state for `record.touchedKeys` only. If none of the touched
+   keys moved, it silently rebases `expectedRevision` to the current revision, merges touched Environment variables onto
+   live variables without clobbering concurrent variable edits, applies cleanly, and records `rebased: true` in the
+   audit entry.
+4. **Overlapping pending change detection, `cancel_change`, and atomic `replacePending`.** When a caller submits a
+   write whose touched keys overlap one or more of its own already-open pending changes, unless `replacePending`
+   explicitly names those open change IDs, the server returns a structured `conflict` error (`id`, `summary`,
+   `overlappingKeys`) instructing the agent to offer cancelling via `cancel_change` or replacing via
+   `replacePending: ["chg_..."]`. Both `cancel_change` and `replacePending` strictly enforce caller/door ownership and
+   write bars, and `replacePending` withdraws the named pending changes only once the new write is validated and ready
+   to open or apply.
+5. **Out-of-band conflict resolution.** When `answerOpenChange` detects that one or more of `record.touchedKeys` moved
+   out-of-band (for example, edited on the Settings page while pending), it keeps the change `open` instead of closing
+   it as `moved` and returns HTTP 409 JSON (on `POST /_t3flare/settings/api/changes/<id>`) or a structured `conflict`
+   result (on `resume` / MCP) with the exact redacted moved-key diff (`expectedBefore`, `currentValue`,
+   `proposedValue`). The owner can either dismiss (`decline` or `withdraw`) or approve with `applyOver: true` to re-plan
+   and apply over the moved value (`appliedOver: true`). `POST /_t3flare/settings/api/changes/approve-all` approves open
+   changes sequentially, silently rebasing disjoint ones and reporting any out-of-band conflicts without closing them.

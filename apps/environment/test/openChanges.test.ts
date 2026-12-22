@@ -258,7 +258,7 @@ describe("skill digest pinning and cross-door caller isolation", () => {
     await endpoint(
       modern("tools/call", {
         name: "change_environment",
-        arguments: { expectedRevision: 0, settings: { containerBudget: 6 } },
+        arguments: { expectedRevision: 0, settings: { containerSize: "standard-4" } },
       }),
     );
     expect(run.deps.changes.open().filter((record) => record.caller.door === "owner")).toHaveLength(OPEN_PER_OWNER);

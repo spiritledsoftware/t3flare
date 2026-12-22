@@ -1,0 +1,425 @@
+// Key-scoped touched sets, secret-safe before-snapshots, overlap detection, conflict inspection, and variable rebase
+// (#366): allows concurrent non-blocking elicitations across disjoint keys, silent rebase when only untouched keys
+// moved, and structured moved-key diffs (with secrets redacted) when a touched key moved out-of-band.
+import {
+  applyChange,
+  applyEnvironmentChange,
+  applyToolsChange,
+  BUILTIN_TOOLS,
+  type EnvironmentKey,
+  fitStoredVariables,
+  fitVariables,
+  type HarnessChange,
+  isRecord,
+  mcpServersOf,
+  ownEntry,
+  resolveEnvironment,
+  resolveHarness,
+  SETTINGS_SERVER,
+  type StoredEnvironment,
+  type StoredHarness,
+  type ToolsChange,
+  type Variable,
+} from "@t3flare/harness-registry";
+
+import { canonicalJson } from "../mcp/canonical.ts";
+import type { EnvironmentSkillRow, SkillStore } from "../skills/store.ts";
+import type { ChangeRecord } from "./changes.ts";
+import type { ChangeEntity, ChangeItem } from "./types.ts";
+
+/** One touched key whose live value moved out-of-band since the change was asked (#366). */
+export interface MovedKeyConflict {
+  readonly key: string;
+  readonly expectedBefore: unknown;
+  readonly currentValue: unknown;
+  readonly proposedValue: unknown;
+}
+
+/** Structured out-of-band conflict payload returned instead of permanently closing a change as `moved` (#366). */
+export interface OutOfBandConflict {
+  readonly kind: "out-of-band";
+  readonly changeId: string;
+  readonly entity: ChangeEntity;
+  readonly expectedRevision: number;
+  readonly currentRevision: number;
+  readonly conflicts: ReadonlyArray<MovedKeyConflict>;
+}
+
+/** One already-open pending change that overlaps a new write's touched keys (#366). */
+export interface PendingOverlap {
+  readonly id: string;
+  readonly tool: string;
+  readonly summary: string;
+  readonly overlappingKeys: ReadonlyArray<string>;
+  readonly createdAt: string;
+}
+
+/** A planned write's exact touched keys and secret-safe before/proposed snapshots. */
+export interface ChangeScope {
+  readonly touchedKeys: ReadonlyArray<string>;
+  readonly beforeSnapshots: Readonly<Record<string, unknown>>;
+  readonly proposedSnapshots: Readonly<Record<string, unknown>>;
+}
+
+/** Live settings state read synchronously for snapshot comparison and rebase. */
+export interface LiveState {
+  readonly harness: StoredHarness;
+  readonly environment: StoredEnvironment;
+  readonly skills?: Pick<SkillStore, "get">;
+}
+
+/**
+ * Whether two touched keys overlap: exact match, or one is a parent scope of the other (for example `ext:advisor`
+ * overlaps `ext:advisor.correctiveTurns`, while `ext:advisor.correctiveTurns` and `ext:advisor.reviewTimeoutSeconds`
+ * remain disjoint).
+ */
+export const keysOverlap = (a: string, b: string): boolean => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
+
+/** Unique sorted keys in `proposed` that overlap any key in `existing`. */
+export const overlappingKeysOf = (
+  proposed: ReadonlyArray<string>,
+  existing: ReadonlyArray<string>,
+): ReadonlyArray<string> => {
+  const hits = new Set<string>();
+  for (const key of proposed) {
+    if (existing.some((other) => keysOverlap(key, other))) hits.add(key);
+  }
+  return [...hits].sort();
+};
+
+/** Secret-safe snapshot of one Variable: plaintext value for plain variables, HMAC fingerprint only for secrets. */
+const variableSnapshot = (variable: Variable | undefined): unknown =>
+  variable === undefined
+    ? null
+    : variable.secret
+      ? { secret: true, fingerprint: variable.fingerprint ?? "" }
+      : { secret: false, value: variable.value };
+
+/** Secret-safe snapshot of one kept Environment skill (metadata & digest, never file bodies). */
+const skillSnapshot = (row: EnvironmentSkillRow | undefined): unknown =>
+  row === undefined
+    ? null
+    : {
+        repo: row.repo,
+        path: row.path,
+        ref: row.ref,
+        commit: row.commit,
+        digest: row.digest,
+        enabled: row.enabled,
+      };
+
+/** Synchronously reads the canonical secret-safe snapshot for a single touched key from live state. */
+export const snapshotForKey = (key: string, state: LiveState): unknown => {
+  if (key.startsWith("env:var:")) {
+    const name = key.slice("env:var:".length);
+    const variable = fitVariables(state.environment.settings.variables).find((entry) => entry.name === name);
+    return variableSnapshot(variable);
+  }
+  if (key.startsWith("env:")) {
+    const field = key.slice("env:".length) as EnvironmentKey;
+    const resolved: Readonly<Record<string, unknown>> = resolveEnvironment(state.environment);
+    return ownEntry(resolved, field) ?? null;
+  }
+  if (key.startsWith("ext:")) {
+    const rest = key.slice("ext:".length);
+    const dot = rest.indexOf(".");
+    const resolved = resolveHarness(state.harness);
+    if (dot === -1) return resolved.extensions[rest]?.enabled ?? false;
+    const extId = rest.slice(0, dot);
+    const settingKey = rest.slice(dot + 1);
+    return ownEntry(resolved.extensions[extId]?.settings, settingKey) ?? null;
+  }
+  if (key.startsWith("tool:")) {
+    const name = key.slice("tool:".length);
+    return ownEntry(resolveHarness(state.harness).tools, name) ?? null;
+  }
+  if (key === "t3:exposure") return resolveHarness(state.harness).t3.exposure;
+  if (key.startsWith("t3:tool:")) {
+    const name = key.slice("t3:tool:".length);
+    return ownEntry(state.harness.global.t3?.tools, name) ?? null;
+  }
+  if (key === "settings-server") return mcpServersOf(state.harness)[SETTINGS_SERVER] ?? null;
+  if (key.startsWith("skill:")) {
+    const name = key.slice("skill:".length);
+    return skillSnapshot(state.skills?.get(name));
+  }
+  return null;
+};
+
+const CONFLICT_STRING_MAX = 1024;
+
+/**
+ * Redacts a snapshot value before returning it in a conflict diff over HTTP or MCP: secret variables become
+ * `{ secret: true, redacted: true }` (no plaintext, no sealed ciphertext, no fingerprint), nested `sealed`/`fingerprint`
+ * properties are stripped defensively, and very long strings are truncated for readability.
+ */
+export const redactConflictValue = (value: unknown): unknown => {
+  if (typeof value === "string") {
+    return value.length <= CONFLICT_STRING_MAX
+      ? value
+      : `${value.slice(0, CONFLICT_STRING_MAX)}… [${value.length} chars]`;
+  }
+  if (Array.isArray(value)) return value.map(redactConflictValue);
+  if (isRecord(value)) {
+    if (value.secret === true) return { secret: true, redacted: true };
+    return Object.fromEntries(
+      Object.entries(value).flatMap(([k, inner]) =>
+        k === "fingerprint" || k === "sealed" ? [] : [[k, redactConflictValue(inner)]],
+      ),
+    );
+  }
+  return value;
+};
+
+const sameVariable = (a: Variable, b: Variable): boolean =>
+  a.secret === b.secret && a.value === b.value && a.fingerprint === b.fingerprint;
+
+/** Touched keys and before/proposed snapshots for a validated `change_environment` call. */
+export const scopeForEnvironment = (
+  stored: StoredEnvironment,
+  settings: Readonly<Record<string, unknown>>,
+): ChangeScope => {
+  const applied = applyEnvironmentChange(stored, { settings });
+  if (!applied.ok) return { touchedKeys: [], beforeSnapshots: {}, proposedSnapshots: {} };
+  const beforeResolved: Readonly<Record<string, unknown>> = resolveEnvironment(stored);
+  const afterResolved: Readonly<Record<string, unknown>> = resolveEnvironment(applied.environment);
+  const touchedKeys: Array<string> = [];
+  const beforeSnapshots: Record<string, unknown> = {};
+  const proposedSnapshots: Record<string, unknown> = {};
+
+  for (const key of applied.changed) {
+    if (key === "variables") {
+      const beforeVars = new Map(fitVariables(stored.settings.variables).map((v) => [v.name, v]));
+      const afterVars = new Map(fitVariables(applied.environment.settings.variables).map((v) => [v.name, v]));
+      const names = [...new Set([...beforeVars.keys(), ...afterVars.keys()])].sort();
+      for (const name of names) {
+        const before = beforeVars.get(name);
+        const after = afterVars.get(name);
+        if (before !== undefined && after !== undefined && sameVariable(before, after)) continue;
+        const scopedKey = `env:var:${name}`;
+        touchedKeys.push(scopedKey);
+        beforeSnapshots[scopedKey] = variableSnapshot(before);
+        proposedSnapshots[scopedKey] = variableSnapshot(after);
+      }
+      continue;
+    }
+    const scopedKey = `env:${key}`;
+    touchedKeys.push(scopedKey);
+    beforeSnapshots[scopedKey] = ownEntry(beforeResolved, key) ?? null;
+    proposedSnapshots[scopedKey] = ownEntry(afterResolved, key) ?? null;
+  }
+
+  return { touchedKeys: [...new Set(touchedKeys)].sort(), beforeSnapshots, proposedSnapshots };
+};
+
+/** Touched keys and before/proposed snapshots for a validated `change_extension` call. */
+export const scopeForExtension = (stored: StoredHarness, change: HarnessChange): ChangeScope => {
+  const applied = applyChange(stored, change);
+  if (!applied.ok) return { touchedKeys: [], beforeSnapshots: {}, proposedSnapshots: {} };
+  const beforeExt = resolveHarness(stored).extensions[change.extension];
+  const afterExt = resolveHarness(applied.harness).extensions[change.extension];
+  const touchedKeys: Array<string> = [];
+  const beforeSnapshots: Record<string, unknown> = {};
+  const proposedSnapshots: Record<string, unknown> = {};
+
+  if (change.enabled !== undefined && (beforeExt?.enabled ?? false) !== (afterExt?.enabled ?? false)) {
+    const key = `ext:${change.extension}`;
+    touchedKeys.push(key);
+    beforeSnapshots[key] = beforeExt?.enabled ?? false;
+    proposedSnapshots[key] = afterExt?.enabled ?? false;
+  }
+  for (const settingKey of Object.keys(change.settings ?? {})) {
+    const beforeVal = ownEntry(beforeExt?.settings, settingKey) ?? null;
+    const afterVal = ownEntry(afterExt?.settings, settingKey) ?? null;
+    if (canonicalJson(beforeVal) === canonicalJson(afterVal)) continue;
+    const key = `ext:${change.extension}.${settingKey}`;
+    touchedKeys.push(key);
+    beforeSnapshots[key] = beforeVal;
+    proposedSnapshots[key] = afterVal;
+  }
+  return { touchedKeys: [...new Set(touchedKeys)].sort(), beforeSnapshots, proposedSnapshots };
+};
+
+/** Touched keys and before/proposed snapshots for a validated `change_tools` call. */
+export const scopeForTools = (stored: StoredHarness, change: ToolsChange): ChangeScope => {
+  const applied = applyToolsChange(stored, change);
+  if (!applied.ok) return { touchedKeys: [], beforeSnapshots: {}, proposedSnapshots: {} };
+  const beforeState: LiveState = { harness: stored, environment: { revision: 0, settings: {} } };
+  const afterState: LiveState = { harness: applied.harness, environment: { revision: 0, settings: {} } };
+  const beforeResolved = resolveHarness(stored);
+  const afterResolved = resolveHarness(applied.harness);
+  const keys = new Set<string>();
+
+  if (change.preset !== undefined) {
+    for (const tool of BUILTIN_TOOLS) {
+      if (
+        beforeResolved.tools[tool.name] !== "hidden" ||
+        beforeResolved.tools[tool.name] !== afterResolved.tools[tool.name] ||
+        Object.hasOwn(change.tools ?? {}, tool.name)
+      ) {
+        keys.add(`tool:${tool.name}`);
+      }
+    }
+    keys.add("t3:exposure");
+    for (const name of new Set([
+      ...Object.keys(stored.global.t3?.tools ?? {}),
+      ...Object.keys(applied.harness.global.t3?.tools ?? {}),
+      ...Object.keys(change.t3?.tools ?? {}),
+    ])) {
+      keys.add(`t3:tool:${name}`);
+    }
+    keys.add("settings-server");
+  } else {
+    for (const name of Object.keys(change.tools ?? {})) {
+      if (beforeResolved.tools[name] !== afterResolved.tools[name]) keys.add(`tool:${name}`);
+    }
+    if (change.t3?.exposure !== undefined && beforeResolved.t3.exposure !== afterResolved.t3.exposure) {
+      keys.add("t3:exposure");
+    }
+    for (const name of Object.keys(change.t3?.tools ?? {})) {
+      const beforeVal = ownEntry(stored.global.t3?.tools, name) ?? null;
+      const afterVal = ownEntry(applied.harness.global.t3?.tools, name) ?? null;
+      if (beforeVal !== afterVal) keys.add(`t3:tool:${name}`);
+    }
+  }
+
+  const touchedKeys = [...keys].sort();
+  const beforeSnapshots: Record<string, unknown> = {};
+  const proposedSnapshots: Record<string, unknown> = {};
+  for (const key of touchedKeys) {
+    beforeSnapshots[key] = snapshotForKey(key, beforeState);
+    proposedSnapshots[key] = snapshotForKey(key, afterState);
+  }
+  return { touchedKeys, beforeSnapshots, proposedSnapshots };
+};
+
+/** Touched key and before/proposed snapshot for a named skill operation (`enable`, `disable`, `remove`, `update`). */
+export const scopeForNamedSkill = (
+  store: Pick<SkillStore, "get">,
+  input:
+    | { readonly op: "enable" | "disable" | "remove"; readonly name: string }
+    | { readonly op: "update"; readonly name: string; readonly commit: string },
+): ChangeScope => {
+  const key = `skill:${input.name}`;
+  const row = store.get(input.name);
+  const before = skillSnapshot(row);
+  let proposed: unknown;
+  if (input.op === "remove") {
+    proposed = null;
+  } else if (input.op === "update") {
+    proposed = row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), commit: input.commit };
+  } else {
+    proposed =
+      row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), enabled: input.op === "enable" };
+  }
+  return {
+    touchedKeys: [key],
+    beforeSnapshots: { [key]: before },
+    proposedSnapshots: { [key]: proposed },
+  };
+};
+
+/** Touched keys and before/proposed snapshots derived from a previewed `skills` ChangeItem (`install` or `update`). */
+export const scopeForSkillsItem = (
+  store: Pick<SkillStore, "get">,
+  item: Extract<ChangeItem, { readonly kind: "skills" }>,
+): ChangeScope => {
+  const touchedKeys: Array<string> = [];
+  const beforeSnapshots: Record<string, unknown> = {};
+  const proposedSnapshots: Record<string, unknown> = {};
+  for (const skill of item.skills) {
+    const key = `skill:${skill.name}`;
+    const existing = store.get(skill.name);
+    touchedKeys.push(key);
+    beforeSnapshots[key] = skillSnapshot(existing);
+    proposedSnapshots[key] = {
+      repo: item.repo,
+      path: skill.path,
+      ref: item.ref,
+      commit: item.commit,
+      digest: skill.digest,
+      enabled: existing === undefined ? true : existing.enabled,
+    };
+  }
+  return { touchedKeys: [...new Set(touchedKeys)].sort(), beforeSnapshots, proposedSnapshots };
+};
+
+/** Touched scope for `purge_workspace`. */
+export const scopeForPurge = (workspaceId: string): ChangeScope => {
+  const key = `workspace:${workspaceId}`;
+  return { touchedKeys: [key], beforeSnapshots: {}, proposedSnapshots: {} };
+};
+
+/**
+ * Compares `record`'s recorded `beforeSnapshots` against live state for every key in `record.touchedKeys`.
+ * Returns `undefined` for legacy rows without scope metadata, an empty array when all touched keys are unchanged
+ * (safe to silently rebase), or the exact list of redacted moved-key conflicts.
+ */
+export const inspectRecordConflicts = (
+  record: Pick<ChangeRecord, "touchedKeys" | "beforeSnapshots" | "proposedSnapshots">,
+  state: LiveState,
+): ReadonlyArray<MovedKeyConflict> | undefined => {
+  if (record.touchedKeys === undefined || record.beforeSnapshots === undefined) return undefined;
+  const conflicts: Array<MovedKeyConflict> = [];
+  for (const key of record.touchedKeys) {
+    const expectedBefore = ownEntry(record.beforeSnapshots, key) ?? null;
+    const current = snapshotForKey(key, state) ?? null;
+    if (canonicalJson(expectedBefore) !== canonicalJson(current)) {
+      const proposed = ownEntry(record.proposedSnapshots, key) ?? null;
+      conflicts.push({
+        key,
+        expectedBefore: redactConflictValue(expectedBefore),
+        currentValue: redactConflictValue(current),
+        proposedValue: redactConflictValue(proposed),
+      });
+    }
+  }
+  return conflicts;
+};
+
+/**
+ * Rebases a `change_environment` call's `variables` onto the live `StoredEnvironment`, applying ONLY the variable names
+ * listed in `touchedKeys` (`env:var:<name>`) so concurrent disjoint variable edits or secret rotations are never
+ * clobbered on rebase or `applyOver`.
+ */
+export const rebaseEnvironmentArgs = (
+  args: Readonly<Record<string, unknown>>,
+  touchedKeys: ReadonlyArray<string> | undefined,
+  live: StoredEnvironment,
+): Readonly<Record<string, unknown>> => {
+  if (touchedKeys === undefined) return args;
+  const rawSettings = isRecord(args.settings) ? args.settings : undefined;
+  if (rawSettings === undefined || !Object.hasOwn(rawSettings, "variables")) return args;
+  const touchedVarNames = touchedKeys
+    .filter((key) => key.startsWith("env:var:"))
+    .map((key) => key.slice("env:var:".length));
+  if (touchedVarNames.length === 0) {
+    const { variables: _omitted, ...restSettings } = rawSettings;
+    return { ...args, settings: restSettings };
+  }
+  const liveMap = new Map<string, unknown>(
+    fitStoredVariables(live.settings.variables).map((variable) => [variable.name, variable]),
+  );
+  const proposedList = Array.isArray(rawSettings.variables) ? rawSettings.variables : [];
+  const proposedByName = new Map<string, unknown>();
+  for (const entry of proposedList) {
+    if (isRecord(entry) && typeof entry.name === "string") proposedByName.set(entry.name, entry);
+  }
+  for (const name of touchedVarNames) {
+    if (proposedByName.has(name)) liveMap.set(name, proposedByName.get(name)!);
+    else liveMap.delete(name);
+  }
+  return { ...args, settings: { ...rawSettings, variables: [...liveMap.values()] } };
+};
+
+/** Concise, secret-safe summary of an open change for overlap conflict errors. */
+export const pendingChangeSummary = (
+  record: Pick<ChangeRecord, "tool" | "entity" | "shown" | "touchedKeys">,
+): string => {
+  const reasons = record.shown?.reasons;
+  if (reasons !== undefined && reasons.length > 0) return reasons.join("; ");
+  const subject = record.shown?.subject ?? record.entity;
+  const keys =
+    record.touchedKeys !== undefined && record.touchedKeys.length > 0 ? ` (${record.touchedKeys.join(", ")})` : "";
+  return `${record.tool} on ${subject}${keys}`;
+};

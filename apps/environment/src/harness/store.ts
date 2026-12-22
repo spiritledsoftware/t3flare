@@ -43,7 +43,7 @@ export const AUDIT_KEPT = 1_000;
  * Which entity on the panel's page a change was to: an open set, `"harness"` and `"environment"` today (the Model
  * endpoints, SPI-1162, add theirs). An entry written before SPI-1149 has none and was to the Harness settings.
  */
-export type AuditEntity = "harness" | "environment" | (string & {});
+export type AuditEntity = "harness" | "environment" | "skills" | (string & {});
 
 /**
  * Who made a change and through which door (plan D15). Every field but `caller` is optional; an entry without `via` was
@@ -65,6 +65,10 @@ export interface AuditActor {
   readonly answeredBy?: "card" | "page" | "client" | "agent";
   /** The Open change's id. */
   readonly change?: string;
+  /** True when an Open change silently rebased onto a newer revision because its touched keys did not move (#366). */
+  readonly rebased?: true;
+  /** True when the Owner explicitly applied an Open change over an out-of-band edit (#366). */
+  readonly appliedOver?: true;
 }
 
 export interface AuditEntry extends AuditActor {

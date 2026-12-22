@@ -267,7 +267,7 @@ describe("#364: a change body's explicit null is its absence", () => {
       f.now(),
     );
     expect(installed.ok).toBe(true);
-    const skillRev = f.store.loadEnvironment().revision;
+    const skillRev = f.skills.store.revision();
     const skillRes = await f.call(agent, "change_skills", {
       expectedRevision: skillRev,
       op: "disable",

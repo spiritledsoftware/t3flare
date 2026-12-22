@@ -96,13 +96,20 @@ export type Outcome<T> = ({ readonly ok: true } & T) | Refusal;
 const refuse = (status: Refusal["status"], error: string): Refusal => ({ ok: false, status, error });
 
 /** A moved revision's refusal, or undefined when none was expected or it has not moved. */
-const moved = (entity: "Harness" | "Environment", current: number, expected: number | undefined): Refusal | undefined =>
+const moved = (
+  entity: "Harness" | "Environment" | "skills",
+  current: number,
+  expected: number | undefined,
+): Refusal | undefined =>
   expected === undefined || expected === current
     ? undefined
     : {
         ok: false,
         status: 409,
-        error: `the ${entity} settings are at revision ${current}, not ${expected}; read them again`,
+        error:
+          entity === "skills"
+            ? `the Environment skills are at revision ${current}, not ${expected}; read them again`
+            : `the ${entity} settings are at revision ${current}, not ${expected}; read them again`,
         revision: current,
       };
 
@@ -278,9 +285,9 @@ export const changeMcp = (deps: OpsDeps, change: McpChange, options: OpOptions):
 const SKILLS_CHANGES: ReadonlySet<string> = new Set(["/install", "/update", "/remove", "/enable", "/agents"]);
 
 /**
- * One of the Environment skills' routes (ADR-0033): preview and check read; install, update, remove, enable and agents
- * change the skills and bump the Environment settings' revision. A moved `expectedRevision` is refused before GitHub is
- * read.
+ * One of the Environment skills' routes (ADR-0033, #362, #366): preview and check read; install, update, remove, enable
+ * and agents change the skills and bump the skills' own revision (independent of Environment settings). A moved
+ * `expectedRevision` is refused before GitHub is read.
  */
 export const changeSkills = async (
   deps: OpsDeps,
@@ -290,7 +297,7 @@ export const changeSkills = async (
 ): Promise<SkillsAnswer> => {
   if (deps.skills === undefined) return { status: 404, text: "Not found" };
   if (SKILLS_CHANGES.has(route)) {
-    const stale = moved("Environment", deps.store.loadEnvironment().revision, options.expectedRevision);
+    const stale = moved("skills", deps.skills.store.revision(), options.expectedRevision);
     if (stale !== undefined) return { status: 409, text: stale.error };
   }
   return skillsChange(

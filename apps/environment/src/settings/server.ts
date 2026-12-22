@@ -121,10 +121,27 @@ import {
   type CapRefusal,
   type ChangeOutcome,
   type ChangesApi,
+  closeOpenChange,
   closeOrSettle,
   openChangeSummary,
   outcomeOf,
 } from "./openChanges.ts";
+import {
+  type ChangeScope,
+  inspectRecordConflicts,
+  type LiveState,
+  type OutOfBandConflict,
+  overlappingKeysOf,
+  pendingChangeSummary,
+  type PendingOverlap,
+  rebaseEnvironmentArgs,
+  scopeForEnvironment,
+  scopeForExtension,
+  scopeForNamedSkill,
+  scopeForPurge,
+  scopeForSkillsItem,
+  scopeForTools,
+} from "./scope.ts";
 import { askedByText, changeText, environmentItems, extensionItems, shownSkills, toolsItems } from "./render.ts";
 import { settingsToolOf } from "./tools.ts";
 import type { ChangeEntity, ChangeItem, ChangeView, PageReason, SettingsCallAnswer } from "./types.ts";
@@ -180,6 +197,7 @@ export type WriteStatus =
   | "withdrawn"
   | "expired"
   | "moved"
+  | "conflict"
   | "refused";
 
 export const NO_MODES_REFUSAL =
@@ -385,7 +403,7 @@ const getSettings = async (
 
 const listSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): SettingsCallAnswer => {
   if (deps.ops.skills === undefined) return readError("The Environment skills are not available here.");
-  const revision = deps.ops.store.loadEnvironment().revision;
+  const revision = deps.ops.skills.store.revision();
   const name = stringArg(args, "name");
   if (name === undefined) return read({ revision, skills: deps.ops.skills.store.list() });
   const viewed = viewSkill(deps.ops.skills, name);
@@ -427,12 +445,14 @@ const TARGET = {
   extension: { entity: "harness", subject: "the Harness settings", appliesAt: APPLIES_AT.harness },
   tools: { entity: "harness", subject: "the tools' Exposures (Harness settings)", appliesAt: APPLIES_AT.harness },
   environment: { entity: "environment", subject: "the Environment settings", appliesAt: APPLIES_AT.environment },
-  skills: { entity: "environment", subject: "the Environment skills", appliesAt: APPLIES_AT.skills },
+  skills: { entity: "skills", subject: "the Environment skills", appliesAt: APPLIES_AT.skills },
 } as const satisfies Readonly<Record<string, Target>>;
 
-/** A write made ready: its entity, tier, what it shows when asked, and how it runs through the ops. */
+/** A write made ready: its entity, tier, touched scope, what it shows when asked, and how it runs through the ops. */
 interface Planned extends Target {
   readonly verdict: TierVerdict;
+  /** Exact touched keys and secret-safe before/proposed snapshots (#366); undefined for `change_skills` install until `describe()` resolves skill names. */
+  readonly scope?: ChangeScope;
   /** The free card's first line, for a write that is no change of settings (a Test base build); a Rebuild's or a change's otherwise. */
   readonly asks?: string;
   /** What its change row keeps of the call, when not the call's own arguments (a Test base build's script, by its size and digest). */
@@ -501,6 +521,7 @@ const planExtension = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string
   return {
     ...TARGET.extension,
     verdict: tierOf({ entity: "extension", stored, change, extensions }),
+    scope: scopeForExtension(stored, change, extensions),
     normalized: {
       ...change,
       ...(normalizedSettings === undefined ? {} : { settings: normalizedSettings }),
@@ -521,6 +542,7 @@ const planTools = (deps: SettingsServerDeps, args: Readonly<Record<string, unkno
   return {
     ...TARGET.tools,
     verdict: tierOf({ entity: "tools", stored, change, asksForDirect }),
+    scope: scopeForTools(stored, change),
     normalized: { ...change },
     describe: async () => toolsItems(stored, change, asksForDirect),
     run: async (options) => fromOutcome(changeTools(deps.ops, change, options)),
@@ -571,6 +593,7 @@ const planEnvironment = (deps: SettingsServerDeps, args: Readonly<Record<string,
       environmentAppliesAt(applied.changed.length > 0 ? applied.changed : Object.keys(settings)) +
       withheldText(settings.variables),
     verdict: tierOf({ entity: "environment", stored, change: { settings } }),
+    scope: scopeForEnvironment(stored, settings),
     // Hashed as read (ADR-0046): a secret Variable by its fingerprint, a keyed HMAC of its value, not its sealed value,
     // whose IV differs each time: the same secret change hashes the same for the declined-repeat refusal and reuse.
     normalized: {
@@ -632,23 +655,22 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
         return { ok: true };
       }
       const error = "text" in answer ? answer.text : json(answer.json);
-      return answer.status === 409
-        ? { ok: false, error, moved: deps.ops.store.loadEnvironment().revision }
-        : { ok: false, error };
+      return answer.status === 409 ? { ok: false, error, moved: skills.store.revision() } : { ok: false, error };
     };
   const planned = (
     verdict: TierVerdict,
     normalized: Planned["normalized"],
     describe: Planned["describe"],
     run: Planned["run"],
-    network?: true,
+    options: { readonly network?: true; readonly scope?: ChangeScope } = {},
   ): Planned => ({
     ...TARGET.skills,
     verdict,
+    ...(options.scope === undefined ? {} : { scope: options.scope }),
     normalized,
     describe,
     run,
-    ...(network === undefined ? {} : { network }),
+    ...(options.network === undefined ? {} : { network: options.network }),
   });
   const preview = async (
     input: { readonly source: string; readonly commit: string; readonly folders: ReadonlyArray<string> },
@@ -697,7 +719,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
         { op, source: canonicalSkillSource(source), commit, folders: [...new Set(folders)].sort() },
         () => preview({ source, commit, folders }, "install"),
         skillsRun("/install", { source, commit, folders }),
-        true,
+        { network: true },
       );
     }
     case "update": {
@@ -711,7 +733,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
         { op, name: row.name, commit },
         () => preview({ source, commit, folders: [row.path] }, "update", row.commit),
         skillsRun("/update", { name, commit }),
-        true,
+        { network: true, scope: scopeForNamedSkill(skills.store, { op: "update", name: row.name, commit }) },
       );
     }
     case "remove":
@@ -728,6 +750,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
           { op, name: row.name },
           describe,
           skillsRun("/remove", { name }),
+          { scope: scopeForNamedSkill(skills.store, { op: "remove", name: row.name }) },
         );
       const enabled = op === "enable";
       return planned(
@@ -735,6 +758,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
         { op, name: row.name },
         describe,
         skillsRun("/enable", { name, enabled }),
+        { scope: scopeForNamedSkill(skills.store, { op, name: row.name }) },
       );
     }
     default:
@@ -839,6 +863,7 @@ const planPurgeWorkspace = async (
     subject: `the Workspace ${id}`,
     appliesAt: APPLIES_AT.purge,
     verdict: { tier: "asked", reasons: [reason] },
+    scope: scopeForPurge(id),
     normalized: { workspace: id },
     describe: async () => ({
       items: [
@@ -896,13 +921,21 @@ const planWrite = async (
   }
 };
 
-/** An entity's revision; the Workspaces' is a constant 0 (ADR-0044 §5), so a Purge never reads as moved. */
+/** An entity's revision; Workspaces and Base snapshot are constant 0, while Harness, Environment, and Skills each keep their own (#366). */
 const revisionOf = (deps: SettingsServerDeps, entity: ChangeEntity): number =>
   entity === "workspaces" || entity === "base"
     ? 0
     : entity === "harness"
       ? deps.ops.store.load().revision
-      : deps.ops.store.loadEnvironment().revision;
+      : entity === "skills"
+        ? (deps.ops.skills?.store.revision() ?? 0)
+        : deps.ops.store.loadEnvironment().revision;
+
+const liveStateOf = (deps: SettingsServerDeps): LiveState => ({
+  harness: deps.ops.store.load(),
+  environment: deps.ops.store.loadEnvironment(),
+  ...(deps.ops.skills === undefined ? {} : { skills: deps.ops.skills.store }),
+});
 
 /** The Change page's URL for `id` on the configured host, when known (plan D10). */
 export const changeUrlOf = (deps: Pick<SettingsServerDeps, "origin">, id: string): string | undefined => {
@@ -916,11 +949,12 @@ const openListOf = (deps: Pick<SettingsServerDeps, "origin">): string | undefine
   return origin === undefined ? undefined : `${origin}${OPEN_CHANGES_PATH}`;
 };
 
-/** The deps `answerOpenChange` runs over: the table, and the apply through the ops. */
+/** The deps `answerOpenChange` runs over: the table, key-scoped conflict inspection, and the apply through the ops. */
 export const answerDepsOf = (deps: SettingsServerDeps): AnswerDeps => ({
   changes: deps.changes,
   now: deps.ops.now,
   revisionOf: (entity) => revisionOf(deps, entity),
+  inspectConflicts: (record) => inspectRecordConflicts(record, liveStateOf(deps)),
   apply: (record, input) => applyOpenChange(deps, record, input),
   ...(deps.log === undefined ? {} : { log: deps.log }),
   ...(deps.changeClosed === undefined ? {} : { changeClosed: deps.changeClosed }),
@@ -931,11 +965,19 @@ export const changesApiOf = (deps: SettingsServerDeps): ChangesApi => ({
   list: () => deps.changes.open(),
   get: (id) => deps.changes.get(id),
   answer: (id, input) => answerOpenChange(answerDepsOf(deps), id, { ...input, by: "page" }),
+  conflictsOf: (record) =>
+    record.state === "open" && revisionOf(deps, record.entity) !== record.expectedRevision
+      ? inspectRecordConflicts(record, liveStateOf(deps))
+      : undefined,
   keptMs: () => deps.changes.keptMs(),
 });
 
 /** Who asked, as an asked change's audit entry keeps it (plan D15). */
-const actorOfChange = (record: ChangeRecord, by: AnsweredBy): AuditActor => ({
+const actorOfChange = (
+  record: ChangeRecord,
+  by: AnsweredBy,
+  extra: { readonly rebased?: true; readonly appliedOver?: true } = {},
+): AuditActor => ({
   caller:
     record.caller.principal === "agent"
       ? `agent:${record.caller.key}`
@@ -950,28 +992,41 @@ const actorOfChange = (record: ChangeRecord, by: AnsweredBy): AuditActor => ({
   ...(record.mode === undefined ? {} : { mode: record.mode }),
   answeredBy: by,
   change: record.id,
+  ...(extra.rebased === true ? { rebased: true as const } : {}),
+  ...(extra.appliedOver === true ? { appliedOver: true as const } : {}),
 });
 
 /**
- * Applies an answered Open change (plan D8): planned again from its tool and arguments against the settings as they are
- * now (the registry validates it again), and run with its expected revision. A secret goes from the page to `run` alone.
+ * Applies an answered Open change (plan D8, #366): planned again from its tool and arguments against the settings as
+ * they are now (rebasing Environment variables onto live state when rebased so disjoint variable edits are never
+ * clobbered), and run with its (possibly rebased) expected revision. A secret goes from the page to `run` alone.
  */
 export const applyOpenChange = async (
   deps: SettingsServerDeps,
   record: ChangeRecord,
-  input: { readonly by: AnsweredBy; readonly secret?: string },
+  input: {
+    readonly by: AnsweredBy;
+    readonly secret?: string;
+    readonly rebased?: true;
+    readonly appliedOver?: true;
+  },
 ): Promise<ApplyResult> => {
   // The owner may have switched the server off or read-only while it waited (SPI-1198 review): nothing applies then.
   const barred = accessBar(deps);
   if (barred !== undefined) return { ok: false, error: barred.text };
   // So may he have hidden its tool (SPI-1195 review): a hidden tool applies nothing, on either door.
   if (hiddenTools(deps)(record.tool)) return { ok: false, error: HIDDEN_SINCE_REFUSAL(record.tool) };
+  const rawArgs = (record.args ?? {}) as Readonly<Record<string, unknown>>;
+  const effectiveArgs =
+    record.tool === "change_environment" && input.rebased === true
+      ? rebaseEnvironmentArgs(rawArgs, record.touchedKeys, deps.ops.store.loadEnvironment())
+      : rawArgs;
   // A Purge is planned again too: a reference that appeared since the ask refuses it, naming the reference (ADR-0044 §5).
-  const planned = await planWrite(deps, record.tool, (record.args ?? {}) as Readonly<Record<string, unknown>>);
+  const planned = await planWrite(deps, record.tool, effectiveArgs);
   if ("refused" in planned) return { ok: false, error: planned.refused };
   const ran = await planned.run(
     {
-      actor: actorOfChange(record, input.by),
+      actor: actorOfChange(record, input.by, input),
       ...(record.expectedRevision === undefined ? {} : { expectedRevision: record.expectedRevision }),
     },
     {
@@ -1032,7 +1087,6 @@ const resultOf = (
           : outcome.by === "agent"
             ? " through resume"
             : "";
-  const name = entityName(record.entity);
   // `native` and `model` prove no person answered (ADR-0035, plan §10): their texts name what answered, not the owner.
   const approved =
     outcome.by === "client" || outcome.by === "agent" ? `it was accepted${where}` : `the owner approved it${where}`;
@@ -1054,9 +1108,11 @@ const resultOf = (
         });
       return written(
         "applied",
-        `Applied: ${approved}. The ${name} settings are at revision ${outcome.revision ?? "?"}. ${planned.appliesAt}`,
+        `Applied: ${approved}. The ${entitySettingsPhrase(record.entity)} are at revision ${outcome.revision ?? "?"}. ${planned.appliesAt}`,
         {
           ...(outcome.revision === undefined ? {} : { revision: outcome.revision }),
+          ...(outcome.rebased === true ? { rebased: true } : {}),
+          ...(outcome.appliedOver === true ? { appliedOver: true } : {}),
           appliesAt: planned.appliesAt,
           changeId: record.id,
         },
@@ -1076,7 +1132,7 @@ const resultOf = (
     case "moved":
       return written(
         "moved",
-        `Not changed: the ${name} settings moved to revision ${outcome.revision ?? "?"} before it applied; read them again.`,
+        `Not changed: the ${entitySettingsPhrase(record.entity)} moved to revision ${outcome.revision ?? "?"} before it applied; read them again.`,
         {
           ...(outcome.revision === undefined ? {} : { revision: outcome.revision }),
           changeId: record.id,
@@ -1141,7 +1197,7 @@ const prepareWrite = async (
       kind: "result",
       answer: written(
         "moved",
-        `Not changed: the ${entityName(planned.entity)} settings are at revision ${current}, not ${expected}; read them again.`,
+        `Not changed: the ${entitySettingsPhrase(planned.entity)} are at revision ${current}, not ${expected}; read them again.`,
         { revision: current },
       ),
     };
@@ -1164,9 +1220,14 @@ const entityName = (entity: ChangeEntity): string =>
     ? "Harness"
     : entity === "environment"
       ? "Environment"
-      : entity === "base"
-        ? "Base snapshot"
-        : "Workspaces";
+      : entity === "skills"
+        ? "Environment skills"
+        : entity === "base"
+          ? "Base snapshot"
+          : "Workspaces";
+
+const entitySettingsPhrase = (entity: ChangeEntity): string =>
+  entity === "skills" ? "Environment skills" : `${entityName(entity)} settings`;
 
 /** A free change, run (plan D7), and kept as an already-closed row for the applied cap (D16). */
 const applyFree = async (
@@ -1224,7 +1285,7 @@ const applyFree = async (
     return written("applied", `Asked: ${planned.appliesAt}`, { appliesAt: planned.appliesAt });
   return written(
     "applied",
-    `Applied: the ${entityName(planned.entity)} settings are at revision ${revision}. ${planned.appliesAt}`,
+    `Applied: the ${entitySettingsPhrase(planned.entity)} are at revision ${revision}. ${planned.appliesAt}`,
     { revision, appliesAt: planned.appliesAt },
   );
 };
@@ -1246,6 +1307,8 @@ interface AskedInput {
   readonly reader: Reader;
   /** The change's elicitation mode. */
   readonly mode: ChangeMode;
+  /** Validated open change IDs of this caller to atomically withdraw when this new change opens (#366). */
+  readonly replacePendingIds?: ReadonlyArray<string>;
   /** The text a question would show whole, whose length decides `oversize` display metadata. */
   readonly fullText: (view: ChangeView, url: string | undefined) => string;
   /** The caller's own open change this call stands for (a repeat), checked before and at the insert. */
@@ -1256,13 +1319,104 @@ interface AskedInput {
   readonly log: Readonly<Record<string, unknown>>;
 }
 
+const findPendingOverlaps = (
+  deps: SettingsServerDeps,
+  caller: Pick<ChangeCaller, "door" | "key">,
+  touchedKeys: ReadonlyArray<string>,
+  excludingIds?: ReadonlySet<string>,
+): ReadonlyArray<PendingOverlap> => {
+  if (touchedKeys.length === 0) return [];
+  const capKey = capKeyOf(caller.door, caller.key);
+  const overlaps: Array<PendingOverlap> = [];
+  for (const record of deps.changes.openBy(capKey)) {
+    if (excludingIds?.has(record.id)) continue;
+    const keys = overlappingKeysOf(touchedKeys, record.touchedKeys ?? []);
+    if (keys.length === 0) continue;
+    overlaps.push({
+      id: record.id,
+      tool: record.tool,
+      summary: pendingChangeSummary(record),
+      overlappingKeys: keys,
+      createdAt: new Date(record.createdAt).toISOString(),
+    });
+  }
+  return overlaps;
+};
+
+const overlapConflictAnswer = (
+  overlaps: ReadonlyArray<PendingOverlap>,
+  touchedKeys: ReadonlyArray<string>,
+): SettingsCallAnswer => {
+  const ids = overlaps.map((entry) => entry.id);
+  const lines = overlaps.map(
+    (entry) => `- ${entry.id}: ${entry.summary} (overlapping keys: ${entry.overlappingKeys.join(", ")})`,
+  );
+  return written(
+    "conflict",
+    `Not changed: this write overlaps ${overlaps.length === 1 ? "an already-open pending change" : `${overlaps.length} already-open pending changes`}:\n${lines.join("\n")}\nOffer the user the choice to cancel the pending change with cancel_change (requestId: ${JSON.stringify(ids[0])}) or replace it by retrying this write with replacePending: ${JSON.stringify(ids)}.`,
+    {
+      reason: "overlap",
+      conflicts: overlaps,
+      touchedKeys,
+    },
+  );
+};
+
+const outOfBandConflictAnswer = (conflict: OutOfBandConflict, error: string): SettingsCallAnswer => {
+  const lines = conflict.conflicts.map(
+    (entry) =>
+      `- ${entry.key}: expected ${JSON.stringify(entry.expectedBefore)}, now ${JSON.stringify(entry.currentValue)}, proposed ${JSON.stringify(entry.proposedValue)}`,
+  );
+  return written(
+    "conflict",
+    `Not applied (change ${conflict.changeId} stays open): ${error}.\n${lines.join("\n")}\nAsk the user whether to dismiss it (decline or cancel) or apply over the current value (resume with response: { action: "accept", content: { applyOver: true } }, or approve on the Change page with applyOver: true).`,
+    {
+      reason: conflict.kind,
+      changeId: conflict.changeId,
+      requestId: conflict.changeId,
+      entity: conflict.entity,
+      expectedRevision: conflict.expectedRevision,
+      currentRevision: conflict.currentRevision,
+      conflicts: conflict.conflicts,
+    },
+  );
+};
+
+/** Validates that every ID in `replaceIds` is currently an `open` asked change owned by `caller`. */
+const replacePendingProblem = (
+  deps: SettingsServerDeps,
+  caller: Pick<ChangeCaller, "door" | "key">,
+  replaceIds: ReadonlyArray<string>,
+): string | undefined => {
+  for (const id of replaceIds) {
+    const record = isChangeId(id) ? deps.changes.get(id) : undefined;
+    if (
+      record === undefined ||
+      record.tier !== "asked" ||
+      record.caller.door !== caller.door ||
+      record.caller.key !== caller.key
+    ) {
+      return `Not changed: no open change of yours has id ${id}.`;
+    }
+    if (record.state === "applying") {
+      return `Not changed: cannot replace ${id} because it is currently being applied.`;
+    }
+    if (record.state !== "open") {
+      return `Not changed: cannot replace ${id} because it is already ${record.state}.`;
+    }
+  }
+  return undefined;
+};
+
 /**
- * Opens an asked change (plan D8, D16) for either door: the caps, the network read cap of a skill's preview, its
- * description, `needsPage`, and the insert, with the reuse and the caps checked again in the insert's synchronous block
- * (the description awaited: a skill's preview reads GitHub, so a parallel call may have opened one meanwhile).
+ * Opens an asked change (plan D8, D16, #366) for either door: reuse check, pending-overlap check, caps, the network
+ * read cap of a skill's preview, its description, final scope & overlap re-check, atomic withdrawal of `replacePending`,
+ * and insert.
  */
 const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Promise<OpenOrResult> => {
   const { caller, tool, planned, expected } = input;
+  const replaceIds = input.replacePendingIds ?? [];
+  const replaceSet = replaceIds.length === 0 ? undefined : new Set(replaceIds);
   const hash = await changeHash(tool, planned.normalized);
   const log = (event: string, extra: Readonly<Record<string, unknown>>) =>
     deps.log?.({ t3flare: event, via: "mcp", ...input.log, tool, ...extra });
@@ -1273,16 +1427,28 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   const capAnswer = (capped: CapRefusal): OpenOrResult =>
     refused(capped.reason, input.capped?.(capped) ?? refusal(capped));
   const reused = (): OpenOrResult | undefined => {
+    if (replaceIds.length > 0) return undefined;
     const same = input.reuse?.(hash);
     return same === undefined ? undefined : { kind: "open", record: same };
   };
   const first = reused();
   if (first !== undefined) return first;
+  if (planned.scope !== undefined) {
+    const overlaps = findPendingOverlaps(deps, caller, planned.scope.touchedKeys, replaceSet);
+    if (overlaps.length > 0) return refused("overlap", overlapConflictAnswer(overlaps, planned.scope.touchedKeys));
+  }
   // The Settings server's limits as stored now (SPI-1322, the changes table's `limits`), read once for this call: both
   // checks below judge by the same.
   const limits = deps.changes.limits();
-  const capped = capRefusal(deps.changes, caller, hash, deps.ops.now(), openListOf(deps), limits, (entity) =>
-    revisionOf(deps, entity),
+  const capped = capRefusal(
+    deps.changes,
+    caller,
+    hash,
+    deps.ops.now(),
+    openListOf(deps),
+    limits,
+    (entity) => revisionOf(deps, entity),
+    replaceSet,
   );
   if (capped !== undefined) return capAnswer(capped);
   // Its record is one row (SPI-1365): a change too large to keep is refused before it opens.
@@ -1293,6 +1459,12 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   const described = await planned.describe();
   if ("refused" in described)
     return refused("invalid", written("refused", `Not changed: ${scrubUrls(described.refused)}`));
+  // Resolve exact touched keys & snapshots for `change_skills` install/update from the previewed skills.
+  const skillsItem = described.items.find((item) => item.kind === "skills");
+  const finalScope: ChangeScope | undefined =
+    skillsItem?.kind === "skills" && deps.ops.skills !== undefined
+      ? scopeForSkillsItem(deps.ops.skills.store, skillsItem)
+      : planned.scope;
   const view: ChangeView = {
     entity: planned.entity,
     subject: planned.subject,
@@ -1323,16 +1495,49 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
     createdAt: now,
     // SPI-1389: an asked change waits until it is answered; its page token and its row take the off deadline.
     expiresAt: now + deps.changes.cardWaitMs(),
+    ...(finalScope === undefined
+      ? {}
+      : {
+          touchedKeys: finalScope.touchedKeys,
+          beforeSnapshots: finalScope.beforeSnapshots,
+          proposedSnapshots: finalScope.proposedSnapshots,
+        }),
     state: "open",
   };
+  // Synchronous commit block (no awaits): re-check reuse, replacePending validity, overlaps, and caps before mutating.
   const again = reused();
   if (again !== undefined) return again;
-  const raced = capRefusal(deps.changes, caller, hash, now, openListOf(deps), limits, (entity) =>
-    revisionOf(deps, entity),
+  if (replaceIds.length > 0) {
+    const problem = replacePendingProblem(deps, caller, replaceIds);
+    if (problem !== undefined) return refused("replace-pending", written("refused", problem));
+  }
+  if (finalScope !== undefined) {
+    const overlaps = findPendingOverlaps(deps, caller, finalScope.touchedKeys, replaceSet);
+    if (overlaps.length > 0) return refused("overlap", overlapConflictAnswer(overlaps, finalScope.touchedKeys));
+  }
+  const raced = capRefusal(
+    deps.changes,
+    caller,
+    hash,
+    now,
+    openListOf(deps),
+    limits,
+    (entity) => revisionOf(deps, entity),
+    replaceSet,
   );
   if (raced !== undefined) return capAnswer(raced);
+  for (const oldId of replaceIds) {
+    closeOpenChange(answerDepsOf(deps), oldId, "withdrawn", "agent");
+  }
   deps.changes.insert(record);
-  log("settings-change", { outcome: "open", change: id, tier: "asked", mode, needsPage: needsPage ?? null });
+  log("settings-change", {
+    outcome: "open",
+    change: id,
+    tier: "asked",
+    mode,
+    needsPage: needsPage ?? null,
+    ...(replaceIds.length === 0 ? {} : { replacedPending: replaceIds }),
+  });
   return { kind: "open", record };
 };
 
@@ -2008,6 +2213,7 @@ export const answerOwnerChange = async (
   caller: EndpointCaller,
   by: "client" | "agent",
   action: "accept" | "decline",
+  options: { readonly applyOver?: boolean } = {},
 ): Promise<SettingsCallAnswer> => {
   if (caller.door === "own" && action === "accept") {
     const barred = callerWriteBar(deps, caller);
@@ -2034,8 +2240,22 @@ export const answerOwnerChange = async (
           ? { kind: "owner", subject: caller.key }
           : { kind: "service-token" },
     action: action === "accept" ? "approve" : "decline",
+    ...(options.applyOver === true && action === "accept" ? { applyOver: true } : {}),
   });
   if (answered.ok) return ownerOutcome(answered.outcome, record);
+  if (answered.conflict !== undefined) {
+    deps.log?.({
+      t3flare: "settings-refused",
+      via: "mcp",
+      ...callerLog(caller),
+      tool: record.tool,
+      change: record.id,
+      by,
+      outcome: "conflict",
+      reason: answered.conflict.kind,
+    });
+    return outOfBandConflictAnswer(answered.conflict, answered.error);
+  }
   // Another answer is applying it (the page's): wait for that outcome rather than report this one refused.
   const settled =
     deps.changes.get(record.id)?.state === "applying"
@@ -2062,6 +2282,7 @@ const ownerAsk = async (
   input: OwnerCallInput,
   planned: Planned,
   expected: number,
+  replacePendingIds: ReadonlyArray<string>,
 ): Promise<OpenOrResult> => {
   const { caller, tool, args } = input;
   const capKey = capKeyOf(caller.door, caller.key);
@@ -2074,6 +2295,7 @@ const ownerAsk = async (
     reader: ownerReader(deps, caller),
     // Always honor the caller's configured elicitation mode.
     mode: input.mode,
+    replacePendingIds,
     // Measure the full inline text so oversize diffs get display metadata and safe truncation + optional Change link.
     fullText: (view, url) => ownerMessageText(view, caller, input.mode, url, planned.verdict.needsPage),
     // A repeated call finds its own open change (adopting the caller's current mode if it changed since the first ask).
@@ -2107,7 +2329,36 @@ const ownerAsk = async (
   });
 };
 
-/** A write from either Streamable HTTP door: access switch, modes (own agents), validation, revision, tier, caps. */
+const REPLACE_PENDING_TOOLS: ReadonlySet<string> = new Set([
+  "change_environment",
+  "change_extension",
+  "change_tools",
+  "change_skills",
+]);
+
+/** Extracts and validates `replacePending` from a write call's arguments without mutating any open change. */
+const extractReplacePending = (
+  tool: string,
+  args: Readonly<Record<string, unknown>>,
+):
+  | { readonly ok: true; readonly cleanArgs: Readonly<Record<string, unknown>>; readonly ids: ReadonlyArray<string> }
+  | { readonly ok: false; readonly error: string } => {
+  const raw = args.replacePending;
+  if (raw === undefined || raw === null) {
+    const { replacePending: _omitted, ...cleanArgs } = args;
+    return { ok: true, cleanArgs, ids: [] };
+  }
+  if (!REPLACE_PENDING_TOOLS.has(tool)) {
+    return { ok: false, error: `Not changed: ${tool} does not accept replacePending.` };
+  }
+  if (!Array.isArray(raw) || !raw.every((entry): entry is string => typeof entry === "string" && isChangeId(entry))) {
+    return { ok: false, error: "Not changed: replacePending is an array of open change ids (chg_…)." };
+  }
+  const { replacePending: _omitted, ...cleanArgs } = args;
+  return { ok: true, cleanArgs, ids: [...new Set(raw)] };
+};
+
+/** A write from either Streamable HTTP door: access switch, modes (own agents), validation, revision, tier, caps, overlap. */
 const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Promise<OpenOrResult> => {
   const { caller, tool, args } = input;
   const result = (answer: SettingsCallAnswer): OpenOrResult => ({ kind: "result", answer });
@@ -2126,7 +2377,15 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
   };
   const barred = callerWriteBar(deps, caller);
   if (barred !== undefined) return refuse(barred.reason, barred.text);
-  const sealed = await resolveAndSealArgs(deps, tool, args, caller);
+  const parsedReplace = extractReplacePending(tool, args);
+  if (!parsedReplace.ok) return refuse("invalid", parsedReplace.error);
+  const { cleanArgs, ids: replaceIds } = parsedReplace;
+  const changeCaller = ownerChangeCaller(caller);
+  if (replaceIds.length > 0) {
+    const problem = replacePendingProblem(deps, changeCaller, replaceIds);
+    if (problem !== undefined) return refuse("replace-pending", problem);
+  }
+  const sealed = await resolveAndSealArgs(deps, tool, cleanArgs, caller);
   if (!sealed.ok) {
     if (sealed.status === "moved") {
       log("moved", { revision: sealed.revision });
@@ -2141,7 +2400,16 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
   // Only an `asked` change waits for the owner (#364): a `free` narrowing change applies at once for t3flare's own
   // agents in every runtime mode outside plan (which `callerWriteBar` above already refused, with the modes the
   // Environment's own record tells), as it always has for an Owner client.
-  if (planned.verdict.tier !== "free") return ownerAsk(deps, sealedInput, planned, expected);
+  if (planned.verdict.tier !== "free") return ownerAsk(deps, sealedInput, planned, expected, replaceIds);
+  // Check pending overlaps for free writes too before applying or withdrawing anything (#366).
+  const replaceSet = replaceIds.length === 0 ? undefined : new Set(replaceIds);
+  if (planned.scope !== undefined) {
+    const overlaps = findPendingOverlaps(deps, changeCaller, planned.scope.touchedKeys, replaceSet);
+    if (overlaps.length > 0) {
+      log("refused", { reason: "overlap" });
+      return result(overlapConflictAnswer(overlaps, planned.scope.touchedKeys));
+    }
+  }
   // Off (0, the default, SPI-1386): never hit, and not counted.
   const applied = deps.changes.limits().appliedPerHour;
   const capKey = capKeyOf(caller.door, caller.key);
@@ -2150,23 +2418,104 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
       "applied-cap",
       `Not changed: ${caller.door === "own" ? "this thread" : "you"} made ${applied} settings changes in the last hour, the most t3flare allows. Try again later.`,
     );
-  return result(
-    await applyFree(deps, {
-      caller: ownerChangeCaller(caller),
-      tool,
-      args: sealed.args,
-      planned,
-      expected,
-      actor: {
-        caller: ownerAuditCaller(caller),
-        via: "mcp",
-        ...(caller.door === "own" ? { thread: caller.thread, agent: caller.agent } : {}),
-        ...(caller.client === undefined ? {} : { client: caller.client }),
-        tier: "free",
+  const freeAnswer = await applyFree(deps, {
+    caller: changeCaller,
+    tool,
+    args: sealed.args,
+    planned,
+    expected,
+    actor: {
+      caller: ownerAuditCaller(caller),
+      via: "mcp",
+      ...(caller.door === "own" ? { thread: caller.thread, agent: caller.agent } : {}),
+      ...(caller.client === undefined ? {} : { client: caller.client }),
+      tier: "free",
+    },
+    log,
+    ...(replaceIds.length === 0 ? {} : { applied: { replacedPending: replaceIds } }),
+  });
+  if (
+    replaceIds.length > 0 &&
+    freeAnswer.kind === "result" &&
+    !freeAnswer.isError &&
+    freeAnswer.structured?.status === "applied"
+  ) {
+    for (const oldId of replaceIds) {
+      closeOpenChange(answerDepsOf(deps), oldId, "withdrawn", "agent");
+    }
+    return result({
+      ...freeAnswer,
+      structured: { ...freeAnswer.structured, replacedPending: replaceIds },
+    });
+  }
+  return result(freeAnswer);
+};
+
+/**
+ * `cancel_change` (#366): withdraws an open pending change owned by this caller (enforcing strict caller/owner
+ * authorization and write bars).
+ */
+export const ownerCancelChange = async (
+  deps: SettingsServerDeps,
+  input: { readonly args: Readonly<Record<string, unknown>>; readonly caller: EndpointCaller },
+): Promise<SettingsCallAnswer> => {
+  const { args, caller } = input;
+  const refuse = (reason: string, text: string) => {
+    deps.log?.({
+      t3flare: "settings-refused",
+      via: "mcp",
+      ...callerLog(caller),
+      tool: "cancel_change",
+      outcome: "refused",
+      reason,
+    });
+    return written("refused", text);
+  };
+  const barred = callerWriteBar(deps, caller);
+  if (barred !== undefined) return refuse(barred.reason, barred.text);
+  const reqId = stringArg(args, "requestId");
+  const chgId = stringArg(args, "changeId");
+  if ((reqId !== undefined && chgId !== undefined && reqId !== chgId) || (reqId === undefined && chgId === undefined)) {
+    return refuse("invalid", "Not cancelled: cancel_change takes requestId (or changeId): a chg_… id.");
+  }
+  const id = reqId ?? chgId!;
+  const record = isChangeId(id) ? deps.changes.get(id) : undefined;
+  // Another caller's change is treated as unknown so nothing leaks across threads or doors.
+  if (
+    record === undefined ||
+    record.tier !== "asked" ||
+    record.caller.door !== caller.door ||
+    record.caller.key !== caller.key
+  ) {
+    return refuse("unknown", "Not cancelled: no open change of yours has that id.");
+  }
+  if (!isOpen(record)) {
+    const outcome = outcomeOf(record);
+    return {
+      kind: "result",
+      isError: false,
+      text: `Already closed: change ${record.id} is ${record.state}.`,
+      structured: {
+        status: record.state,
+        alreadyClosed: true,
+        state: record.state,
+        changeId: record.id,
+        requestId: record.id,
+        ...(outcome.revision === undefined ? {} : { revision: outcome.revision }),
       },
-      log,
-    }),
-  );
+    };
+  }
+  const outcome =
+    record.state === "applying"
+      ? ((await closeOrSettle(answerDepsOf(deps), record.id, "withdrawn", "agent")) ?? outcomeOf(record))
+      : (closeOpenChange(answerDepsOf(deps), record.id, "withdrawn", "agent") ?? outcomeOf(record));
+  if (outcome.state !== "withdrawn") return ownerOutcome(outcome, record);
+  return {
+    kind: "result",
+    isError: false,
+    text: `Withdrawn: pending change ${record.id} has been cancelled.`,
+    structured: { status: "withdrawn", changeId: record.id, requestId: record.id },
+  };
 };
 
 /**
@@ -2198,6 +2547,9 @@ export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCa
       reason: "hidden",
     });
     return { kind: "result", answer: readError(`${tool.name} is hidden by the owner.`) };
+  }
+  if (tool.name === "cancel_change") {
+    return { kind: "result", answer: await ownerCancelChange(deps, { args: input.args, caller: input.caller }) };
   }
   if (tool.class === "write") {
     return ownerWrite(deps, input);
@@ -2313,7 +2665,11 @@ export const ownerResume = async (
   }
   if (action === "cancel")
     return ownerOutcome((await withdrawOwnerChange(deps, target.id, "agent")) ?? outcomeOf(target), target);
-  return answerOwnerChange(deps, target, caller, "agent", action);
+  const responseObj = objectArg(args.response);
+  const contentObj = objectArg(responseObj?.content);
+  const applyOver =
+    contentObj?.applyOver === true || contentObj?.forceOverlap === true || responseObj?.applyOver === true;
+  return answerOwnerChange(deps, target, caller, "agent", action, applyOver ? { applyOver: true } : {});
 };
 
 /**
