@@ -935,6 +935,7 @@ const liveStateOf = (deps: SettingsServerDeps): LiveState => ({
   harness: deps.ops.store.load(),
   environment: deps.ops.store.loadEnvironment(),
   ...(deps.ops.skills === undefined ? {} : { skills: deps.ops.skills.store }),
+  ...(deps.ops.extensions === undefined ? {} : { extensions: deps.ops.extensions }),
 });
 
 /** The Change page's URL for `id` on the configured host, when known (plan D10). */

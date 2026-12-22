@@ -7,10 +7,13 @@ import {
   applyToolsChange,
   BUILTIN_TOOLS,
   type EnvironmentKey,
+  type ExtensionEntry,
+  EXTENSIONS,
   fitStoredVariables,
   fitVariables,
   type HarnessChange,
   isRecord,
+  isSealedValue,
   mcpServersOf,
   ownEntry,
   resolveEnvironment,
@@ -66,6 +69,7 @@ export interface LiveState {
   readonly harness: StoredHarness;
   readonly environment: StoredEnvironment;
   readonly skills?: Pick<SkillStore, "get">;
+  readonly extensions?: ReadonlyArray<ExtensionEntry>;
 }
 
 /**
@@ -114,6 +118,21 @@ const skillSnapshot = (row: EnvironmentSkillRow | undefined): unknown =>
         agents: row.agents,
       };
 
+/**
+ * Secret-safe snapshot of one extension setting: checks raw `stored.global.extensions` first because `resolveHarness`
+ * blanks sealed secret extension settings (`""`), converting sealed values to `{ secret: true, fingerprint }`.
+ */
+const extensionSettingSnapshotFrom = (
+  stored: StoredHarness,
+  extId: string,
+  settingKey: string,
+  extensions: ReadonlyArray<ExtensionEntry>,
+): unknown => {
+  const rawStored = ownEntry(ownEntry(stored.global.extensions, extId)?.settings, settingKey);
+  if (isSealedValue(rawStored)) return { secret: true, fingerprint: rawStored.fingerprint };
+  return ownEntry(resolveHarness(stored, {}, extensions).extensions[extId]?.settings, settingKey) ?? null;
+};
+
 /** Synchronously reads the canonical secret-safe snapshot for a single touched key from live state. */
 export const snapshotForKey = (key: string, state: LiveState): unknown => {
   if (key.startsWith("env:var:")) {
@@ -129,11 +148,11 @@ export const snapshotForKey = (key: string, state: LiveState): unknown => {
   if (key.startsWith("ext:")) {
     const rest = key.slice("ext:".length);
     const dot = rest.indexOf(".");
-    const resolved = resolveHarness(state.harness);
-    if (dot === -1) return resolved.extensions[rest]?.enabled ?? false;
+    const extensions = state.extensions ?? EXTENSIONS;
+    if (dot === -1) return resolveHarness(state.harness, {}, extensions).extensions[rest]?.enabled ?? false;
     const extId = rest.slice(0, dot);
     const settingKey = rest.slice(dot + 1);
-    return ownEntry(resolved.extensions[extId]?.settings, settingKey) ?? null;
+    return extensionSettingSnapshotFrom(state.harness, extId, settingKey, extensions);
   }
   if (key.startsWith("tool:")) {
     const name = key.slice("tool:".length);
@@ -221,11 +240,15 @@ export const scopeForEnvironment = (
 };
 
 /** Touched keys and before/proposed snapshots for a validated `change_extension` call. */
-export const scopeForExtension = (stored: StoredHarness, change: HarnessChange): ChangeScope => {
-  const applied = applyChange(stored, change);
+export const scopeForExtension = (
+  stored: StoredHarness,
+  change: HarnessChange,
+  extensions: ReadonlyArray<ExtensionEntry> = EXTENSIONS,
+): ChangeScope => {
+  const applied = applyChange(stored, change, extensions);
   if (!applied.ok) return { touchedKeys: [], beforeSnapshots: {}, proposedSnapshots: {} };
-  const beforeExt = resolveHarness(stored).extensions[change.extension];
-  const afterExt = resolveHarness(applied.harness).extensions[change.extension];
+  const beforeExt = resolveHarness(stored, {}, extensions).extensions[change.extension];
+  const afterExt = resolveHarness(applied.harness, {}, extensions).extensions[change.extension];
   const touchedKeys: Array<string> = [];
   const beforeSnapshots: Record<string, unknown> = {};
   const proposedSnapshots: Record<string, unknown> = {};
@@ -237,8 +260,8 @@ export const scopeForExtension = (stored: StoredHarness, change: HarnessChange):
     proposedSnapshots[key] = afterExt?.enabled ?? false;
   }
   for (const settingKey of Object.keys(change.settings ?? {})) {
-    const beforeVal = ownEntry(beforeExt?.settings, settingKey) ?? null;
-    const afterVal = ownEntry(afterExt?.settings, settingKey) ?? null;
+    const beforeVal = extensionSettingSnapshotFrom(stored, change.extension, settingKey, extensions);
+    const afterVal = extensionSettingSnapshotFrom(applied.harness, change.extension, settingKey, extensions);
     if (canonicalJson(beforeVal) === canonicalJson(afterVal)) continue;
     const key = `ext:${change.extension}.${settingKey}`;
     touchedKeys.push(key);
@@ -411,13 +434,20 @@ export const rebaseArgsForTool = (
         fitStoredVariables(live.environment.settings.variables).map((variable) => [variable.name, variable]),
       );
       const proposedList = Array.isArray(rawSettings.variables) ? rawSettings.variables : [];
-      const proposedByName = new Map<string, unknown>();
+      const proposedNames = new Set<string>();
       for (const entry of proposedList) {
-        if (isRecord(entry) && typeof entry.name === "string") proposedByName.set(entry.name, entry);
+        if (isRecord(entry) && typeof entry.name === "string") proposedNames.add(entry.name);
       }
-      for (const name of touchedVarNames) {
-        if (proposedByName.has(name)) liveMap.set(name, proposedByName.get(name)!);
-        else liveMap.delete(name);
+      const touchedVarSet = new Set(touchedVarNames);
+      // Remove touched variables that were deleted by this change.
+      for (const name of touchedVarSet) {
+        if (!proposedNames.has(name)) liveMap.delete(name);
+      }
+      // Preserve the caller's ordering for touched additions and updates.
+      for (const entry of proposedList) {
+        if (isRecord(entry) && typeof entry.name === "string" && touchedVarSet.has(entry.name)) {
+          liveMap.set(entry.name, entry);
+        }
       }
       filtered.variables = [...liveMap.values()];
     }
