@@ -5,15 +5,16 @@
 //   `clientInfo.name` (no version), cut and stripped of hidden characters as every client label is. The name is a label
 //   with no security weight: the mode was always the client's own choice (E1), now kept on the panel instead of in the
 //   client's URL, whose query Claude Code's OAuth discovery does not survive.
-// - The endpoint records a client as seen, in `browser`, on its first request (`seen`); `lastSeen` is written at most
-//   once per `SEEN_EVERY_MS`, so a chatty client costs one read per request once the table exists (the Environment DO
-//   keeps one `ownerClients`, which creates it on its first call). At most `CLIENTS_PER_KEY` per key: a new name past
-//   that evicts the least recently seen `browser` row first, and only then the least recently seen of any mode, so a flood
-//   of names cannot grow the table or drop a mode the owner set while a `browser` row is left to go.
+// - The endpoint records a client as seen, in the Settings server's configured/default mode, on its first request
+//   (`seen`); `lastSeen` is written at most once per `SEEN_EVERY_MS`, so a chatty client costs one read per request
+//   once the table exists (the Environment DO keeps one `ownerClients`, which creates it on its first call). At most
+//   `CLIENTS_PER_KEY` per key: a new name past that evicts the least recently seen row still at the default mode first,
+//   and only then the least recently seen of any mode, so a flood of names cannot grow the table or drop a mode the
+//   owner explicitly customized while a default-mode row is left to go.
 // - Only the Settings page's CSRF-guarded POST (harness/panel.ts) changes a mode or removes a row (`setMode`, `remove`).
 //   No MCP door, and no Settings server tool, reaches them: the endpoint holds this behind `seen` alone.
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
-import { CLIENTS_PER_KEY, withoutHidden } from "@t3flare/harness-registry";
+import { CLIENTS_PER_KEY, DEFAULT_AGENT_ELICITATION_MODE, withoutHidden } from "@t3flare/harness-registry";
 
 import { OWNER_MODES, type OwnerMode } from "./changes.ts";
 
@@ -33,8 +34,8 @@ export interface OwnerClientEntry {
 }
 
 export interface OwnerClients {
-  /** Notes `clientName` of `key` as seen now (new ones in `browser`); answers its kept mode. The endpoint's only call. */
-  seen(key: string, clientName: string): OwnerMode;
+  /** Notes `clientName` of `key` as seen now (new ones in `defaultMode`); answers its kept mode. The endpoint's only call. */
+  seen(key: string, clientName: string, defaultMode?: OwnerMode): OwnerMode;
   /** Every kept client, by key, most recently seen first. */
   list(): ReadonlyArray<OwnerClientEntry>;
   /** The panel's: sets a known client's mode; answers its mode before, or undefined when it is unknown. */
@@ -62,10 +63,10 @@ type Row = {
   last_seen: number;
 };
 
-const entryOf = (row: Row): OwnerClientEntry => ({
+const entryOf = (row: Row, fallback: OwnerMode): OwnerClientEntry => ({
   key: row.key,
   clientName: row.client_name,
-  mode: isOwnerMode(row.mode) ? row.mode : "browser",
+  mode: isOwnerMode(row.mode) ? row.mode : fallback,
   firstSeen: Number(row.first_seen),
   lastSeen: Number(row.last_seen),
 });
@@ -75,6 +76,8 @@ export const ownerClients = (
   now: () => number = Date.now,
   /** How many clients a key keeps: `CLIENTS_PER_KEY` (SPI-1366, SPI-1387; a test passes its own). */
   perKey: () => number = () => CLIENTS_PER_KEY,
+  /** Default Elicitation mode for newly seen clients: the Settings server's configured mode (`DEFAULT_AGENT_ELICITATION_MODE` by default). */
+  defaultMode: () => OwnerMode = () => DEFAULT_AGENT_ELICITATION_MODE,
 ): OwnerClients => {
   let ready = false;
   const prepare = () => {
@@ -94,18 +97,19 @@ export const ownerClients = (
       )
       .toArray()[0];
   return {
-    seen: (key, clientName) => {
+    seen: (key, clientName, initialMode) => {
       prepare();
       const at = now();
+      const fallback = initialMode ?? defaultMode();
       const row = one(key, clientName);
       if (row !== undefined) {
         if (at - Number(row.last_seen) >= SEEN_EVERY_MS)
           sql.exec(`UPDATE ${CLIENTS_TABLE} SET last_seen = ? WHERE key = ? AND client_name = ?`, at, key, clientName);
-        return entryOf(row).mode;
+        return entryOf(row, fallback).mode;
       }
-      // Room for the new one first: this key's least recently seen `browser` rows go, then the least recently seen of any
-      // mode (a row the owner set, `native` or `model`, sorts after every `browser` one).
-      const spare = `ORDER BY (mode IN ('native', 'model')) ASC, last_seen ASC, first_seen ASC, client_name ASC LIMIT ?`;
+      // Room for the new one first: this key's least recently seen default-mode rows go, then the least recently seen
+      // of any mode (a row the owner explicitly customized to another mode sorts after default-mode rows).
+      const spare = `ORDER BY (mode != ?) ASC, last_seen ASC, first_seen ASC, client_name ASC LIMIT ?`;
       const count = Number(
         sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${CLIENTS_TABLE} WHERE key = ?`, key).toArray()[0]
           ?.count ?? 0,
@@ -116,33 +120,36 @@ export const ownerClients = (
           `DELETE FROM ${CLIENTS_TABLE} WHERE key = ? AND client_name IN (SELECT client_name FROM ${CLIENTS_TABLE} WHERE key = ? ${spare})`,
           key,
           key,
+          fallback,
           count - kept + 1,
         );
       }
       sql.exec(
-        `INSERT INTO ${CLIENTS_TABLE} (key, client_name, mode, first_seen, last_seen) VALUES (?, ?, 'browser', ?, ?)`,
+        `INSERT INTO ${CLIENTS_TABLE} (key, client_name, mode, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)`,
         key,
         clientName,
+        fallback,
         at,
         at,
       );
-      return "browser";
+      return fallback;
     },
     list: () => {
       prepare();
+      const fallback = defaultMode();
       return sql
         .exec<Row>(
           `SELECT key, client_name, mode, first_seen, last_seen FROM ${CLIENTS_TABLE} ORDER BY key, last_seen DESC, client_name`,
         )
         .toArray()
-        .map(entryOf);
+        .map((row) => entryOf(row, fallback));
     },
     setMode: (key, clientName, mode) => {
       prepare();
       const row = one(key, clientName);
       if (row === undefined) return undefined;
       sql.exec(`UPDATE ${CLIENTS_TABLE} SET mode = ? WHERE key = ? AND client_name = ?`, mode, key, clientName);
-      return entryOf(row).mode;
+      return entryOf(row, defaultMode()).mode;
     },
     remove: (key, clientName) => {
       prepare();

@@ -152,7 +152,12 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
       limits: () => settingsServerLimitsOf(store.load()),
     });
   /** The Owner clients' modes, over the same SQLite (the panel sets them; the endpoint reads them). */
-  const clients = ownerClients(sql, () => now);
+  const clients = ownerClients(
+    sql,
+    () => now,
+    undefined,
+    () => settingsServerElicitationModeOf(store.load()),
+  );
   let deps: SettingsServerDeps = {
     ops: { store, variableSealer, skills, now: () => now },
     // As the Environment DO wires it: a Durable thread's modes are the adapter's record, a CLI's its live session's.

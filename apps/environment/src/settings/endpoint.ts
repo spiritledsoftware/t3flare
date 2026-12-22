@@ -38,6 +38,7 @@ import {
 } from "@t3flare/harness-registry";
 import { sha256Hex } from "@t3flare/skills";
 
+import { changePagePath } from "../harness/paths.ts";
 import { canonicalJson } from "../mcp/canonical.ts";
 import { type EndpointCaller, OFF_MESSAGE, type SettingsMcpCaller } from "./caller.ts";
 import type { SettingsCallAnswer } from "./types.ts";
@@ -52,7 +53,6 @@ import {
   EMPTY_SCHEMA,
   HIDDEN_SINCE_REFUSAL,
   hiddenTools,
-  modeFor,
   ownerListed,
   ownerMessage,
   ownerOutcome,
@@ -65,7 +65,6 @@ import {
   type SettingsServerDeps,
   withdrawOwnerChange,
 } from "./server.ts";
-import { PAGE_REASON } from "./render.ts";
 import { signToken, type TokenRefusal, verifyToken } from "./tokens.ts";
 import {
   OWNER_MODE_INSTRUCTIONS,
@@ -100,8 +99,6 @@ export const SUPPORTED_VERSIONS: ReadonlyArray<string> = [MODERN_VERSION, ...LEG
  * about 8 MB read, and its text and parse a few times that.
  */
 export const BODY_MAX = DO_VALUE_BYTES + 64 * 1024;
-/** How long a `browser` call holds for the page's answer (plan D12: client timeouts are 60 s or unknown). */
-export const HOLD_MS = 45_000;
 /** A held stream's heartbeat: a progress notification when the call carried a token, else an SSE comment. */
 export const BEAT_MS = 15_000;
 /** How long a 2025 session token is honoured: the managed-OAuth session's own length (plan D13). */
@@ -122,7 +119,6 @@ export interface EndpointDeps {
   readonly stateKey: () => Uint8Array<ArrayBuffer>;
   /** Real time for tokens' expiry; the server's clock by default. */
   readonly now?: () => number;
-  readonly holdMs?: number;
   readonly beatMs?: number;
   /** At most how long a 2025 `native` stream holds for the form's answer; the change's expiry by default (tests shorten it). */
   readonly formWaitMs?: number;
@@ -134,7 +130,8 @@ export interface EndpointDeps {
   readonly holds?: StreamHolds;
   /**
    * The Owner clients' kept modes (clients.ts): `seen` alone, so this door can read a mode and record a client but never
-   * set one (only the panel does). Without it every request with no `?elicitation_mode=` is `browser`.
+   * set one (only the panel does). Without it every request with no `?elicitation_mode=` uses the Settings server's
+   * configured elicitation mode.
    */
   readonly clients?: Pick<OwnerClients, "seen">;
 }
@@ -390,21 +387,23 @@ export const handleSettingsMcp = async (
         rpcError(
           null,
           -32602,
-          "elicitation_mode is browser, native or model: once, in lowercase (absent means the client's mode on the Settings page, browser until the owner sets it).",
+          "elicitation_mode is browser, native or model: once, in lowercase (absent means the client's mode on the Settings page, defaulting to the Settings server's configured mode).",
         ),
         400,
       ),
     );
   }
   /**
-   * The request's Elicitation mode (plan D12): for own agents always the Settings server's `elicitationMode` (default
-   * `model`); for external Owner clients the query's, else the panel's per-client mode (default `browser`).
+   * The request's Elicitation mode: for own agents always the Settings server's `elicitationMode` (default `model`);
+   * for external Owner clients `?elicitation_mode=`, else the panel's per-client mode, defaulting to the Settings
+   * server's configured `elicitationMode`.
    */
   const modeOf = (clientInfoName: unknown): OwnerMode => {
-    if (caller.kind === "agent") return settingsServerElicitationModeOf(server.ops.store.load());
+    const fallback = settingsServerElicitationModeOf(server.ops.store.load());
+    if (caller.kind === "agent") return fallback;
     const clientName = clientNameOf(clientInfoName);
-    const kept = clientName === undefined ? undefined : deps.clients?.seen(key, clientName);
-    return explicit ?? kept ?? "browser";
+    const kept = clientName === undefined ? undefined : deps.clients?.seen(key, clientName, fallback);
+    return explicit ?? kept ?? fallback;
   };
   const raw = await readBody(request);
   if (raw === undefined)
@@ -439,38 +438,8 @@ export const handleSettingsMcp = async (
     const action = objectOf(message.result)?.action;
     if (record !== undefined && record.caller.door === door && record.caller.key === key && record.mode === "native") {
       // `native` (plan D12): the form's answer. `accept` applies the change (by `client`), `decline` declines it, `cancel`
-      // withdraws it; the held call then writes its result. A response in another mode than the change's is refused:
-      // the mode is this request's (its session's client name), so a client the owner moved off `native` since cannot
-      // answer, and the change waits on its Change page.
-      const session = await verifyToken(tokenKey, request.headers.get("mcp-session-id"), {
-        kind: "session",
-        sub: tokenSub,
-        now: now(),
-      });
-      if (modeOf(session.ok ? objectOf(session.payload.client)?.name : undefined) !== "native") {
-        const why = session.ok
-          ? "this client is in another now (its mode on the Settings page, or ?elicitation_mode=)"
-          : "this request carries no valid Mcp-Session-Id, so its client is unknown here and the mode is browser (send the answer on the session that was asked, or add ?elicitation_mode=native)";
-        return refuse(
-          400,
-          "other-mode",
-          json(
-            rpcError(
-              null,
-              -32600,
-              `This question was asked in the native Elicitation mode, and ${why}. Answer it on its Change page.`,
-            ),
-            400,
-          ),
-        );
-      }
-      // No stream of this isolate holds the question (the Environment reset since, or it ended unanswered): nobody waits
-      // for the result, so the answer applies nothing and the change is withdrawn by `stop` (plan D12; SPI-1201 review).
-      if ((holds.byChange.get(record.id) ?? 0) === 0) {
-        await withdrawOwnerChange(server, record.id, "stop");
-        log({ t3flare: "settings-refused", reason: "no-live-stream", change: record.id });
-        return new Response(null, { status: 202, headers: NO_STORE });
-      }
+      // withdraws it. Tolerates elicitation mode switches and SSE disconnects (the signed `elicit` token already binds
+      // this caller and change, and `answerOwnerChange` enforces write bars and single-change CAS).
       if (action === "accept" || action === "decline") {
         const answerCaller: EndpointCaller =
           caller.kind === "agent"
@@ -664,10 +633,8 @@ export const handleSettingsMcp = async (
       return reply({});
     case "tools/list": {
       const listed = ownerListed(server);
-      // `resume` in `model` alone (plan D12), and only while writes are listed: it applies changes.
-      const tools = [...SETTINGS_TOOLS, ...(requested === "model" ? [RESUME_TOOL] : [])]
-        .filter(listed)
-        .map(toolDefinition);
+      // List `resume` whenever writes are listed so clients do not need to reconnect across elicitation mode switches.
+      const tools = [...SETTINGS_TOOLS, RESUME_TOOL].filter(listed).map(toolDefinition);
       return reply(context.modern ? { tools, ...NO_CACHE } : { tools });
     }
     case "tools/call":
@@ -679,8 +646,8 @@ export const handleSettingsMcp = async (
 
   // ── tools/call ──
   const name = params.name;
-  // `resume` is a tool of `model` alone (plan D12): to any other request it is as unknown as it is unlisted.
-  const isResume = name === RESUME_TOOL.name && requested === "model";
+  // `resume` stays callable across elicitation mode switches; `ownerResume` checks ownership, write bars, and mode.
+  const isResume = name === RESUME_TOOL.name;
   if (typeof name !== "string" || (!isResume && settingsToolOf(name) === undefined))
     return json(rpcError(id, -32602, `Unknown tool: ${typeof name === "string" ? name : "(none)"}`));
   const args = params.arguments === undefined ? {} : objectOf(params.arguments);
@@ -701,18 +668,15 @@ export const handleSettingsMcp = async (
           key,
           ...(context.client === undefined ? {} : { client: context.client }),
         };
-  if (isResume) return reply(toolResult(await ownerResume(server, { args, caller: owner })));
-  // The mode this request opens a change in (plan D12's fallbacks): `native` with no form elicitation declared is
-  // `browser` for this request; a change that needs the page is `browser` whatever was asked (the server decides that).
+  if (isResume) return reply(toolResult(await ownerResume(server, { args, caller: owner, mode: requested })));
+  // The mode this request opens a change in: `native` with no form elicitation declared falls back to `browser`.
   const asked: OwnerMode = requested === "native" && !context.elicitation.form ? "browser" : requested;
   const progressToken = meta?.progressToken;
-  /** Why a change asked in another mode waits on the page instead, said in its `W`. */
+  /** Why a change asked in `native` waits on the page instead when the client declared no form elicitation. */
   const noteOf = (record: ChangeRecord): string | undefined =>
-    record.needsPage !== undefined && requested !== "browser"
-      ? `${PAGE_REASON[record.needsPage]("its Change page")} That holds in every Elicitation mode.`
-      : requested === "native" && record.mode === "browser"
-        ? "This client declared no form elicitation, so its native Elicitation mode falls back to the Change page."
-        : undefined;
+    requested === "native" && record.mode === "browser"
+      ? "This client declared no form elicitation, so its native Elicitation mode falls back to the Change page."
+      : undefined;
   const messageOf = (record: ChangeRecord, page: string | undefined): string =>
     record.shown === undefined
       ? "A change waits for you on the Change page."
@@ -720,7 +684,8 @@ export const handleSettingsMcp = async (
           record.shown,
           owner,
           record.mode === "native" || record.mode === "model" ? record.mode : "browser",
-          page,
+          page ?? changePagePath(record.id),
+          record.needsPage,
         );
 
   /** Holds up to `ms` for Open change `change`'s answer; its outcome, or undefined when still open. */
@@ -749,8 +714,8 @@ export const handleSettingsMcp = async (
   /**
    * A 2025 question on the call's own stream (plan D12): `question`, then a hold of up to `totalMs` with a heartbeat each
    * beat (`waiting.progress` as progress when the call carried a token, `waiting.comment` as an SSE comment otherwise),
-   * then the call's result from `finish` and the stream's end. `onCut` runs when the client cuts the stream before an
-   * answer.
+   * then the call's result from `finish` and the stream's end. A disconnected SSE stream leaves the change open until
+   * answered or expired.
    */
   const heldStream = ({
     record,
@@ -758,14 +723,12 @@ export const handleSettingsMcp = async (
     waiting,
     totalMs,
     finish,
-    onCut,
   }: {
     readonly record: ChangeRecord;
     readonly question: Json;
     readonly waiting: { readonly progress: string; readonly comment: string };
     readonly totalMs: number;
     readonly finish: (outcome: ChangeOutcome | undefined) => SettingsCallAnswer | Promise<SettingsCallAnswer>;
-    readonly onCut?: () => Promise<void>;
   }): Response => {
     const releaseWork = deps.work?.() ?? (() => undefined);
     countUp(holds.byChange, record.id);
@@ -816,8 +779,8 @@ export const handleSettingsMcp = async (
           else if (!closed) controller.enqueue(encoder.encode(`: ${waiting.comment}\n\n`));
         }
         if (closed && outcome === undefined) {
-          // Only the last stream holding the change withdraws it on its cut; another still shows the question (C3).
-          if (releaseHold() === 0) await onCut?.();
+          // Keep the change open until answered or expired rather than auto-withdrawing on SSE disconnect.
+          releaseHold();
           return;
         }
         send({ jsonrpc: "2.0", id, result: toolResult(await finish(outcome)) });
@@ -863,7 +826,7 @@ export const handleSettingsMcp = async (
       digest: await callDigest(name, args),
     });
 
-  /** `browser` (plan D12): the page elicitation the client declared, or the link in the result; in `model`, always the link. */
+  /** `browser` (plan D12): return the URL elicitation or Change link promptly without holding the stream for 45 s. */
   const deliverBrowser = async (record: ChangeRecord, page: string | undefined, text: string): Promise<Response> => {
     const note = noteOf(record);
     if (requested === "model" || page === undefined || !context.elicitation.url)
@@ -876,34 +839,31 @@ export const handleSettingsMcp = async (
       });
     }
     if (context.version !== URL_ELICITATION_VERSION) return reply(toolResult(ownerWaiting(record, page, note)));
-    const full = holdsFull(record);
-    if (full !== undefined) return reply(toolResult(ownerWaiting(record, page, full)));
-    // 2025-11-25 with URL elicitation: the question and then the call's result on the call's stream; a cut stream leaves
-    // the change open for the page (plan D12).
+    // 2025-11-25 with URL elicitation: send the URL elicitation and the waiting Change link promptly without holding.
     const elicitId = await signToken(tokenKey, {
       kind: "elicit",
       sub: tokenSub,
       exp: record.expiresAt ?? now(),
       change: record.id,
     });
-    return heldStream({
-      record,
-      question: {
-        jsonrpc: "2.0",
-        id: elicitId,
-        method: "elicitation/create",
-        params: { mode: "url", message: text, url: page, elicitationId: record.id },
-      },
-      waiting: { progress: "Waiting for the owner on the Change page", comment: "waiting for the owner" },
-      totalMs: deps.holdMs ?? HOLD_MS,
-      finish: (outcome) => (outcome === undefined ? ownerWaiting(record, page, note) : ownerOutcome(outcome, record)),
+    const question = {
+      jsonrpc: "2.0",
+      id: elicitId,
+      method: "elicitation/create",
+      params: { mode: "url", message: text, url: page, elicitationId: record.id },
+    };
+    const result = { jsonrpc: "2.0", id, result: toolResult(ownerWaiting(record, page, note)) };
+    const sse = `event: message\ndata: ${JSON.stringify(question)}\n\nevent: message\ndata: ${JSON.stringify(result)}\n\n`;
+    return new Response(sse, {
+      status: 200,
+      headers: { ...NO_STORE, "content-type": "text/event-stream", "x-accel-buffering": "no" },
     });
   };
 
   /**
    * `native` (plan D12): a form with no fields in the client. 2026: `input_required`, answered by the retry, no hold.
-   * 2025-06-18 and 2025-11-25: `elicitation/create` on the call's stream, held until the client's response POST, the
-   * stream's end (which withdraws the change: nothing is written with nobody watching) or the change's expiry.
+   * 2025-06-18 and 2025-11-25: `elicitation/create` on the call's stream, held until the client's response POST or the
+   * change's expiry; if the SSE stream disconnects, the change stays open until answered or expired.
    */
   const deliverNative = async (record: ChangeRecord, page: string | undefined, text: string): Promise<Response> => {
     const form = { message: text, requestedSchema: EMPTY_SCHEMA };
@@ -947,11 +907,6 @@ export const handleSettingsMcp = async (
           outcome ?? (await closeOrSettle(answerDepsOf(server), record.id, "expired")) ?? { state: "expired" },
           record,
         ),
-      // The client went away unanswered: the change is withdrawn (its close line says `cut`), and a response that arrives
-      // later applies nothing.
-      onCut: async () => {
-        await withdrawOwnerChange(server, record.id, "stop", true);
-      },
     });
   };
 
@@ -961,7 +916,7 @@ export const handleSettingsMcp = async (
     const text = messageOf(record, page);
     switch (record.mode) {
       case "model":
-        return reply(toolResult(ownerPause(record, text)));
+        return reply(toolResult(ownerPause(record, text, page ?? changePagePath(record.id))));
       case "native":
         return deliverNative(record, page, text);
       default:
@@ -1008,18 +963,6 @@ export const handleSettingsMcp = async (
         ),
       );
     }
-    // A retry in another mode than the change's is refused (plan D8: coherence, not a floor).
-    const mode = modeFor(asked, record.needsPage);
-    if (record.mode !== mode) {
-      log({ t3flare: "settings-refused", reason: "other-mode", tool: name, change: record.id });
-      return reply(
-        toolResult(
-          refusedResult(
-            `Not changed: this change was asked in the ${record.mode ?? "card"} Elicitation mode, not ${mode} (the client's mode on the Settings page, or ?elicitation_mode=, changed since). Answer it in that mode or on its Change page, or call ${name} again without requestState to ask in this one.`,
-          ),
-        ),
-      );
-    }
     const action = objectOf(objectOf(params.inputResponses)?.change)?.action;
     if (record.mode === "native" && action === "decline" && isOpen(record))
       return reply(toolResult(await answerOwnerChange(server, record, owner, "client", "decline")));
@@ -1034,12 +977,9 @@ export const handleSettingsMcp = async (
     // `native`: the client's accept applies the change (plan D12), answered by `client`.
     if (record.mode === "native")
       return reply(toolResult(await answerOwnerChange(server, record, owner, "client", "accept")));
-    // `browser`: accept means only "opened it": hold for the page's answer.
+    // `browser`: accept means only "opened it"; return the Change link promptly without holding for 45 s.
     const page = changeUrlOf(server, record.id);
-    const outcome = await hold(record.id, deps.holdMs ?? HOLD_MS);
-    return reply(
-      toolResult(outcome === undefined ? ownerWaiting(record, page, noteOf(record)) : ownerOutcome(outcome, record)),
-    );
+    return reply(toolResult(ownerWaiting(record, page, noteOf(record))));
   }
 
   const answered = await settingsOwnerCall(server, { tool: name, args, caller: owner, mode: asked });

@@ -38,9 +38,9 @@ import {
 export type ChangeTier = "free" | "asked";
 
 /**
- * What a change answered on the Change page alone needs there (plan D6; `oversize` is the renderer's, not this
- * function's): a secret typed there, or skills whose SKILL.md text and files only the page shows (an install or update:
- * a prompt would offer Approve on text it cannot show, SPI-1199 review).
+ * Optional Change-page display metadata for an asked change (`oversize` is added by the Settings server):
+ * `"skills"` indicates full SKILL.md text and files are available to inspect on the Change page; `"secret"` marks a
+ * page password field when shown on the Change page. Never forces browser-only elicitation.
  */
 export type NeedsPage = "secret" | "skills";
 

@@ -48,7 +48,7 @@ export const OWNER_MODE_INSTRUCTIONS = {
     " In browser elicitation mode, asked changes wait on the Change page: open the link the result or question gives, and do not repeat the call; read the settings to see whether it applied.",
   native: " In native elicitation mode, asked changes are requested as a form in your client, and Accept applies them.",
   model:
-    " In model elicitation mode, asked changes answer approval-required with a requestId: ask the user in chat and show them the proposed change, then call resume with the requestId and their answer. A change that installs or updates skills waits on its Change page instead.",
+    " In model elicitation mode, asked changes answer approval-required with a requestId: ask the user in chat and show them the proposed change, then call resume with the requestId and their answer.",
 } as const;
 
 const ASKED_NOTE =

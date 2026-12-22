@@ -114,7 +114,6 @@ import {
   changeText,
   environmentItems,
   extensionItems,
-  PAGE_REASON,
   shownCallArgs,
   shownSkills,
   toolsItems,
@@ -894,17 +893,6 @@ const openListOf = (deps: Pick<SettingsServerDeps, "origin">): string | undefine
   return origin === undefined ? undefined : `${origin}${OPEN_CHANGES_PATH}`;
 };
 
-/**
- * Why a change approved on its Change page only can't be approved elsewhere (SPI-1435): its page, with the link, and
- * the reason.
- */
-export const pageOnlyText = (needsPage: PageReason, url: string | undefined): string =>
-  `It is approved on its Change page only. ${PAGE_REASON[needsPage](
-    url === undefined
-      ? "its Change page (its link is on the Settings page's Open changes list)"
-      : `its Change page: ${url}`,
-  )}`;
-
 /** The deps `answerOpenChange` runs over: the table, and the apply through the ops. */
 export const answerDepsOf = (deps: SettingsServerDeps): AnswerDeps => ({
   changes: deps.changes,
@@ -986,17 +974,12 @@ export const parkedChangeText = (parked: string, url: string | undefined): strin
 /**
  * Answers a parked Open change (SPI-1389) as the Owner did on its parked question, as the card would: approve or decline.
  * The outcome as the agent is told it; a change already closed (answered on its Change page first) tells that outcome.
- * An Approve on a change still open that is approved on its Change page only answers nothing: `page-only`, naming the
- * page and why (SPI-1435).
  */
 export const answerParkedChange = async (
   deps: SettingsServerDeps,
   changeId: string,
   approve: boolean,
 ): Promise<ParkedChangeAnswer> => {
-  const open = deps.changes.get(changeId);
-  if (approve && open?.state === "open" && open.needsPage !== undefined)
-    return { kind: "page-only", text: pageOnlyText(open.needsPage, changeUrlOf(deps, changeId)) };
   const answered = await answerOpenChange(answerDepsOf(deps), changeId, {
     by: "card",
     answerer: { kind: "card" },
@@ -1538,20 +1521,65 @@ const ANSWERED_HOW: Readonly<Record<OwnerMode, (url: string | undefined) => stri
     `resume with accept applies it; decline refuses it; cancel withdraws it. It can also be answered on its Change page${url === undefined ? "" : `: ${url}`}.`,
 };
 
+/** Optional inspection link line for skills or large diffs in `model`/`native` mode (never blocking). */
+const inspectLine = (
+  needsPage: PageReason | undefined,
+  mode: OwnerMode,
+  url: string | undefined,
+): string | undefined => {
+  if (mode === "browser" || url === undefined) return undefined;
+  if (needsPage === "skills") return `Inspect the full SKILL.md and files on the Change page (optional): ${url}`;
+  if (needsPage === "oversize") return `Inspect the full diff on the Change page (optional): ${url}`;
+  return undefined;
+};
+
+const ownerFooterText = (
+  caller: EndpointCaller,
+  mode: OwnerMode,
+  url: string | undefined,
+  needsPage: PageReason | undefined,
+): string => {
+  const inspect = inspectLine(needsPage, mode, url);
+  return [
+    ...(inspect === undefined ? [] : [inspect]),
+    `Asked by ${askedByText(ownerChangeCaller(caller))}.`,
+    ANSWERED_HOW[mode](url),
+  ].join("\n");
+};
+
+/** Overhead reserved for `cardText`'s `[TRUNCATED: ...]` notice so the combined message stays within `CARD_TEXT_MAX`. */
+const TRUNCATION_NOTICE_RESERVE = 200;
+
 /**
  * An Open change's message `M` (plan D12): the change as the server wrote it, who asked, and how it is answered in its
  * mode (`url`, the Change page's, is named in `native` and `model`, where the question itself carries no link).
+ * When the diff/body is oversize, the body is truncated safely via `cardText` while always preserving the footer and
+ * optional Change page link.
  */
 export const ownerMessage = (
   view: ChangeView,
   caller: EndpointCaller,
   mode: OwnerMode = "browser",
   url?: string,
-): string => cardText(ownerMessageText(view, caller, mode, url));
+  needsPage?: PageReason,
+): string => {
+  const body = changeText(view);
+  const full = `${body}\n\n${ownerFooterText(caller, mode, url, needsPage)}`;
+  const shownFull = visible(full);
+  if (shownFull.length <= CARD_TEXT_MAX) return shownFull;
+  const footer = visible(ownerFooterText(caller, mode, url, needsPage ?? "oversize"));
+  const bodyBudget = Math.max(256, CARD_TEXT_MAX - footer.length - 2 - TRUNCATION_NOTICE_RESERVE);
+  return `${cardText(body, bodyBudget)}\n\n${footer}`;
+};
 
-/** `ownerMessage` whole, before `cardText`: what decides `oversize` (plan D6; SPI-1201 review). */
-const ownerMessageText = (view: ChangeView, caller: EndpointCaller, mode: OwnerMode, url: string | undefined): string =>
-  [changeText(view), "", `Asked by ${askedByText(ownerChangeCaller(caller))}.`, ANSWERED_HOW[mode](url)].join("\n");
+/** `ownerMessage` whole, before truncation: used to tag `oversize` display metadata. */
+const ownerMessageText = (
+  view: ChangeView,
+  caller: EndpointCaller,
+  mode: OwnerMode,
+  url: string | undefined,
+  needsPage?: PageReason,
+): string => [changeText(view), "", ownerFooterText(caller, mode, url, needsPage)].join("\n");
 
 /** The schema of D12's `native` form and `model` Pause: none, so the answer is the action alone (M0: shown as Accept / Decline). */
 export const EMPTY_SCHEMA = { type: "object", properties: {} } as const;
@@ -1561,11 +1589,12 @@ export const PAUSE_LINE =
   "This change waits for approval. Show it to the user, then call resume with requestId and their answer.";
 
 /**
- * `model`'s Pause (plan D12): Executor's shape.
+ * `model`'s Pause (plan D12): Executor's shape, with optional Change page URL when available.
  */
 export const ownerPause = (
   record: Pick<ChangeRecord, "id" | "expiresAt" | "createdAt">,
   message: string,
+  url?: string,
 ): SettingsCallAnswer => ({
   kind: "result",
   isError: false,
@@ -1573,6 +1602,7 @@ export const ownerPause = (
   structured: {
     status: "approval-required",
     requestId: record.id,
+    ...(url === undefined ? {} : { url }),
     elicitation: { mode: "form", message, requestedSchema: EMPTY_SCHEMA },
     expiresAt: new Date(record.expiresAt ?? record.createdAt).toISOString(),
   },
@@ -1664,9 +1694,8 @@ export const answerOwnerChange = async (
   return written("refused", `Not changed: ${answered.error}.`, { changeId: record.id });
 };
 
-/** The mode an Open change is answered in: a change that needs the page is answered there whatever was asked (plan D6, D12). */
-export const modeFor = (asked: OwnerMode, needsPage: PageReason | undefined): OwnerMode =>
-  needsPage === undefined ? asked : "browser";
+/** The mode an Open change is answered in: always honors the configured elicitation mode. */
+export const modeFor = (asked: OwnerMode, _needsPage?: PageReason): OwnerMode => asked;
 
 /** An asked change (plan D8, D16): opened in `mode`, or the caller's same change already open. */
 const ownerAsk = async (
@@ -1684,22 +1713,20 @@ const ownerAsk = async (
     planned,
     expected,
     reader: ownerReader(deps, caller),
-    // Its mode is the request's, or `browser` when the change needs the page (plan D12's fallbacks).
+    // Always honor the caller's configured elicitation mode.
     modeOf: (needsPage) => modeFor(input.mode, needsPage),
-    // The message the caller is sent in the requested mode, whole (its Change page's URL included): a change whose
-    // message a question would cut is answered on the page (plan D6), judged on what is actually sent (SPI-1201 review).
+    // Measure the full inline text so oversize diffs get display metadata and safe truncation + optional Change link.
     fullText: (view, url) => ownerMessageText(view, caller, input.mode, url),
-    // A repeated call finds its own change, not a second one.
-    reuse: (hash) =>
-      deps.changes
+    // A repeated call finds its own open change (adopting the caller's current mode if it changed since the first ask).
+    reuse: (hash) => {
+      const existing = deps.changes
         .openBy(capKey)
-        .find(
-          (record) =>
-            record.state === "open" &&
-            record.hash === hash &&
-            record.expectedRevision === expected &&
-            record.mode === modeFor(input.mode, record.needsPage),
-        ),
+        .find((record) => record.state === "open" && record.hash === hash && record.expectedRevision === expected);
+      if (existing === undefined) return undefined;
+      if (existing.mode === input.mode) return existing;
+      const updated: ChangeRecord = { ...existing, mode: input.mode };
+      return deps.changes.replace(existing.id, ["open"], updated) ? updated : undefined;
+    },
     // In `model` a refusal for "already open" names the `requestId` of a model-mode change to resume (plan D16).
     capped: (capped) => {
       const open =
@@ -1835,12 +1862,18 @@ export const settingsOwnerCall = async (deps: SettingsServerDeps, input: OwnerCa
 };
 
 /**
- * `resume` (plan D12's `model`): the agent answers its own model-mode Open change after asking the user in chat.
- * Listed and called when the caller is in `model` elicitation mode.
+ * `resume` (plan D12's `model`): the agent answers its own Open change after asking the user in chat.
+ * Returns the settled outcome cleanly (non-error) if the change is already closed, and tolerates elicitation mode
+ * switches between ask and resume.
  */
 export const ownerResume = async (
   deps: SettingsServerDeps,
-  input: { readonly args: Readonly<Record<string, unknown>>; readonly caller: EndpointCaller },
+  input: {
+    readonly args: Readonly<Record<string, unknown>>;
+    readonly caller: EndpointCaller;
+    /** Caller's current configured elicitation mode, used for graceful mode-switch handling. */
+    readonly mode?: OwnerMode;
+  },
 ): Promise<SettingsCallAnswer> => {
   const { args, caller } = input;
   const log = (outcome: string, extra: Record<string, unknown> = {}) =>
@@ -1856,8 +1889,31 @@ export const ownerResume = async (
     log("refused", { reason });
     return written("refused", text, extra);
   };
+  const settledResult = (record: ChangeRecord): SettingsCallAnswer => {
+    const closed = ownerOutcome(outcomeOf(record), record);
+    deps.log?.({
+      t3flare: "settings-change",
+      via: "mcp",
+      ...callerLog(caller),
+      tool: "resume",
+      outcome: "settled",
+      state: record.state,
+      change: record.id,
+    });
+    if (closed.kind !== "result") return closed;
+    return {
+      ...closed,
+      isError: false,
+      structured: {
+        ...closed.structured,
+        alreadyClosed: true,
+        state: record.state,
+      },
+    };
+  };
   const barred = callerWriteBar(deps, caller);
   if (barred !== undefined) return refuse(barred.reason, barred.text);
+  if (hiddenTools(deps)("resume")) return refuse("hidden", HIDDEN_SINCE_REFUSAL("resume"));
   const requestId = args.requestId;
   const action = objectArg(args.response)?.action;
   if (typeof requestId !== "string" || (action !== "accept" && action !== "decline" && action !== "cancel")) {
@@ -1879,26 +1935,30 @@ export const ownerResume = async (
       "Not changed: no change of yours has that requestId (it may have closed long ago). To ask again, read the settings and call the original tool again.",
     );
   }
-  if (record.mode !== "model") {
-    return refuse(
-      "other-mode",
-      `Not changed: ${record.id} was asked in the ${record.mode ?? "card"} Elicitation mode, and resume answers only model-mode changes. Answer it the way it was asked, or call the original tool again in this mode.`,
-      { changeId: record.id },
-    );
-  }
-  if (!isOpen(record)) {
-    const closed = ownerOutcome(outcomeOf(record), record);
-    log("closed", { reason: record.state, change: record.id });
-    if (closed.kind !== "result") return closed;
-    return {
-      ...closed,
-      isError: true,
-      text: `${closed.text} This change is closed; to ask again, read the settings and call ${record.tool} again.`,
-    };
+  if (!isOpen(record)) return settledResult(record);
+  const effectiveMode =
+    input.mode ?? (caller.door === "own" ? settingsServerElicitationModeOf(deps.ops.store.load()) : undefined);
+  let target = record;
+  if (target.mode !== "model") {
+    if (effectiveMode !== "model") {
+      return refuse(
+        "other-mode",
+        `Not changed: ${target.id} was asked in the ${target.mode ?? "card"} Elicitation mode, and resume answers only model-mode changes. Answer it the way it was asked, or switch to model mode.`,
+        { changeId: target.id },
+      );
+    }
+    // Owner switched to `model` mode since the change opened: adopt `model` mode atomically so `resume` can settle it.
+    const adopted: ChangeRecord = { ...target, mode: "model" };
+    if (deps.changes.replace(target.id, ["open"], adopted)) {
+      target = adopted;
+    } else {
+      const latest = deps.changes.get(target.id);
+      if (latest !== undefined && !isOpen(latest)) return settledResult(latest);
+    }
   }
   if (action === "cancel")
-    return ownerOutcome((await withdrawOwnerChange(deps, record.id, "agent")) ?? outcomeOf(record), record);
-  return answerOwnerChange(deps, record, caller, "agent", action);
+    return ownerOutcome((await withdrawOwnerChange(deps, target.id, "agent")) ?? outcomeOf(target), target);
+  return answerOwnerChange(deps, target, caller, "agent", action);
 };
 
 /**

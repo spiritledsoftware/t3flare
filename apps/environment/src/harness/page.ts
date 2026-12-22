@@ -903,9 +903,9 @@ const ownerClientsBlock = (view: OwnerClientsView): string => {
   const add =
     view.endpoint === undefined
       ? `<p class="empty-tools">The Owner-client endpoint is not deployed on this Environment.</p>`
-      : `<p class="desc">To add an Owner client (Claude Code, pi, Cursor, Codex, OpenCode), give it <code>${escapeHtml(view.endpoint)}</code> as a remote MCP server over streamable HTTP and sign in with Access when it asks. Use the URL as it is: no query. The client appears here at its first request, in browser; pick its mode below.</p>`;
+      : `<p class="desc">To add an Owner client (Claude Code, pi, Cursor, Codex, OpenCode), give it <code>${escapeHtml(view.endpoint)}</code> as a remote MCP server over streamable HTTP and sign in with Access when it asks. Use the URL as it is: no query. The client appears here at its first request, starting in the Settings server's configured elicitation mode; pick a per-client override below.</p>`;
   const meanings = `<ul class="desc">${OWNER_MODES.map((mode) => `<li><strong>${mode}</strong>: ${escapeHtml(MODE_MEANINGS[mode])}</li>`).join("")}</ul>
-<p class="desc">A mode applies from the client's next request; a change it already asked keeps the mode it was asked in. The client must reconnect after a change to or from <strong>model</strong>: it learns of <code>resume</code> once, when it connects. A change that needs a secret or a skills install is approved on its page in every mode. <code>?elicitation_mode=</code> on the URL still overrides this, for clients that keep a query.</p>`;
+<p class="desc">A mode applies from the client's next request. <code>?elicitation_mode=</code> on the URL still overrides this, for clients that keep a query.</p>`;
   // No endpoint and no client kept: nothing to add and nothing to explain, so the "not deployed" line alone.
   if (view.endpoint === undefined && view.clients.length === 0)
     return `<details class="tools" open data-owner-clients><summary>${icon("chevron")}Owner clients <span>${plural(0, "client", "clients")}</span></summary>\n${add}</details>`;

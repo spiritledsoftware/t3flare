@@ -159,25 +159,39 @@ describe("D8's answerer authorization boundary", () => {
     ).toMatchObject({ ok: true, outcome: { by: "client" } });
   });
 
-  it("a page-only secret change is approved on the page alone with its value, never persisted in the record", async () => {
+  it("needsPage metadata never blocks inline approval with 403, while page secret approval still requires and does not persist the secret", async () => {
     const w = world();
-    const record = w.open(OWN, { needsPage: "secret" });
+    // Inline approval works in model, native, and card modes regardless of needsPage metadata (secret, skills, oversize).
+    const secretModel = w.open(OWNER, { mode: "model", needsPage: "secret", expectedRevision: w.revision() });
     expect(
-      await answerOpenChange(w.deps(), record.id, { by: "card", answerer: { kind: "card" }, action: "approve" }),
-    ).toMatchObject({ ok: false, status: 403 });
+      await answerOpenChange(w.deps(), secretModel.id, { by: "agent", answerer: owner("sub-1"), action: "approve" }),
+    ).toMatchObject({ ok: true, outcome: { state: "applied", by: "agent" } });
+
+    const skillsNative = w.open(OWNER, { mode: "native", needsPage: "skills", expectedRevision: w.revision() });
     expect(
-      await answerOpenChange(w.deps(), record.id, { by: "page", answerer: owner("o"), action: "approve" }),
+      await answerOpenChange(w.deps(), skillsNative.id, { by: "client", answerer: owner("sub-1"), action: "approve" }),
+    ).toMatchObject({ ok: true, outcome: { state: "applied", by: "client" } });
+
+    const oversizeCard = w.open(OWN, { mode: "card", needsPage: "oversize", expectedRevision: w.revision() });
+    expect(
+      await answerOpenChange(w.deps(), oversizeCard.id, { by: "card", answerer: { kind: "card" }, action: "approve" }),
+    ).toMatchObject({ ok: true, outcome: { state: "applied", by: "card" } });
+
+    // On the Change page itself, a secret-input change still validates a non-empty value and never persists it.
+    const pageSecret = w.open(OWN, { needsPage: "secret", expectedRevision: w.revision() });
+    expect(
+      await answerOpenChange(w.deps(), pageSecret.id, { by: "page", answerer: owner("o"), action: "approve" }),
     ).toMatchObject({ ok: false, status: 400 });
     expect(
-      await answerOpenChange(w.deps(), record.id, {
+      await answerOpenChange(w.deps(), pageSecret.id, {
         by: "page",
         answerer: owner("o"),
         action: "approve",
         secret: "v4lue",
       }),
     ).toMatchObject({ ok: true });
-    expect(w.applied).toEqual([{ id: record.id, by: "page", secret: "v4lue" }]);
-    expect(JSON.stringify(w.deps().changes.get(record.id))).not.toContain("v4lue");
+    expect(w.applied.at(-1)).toEqual({ id: pageSecret.id, by: "page", secret: "v4lue" });
+    expect(JSON.stringify(w.deps().changes.get(pageSecret.id))).not.toContain("v4lue");
   });
 });
 

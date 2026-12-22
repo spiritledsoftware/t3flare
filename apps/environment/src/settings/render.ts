@@ -33,7 +33,7 @@ import { jsonTextBytes, jsonTextPrefix } from "@t3flare/session-protocol";
 
 import { CHANGE_RECORD_BYTES } from "./changes.ts";
 
-import type { ChangeItem, ChangeView, PageReason, ShownSkill, ShownVariableValue } from "./types.ts";
+import type { ChangeItem, ChangeView, ShownSkill, ShownVariableValue } from "./types.ts";
 
 /**
  * The JSON bytes a skills change's view may take of its record, shared evenly by the skills it shows: half the record's
@@ -52,16 +52,6 @@ const GUARD_OFF: Readonly<Record<string, string>> = {
 
 /** The fixed line for a new server (plan D9). */
 export const HINT_TRUST_LINE = "Its tools' own read-only hints are trusted: a tool it marks read runs without a card.";
-
-/**
- * Why a change is answered on its Change page alone (plan D6), by what it needs; `where` names the page. The card says
- * it beside "Opened it", and an Owner client's `W` beside the mode it asked in.
- */
-export const PAGE_REASON: Readonly<Record<PageReason, (where: string) => string>> = {
-  secret: (where) => `It takes a secret, typed only on ${where}.`,
-  skills: (where) => `Each skill's SKILL.md text and files are shown on ${where}; review and approve them there.`,
-  oversize: (where) => `It is too long to show whole in a card or a question, so it is answered on ${where}.`,
-};
 
 const asText = (value: unknown): string =>
   typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value);
@@ -430,10 +420,11 @@ const itemText = (item: ChangeItem): Array<string> => {
         item.op === "install"
           ? `- Install from ${item.source} at ${item.commit}${item.ref === null ? "" : ` (${item.ref})`}:`
           : `- Update ${item.skills[0]?.name ?? "a skill"} from ${item.repo} at ${item.from ?? "?"} to ${item.commit}:`,
-        ...item.skills.map(
-          (skill) =>
-            `  ${skill.name} (${skill.path === "" ? "the repo's root" : skill.path}): ${skill.files} files, ${sizeText(skill.bytes)}${skill.problems.length === 0 ? "" : `; cannot be installed: ${skill.problems.join("; ")}`}`,
-        ),
+        ...item.skills.map((skill) => {
+          const desc = skill.description.trim();
+          const summary = desc === "" ? "" : ` — ${desc.length > 120 ? `${desc.slice(0, 120)}…` : desc}`;
+          return `  ${skill.name} (${skill.path === "" ? "the repo's root" : skill.path}): ${skill.files} files, ${sizeText(skill.bytes)}${summary}${skill.problems.length === 0 ? "" : `; cannot be installed: ${skill.problems.join("; ")}`}`;
+        }),
       ];
     case "skill":
       return [

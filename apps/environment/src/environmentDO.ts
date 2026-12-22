@@ -27,6 +27,7 @@ import {
   ENVIRONMENT_SETTINGS,
   fitPorts,
   type ResolvedHarness,
+  settingsServerElicitationModeOf,
   settingsServerLimitsOf,
 } from "@t3flare/harness-registry";
 
@@ -962,11 +963,13 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   async #clientsTable(): Promise<OwnerClients> {
     if (this.#ownerClients === undefined) {
       const { ownerClients } = await import("./settings/clients.ts");
+      const store = harnessStore(this.ctx.storage.kv);
       this.#ownerClients ??= ownerClients(
         this.ctx.storage.sql,
         Date.now,
         // SPI-1366, SPI-1387: a fixed count.
         () => CLIENTS_PER_KEY,
+        () => settingsServerElicitationModeOf(store.load()),
       );
     }
     return this.#ownerClients;

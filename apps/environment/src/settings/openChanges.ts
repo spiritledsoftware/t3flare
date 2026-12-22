@@ -239,10 +239,9 @@ const answererProblem = (record: ChangeRecord, answer: AnswerInput): string | un
       if (record.mode !== "model" || !same()) return "this change is not answered by this client's agent";
       break;
   }
-  // A change that needs the page is approved there alone (plan D6); anyone who may answer it may decline it.
-  if (answer.action === "approve" && record.needsPage !== undefined && answer.by !== "page")
-    return "this change is approved on the Change page only";
+  // On the Change page, a change displaying a secret input still requires a non-empty value when approved there.
   if (
+    answer.by === "page" &&
     answer.action === "approve" &&
     record.needsPage === "secret" &&
     (answer.secret === undefined || answer.secret === "")

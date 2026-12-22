@@ -37,10 +37,9 @@ export const endpointOf =
       server: f.deps,
       stateKey: () => KEY,
       now: f.now,
-      holdMs: 80,
       beatMs: 30,
       holds,
-      clients: { seen: (key, clientName) => f.clients.seen(key, clientName) },
+      clients: { seen: (key, clientName, defaultMode) => f.clients.seen(key, clientName, defaultMode) },
       ...extra,
     });
   };

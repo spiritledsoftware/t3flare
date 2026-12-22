@@ -1,10 +1,12 @@
 // T-guards, T-endpoint, T-state (ADR-0035, plan D11): Owner-client endpoint HTTP security guards,
 // 2026 header/body binding, and 2025 signed-session verification against forgery/expiry/wrong-identity.
-import { applyMcpChange, SETTINGS_SERVER } from "@t3flare/harness-registry";
-import { afterEach, describe, expect, it } from "vitest";
+import { applyMcpChange, CARD_TEXT_MAX, SETTINGS_SERVER } from "@t3flare/harness-registry";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { capKeyOf } from "../src/settings/changes.ts";
+import { changePagePath } from "../src/harness/paths.ts";
+import { capKeyOf, type ChangeRecord, newChangeId } from "../src/settings/changes.ts";
 import { BODY_MAX, MODERN_VERSION, SUPPORTED_VERSIONS } from "../src/settings/endpoint.ts";
+import { changesApiOf, modeFor } from "../src/settings/server.ts";
 import { signToken } from "../src/settings/tokens.ts";
 import {
   ASKED,
@@ -21,14 +23,18 @@ import {
   structuredOf,
   SUB,
 } from "./settingsEndpointFixture.ts";
-import { NOW, settingsFixture, type SettingsFixture } from "./settingsFixture.ts";
+import { flush, NOW, settingsFixture, type SettingsFixture } from "./settingsFixture.ts";
+import { skillMd } from "./skillRepo.fixture.ts";
 
 let fixture: SettingsFixture | undefined;
 const world = () => {
   fixture = settingsFixture();
   return fixture;
 };
-afterEach(() => fixture?.dispose());
+afterEach(() => {
+  fixture?.dispose();
+  vi.useRealTimers();
+});
 
 describe("T-guards: D11's pre-parse HTTP security guards", () => {
   it.each(["GET", "DELETE", "OPTIONS", "PUT"])("answers %s with 405", async (method) => {
@@ -165,12 +171,22 @@ describe("T-state: signed 2025 session verification", () => {
     ).session;
     for (const each of [forged, other, expired, wrongKind, crossDoor]) {
       const response = await endpoint(
-        legacy("tools/call", { name: "change_environment", arguments: ASKED }, { session: each }),
+        legacy(
+          "tools/call",
+          { name: "change_environment", arguments: ASKED },
+          { session: each, query: "?elicitation_mode=browser" },
+        ),
       );
       expect(response.headers.get("content-type")).toBe("application/json");
       expect(await structuredOf(response)).toMatchObject({ status: "waiting" });
     }
-    const real = await endpoint(legacy("tools/call", { name: "change_environment", arguments: ASKED }, { session }));
+    const real = await endpoint(
+      legacy(
+        "tools/call",
+        { name: "change_environment", arguments: ASKED },
+        { session, query: "?elicitation_mode=browser" },
+      ),
+    );
     expect(real.headers.get("content-type")).toBe("text/event-stream");
     await real.text();
   });
@@ -259,5 +275,403 @@ describe("T-state: signed 2025 session verification", () => {
       nativeAgent,
     );
     expect(await structuredOf(acceptedInPlan)).toMatchObject({ status: "refused" });
+  });
+});
+
+describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/resume resilience", () => {
+  const setServerMode = (f: SettingsFixture, elicitationMode: "model" | "native" | "browser") => {
+    const applied = applyMcpChange(f.store.load(), { op: "server", server: SETTINGS_SERVER, elicitationMode });
+    if (!applied.ok) throw new Error(applied.error);
+    f.store.save(applied.harness);
+  };
+
+  it("honors configured model/native modes for secret, skills, and oversize changes with concise summaries and optional Change link", async () => {
+    for (const mode of ["model", "native", "browser"] as const) {
+      for (const reason of ["secret", "skills", "oversize", undefined] as const) {
+        expect(modeFor(mode, reason)).toBe(mode);
+      }
+    }
+
+    const f = world();
+    const endpoint = endpointOf(f);
+    const commit = f.github.push("o/r", {
+      "skills/alpha/SKILL.md": skillMd("alpha", "Concise alpha skill summary."),
+      "skills/alpha/helper.ts": "export const x = 1;",
+    });
+
+    // Skills install in `model` mode: Pause with concise summary + optional Change link, approved inline via resume.
+    const skillPause = await bodyOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "change_skills",
+            arguments: { expectedRevision: 0, op: "install", source: "o/r", commit, folders: ["skills/alpha"] },
+          },
+          { query: "?elicitation_mode=model" },
+        ),
+      ),
+    );
+    const skillResult = skillPause.result as {
+      content: ReadonlyArray<{ text: string }>;
+      structuredContent: { status: string; requestId: string; url?: string };
+    };
+    const skillStructured = skillResult.structuredContent;
+    const skillText = skillResult.content[0]!.text;
+    expect(skillStructured.status).toBe("approval-required");
+    expect(skillStructured.url).toContain(changePagePath(skillStructured.requestId));
+    expect(skillText).toContain("alpha");
+    expect(skillText).toContain("What alpha does.");
+    expect(skillText).toContain(changePagePath(skillStructured.requestId));
+    const skillApplied = await structuredOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          { name: "resume", arguments: { requestId: skillStructured.requestId, response: { action: "accept" } } },
+          { query: "?elicitation_mode=model", id: 2 },
+        ),
+      ),
+    );
+    expect(skillApplied).toMatchObject({ status: "applied" });
+    expect(f.skills.store.list().map((skill) => skill.name)).toEqual(["alpha"]);
+
+    // Oversize diff (> CARD_TEXT_MAX) in `native` mode: form elicitation (never forced browser), safely truncated with
+    // optional Change page link preserved, and inline accept applies cleanly.
+    const bigConfig = Array.from({ length: 400 }, (_, i) => `tool_${i} = "${"v".repeat(50)}"`).join("\n");
+    const envRev = f.store.loadEnvironment().revision;
+    const oversizeArgs = { expectedRevision: envRev, settings: { globalMiseConfig: bigConfig } };
+    const oversizePrompt = await bodyOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          { name: "change_environment", arguments: oversizeArgs },
+          { capabilities: BOTH, query: "?elicitation_mode=native", id: 3 },
+        ),
+      ),
+    );
+    const oversizeResult = oversizePrompt.result as {
+      resultType: string;
+      requestState: string;
+      inputRequests: { change: { params: { mode: string; message: string } } };
+    };
+    expect(oversizeResult.resultType).toBe("input_required");
+    expect(oversizeResult.inputRequests.change.params.mode).toBe("form");
+    const oversizeMessage = oversizeResult.inputRequests.change.params.message;
+    expect(oversizeMessage.length).toBeLessThanOrEqual(CARD_TEXT_MAX);
+    expect(oversizeMessage).toContain("[TRUNCATED:");
+    const [oversizeOpen] = f.deps.changes.open();
+    expect(oversizeOpen!.needsPage).toBe("oversize");
+    expect(oversizeOpen!.mode).toBe("native");
+    expect(oversizeMessage).toContain(changePagePath(oversizeOpen!.id));
+
+    const oversizeApplied = await structuredOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "change_environment",
+            arguments: oversizeArgs,
+            requestState: oversizeResult.requestState,
+            inputResponses: { change: { action: "accept" } },
+          },
+          { capabilities: BOTH, query: "?elicitation_mode=native", id: 4 },
+        ),
+      ),
+    );
+    expect(oversizeApplied).toMatchObject({ status: "applied", revision: envRev + 1 });
+  });
+
+  it("defaults new and unnamed external Owner clients to the Settings server's configured elicitation mode while preserving overrides", async () => {
+    const f = world();
+    const endpoint = endpointOf(f);
+
+    // Default Settings server elicitationMode (`model`): unnamed client defaults to `model`, not `browser`.
+    const unnamedBody = await bodyOf(
+      await endpoint(
+        post(
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "change_environment",
+              arguments: ASKED,
+              _meta: {
+                "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": BOTH,
+              },
+            },
+          },
+          {
+            headers: {
+              "mcp-protocol-version": MODERN_VERSION,
+              "mcp-method": "tools/call",
+              "mcp-name": "change_environment",
+            },
+          },
+        ),
+      ),
+    );
+    expect(unnamedBody.result?.structuredContent).toMatchObject({ status: "approval-required" });
+
+    // Switch Settings server configured elicitationMode to `native`: newly seen named client defaults to `native`.
+    setServerMode(f, "native");
+    const namedNative = await bodyOf(
+      await endpoint(
+        modern("tools/call", {
+          name: "change_environment",
+          arguments: { expectedRevision: 0, settings: { containerBudget: 5 } },
+        }),
+      ),
+    );
+    expect(namedNative.result).toMatchObject({
+      resultType: "input_required",
+      inputRequests: { change: { params: { mode: "form" } } },
+    });
+    expect(f.clients.list().find((client) => client.clientName === "claude-code")?.mode).toBe("native");
+
+    // Explicit per-client override and `?elicitation_mode=` query override still take precedence.
+    f.clients.setMode(SUB, "claude-code", "browser");
+    const perClient = await bodyOf(
+      await endpoint(
+        modern("tools/call", {
+          name: "change_environment",
+          arguments: { expectedRevision: 0, settings: { containerBudget: 5 } },
+        }),
+      ),
+    );
+    expect(perClient.result).toMatchObject({
+      resultType: "input_required",
+      inputRequests: { change: { params: { mode: "url" } } },
+    });
+
+    const queryOverride = await bodyOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "change_environment",
+            arguments: { expectedRevision: 0, settings: { containerBudget: 5 } },
+          },
+          { query: "?elicitation_mode=model" },
+        ),
+      ),
+    );
+    expect(queryOverride.result?.structuredContent).toMatchObject({ status: "approval-required" });
+  });
+
+  it("keeps Open changes open on SSE disconnect and returns browser Change links promptly without a 45 s hold", async () => {
+    const f = world();
+    const endpoint = endpointOf(f);
+
+    // 2025 `native` SSE disconnect: cancelling the stream does NOT auto-withdraw the Open change; answering afterwards applies.
+    const { session } = await initialize(endpoint, "2025-11-25", BOTH);
+    const nativeStream = await endpoint(
+      legacy(
+        "tools/call",
+        { name: "change_environment", arguments: ASKED },
+        { session, query: "?elicitation_mode=native" },
+      ),
+    );
+    expect(nativeStream.headers.get("content-type")).toBe("text/event-stream");
+    const reader = nativeStream.body!.getReader();
+    const firstChunk = await reader.read();
+    const frameText = new TextDecoder().decode(firstChunk.value);
+    const elicitMatch = frameText.match(/data: (.+)\n/);
+    const elicitEvent = JSON.parse(elicitMatch![1]!) as { id: string; method: string };
+    expect(elicitEvent.method).toBe("elicitation/create");
+    await reader.cancel();
+    await flush();
+
+    const [openAfterCut] = f.deps.changes.open();
+    expect(openAfterCut?.state).toBe("open");
+
+    // Client can still POST its form answer after the SSE stream dropped and apply the change cleanly.
+    const formAnswer = await endpoint(
+      post(
+        { jsonrpc: "2.0", id: elicitEvent.id, result: { action: "accept" } },
+        { headers: { "mcp-session-id": session } },
+      ),
+    );
+    expect(formAnswer.status).toBe(202);
+    expect(f.deps.changes.get(openAfterCut!.id)?.state).toBe("applied");
+    expect(f.store.loadEnvironment().revision).toBe(1);
+
+    // `browser` mode prompt return (no 45 s hold) on BOTH 2025-11-25 SSE and 2026 `requestState` accept retry.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const nextArgs = { expectedRevision: 1, settings: { containerBudget: 5 } };
+    const sseBrowser = await endpoint(
+      legacy(
+        "tools/call",
+        { name: "change_environment", arguments: nextArgs },
+        { session, query: "?elicitation_mode=browser", id: 2 },
+      ),
+    );
+    expect(sseBrowser.headers.get("content-type")).toBe("text/event-stream");
+    const sseText = await sseBrowser.text();
+    expect(sseText).toContain('"method":"elicitation/create"');
+    expect(sseText).toContain('"status":"waiting"');
+
+    const modernBrowser = await bodyOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          { name: "change_environment", arguments: nextArgs },
+          { query: "?elicitation_mode=browser", id: 3 },
+        ),
+      ),
+    );
+    const retryBrowser = await structuredOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "change_environment",
+            arguments: nextArgs,
+            requestState: modernBrowser.result?.requestState,
+            inputResponses: { change: { action: "accept" } },
+          },
+          { query: "?elicitation_mode=browser", id: 4 },
+        ),
+      ),
+    );
+    expect(retryBrowser).toMatchObject({ status: "waiting" });
+    vi.useRealTimers();
+  });
+
+  it("resume returns the settled outcome cleanly without erroring for every already-closed state", async () => {
+    const f = world();
+    const endpoint = endpointOf(f);
+    const closedStates = ["applied", "declined", "withdrawn", "expired", "moved", "failed"] as const;
+    for (const state of closedStates) {
+      const id = newChangeId();
+      const record: ChangeRecord = {
+        id,
+        entity: "environment",
+        expectedRevision: 0,
+        tool: "change_environment",
+        args: ASKED,
+        hash: `hash-${state}`,
+        tier: "asked",
+        mode: "model",
+        caller: { door: "owner", key: SUB, principal: "owner" },
+        createdAt: NOW,
+        expiresAt: NOW + 60_000,
+        state,
+        closed: {
+          at: NOW + 1_000,
+          by: "page",
+          ...(state === "applied" || state === "moved" ? { revision: 1 } : {}),
+          ...(state === "failed" ? { error: "apply failed" } : {}),
+        },
+      };
+      f.deps.changes.insert(record);
+      const response = await bodyOf(
+        await endpoint(
+          modern("tools/call", {
+            name: "resume",
+            arguments: { requestId: id, response: { action: "accept" } },
+          }),
+        ),
+      );
+      expect(response.result?.isError).toBe(false);
+      expect(response.result?.structuredContent).toMatchObject({
+        alreadyClosed: true,
+        state,
+        changeId: id,
+      });
+    }
+  });
+
+  it("handles elicitation mode switches gracefully for resume and requestState retries while preserving mode boundaries", async () => {
+    const f = world();
+    const endpoint = endpointOf(f);
+    const agent = { kind: "agent", thread: "thread-switch", agent: "pi-durable" } as const;
+    f.durable("thread-switch", "full-access", "default");
+
+    // 1. Open in `model`, switch to `browser`: `resume` remains listed and callable to finish the in-flight change.
+    const openedModel = await bodyOf(
+      await endpoint(modern("tools/call", { name: "change_environment", arguments: ASKED }), agent),
+    );
+    const modelReqId = (openedModel.result as { structuredContent: { requestId: string } }).structuredContent.requestId;
+    setServerMode(f, "browser");
+    const listedInBrowser = await bodyOf(await endpoint(modern("tools/list"), agent));
+    const listedTools = (listedInBrowser.result as { tools: ReadonlyArray<{ name: string }> }).tools;
+    expect(listedTools.map((tool) => tool.name)).toContain("resume");
+    const resumedAfterSwitch = await structuredOf(
+      await endpoint(
+        modern("tools/call", { name: "resume", arguments: { requestId: modelReqId, response: { action: "accept" } } }),
+        agent,
+      ),
+    );
+    expect(resumedAfterSwitch).toMatchObject({ status: "applied", revision: 1 });
+
+    // 2. Open in `browser`: while still in `browser`, `resume` is refused (cannot bypass browser mode).
+    const rev1Args = { expectedRevision: 1, settings: { containerBudget: 5 } };
+    await endpoint(modern("tools/call", { name: "change_environment", arguments: rev1Args }), agent);
+    const [browserOpen] = f.deps.changes.open();
+    const bypassAttempt = await structuredOf(
+      await endpoint(
+        modern("tools/call", {
+          name: "resume",
+          arguments: { requestId: browserOpen!.id, response: { action: "accept" } },
+        }),
+        agent,
+      ),
+    );
+    expect(bypassAttempt).toMatchObject({ status: "refused" });
+    expect(f.store.loadEnvironment().revision).toBe(1);
+
+    // Switch to `model` and retry the original tool call: reuses the open change in `model` mode (no open-thread refusal).
+    setServerMode(f, "model");
+    const retriedInModel = await bodyOf(
+      await endpoint(modern("tools/call", { name: "change_environment", arguments: rev1Args }), agent),
+    );
+    expect(retriedInModel.result?.structuredContent).toMatchObject({
+      status: "approval-required",
+      requestId: browserOpen!.id,
+    });
+    expect(
+      await structuredOf(
+        await endpoint(
+          modern("tools/call", {
+            name: "resume",
+            arguments: { requestId: browserOpen!.id, response: { action: "accept" } },
+          }),
+          agent,
+        ),
+      ),
+    ).toMatchObject({ status: "applied", revision: 2 });
+
+    // 3. Open in `native` (2026), switch to `model`, and retry with `requestState` accept: succeeds without `other-mode`.
+    setServerMode(f, "native");
+    const rev2Args = { expectedRevision: 2, settings: { containerBudget: 6 } };
+    const openedNative = await bodyOf(
+      await endpoint(modern("tools/call", { name: "change_environment", arguments: rev2Args }), agent),
+    );
+    const nativeState = (openedNative.result as { requestState: string }).requestState;
+    setServerMode(f, "model");
+    const nativeRetry = await structuredOf(
+      await endpoint(
+        modern("tools/call", {
+          name: "change_environment",
+          arguments: rev2Args,
+          requestState: nativeState,
+          inputResponses: { change: { action: "accept" } },
+        }),
+        agent,
+      ),
+    );
+    expect(nativeRetry).toMatchObject({ status: "applied", revision: 3 });
+
+    // Verify page approval still works cleanly on an open change.
+    const rev3Args = { expectedRevision: 3, settings: { containerBudget: 7 } };
+    await endpoint(modern("tools/call", { name: "change_environment", arguments: rev3Args }), agent);
+    const [lastOpen] = f.deps.changes.open();
+    const pageApproved = await changesApiOf(f.deps).answer(lastOpen!.id, {
+      answerer: { kind: "owner", subject: SUB },
+      action: "approve",
+    });
+    expect(pageApproved).toMatchObject({ ok: true, outcome: { state: "applied", revision: 4 } });
   });
 });

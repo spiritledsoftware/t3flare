@@ -66,7 +66,11 @@ describe("an answer applying meanwhile is waited for", () => {
   it("an Owner client's 2026 decline retry while the page's approval applies answers applied", async () => {
     const f = world();
     const endpoint = endpointOf(f);
-    const first = await bodyOf(await endpoint(modern("tools/call", { name: "change_environment", arguments: ASKED })));
+    const first = await bodyOf(
+      await endpoint(
+        modern("tools/call", { name: "change_environment", arguments: ASKED }, { query: "?elicitation_mode=browser" }),
+      ),
+    );
     const [record] = f.deps.changes.open();
     const { pending: applying, release } = approveOnPage(f, record!.id);
     const retry = modern(
@@ -77,7 +81,7 @@ describe("an answer applying meanwhile is waited for", () => {
         requestState: first.result?.requestState,
         inputResponses: { change: { action: "decline" } },
       },
-      { id: 2 },
+      { id: 2, query: "?elicitation_mode=browser" },
     );
     expect(await structuredOf(await releasedAfter(endpoint(retry), release, record!.id))).toMatchObject({
       status: "applied",
