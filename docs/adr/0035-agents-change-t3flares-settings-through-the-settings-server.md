@@ -386,15 +386,19 @@ owner-only answer, single-answer atomicity, the revision CAS, secret sealing, th
    - a shrunk Container size (every resource at most the before one's, one less) and shrunk custom size resources;
    - Variables removed (only removals; adding or changing one still puts new text in front of commands);
    - `containerSetup`, `imageSetup` and `globalMiseConfig` cleared to empty (any other change is new text or code);
-   - `builderInBudget` turned on, and `rebuildEveryDays` shortened or turned off;
+   - `builderInBudget` turned off (`true` to `false`), and `rebuildEveryDays` shortened or turned off (`0`);
    - `change_skills` `remove` (disable already was); `install`, `update` and `enable` stay asked;
    - the Settings server's own entry (superseding plan D5's "asked in either direction" for it, and the SPI-1322
-     refinement's for the limits): turning it or its writes off, hiding its tools, and setting or lowering a limit are
-     free; widening it, and a change of its Elicitation mode, are asked. A preset rewriting the entry stays asked.
+     refinement's for the limits): turning it or its writes off, hiding its tools, and tightening a limit (lowering
+     count limits, or lengthening `strikeWindowMinutes`, `strikeLockMinutes` or `declinedRepeatMinutes`) are free;
+     widening it (including shortening or disabling lockout/cooldown durations, narrowing `strikeWindowMinutes` from
+     off, or raising/disabling count limits) and changing its Elicitation mode stay asked. A preset rewriting the entry
+     stays asked.
    - `previewPorts` stays asked in both directions, as ADR-0035 §3 always had it.
-3. **A body's explicit `null` is its absence.** The change APIs (the panel's, and the decoders they share) take an
-   optional field sent as `null` as omitted rather than refusing it; a non-null value that does not fit is refused as
-   strictly as before. A `toolExposure` value's own `null` keeps its meaning (back to the server's Exposure).
+3. **A body's explicit `null` is its absence.** Both the Settings panel APIs and the Settings server MCP write tools
+   strip explicit `null` on optional fields (including nested objects like `settings` and `t3.exposure`) via a shared
+   helper rather than refusing them; a non-null value that does not fit is refused as strictly as before. Per-tool
+   exposure entries (`toolExposure`, `tools`, `t3.tools`) keep `null` as their intentional reset-to-default meaning.
 4. **A decline refuses only the state it refused.** The Declined repeat ignores a decline once the entity's revision has
    moved since the change was asked, so a legitimate retry against the new state is not stuck behind the old refusal.
    The Workspaces' and the Base snapshot's revision never moves, so a declined Purge or Rebuild keeps its repeat.

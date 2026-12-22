@@ -126,7 +126,7 @@ describe("tierOf fail-closed authorization boundaries", () => {
         enabled: true,
       }),
     ).toBe("asked");
-    // A limit set (2): lowering it is free; raising it, or turning it off, is asked.
+    // A count limit set (2): lowering it is free; raising it, or turning it off, is asked.
     const limited = applied({ op: "server", server: SETTINGS_SERVER, limits: { askedPerHour: 2 } });
     expect(mcp(limited, { op: "server", server: SETTINGS_SERVER, limits: { askedPerHour: 1 } })).toBe("free");
     for (const raising of [
@@ -134,6 +134,24 @@ describe("tierOf fail-closed authorization boundaries", () => {
       { op: "server", server: SETTINGS_SERVER, limits: { askedPerHour: 0 } },
     ] as const) {
       expect(mcp(limited, raising)).toBe("asked");
+    }
+    // Lockout/cooldown limits are tighter when higher (mcp.ts): raising/lengthening is free, lowering/shortening asked.
+    // strikeWindowMinutes=0 means strikes within a week (widest/tightest); strikeLockMinutes=0 and
+    // declinedRepeatMinutes=0 mean disabled (0 minutes, loosest).
+    const windowed = applied({ op: "server", server: SETTINGS_SERVER, limits: { strikeWindowMinutes: 60 } });
+    expect(mcp(windowed, { op: "server", server: SETTINGS_SERVER, limits: { strikeWindowMinutes: 120 } })).toBe("free");
+    expect(mcp(windowed, { op: "server", server: SETTINGS_SERVER, limits: { strikeWindowMinutes: 0 } })).toBe("free");
+    expect(mcp(windowed, { op: "server", server: SETTINGS_SERVER, limits: { strikeWindowMinutes: 30 } })).toBe("asked");
+    expect(mcp(EMPTY_HARNESS, { op: "server", server: SETTINGS_SERVER, limits: { strikeWindowMinutes: 60 } })).toBe(
+      "asked",
+    );
+
+    for (const key of ["strikeLockMinutes", "declinedRepeatMinutes"] as const) {
+      expect(mcp(EMPTY_HARNESS, { op: "server", server: SETTINGS_SERVER, limits: { [key]: 60 } })).toBe("free");
+      const set = applied({ op: "server", server: SETTINGS_SERVER, limits: { [key]: 60 } });
+      expect(mcp(set, { op: "server", server: SETTINGS_SERVER, limits: { [key]: 120 } })).toBe("free");
+      expect(mcp(set, { op: "server", server: SETTINGS_SERVER, limits: { [key]: 30 } })).toBe("asked");
+      expect(mcp(set, { op: "server", server: SETTINGS_SERVER, limits: { [key]: 0 } })).toBe("asked");
     }
     // A writes-off server made read-only: only the panel turns writes back on.
     expect(
@@ -215,11 +233,12 @@ describe("tierOf fail-closed authorization boundaries", () => {
       expect(environment({ [key]: "apt-get update\n" }, { [key]: "apt-get upgrade\n" })).toBe("asked");
     }
 
-    // The Builder's budget place and the rebuild schedule: on, and shorter, free; off, and longer, asked.
+    // builderInBudget disabled (true -> false) and rebuildEveryDays shortened/off (down-free, #364) are free; the reverse is asked.
     expect(environment({ builderInBudget: true }, { builderInBudget: false })).toBe("free");
     expect(environment({ builderInBudget: false }, { builderInBudget: true })).toBe("asked");
     expect(environment({ rebuildEveryDays: 7 }, { rebuildEveryDays: 3 })).toBe("free");
     expect(environment({ rebuildEveryDays: 7 }, { rebuildEveryDays: 0 })).toBe("free");
+    expect(environment({ rebuildEveryDays: 3 }, { rebuildEveryDays: 7 })).toBe("asked");
     expect(environment({ rebuildEveryDays: 0 }, { rebuildEveryDays: 7 })).toBe("asked");
 
     // The Container preview ports stay asked whichever way they move (ADR-0035 §3, kept by #364).

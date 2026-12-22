@@ -173,50 +173,71 @@ const MAX_LOOKBACK_MINUTES = MAX_TIMED_MINUTES;
 
 /**
  * A limit of the Settings server that is off (0, no limit) by default (SPI-1386), at most `maximum` when set; `off` says
- * what off does where "no limit" does not say it all. Setting one, or lowering it, narrows what callers may do; turning
- * it off, or raising it, widens (#364, superseding plan D5's asked-in-either-direction for them).
+ * what off does where "no limit" does not say it all. Tightening a limit (lowering counts, or lengthening the strike
+ * window, lock or repeat) narrows what callers may do and is free; loosening it widens and is asked (#364, superseding
+ * plan D5's asked-in-either-direction for them).
  */
-const offLimit = (title: string, description: string, maximum: number, off?: string) =>
+const offLimit = (
+  title: string,
+  description: string,
+  maximum: number,
+  options?: {
+    readonly off?: string;
+    readonly tier?: "down-free" | "up-free";
+    readonly offRank?: "high" | "low";
+  },
+) =>
   ({
     title,
-    description: `${description} Empty or 0 is off${off === undefined ? "" : `: ${off}`}.`,
-    schema: { type: "integer", minimum: 0, maximum, default: 0, off: true },
-    tier: "down-free",
+    description: `${description} Empty or 0 is off${options?.off === undefined ? "" : `: ${options.off}`}.`,
+    schema: {
+      type: "integer",
+      minimum: 0,
+      maximum,
+      default: 0,
+      off: true,
+      ...(options?.offRank === undefined ? {} : { offRank: options.offRank }),
+    },
+    tier: options?.tier ?? "down-free",
     disclosure: "advanced",
   }) as const;
 
 /**
  * The Settings server's limits (SPI-1322, plan D16): how often a caller (an own agent's thread, or an Owner client's
- * Access identity) may ask, change and read through it. Options on its own entry: setting or lowering one narrows what
- * callers may do and is free; turning one off, or raising it, widens and is asked (#364, superseding plan D5's
- * asked-in-either-direction for them). Each applies at the caller's next request; what is already recorded is judged by
- * the new values. The per-hour windows themselves are fixed: they are the unit the keys name. Each is off by default
- * (SPI-1386: a cloud-only guardrail is opt-in), so an agent asks and changes as often as the Owner allows by answering;
- * an off limit's count is never read.
+ * Access identity) may ask, change and read through it. Options on its own entry: tightening one (lowering counts, or
+ * lengthening the strike window, lock or repeat) narrows what callers may do and is free; loosening it widens and is
+ * asked (#364, superseding plan D5's asked-in-either-direction for them). Each applies at the caller's next request;
+ * what is already recorded is judged by the new values. The per-hour windows themselves are fixed: they are the unit
+ * the keys name. Each is off by default (SPI-1386: a cloud-only guardrail is opt-in), so an agent asks and changes as
+ * often as the Owner allows by answering; an off limit's count is never read.
  */
 export const SETTINGS_SERVER_LIMITS = {
   strikes: offLimit(
     "Strikes",
     "This many asked changes in a row that you decline (or, from an agent's thread, leave unanswered) lock the caller out of asking for the Strike lock.",
     MAX_STRIKES,
-    "nothing locks a caller out, as with the Strike lock off",
+    { off: "nothing locks a caller out, as with the Strike lock off" },
   ),
   strikeWindowMinutes: offLimit(
     "Strike window (minutes)",
     "The strikes count as a run when they fall within this long of each other.",
     MAX_LOOKBACK_MINUTES,
-    "strikes within a week of each other make a run",
+    // 0 means strikes within a week (MAX_LOOKBACK_MINUTES) make a run: the widest/tightest window, so default offRank ("high") ranks 0 above finite values.
+    { off: "strikes within a week of each other make a run", tier: "up-free" },
   ),
   strikeLockMinutes: offLimit(
     "Strike lock (minutes)",
     "How long a run of strikes refuses the caller's asked changes, from the last of them.",
     MAX_LOOKBACK_MINUTES,
+    // 0 means no lockout (0 minutes, loosest): raising from 0 tightens (free) and lowering back to 0 loosens (asked).
+    { tier: "up-free", offRank: "low" },
   ),
   declinedRepeatMinutes: offLimit(
     "Declined repeat (minutes)",
     "How long the same change, once you decline it, is refused when the same caller asks it again.",
     MAX_LOOKBACK_MINUTES,
-    "it may be asked again at once",
+    // 0 means no repeat cooldown (0 minutes, loosest): raising from 0 tightens (free) and lowering back to 0 loosens (asked).
+    { off: "it may be asked again at once", tier: "up-free", offRank: "low" },
   ),
   appliedPerHour: offLimit(
     "Changes an hour",

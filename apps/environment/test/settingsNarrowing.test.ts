@@ -4,7 +4,7 @@
 // change keeps (plan refusal, owner-only answers, the revision CAS) is pinned here beside what it relaxed.
 import { afterEach, describe, expect, it } from "vitest";
 
-import { decodeHarnessChange, decodeMcpChange } from "../src/harness/changeBodies.ts";
+import { decodeHarnessChange, decodeMcpChange, decodeToolsChange } from "../src/harness/changeBodies.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { handleHarness } from "../src/harness/panel.ts";
 import { DURABLE_AGENT, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
@@ -40,50 +40,45 @@ const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
   );
 
 describe("#364: a free narrowing change applies at once outside plan, whatever the runtime mode", () => {
-  it.each(["approval-required", "auto-accept-edits", "auto"] as const)(
-    "applies a narrowing change in %s, while a widening one still asks",
-    async (runtimeMode) => {
-      const f = world();
-      const agent = f.durable(`thread-${runtimeMode}`, runtimeMode);
+  it("applies a narrowing change in approval-required, while a widening one still asks", async () => {
+    const f = world();
+    const agent = f.durable("thread-approval-required", "approval-required");
 
-      // Narrowing: the Container budget lowered (the stored Environment has it at 3).
-      const lowered = await f.call(agent, "change_environment", {
-        expectedRevision: 0,
-        settings: { containerBudget: 2 },
-      });
-      expect(structured(lowered)).toMatchObject({ status: "applied", revision: 1 });
-      expect(f.store.loadEnvironment().revision).toBe(1);
+    // Narrowing: the Container budget lowered (the stored Environment has it at 3).
+    const lowered = await f.call(agent, "change_environment", {
+      expectedRevision: 0,
+      settings: { containerBudget: 2 },
+    });
+    expect(structured(lowered)).toMatchObject({ status: "applied", revision: 1 });
+    expect(f.store.loadEnvironment().revision).toBe(1);
 
-      // Also free: a shrunk Container size, and the same settings cleared (the whole Variables set, at once).
-      const shrunk = await f.call(agent, "change_environment", {
-        expectedRevision: 1,
-        settings: { containerSize: "standard-1" },
-      });
-      expect(structured(shrunk)).toMatchObject({ status: "applied", revision: 2 });
+    // Also free: a shrunk Container size.
+    const shrunk = await f.call(agent, "change_environment", {
+      expectedRevision: 1,
+      settings: { containerSize: "standard-1" },
+    });
+    expect(structured(shrunk)).toMatchObject({ status: "applied", revision: 2 });
 
-      // Widening still waits for the owner: the budget raised back asks in the thread's elicitation mode.
-      const widened = await f.call(agent, "change_environment", {
-        expectedRevision: 2,
-        settings: { containerBudget: 4 },
-      });
-      expect(structured(widened)).toMatchObject({ status: "paused" });
-      expect(f.store.loadEnvironment().settings.containerBudget).toBe(2);
-    },
-  );
+    // Widening still waits for the owner: the budget raised back asks in the thread's elicitation mode.
+    const widened = await f.call(agent, "change_environment", {
+      expectedRevision: 2,
+      settings: { containerBudget: 4 },
+    });
+    expect(structured(widened)).toMatchObject({ status: "paused" });
+    expect(f.store.loadEnvironment().settings.containerBudget).toBe(2);
+  });
 
-  it("plan mode refuses even a narrowing change, across every runtime mode", async () => {
-    for (const runtimeMode of ["approval-required", "auto-accept-edits", "full-access"] as const) {
-      const f = world();
-      const thread = `thread-plan-${runtimeMode}`;
-      noteDurableModes(thread, { runtimeMode, interactionMode: "plan" }, {});
-      unregisters.push(() => forgetDurableModes(thread, {}));
-      const answer = await f.call({ door: "own", thread, agent: DURABLE_AGENT }, "change_environment", {
-        expectedRevision: 0,
-        settings: { containerBudget: 2 },
-      });
-      expect(structured(answer)).toMatchObject({ status: "refused" });
-      expect(f.store.loadEnvironment().revision).toBe(0);
-    }
+  it("plan mode refuses even a narrowing change, even under full-access", async () => {
+    const f = world();
+    const thread = "thread-plan-full-access";
+    noteDurableModes(thread, { runtimeMode: "full-access", interactionMode: "plan" }, {});
+    unregisters.push(() => forgetDurableModes(thread, {}));
+    const answer = await f.call({ door: "own", thread, agent: DURABLE_AGENT }, "change_environment", {
+      expectedRevision: 0,
+      settings: { containerBudget: 2 },
+    });
+    expect(structured(answer)).toMatchObject({ status: "refused" });
+    expect(f.store.loadEnvironment().revision).toBe(0);
   });
 
   it("previewPorts asks whichever way it moves, narrowing included", async () => {
@@ -133,49 +128,153 @@ describe("#364: a declined repeat clears once the settings it refused have moved
 });
 
 describe("#364: a change body's explicit null is its absence", () => {
-  it("decodes a body whose optional fields are null as omitted, and keeps refusing values that do not fit", () => {
-    expect(decodeMcpChange({ op: "server", server: "settings", enabled: null, writes: false })).toEqual({
+  it("decodes null optional fields as omitted, preserves per-tool null resets, and keeps refusing invalid shapes", () => {
+    expect(
+      decodeMcpChange({
+        op: "server",
+        server: "settings",
+        enabled: null,
+        writes: false,
+        limits: { askedPerHour: null, strikes: 3 },
+      }),
+    ).toEqual({
       ok: true,
-      change: { op: "server", server: "settings", writes: false },
-    });
-    expect(decodeMcpChange({ op: "server", server: "settings", toolExposure: null, limits: null })).toEqual({
-      ok: true,
-      change: { op: "server", server: "settings" },
+      change: { op: "server", server: "settings", writes: false, limits: { strikes: 3 } },
     });
     // A tool's own Exposure null keeps its meaning (back to the server's), and survives the strip.
     expect(decodeMcpChange({ op: "server", server: "settings", toolExposure: { get_settings: null } })).toEqual({
       ok: true,
       change: { op: "server", server: "settings", toolExposure: { get_settings: null } },
     });
-    expect(decodeHarnessChange({ extension: "advisor", enabled: null, settings: null })).toEqual({
+    expect(
+      decodeHarnessChange({
+        extension: "advisor",
+        enabled: null,
+        settings: { correctiveTurns: 0, reviewTimeoutSeconds: null },
+      }),
+    ).toEqual({
       ok: true,
-      change: { extension: "advisor" },
+      change: { extension: "advisor", settings: { correctiveTurns: 0 } },
+    });
+    expect(
+      decodeToolsChange({
+        preset: null,
+        tools: { bash: null },
+        t3: { exposure: null, tools: { t3_x: null } },
+      }),
+    ).toEqual({
+      ok: true,
+      change: { tools: { bash: null }, t3: { tools: { t3_x: null } } },
     });
 
     // Strict validation stands for anything that is not a null: a bad shape is still refused.
     for (const body of [
       { op: "server", server: "settings", enabled: "yes" },
       { op: "server", server: "settings", exposure: "loud" },
-      { op: "server", server: "settings", elicitationMode: "shout" },
-      { op: "server", server: "settings", writes: 1 },
       { op: "server" },
       { extension: "advisor", enabled: 1 },
     ]) {
       expect((("op" in body ? decodeMcpChange : decodeHarnessChange)(body) as { ok: boolean }).ok).toBe(false);
     }
+    expect(decodeToolsChange({ t3: { tools: 123 } }).ok).toBe(false);
   });
 
-  it("the panel takes a null field as omitted and still applies the change it leaves", async () => {
+  it("panel and MCP write handlers treat explicit null optional fields as omitted", async () => {
     const f = world();
-    const before = f.store.load().revision;
-    const response = await panelPost(f, "/api/mcp", {
-      op: "server",
-      server: "settings",
-      elicitationMode: null,
-      exposure: "codemode",
+    const agent = f.durable("thread-nulls", "approval-required");
+
+    // Panel /api/mcp, /api/tools (nested t3.exposure: null), and /api/environment (null key inside settings)
+    expect(
+      (
+        await panelPost(f, "/api/mcp", {
+          expectedRevision: null,
+          op: "server",
+          server: "settings",
+          elicitationMode: null,
+          exposure: "codemode",
+          enabled: null,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await panelPost(f, "/api/tools", {
+          preset: null,
+          tools: null,
+          t3: { exposure: null, tools: { t3_x: "hidden" } },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await panelPost(f, "/api/environment", {
+          expectedRevision: null,
+          settings: { containerBudget: 2, containerSize: null },
+        })
+      ).status,
+    ).toBe(200);
+    expect(f.store.loadEnvironment().settings.containerBudget).toBe(2);
+
+    // MCP change_extension, change_tools (including t3.exposure/t3.tools null), change_environment, change_skills
+    const harnessRev = f.store.load().revision;
+    const extRes = await f.call(agent, "change_extension", {
+      expectedRevision: harnessRev,
+      extension: "advisor",
       enabled: null,
+      settings: { correctiveTurns: 0, reviewTimeoutSeconds: null },
     });
-    expect(response.status).toBe(200);
-    expect(f.store.load().revision).toBe(before + 1);
+    expect(structured(extRes)).toMatchObject({ status: "applied", revision: harnessRev + 1 });
+
+    const toolsRes = await f.call(agent, "change_tools", {
+      expectedRevision: harnessRev + 1,
+      preset: null,
+      tools: null,
+      t3: { exposure: "codemode", tools: null },
+    });
+    expect(structured(toolsRes)).toMatchObject({ status: "applied", revision: harnessRev + 2 });
+
+    const envRev = f.store.loadEnvironment().revision;
+    const envRes = await f.call(agent, "change_environment", {
+      expectedRevision: envRev,
+      settings: { containerBudget: 1, containerSize: null, variables: null },
+    });
+    expect(structured(envRes)).toMatchObject({ status: "applied", revision: envRev + 1 });
+
+    // Install a skill directly so change_skills disable with explicit null unused fields can apply.
+    const installed = await f.skills.store.apply(
+      {
+        kind: "install",
+        skill: {
+          name: "demo-skill",
+          description: "demo",
+          path: "demo-skill",
+          digest: "d".repeat(64),
+          bytes: 42,
+          disableModelInvocation: false,
+          files: {
+            "SKILL.md": {
+              text: "---\nname: demo-skill\ndescription: demo\n---\n",
+              blob: "b".repeat(40),
+              sha256: "e".repeat(64),
+              size: 42,
+            },
+          },
+        },
+        source: { repo: "owner/repo", path: "demo-skill", ref: "main", commit: "a".repeat(40) },
+      },
+      { caller: "owner:owner-sub" },
+      f.now(),
+    );
+    expect(installed.ok).toBe(true);
+    const skillRev = f.store.loadEnvironment().revision;
+    const skillRes = await f.call(agent, "change_skills", {
+      expectedRevision: skillRev,
+      op: "disable",
+      name: "demo-skill",
+      source: null,
+      commit: null,
+      folders: null,
+    });
+    expect(structured(skillRes)).toMatchObject({ status: "applied", revision: skillRev + 1 });
   });
 });

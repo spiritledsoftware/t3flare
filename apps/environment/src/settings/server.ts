@@ -24,7 +24,6 @@ import {
   applyToolsChange,
   BUILTIN_TOOLS,
   OFFERED_PRESETS,
-  type ToolsChange,
   applyEnvironmentChange,
   CARD_TEXT_MAX,
   cardText,
@@ -60,6 +59,7 @@ import { planPurge, purgeNow, type WorkspaceActionsDeps } from "../agents/worksp
 import { workspacesView } from "../agents/workspaceView.ts";
 import type { ParkedChangeAnswer } from "../provider/cli/parked.ts";
 
+import { decodeToolsChange, withoutNulls } from "../harness/changeBodies.ts";
 import { containerCostTable } from "../harness/containerCost.ts";
 import { changePagePath, OPEN_CHANGES_PATH } from "../harness/paths.ts";
 import {
@@ -323,8 +323,8 @@ const getSettings = async (
         writes: settingsEntry?.writes ?? true,
         elicitationMode: settingsServerElicitationModeOf(stored),
       },
-      // The Settings server's own limits (SPI-1322): its entry's settings, judged by direction (#364: setting or
-      // lowering one free, turning one off or raising it asked), each with where the page shows it.
+      // The Settings server's own limits (SPI-1322): its entry's settings, judged by direction (#364: tightening one
+      // free, loosening one asked), each with where the page shows it.
       settingsServerLimits: SETTINGS_SERVER_LIMIT_KEYS.map((key) => ({
         key,
         title: SETTINGS_SERVER_LIMITS[key].title,
@@ -446,13 +446,15 @@ const fromOutcome = (outcome: {
         ...(outcome.status === 409 && outcome.revision !== undefined ? { moved: outcome.revision } : {}),
       };
 
-const planExtension = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
+const planExtension = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, unknown>>): PlanOrRefusal => {
+  const args = withoutNulls(rawArgs);
   const extension = stringArg(args, "extension");
   if (extension === undefined) return { refused: "extension names one extension" };
   if (args.enabled !== undefined && typeof args.enabled !== "boolean") return { refused: "enabled is true or false" };
-  const settings = args.settings === undefined ? undefined : objectArg(args.settings);
-  if (args.settings !== undefined && settings === undefined)
+  const rawSettings = args.settings === undefined ? undefined : objectArg(args.settings);
+  if (args.settings !== undefined && rawSettings === undefined)
     return { refused: "settings is an object of setting names and values" };
+  const settings = rawSettings === undefined ? undefined : withoutNulls(rawSettings);
   const change: HarnessChange = {
     extension,
     ...(args.enabled === undefined ? {} : { enabled: args.enabled as boolean }),
@@ -471,28 +473,9 @@ const planExtension = (deps: SettingsServerDeps, args: Readonly<Record<string, u
 };
 
 const planTools = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const tools = args.tools === undefined ? undefined : objectArg(args.tools);
-  const t3 = args.t3 === undefined ? undefined : objectArg(args.t3);
-  if (args.tools !== undefined && tools === undefined)
-    return { refused: "tools is an object of tool names and Exposures" };
-  if (args.t3 !== undefined && t3 === undefined)
-    return { refused: "t3 is an object: exposure, and tools by t3's names" };
-  const t3Tools = t3?.tools === undefined ? undefined : objectArg(t3.tools);
-  if (t3?.tools !== undefined && t3Tools === undefined)
-    return { refused: "t3.tools is an object of t3 tool names and Exposures" };
-  // Only the fields a tools change takes (SPI-1199 review): anything else the call carried is dropped.
-  const change = {
-    ...(args.preset === undefined ? {} : { preset: args.preset }),
-    ...(tools === undefined ? {} : { tools }),
-    ...(t3 === undefined
-      ? {}
-      : {
-          t3: {
-            ...(t3.exposure === undefined ? {} : { exposure: t3.exposure }),
-            ...(t3Tools === undefined ? {} : { tools: t3Tools }),
-          },
-        }),
-  } as ToolsChange;
+  const decoded = decodeToolsChange(args);
+  if (!decoded.ok) return { refused: decoded.error };
+  const { change } = decoded;
   const stored = deps.ops.store.load();
   const applied = applyToolsChange(stored, change);
   if (!applied.ok) return { refused: applied.error };
@@ -538,8 +521,9 @@ const withheldText = (variables: unknown): string => {
 };
 
 const planEnvironment = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const settings = objectArg(args.settings);
-  if (settings === undefined) return { refused: "settings is an object of Environment settings" };
+  const rawSettings = objectArg(args.settings);
+  if (rawSettings === undefined) return { refused: "settings is an object of Environment settings" };
+  const settings = withoutNulls(rawSettings);
   const stored = deps.ops.store.loadEnvironment();
   const applied = applyEnvironmentChange(stored, { settings });
   if (!applied.ok) return { refused: applied.error };
@@ -581,9 +565,10 @@ const digestsOf = (shown: ChangeView | undefined): Readonly<Record<string, strin
     : undefined;
 };
 
-const planSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
+const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, unknown>>): PlanOrRefusal => {
   const skills = deps.ops.skills;
   if (skills === undefined) return { refused: "The Environment skills are not available here." };
+  const args = withoutNulls(rawArgs);
   const op = stringArg(args, "op");
   const name = stringArg(args, "name");
   const row = name === undefined ? undefined : skills.store.get(name);
@@ -1456,8 +1441,9 @@ const sealedArgs = async (
   | { readonly ok: true; readonly args: Readonly<Record<string, unknown>>; readonly shownArgs?: unknown }
   | { readonly ok: false; readonly error: string }
 > => {
-  const settings = tool === "change_environment" ? objectArg(args.settings) : undefined;
-  if (settings === undefined) return { ok: true, args };
+  const rawSettings = tool === "change_environment" ? objectArg(args.settings) : undefined;
+  if (rawSettings === undefined) return { ok: true, args };
+  const settings = withoutNulls(rawSettings);
   const stored = deps.ops.store.loadEnvironment();
   const sealed = await sealVariablesIn(settings, stored, deps.ops.variableSealer);
   if (!sealed.ok) return sealed;

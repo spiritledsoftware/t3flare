@@ -106,11 +106,14 @@ const verdictOf = (parts: ReadonlyArray<Part>, needsPage?: NeedsPage): TierVerdi
 };
 
 /**
- * Where a value ranks for its tier rule: an `off` setting's 0 (no limit, SPI-1386) above every limit, so turning a
- * guardrail off is the widening direction and setting one from off the narrowing one; any other value as it is.
+ * Where a value ranks for its tier rule: an `off` setting's 0 (no limit, SPI-1386) ranks above every finite limit unless
+ * its schema declares `offRank: "low"` (where 0 means a disabled lockout/cooldown — the loosest value, not unbounded);
+ * any other value ranks as itself.
  */
 const offRank = (schema: EnvironmentFieldSchema | undefined, value: unknown): unknown =>
-  schema !== undefined && isOff(schema, value) ? Number.POSITIVE_INFINITY : value;
+  schema !== undefined && isOff(schema, value) && !(schema.type === "integer" && schema.offRank === "low")
+    ? Number.POSITIVE_INFINITY
+    : value;
 
 /** A value as a reason shows it: an `off` setting's 0 as its off word (`offLabel`: "never", "no budget"), else "off". */
 const shownValue = (schema: EnvironmentFieldSchema | undefined, value: unknown): string =>
@@ -222,8 +225,8 @@ const mcpTier = (stored: StoredHarness, change: McpTierChange): TierVerdict => {
   const current = ownEntry(servers, server);
   const isSettingsServer = current?.kind === "settings";
   // The Settings server's own entry follows the direction rule as any entry does (#364, superseding plan D5's
-  // asked-in-either-direction for it): narrowing it — turning it or its writes off, hiding its tools, setting or
-  // lowering a limit — is free; widening it, and a change of its Elicitation mode, is asked.
+  // asked-in-either-direction for it): narrowing it — turning it or its writes off, hiding its tools, tightening a
+  // limit — is free; widening it, and a change of its Elicitation mode, is asked.
   if (current === undefined) return { tier: "asked", reasons: [`${server}: not a server in the set`] };
   const parts: Array<Part> = [];
   if (change.enabled !== undefined && typeof change.enabled !== "boolean")
@@ -252,9 +255,9 @@ const mcpTier = (stored: StoredHarness, change: McpTierChange): TierVerdict => {
       parts.push({ asked: true, reason: `${server}: elicitation mode ${before} to ${change.elicitationMode}` });
     }
   }
-  // The Settings server's limits (SPI-1322): each that moves is a part under its own declared rule (#364), so setting
-  // or lowering one is free and turning one off or raising it is asked; one that stays (a form posts every limit on
-  // each save) is none, so a save that moves nothing is `unchanged`.
+  // The Settings server's limits (SPI-1322): each that moves is a part under its own declared rule (#364), so
+  // tightening one (lowering counts, or lengthening the strike window, lock or repeat) is free and loosening it is
+  // asked; one that stays (a form posts every limit on each save) is none, so a save that moves nothing is `unchanged`.
   if (change.limits !== undefined && !isSettingsServer) parts.push({ asked: true, reason: `${server}: has no limits` });
   else if (change.limits !== undefined) {
     for (const { key, before, after } of movedLimits(stored, change.limits)) {

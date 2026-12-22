@@ -403,9 +403,12 @@ panel or through the Settings server, Linked work's included.
 _Avoid_: Proposal, edit, mutation
 
 **Change tier**:
-Whether a Settings change through the Settings server waits for an answer: `free` (one that narrows) or `asked` (one
-that widens, spends, adds text or code agents will meet, destroys something, turns off a Guard, or touches the Settings
-server's own entry). In full access a free change runs unasked; an asked change always asks.
+Whether a Settings change through the Settings server waits for an answer: `free` (one that narrows — including shrinking
+Container resources, removing Variables, clearing setup/mise files, removing or disabling skills, and narrowing the
+Settings server's own entry) or `asked` (one that widens, spends, adds text or code agents will meet, destroys something,
+turns off a Guard, changes `previewPorts`, or widens the Settings server's own entry or changes its Elicitation mode;
+see ADR-0035). Outside plan mode (and for Owner clients) a `free` change runs unasked; plan mode refuses every write,
+and an `asked` change always asks.
 _Avoid_: risk level, permission level, direct (that is an Exposure), confirmation tier
 
 **Open change**:

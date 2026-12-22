@@ -1028,7 +1028,7 @@ export const ENVIRONMENT_SETTINGS = {
     description:
       "The Builder's Container starts at the Container size. On, it waits for room under the Container budget before it starts, and holds one place while it runs. Off, it runs beside the budget's Containers.",
     schema: { type: "boolean", default: false },
-    // Taking the Builder out of the budget widens what may run beside it; putting it in narrows (#364).
+    // Disabling builderInBudget (true -> false) is free per #364; enabling it (false -> true) stays asked.
     tier: "down-free",
     row: "imageSetup",
     disclosure: "advanced",
@@ -1037,7 +1037,7 @@ export const ENVIRONMENT_SETTINGS = {
     title: "Rebuild every (days)",
     description: `Builds the Base snapshot again this many days after the last good one, so the Image setup's downloads stay current. 0 is off. At most ${MAX_REBUILD_DAYS}: a Base snapshot expires 30 days after it was made or a Container last started from it, and this schedule counts from when it was made. It also comes early enough for a failed rebuild and its retry to finish before the snapshot expires, though, for that reason, never sooner than one build after the last: with very long time limits, rebuilds then follow one another, and a failed one can outlast the snapshot.`,
     schema: { type: "integer", minimum: 0, maximum: MAX_REBUILD_DAYS, default: 0 },
-    // A shorter interval builds less often, so it narrows; lengthening widens (#364).
+    // Shortening rebuildEveryDays or turning it off (0) is free per #364; lengthening or enabling it stays asked.
     tier: "down-free",
     row: "imageSetup",
     disclosure: "advanced",
