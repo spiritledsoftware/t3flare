@@ -49,9 +49,9 @@ export const DESKTOP_BIN = "/opt/t3flare/desktop/bin";
 
 /** The image's own agent-desktop, beside its clipboard helper: the shim runs it when PATH has no other. */
 export const AGENT_DESKTOP = {
-  version: "1.3.1",
+  version: "1.4.1",
   /** The release tarball `agent-desktop-v<version>-x86_64-unknown-linux-gnu.tar.gz` (vercel-labs/agent-desktop). */
-  sha256: "ca77b6b75034eeb12e537dd8c0a4f2a3424119253f38b7e6bd79ba0d2fef1264",
+  sha256: "c23fe4e4bcc59dc3775482a623c73c7984c62b2f8dd0ffdec0a92e6bebff6605",
   path: "/opt/t3flare/agent-desktop/agent-desktop",
 } as const;
 

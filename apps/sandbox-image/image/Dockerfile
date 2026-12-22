@@ -26,8 +26,8 @@ ARG ANTIGRAVITY_SHA512=97ce6d696c04f8cc871a92097c043e0f9d092298963a7ec2af8d9b5f7
 # The Container desktop (SPI-1447, ADR-0050): agent-desktop's release binary and noVNC's page
 # (apps/sandbox-image/src/desktop.ts holds the same values, apps/agents/test/containerDesktopScript.test.ts keeps them
 # equal).
-ARG AGENT_DESKTOP_VERSION=1.3.1
-ARG AGENT_DESKTOP_SHA256=ca77b6b75034eeb12e537dd8c0a4f2a3424119253f38b7e6bd79ba0d2fef1264
+ARG AGENT_DESKTOP_VERSION=1.4.1
+ARG AGENT_DESKTOP_SHA256=c23fe4e4bcc59dc3775482a623c73c7984c62b2f8dd0ffdec0a92e6bebff6605
 ARG NOVNC_VERSION=1.7.0
 ARG NOVNC_SHA256=b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6
 # Container Docker (#332, ADR-0052): Docker's official Ubuntu APT signing key fingerprint

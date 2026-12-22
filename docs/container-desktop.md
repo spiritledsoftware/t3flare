@@ -21,8 +21,8 @@ must be started again.
 
 ## Driving it
 
-Agents drive it with the `agent-desktop` CLI through their own bash; an `agent-desktop` Environment skill, if you add
-one, tells them how. t3flare adds nothing to any prompt.
+Agents drive it with the `agent-desktop` CLI through their own bash; an `agent-desktop` Environment skill (such as
+`vercel-labs/agent-desktop@agent-desktop`), if you add one, tells them how. t3flare adds nothing to any prompt.
 
 Screenshots go to a file in `/workspace/.container-desktop/screenshots/`, one `<timestamp>.png` each:
 
