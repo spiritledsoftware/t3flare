@@ -261,6 +261,7 @@ describe("#364: a change body's explicit null is its absence", () => {
           },
         },
         source: { repo: "owner/repo", path: "demo-skill", ref: "main", commit: "a".repeat(40) },
+        agents: "all",
       },
       { caller: "owner:owner-sub" },
       f.now(),
