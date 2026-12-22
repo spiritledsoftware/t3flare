@@ -38,7 +38,6 @@ import {
 } from "@t3flare/harness-registry";
 import { sha256Hex } from "@t3flare/skills";
 
-import { changePagePath } from "../harness/paths.ts";
 import { canonicalJson } from "../mcp/canonical.ts";
 import { type EndpointCaller, OFF_MESSAGE, type SettingsMcpCaller } from "./caller.ts";
 import type { SettingsCallAnswer } from "./types.ts";
@@ -684,7 +683,7 @@ export const handleSettingsMcp = async (
           record.shown,
           owner,
           record.mode === "native" || record.mode === "model" ? record.mode : "browser",
-          page ?? changePagePath(record.id),
+          page,
           record.needsPage,
         );
 
@@ -916,7 +915,7 @@ export const handleSettingsMcp = async (
     const text = messageOf(record, page);
     switch (record.mode) {
       case "model":
-        return reply(toolResult(ownerPause(record, text, page ?? changePagePath(record.id))));
+        return reply(toolResult(ownerPause(record, text, page)));
       case "native":
         return deliverNative(record, page, text);
       default:

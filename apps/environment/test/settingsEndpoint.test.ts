@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { changePagePath } from "../src/harness/paths.ts";
 import { capKeyOf, type ChangeRecord, newChangeId } from "../src/settings/changes.ts";
 import { BODY_MAX, MODERN_VERSION, SUPPORTED_VERSIONS } from "../src/settings/endpoint.ts";
-import { changesApiOf, modeFor } from "../src/settings/server.ts";
+import { changesApiOf } from "../src/settings/server.ts";
 import { signToken } from "../src/settings/tokens.ts";
 import {
   ASKED,
@@ -285,30 +285,110 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
     f.store.save(applied.harness);
   };
 
-  it("honors configured model/native modes for secret, skills, and oversize changes with concise summaries and optional Change link", async () => {
-    for (const mode of ["model", "native", "browser"] as const) {
-      for (const reason of ["secret", "skills", "oversize", undefined] as const) {
-        expect(modeFor(mode, reason)).toBe(mode);
-      }
-    }
-
+  it("honors configured model/native modes for secret variables, skills, and oversize diffs with concise summaries, optional Change link, and secret redaction", async () => {
     const f = world();
     const endpoint = endpointOf(f);
+
+    // 1. Secret Environment variable in `model` mode: Pause + inline `resume` approval, never leaking plaintext secret.
+    const secretModelVal = "sk-live-model-secret-999";
+    const secretModelPause = await bodyOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "change_environment",
+            arguments: {
+              expectedRevision: 0,
+              settings: { variables: [{ name: "API_TOKEN", value: secretModelVal, secret: true }] },
+            },
+          },
+          { query: "?elicitation_mode=model" },
+        ),
+      ),
+    );
+    const secretModelStructured = (
+      secretModelPause.result as { structuredContent: { status: string; requestId: string } }
+    ).structuredContent;
+    expect(secretModelStructured.status).toBe("approval-required");
+    expect(JSON.stringify(secretModelPause)).not.toContain(secretModelVal);
+    expect(JSON.stringify(f.deps.changes.get(secretModelStructured.requestId))).not.toContain(secretModelVal);
+    const secretModelApplied = await structuredOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "resume",
+            arguments: { requestId: secretModelStructured.requestId, response: { action: "accept" } },
+          },
+          { query: "?elicitation_mode=model", id: 2 },
+        ),
+      ),
+    );
+    expect(secretModelApplied).toMatchObject({ status: "applied", revision: 1 });
+
+    // 2. Secret Environment variable in `native` mode: form elicitation + inline accept, sealed and redacted on readback.
+    const secretNativeVal = "sk-live-native-secret-888";
+    const secretNativeArgs = {
+      expectedRevision: 1,
+      settings: {
+        variables: [
+          { name: "API_TOKEN", value: "", secret: true, valueRedacted: true },
+          { name: "WEBHOOK_SECRET", value: secretNativeVal, secret: true },
+        ],
+      },
+    };
+    const secretNativePrompt = await bodyOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          { name: "change_environment", arguments: secretNativeArgs },
+          { capabilities: BOTH, query: "?elicitation_mode=native", id: 3 },
+        ),
+      ),
+    );
+    const secretNativeResult = secretNativePrompt.result as {
+      resultType: string;
+      requestState: string;
+      inputRequests: { change: { params: { mode: string } } };
+    };
+    expect(secretNativeResult.resultType).toBe("input_required");
+    expect(secretNativeResult.inputRequests.change.params.mode).toBe("form");
+    expect(JSON.stringify(secretNativePrompt)).not.toContain(secretNativeVal);
+    const secretNativeApplied = await structuredOf(
+      await endpoint(
+        modern(
+          "tools/call",
+          {
+            name: "change_environment",
+            arguments: secretNativeArgs,
+            requestState: secretNativeResult.requestState,
+            inputResponses: { change: { action: "accept" } },
+          },
+          { capabilities: BOTH, query: "?elicitation_mode=native", id: 4 },
+        ),
+      ),
+    );
+    expect(secretNativeApplied).toMatchObject({ status: "applied", revision: 2 });
+    const envRead = await bodyOf(
+      await endpoint(modern("tools/call", { name: "get_settings", arguments: { entity: "environment" } }, { id: 5 })),
+    );
+    expect(JSON.stringify(envRead)).not.toContain(secretModelVal);
+    expect(JSON.stringify(envRead)).not.toContain(secretNativeVal);
+
+    // 3. Skills install in `model` mode: Pause with concise summary + optional Change link, approved inline via resume.
     const commit = f.github.push("o/r", {
-      "skills/alpha/SKILL.md": skillMd("alpha", "Concise alpha skill summary."),
+      "skills/alpha/SKILL.md": skillMd("alpha", "Full SKILL.md body."),
       "skills/alpha/helper.ts": "export const x = 1;",
     });
-
-    // Skills install in `model` mode: Pause with concise summary + optional Change link, approved inline via resume.
     const skillPause = await bodyOf(
       await endpoint(
         modern(
           "tools/call",
           {
             name: "change_skills",
-            arguments: { expectedRevision: 0, op: "install", source: "o/r", commit, folders: ["skills/alpha"] },
+            arguments: { expectedRevision: 2, op: "install", source: "o/r", commit, folders: ["skills/alpha"] },
           },
-          { query: "?elicitation_mode=model" },
+          { query: "?elicitation_mode=model", id: 6 },
         ),
       ),
     );
@@ -319,23 +399,22 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
     const skillStructured = skillResult.structuredContent;
     const skillText = skillResult.content[0]!.text;
     expect(skillStructured.status).toBe("approval-required");
-    expect(skillStructured.url).toContain(changePagePath(skillStructured.requestId));
+    expect(skillStructured.url).toBe(`https://t3.example.dev${changePagePath(skillStructured.requestId)}`);
     expect(skillText).toContain("alpha");
-    expect(skillText).toContain("What alpha does.");
-    expect(skillText).toContain(changePagePath(skillStructured.requestId));
+    expect(skillText).toContain(skillStructured.url!);
     const skillApplied = await structuredOf(
       await endpoint(
         modern(
           "tools/call",
           { name: "resume", arguments: { requestId: skillStructured.requestId, response: { action: "accept" } } },
-          { query: "?elicitation_mode=model", id: 2 },
+          { query: "?elicitation_mode=model", id: 7 },
         ),
       ),
     );
     expect(skillApplied).toMatchObject({ status: "applied" });
     expect(f.skills.store.list().map((skill) => skill.name)).toEqual(["alpha"]);
 
-    // Oversize diff (> CARD_TEXT_MAX) in `native` mode: form elicitation (never forced browser), safely truncated with
+    // 4. Oversize diff (> CARD_TEXT_MAX) in `native` mode: form elicitation (never forced browser), safely truncated with
     // optional Change page link preserved, and inline accept applies cleanly.
     const bigConfig = Array.from({ length: 400 }, (_, i) => `tool_${i} = "${"v".repeat(50)}"`).join("\n");
     const envRev = f.store.loadEnvironment().revision;
@@ -345,7 +424,7 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
         modern(
           "tools/call",
           { name: "change_environment", arguments: oversizeArgs },
-          { capabilities: BOTH, query: "?elicitation_mode=native", id: 3 },
+          { capabilities: BOTH, query: "?elicitation_mode=native", id: 8 },
         ),
       ),
     );
@@ -362,7 +441,7 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
     const [oversizeOpen] = f.deps.changes.open();
     expect(oversizeOpen!.needsPage).toBe("oversize");
     expect(oversizeOpen!.mode).toBe("native");
-    expect(oversizeMessage).toContain(changePagePath(oversizeOpen!.id));
+    expect(oversizeMessage).toContain(`https://t3.example.dev${changePagePath(oversizeOpen!.id)}`);
 
     const oversizeApplied = await structuredOf(
       await endpoint(
@@ -374,11 +453,30 @@ describe("Issue #360: elicitation mode preservation, unified defaults, and SSE/r
             requestState: oversizeResult.requestState,
             inputResponses: { change: { action: "accept" } },
           },
-          { capabilities: BOTH, query: "?elicitation_mode=native", id: 4 },
+          { capabilities: BOTH, query: "?elicitation_mode=native", id: 9 },
         ),
       ),
     );
     expect(oversizeApplied).toMatchObject({ status: "applied", revision: envRev + 1 });
+
+    // 5. When origin is unset, omit Change page URL rather than emitting a relative path.
+    const noOriginEndpoint = endpointOf(f, { server: { ...f.deps, origin: () => undefined } });
+    const noOriginPause = await bodyOf(
+      await noOriginEndpoint(
+        modern(
+          "tools/call",
+          { name: "change_environment", arguments: { expectedRevision: envRev + 1, settings: { containerBudget: 8 } } },
+          { query: "?elicitation_mode=model", id: 10 },
+        ),
+      ),
+    );
+    const noOriginResult = noOriginPause.result as {
+      content: ReadonlyArray<{ text: string }>;
+      structuredContent: { status: string; url?: string };
+    };
+    expect(noOriginResult.structuredContent.status).toBe("approval-required");
+    expect(noOriginResult.structuredContent.url).toBeUndefined();
+    expect(noOriginResult.content[0]!.text).not.toContain("/_t3flare/settings/changes/");
   });
 
   it("defaults new and unnamed external Owner clients to the Settings server's configured elicitation mode while preserving overrides", async () => {

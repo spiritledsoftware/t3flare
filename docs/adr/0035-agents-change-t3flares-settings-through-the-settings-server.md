@@ -353,3 +353,22 @@ Supersedes blocking owner-only approval cards on own-agent Settings writes (and 
 3. **Plan mode and external Owner clients unchanged.** Plan mode refuses all writes across every elicitation mode. The
    external Owner-client door (`/_t3flare/mcp` behind Access, ADR-0036) and its per-client elicitation-mode table stay
    intact.
+
+## Refinement (2026-12-22): honor configured elicitation mode everywhere, unify client defaults, and harden SSE/resume
+
+Supersedes §9's Change-page-only forcing (`needsPage`: `secret`, `skills`, `oversize`) and the 2026-11-15 refinement's
+`browser` default for newly seen external Owner clients (issue #360):
+
+1. **No forced `browser` overrides.** Every mutating Settings server tool honors the configured Elicitation mode
+   (`model`, `native`, or `browser`). `needsPage` (`secret`, `skills`, `oversize`) is non-blocking display metadata only:
+   the HTTP 403 page-only approval refusal is removed, and large diffs or Environment skill installs/updates in `model`
+   or `native` mode return a concise inline summary (safely truncated via `cardText` when oversize) plus an optional link
+   to the Change page when the host origin is configured, without blocking inline approval.
+2. **Unified external Owner client default.** Newly seen and unnamed external Owner clients default to the Settings
+   server's configured Elicitation mode (`settingsServerElicitationModeOf`, defaulting to `model`) rather than hardcoded
+   `browser`, while preserving per-client panel overrides and `?elicitation_mode=` query overrides.
+3. **SSE and `resume` resilience.** Disconnecting a 2025 SSE stream no longer auto-withdraws an Open change (it stays
+   open until answered or expired), and `browser` mode returns the URL elicitation / Change link promptly without holding
+   streams for 45 s. `resume` is listed whenever writes are listed, returns the settled outcome cleanly (`isError: false`)
+   for already-closed changes, and both `resume` and `requestState`/form retries tolerate Elicitation mode switches
+   without hard-refusing `other-mode` while preserving mode and caller boundaries.

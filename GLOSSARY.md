@@ -414,15 +414,15 @@ An asked Settings change, or a Purge asked through the Settings server, waiting 
 _Avoid_: Proposal (a queue), pending request (t3's), draft
 
 **Change page**:
-A page under the Settings page for one Open change, where the Owner reads it and answers. It is the only place a secret is
-typed or an Environment skills install is approved for a change an agent asked.
+A page under the Settings page for one Open change, where the Owner reads it (including full `SKILL.md` files and large
+diffs) and optionally approves or declines it.
 _Avoid_: confirm page, approval page
 
 **Elicitation mode**:
 How an asked Settings change is answered: `model` (the agent asks the Owner in chat and calls `resume`), `browser` (the
 Owner, on the Change page), or `native` (a form in the client). Executor's names and meanings. Set on `/_t3flare/settings`
-for t3flare's own agents (default `model`) and per Owner client (default `browser`); `?elicitation_mode=` on the URL
-overrides it for clients that keep a query.
+for t3flare's own agents (default `model`) and per Owner client (defaulting to the Settings server's configured mode);
+`?elicitation_mode=` on the URL overrides it for clients that keep a query.
 _Avoid_: approval mode, form mode, URL mode (an elicitation is a form or a page)
 
 **Guardian**:

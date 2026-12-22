@@ -1221,9 +1221,9 @@ interface AskedInput {
   readonly planned: Planned;
   readonly expected: number;
   readonly reader: Reader;
-  /** The change's mode, given what it needs (a change that needs the page is `browser`). */
-  readonly modeOf: (needsPage: PageReason | undefined) => ChangeMode;
-  /** The text a question would show whole, whose length decides `oversize` (plan D6). */
+  /** The change's elicitation mode. */
+  readonly mode: ChangeMode;
+  /** The text a question would show whole, whose length decides `oversize` display metadata. */
   readonly fullText: (view: ChangeView, url: string | undefined) => string;
   /** The caller's own open change this call stands for (a repeat), checked before and at the insert. */
   readonly reuse?: (hash: string) => ChangeRecord | undefined;
@@ -1281,7 +1281,7 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   const needsPage =
     planned.verdict.needsPage ??
     (visible(input.fullText(view, changeUrlOf(deps, id))).length > CARD_TEXT_MAX ? "oversize" : undefined);
-  const mode = input.modeOf(needsPage);
+  const mode = input.mode;
   const now = deps.ops.now();
   const record: ChangeRecord = {
     id,
@@ -1550,6 +1550,15 @@ const ownerFooterText = (
 /** Overhead reserved for `cardText`'s `[TRUNCATED: ...]` notice so the combined message stays within `CARD_TEXT_MAX`. */
 const TRUNCATION_NOTICE_RESERVE = 200;
 
+/** Shared message composition before truncation so measured length and delivered prompt cannot drift. */
+const ownerMessageText = (
+  view: ChangeView,
+  caller: EndpointCaller,
+  mode: OwnerMode,
+  url: string | undefined,
+  needsPage?: PageReason,
+): string => `${changeText(view)}\n\n${ownerFooterText(caller, mode, url, needsPage)}`;
+
 /**
  * An Open change's message `M` (plan D12): the change as the server wrote it, who asked, and how it is answered in its
  * mode (`url`, the Change page's, is named in `native` and `model`, where the question itself carries no link).
@@ -1563,23 +1572,12 @@ export const ownerMessage = (
   url?: string,
   needsPage?: PageReason,
 ): string => {
-  const body = changeText(view);
-  const full = `${body}\n\n${ownerFooterText(caller, mode, url, needsPage)}`;
-  const shownFull = visible(full);
+  const shownFull = visible(ownerMessageText(view, caller, mode, url, needsPage));
   if (shownFull.length <= CARD_TEXT_MAX) return shownFull;
   const footer = visible(ownerFooterText(caller, mode, url, needsPage ?? "oversize"));
   const bodyBudget = Math.max(256, CARD_TEXT_MAX - footer.length - 2 - TRUNCATION_NOTICE_RESERVE);
-  return `${cardText(body, bodyBudget)}\n\n${footer}`;
+  return `${cardText(changeText(view), bodyBudget)}\n\n${footer}`;
 };
-
-/** `ownerMessage` whole, before truncation: used to tag `oversize` display metadata. */
-const ownerMessageText = (
-  view: ChangeView,
-  caller: EndpointCaller,
-  mode: OwnerMode,
-  url: string | undefined,
-  needsPage?: PageReason,
-): string => [changeText(view), "", ownerFooterText(caller, mode, url, needsPage)].join("\n");
 
 /** The schema of D12's `native` form and `model` Pause: none, so the answer is the action alone (M0: shown as Accept / Decline). */
 export const EMPTY_SCHEMA = { type: "object", properties: {} } as const;
@@ -1694,9 +1692,6 @@ export const answerOwnerChange = async (
   return written("refused", `Not changed: ${answered.error}.`, { changeId: record.id });
 };
 
-/** The mode an Open change is answered in: always honors the configured elicitation mode. */
-export const modeFor = (asked: OwnerMode, _needsPage?: PageReason): OwnerMode => asked;
-
 /** An asked change (plan D8, D16): opened in `mode`, or the caller's same change already open. */
 const ownerAsk = async (
   deps: SettingsServerDeps,
@@ -1714,9 +1709,9 @@ const ownerAsk = async (
     expected,
     reader: ownerReader(deps, caller),
     // Always honor the caller's configured elicitation mode.
-    modeOf: (needsPage) => modeFor(input.mode, needsPage),
+    mode: input.mode,
     // Measure the full inline text so oversize diffs get display metadata and safe truncation + optional Change link.
-    fullText: (view, url) => ownerMessageText(view, caller, input.mode, url),
+    fullText: (view, url) => ownerMessageText(view, caller, input.mode, url, planned.verdict.needsPage),
     // A repeated call finds its own open change (adopting the caller's current mode if it changed since the first ask).
     reuse: (hash) => {
       const existing = deps.changes
