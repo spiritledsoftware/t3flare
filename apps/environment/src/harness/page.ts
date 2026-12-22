@@ -614,15 +614,15 @@ const ENVIRONMENT_CARD_SPECS: ReadonlyArray<EnvironmentCardSpec> = [
   {
     id: "variables",
     title: "Variables & Secrets",
-    desc: "Environment variables injected into every command, Terminal, CLI agent, and Base build. Secret values are stored sealed; untouched secrets stay preserved when editing other entries.",
+    desc: "Variables injected into every command, Terminal, CLI agent, and Base build. Secret values are stored sealed; untouched secrets stay preserved when editing other entries.",
     rebuildNote: true,
     rows: [],
     listKeys: [{ key: "variables", omitTitle: true }],
   },
   {
     id: "setup",
-    title: "Image & Startup Setup",
-    desc: "Base snapshot scripts, global mise configuration, per-Container startup scripts, and dotfiles.",
+    title: "Image & Container Setup",
+    desc: "Image setup, Global mise config, Container setup, and dotfiles.",
     rows: [
       {
         id: "dotfiles",
@@ -640,7 +640,7 @@ const ENVIRONMENT_CARD_SPECS: ReadonlyArray<EnvironmentCardSpec> = [
   {
     id: "lifecycle",
     title: "Lifecycle & Limits",
-    desc: "Idle timeouts, Terminal holds, agent turn and parking limits, Workspace purge grace, history retention, and command time limits.",
+    desc: "Idle timeouts, Terminal holds, Turn limit, Park after, Grace, history kept, and command time limits.",
     rows: [
       {
         id: "container-idle",
@@ -696,16 +696,16 @@ const ENVIRONMENT_ENTRIES = Object.entries(
 const joiningKeysOf = (rowKey: EnvironmentKey): ReadonlyArray<EnvironmentKey> =>
   ENVIRONMENT_ENTRIES.filter(([, setting]) => setting.row === rowKey).map(([key]) => key);
 
+const keysOfCard = (card: EnvironmentCardSpec): ReadonlyArray<EnvironmentKey> => [
+  ...card.listKeys.flatMap(({ key }) => [key, ...joiningKeysOf(key)]),
+  ...card.rows.flatMap((row) => row.keys),
+];
+
 /** Every `ENVIRONMENT_SETTINGS` key owned by each of the 4 Environment sub-cards (disjoint, exhaustive). */
-export const ENVIRONMENT_CARD_KEYS: Readonly<Record<EnvironmentCardId, ReadonlyArray<EnvironmentKey>>> = {
-  compute: ENVIRONMENT_CARD_SPECS[0]!.rows.flatMap((row) => row.keys),
-  variables: ENVIRONMENT_CARD_SPECS[1]!.listKeys.flatMap(({ key }) => [key, ...joiningKeysOf(key)]),
-  setup: [
-    ...ENVIRONMENT_CARD_SPECS[2]!.listKeys.flatMap(({ key }) => [key, ...joiningKeysOf(key)]),
-    ...ENVIRONMENT_CARD_SPECS[2]!.rows.flatMap((row) => row.keys),
-  ],
-  lifecycle: ENVIRONMENT_CARD_SPECS[3]!.rows.flatMap((row) => row.keys),
-};
+export const ENVIRONMENT_CARD_KEYS: Readonly<Record<EnvironmentCardId, ReadonlyArray<EnvironmentKey>>> =
+  Object.fromEntries(ENVIRONMENT_CARD_SPECS.map((card) => [card.id, keysOfCard(card)])) as Readonly<
+    Record<EnvironmentCardId, ReadonlyArray<EnvironmentKey>>
+  >;
 
 /**
  * An Environment setting's field. A contextual one (ADR-0049 §6) carries its condition for the script, which shows it

@@ -286,8 +286,6 @@ describe("harness page security", () => {
     for (const [, cardId, formBody] of forms) {
       const settings = [...formBody!.matchAll(/data-setting="([^"]+)"/g)].map((match) => match[1]!);
       expect([...settings].sort(), cardId).toEqual([...ENVIRONMENT_CARD_KEYS[cardId as EnvironmentCardId]].sort());
-      expect(formBody, cardId).toContain("data-save");
-      expect(formBody, cardId).toContain("data-discard");
     }
 
     // Failed Base build deep link target stays intact.

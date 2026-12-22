@@ -683,13 +683,18 @@ const showContextual = (form) => {
     for (const input of wrap.querySelectorAll("[data-setting]")) input.disabled = !holds;
   }
 };
-const snapshotEnvironmentForm = (form) => {
+const snapshotEnvironmentForm = (form, previous) => {
   const fields = new Map();
   const variables = new Map();
   for (const input of form.querySelectorAll("[data-setting]")) {
     if (input.dataset.kind === "variables") {
       const ctrl = variableControllers.get(input);
       if (ctrl !== undefined) variables.set(input, ctrl.snapshot());
+    } else if (input.disabled && previous !== undefined && previous.fields.has(input.dataset.setting)) {
+      const prior = previous.fields.get(input.dataset.setting);
+      fields.set(input.dataset.setting, prior);
+      if (input.type === "checkbox") input.checked = Boolean(prior);
+      else input.value = typeof prior === "string" ? prior : "";
     } else {
       fields.set(input.dataset.setting, input.type === "checkbox" ? input.checked : input.value);
     }
@@ -819,7 +824,8 @@ for (const form of document.querySelectorAll("form[data-environment]")) {
         valueBox.required = false;
       }
     }
-    savedBaseline = snapshotEnvironmentForm(form);
+    savedBaseline = snapshotEnvironmentForm(form, savedBaseline);
+    if (size !== null || budget !== null) cost();
     markFormClean(form, answer && answer.unchanged ? "No changes" : "Saved");
   });
 }
