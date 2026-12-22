@@ -66,7 +66,7 @@ if (form !== null) {
         if (response.status === 403 && (await response.clone().text()).includes("bad CSRF token") && (await freshToken()))
           response = await send();
       } catch (error) {
-        say("err", "Could not reach the panel: " + (error && error.message ? error.message : String(error)));
+        say("err", "Could not reach the Settings page: " + (error && error.message ? error.message : String(error)));
         for (const each of buttons) each.disabled = false;
         return;
       }
@@ -85,7 +85,15 @@ if (form !== null) {
           return;
         }
         say("err", "Refused (" + response.status + "): " + rawText.trim());
-        if (response.status !== 409) for (const each of buttons) each.disabled = false;
+        const terminalClosed =
+          response.status === 404 ||
+          (response.status === 409 && !rawText.includes("approve again") && !rawText.includes("being applied"));
+        if (terminalClosed) {
+          if (conflictPanel !== null) conflictPanel.hidden = true;
+          form.hidden = true;
+        } else {
+          for (const each of buttons) each.disabled = false;
+        }
         return;
       }
       const answer = await response.json();

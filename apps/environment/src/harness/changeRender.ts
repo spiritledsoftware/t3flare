@@ -196,9 +196,12 @@ export const renderConflictPanel = (
 
 /**
  * Safe DOM snippet (shared by `pageScript.ts` and `changePageScript.ts`) that builds the moved-key conflict table using
- * `document.createElement` and `textContent` alone — never HTML sinks.
+ * `document.createElement` and `textContent` alone — never HTML sinks — and neutralizes control and bidi format
+ * characters identically to server-side `visibleHtml`.
  */
-export const CONFLICT_DOM_HELPER = `const conflictValueNode = (raw) => {
+export const CONFLICT_DOM_HELPER = `const HIDDEN_CHARS = /[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f\\p{Cf}\\u2028\\u2029\\u2060-\\u206f]/gu;
+const visibleText = (text) => String(text).replace(HIDDEN_CHARS, (char) => "\\\\u{" + char.codePointAt(0).toString(16) + "}");
+const conflictValueNode = (raw) => {
   if (raw === null || raw === undefined) {
     const span = document.createElement("span");
     span.className = "desc";
@@ -214,12 +217,12 @@ export const CONFLICT_DOM_HELPER = `const conflictValueNode = (raw) => {
     }
     if (raw.secret === false && typeof raw.value === "string") {
       const code = document.createElement("code");
-      code.textContent = raw.value;
+      code.textContent = visibleText(raw.value);
       return code;
     }
   }
   const code = document.createElement("code");
-  code.textContent = typeof raw === "string" ? raw : JSON.stringify(raw);
+  code.textContent = visibleText(typeof raw === "string" ? raw : JSON.stringify(raw));
   return code;
 };
 const buildConflictTable = (conflicts) => {
@@ -248,7 +251,7 @@ const buildConflictTable = (conflicts) => {
   for (const entry of conflicts) {
     const tr = document.createElement("tr");
     const keyCode = document.createElement("code");
-    keyCode.textContent = String(entry.key ?? "");
+    keyCode.textContent = visibleText(entry.key ?? "");
     tr.append(
       tdOf("Setting", keyCode),
       tdOf("Expected before", conflictValueNode(entry.expectedBefore)),

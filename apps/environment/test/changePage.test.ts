@@ -2,7 +2,7 @@
 // T-page (plan §5; ADR-0035, plan D6, D10), M4 (SPI-1199): the Change page. Every kind renders escaped, and a hostile
 // value (`<script>`, a bidi control) is inert; the POST's guards; the page's CSP is hash-only and its script hash matches.
 import { createHash } from "node:crypto";
-import { Script } from "node:vm";
+import { runInNewContext, Script } from "node:vm";
 
 import { CARD_WAIT_MS, EMPTY_HARNESS } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AccessCaller } from "../src/access.ts";
 import { renderChangePage } from "../src/harness/changePage.ts";
 import { CHANGE_SCRIPT } from "../src/harness/changePageScript.ts";
+import { CONFLICT_DOM_HELPER } from "../src/harness/changeRender.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
+import { renderChangesPage } from "../src/harness/page.ts";
+import { openChangesSection } from "../src/harness/pageChanges.ts";
 import { handleHarness } from "../src/harness/panel.ts";
 import { CHANGES_API_PATH, changePagePath, settingsPagePath } from "../src/harness/paths.ts";
 import { type ChangeRecord, newChangeId } from "../src/settings/changes.ts";
@@ -321,12 +324,109 @@ describe("#367: inline Open changes queue, conflict redaction, and pending-chang
     expect(await getHtml(run, settingsPagePath("status"))).not.toContain("data-pending-changes-banner");
   });
 
-  it("escapes hostile values in out-of-band conflict diffs on both Change page and inline queue", () => {
+  it("escapes hostile values in out-of-band conflict diffs on Change page, inline queue, and client-side conflict helper", () => {
     const hostileConflict = [{ key: HOSTILE, expectedBefore: HOSTILE, currentValue: HOSTILE, proposedValue: HOSTILE }];
-    const html = renderChangePage(record(EVERY_KIND), { csrf: "tok", now: NOW, conflicts: hostileConflict });
-    expect(scripts(html)).toHaveLength(1);
-    expect(html).not.toContain("<script>alert");
-    expect(html).not.toContain("\u202E");
-    expect(html).not.toMatch(/<[^>]*\son[a-z]+=/i);
+    const changeRec = record(EVERY_KIND);
+    const pageHtml = renderChangePage(changeRec, { csrf: "tok", now: NOW, conflicts: hostileConflict });
+    expect(scripts(pageHtml)).toHaveLength(1);
+    expect(pageHtml).not.toContain("<script>alert");
+    expect(pageHtml).not.toContain("\u202E");
+    expect(pageHtml).toContain("\\u{202e}");
+    expect(pageHtml).not.toMatch(/<[^>]*\son[a-z]+=/i);
+
+    const queueHtml = renderChangesPage(
+      { csrf: "tok", harnessRevision: 1, environmentRevision: 1, counts: { openChanges: 1 } },
+      {
+        openChanges: [
+          {
+            changeId: changeRec.id,
+            entity: changeRec.entity,
+            ...(changeRec.expectedRevision === undefined ? {} : { expectedRevision: changeRec.expectedRevision }),
+            subject: HOSTILE,
+            tool: HOSTILE,
+            reasons: [HOSTILE],
+            ...(changeRec.shown === undefined ? {} : { shown: changeRec.shown }),
+            conflicts: hostileConflict,
+            door: "own",
+            principal: "agent",
+            thread: HOSTILE,
+            agent: HOSTILE,
+            createdAt: new Date(NOW).toISOString(),
+            expiresAt: new Date(NOW + CARD_WAIT_MS).toISOString(),
+          },
+        ],
+      },
+    );
+    expect(scripts(queueHtml)).toHaveLength(1);
+    expect(queueHtml).not.toContain("<script>alert");
+    expect(queueHtml).not.toContain("\u202E");
+    expect(queueHtml).toContain("\\u{202e}");
+    expect(queueHtml).not.toMatch(/<[^>]*\son[a-z]+=/i);
+
+    // Client-side CONFLICT_DOM_HELPER neutralizes bidi and control chars identically to server-side visibleHtml.
+    const visibleClient = runInNewContext(`${CONFLICT_DOM_HELPER}; visibleText;`) as (value: string) => string;
+    expect(visibleClient(HOSTILE)).not.toContain("\u202E");
+    expect(visibleClient(HOSTILE)).toContain("\\u{202e}");
+    expect(visibleClient("a\u0007b")).toBe("a\\u{7}b");
+  });
+
+  it("excludes destructive purge_workspace and interactive sign-in changes from Approve all", () => {
+    const base = {
+      door: "own" as const,
+      principal: "agent" as const,
+      reasons: ["requires owner approval"],
+      createdAt: new Date(NOW).toISOString(),
+      expiresAt: new Date(NOW + CARD_WAIT_MS).toISOString(),
+    };
+    const html = openChangesSection(
+      [
+        {
+          ...base,
+          changeId: newChangeId(),
+          entity: "workspaces",
+          subject: "acme",
+          tool: "purge_workspace",
+          shown: {
+            entity: "workspaces",
+            subject: "acme",
+            revision: 0,
+            appliesAt: "Now",
+            reasons: ["destroys files"],
+            items: [
+              {
+                kind: "purge",
+                id: "acme",
+                workspaceKind: "project",
+                title: "Acme",
+                status: "unreferenced",
+                worktrees: [],
+                sessions: 1,
+                purgeDue: null,
+              },
+            ],
+            lines: [],
+          },
+        },
+        {
+          ...base,
+          changeId: newChangeId(),
+          entity: "harness",
+          subject: "MCP sign-in",
+          tool: "sign_in",
+          shown: {
+            entity: "harness",
+            subject: "MCP sign-in",
+            revision: 1,
+            appliesAt: "Now",
+            reasons: ["interactive sign-in"],
+            items: [{ kind: "sign-in", server: "srv", url: "https://example.com" }],
+            lines: [],
+          },
+        },
+      ],
+      (at) => `<time>${at}</time>`,
+    );
+    expect(html).toContain("data-approve-all hidden");
+    expect(html.match(/data-change-no-bulk="1"/g)).toHaveLength(2);
   });
 });

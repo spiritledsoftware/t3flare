@@ -35,8 +35,14 @@ export interface OpenChangeRow {
   readonly expiresAt: string;
 }
 
+const excludesFromBulkApprove = (row: OpenChangeRow): boolean => {
+  const entity = row.entity ?? row.shown?.entity ?? "harness";
+  const hasSignIn = row.shown?.items.some((item) => item.kind === "sign-in") === true;
+  return row.needsPage === "secret" || entity === "workspaces" || row.tool === "purge_workspace" || hasSignIn;
+};
+
 const isBulkApprovable = (row: OpenChangeRow): boolean =>
-  (row.conflicts === undefined || row.conflicts.length === 0) && row.needsPage !== "secret";
+  (row.conflicts === undefined || row.conflicts.length === 0) && !excludesFromBulkApprove(row);
 
 const changeCard = (row: OpenChangeRow, time: (at: number) => string): string => {
   const entity = row.entity ?? row.shown?.entity ?? "harness";
@@ -75,8 +81,9 @@ const changeCard = (row: OpenChangeRow, time: (at: number) => string): string =>
     row.shown?.appliesAt === undefined || row.shown.appliesAt === ""
       ? ""
       : `<p class="desc change-applies">${visibleHtml(row.shown.appliesAt)}</p>`;
+  const noBulk = excludesFromBulkApprove(row);
   const approveLabel = entity === "workspaces" ? "Approve and purge" : "Approve";
-  return `<article class="group change-card${hasConflicts ? " has-conflict" : ""}" data-change-card="${escapeHtml(row.changeId)}" data-change-entity="${escapeHtml(entity)}"${hasConflicts ? ' data-change-conflicted="1"' : ""}${row.needsPage === undefined ? "" : ` data-change-needs-page="${escapeHtml(row.needsPage)}"`} aria-labelledby="chg-title-${escapeHtml(row.changeId)}">
+  return `<article class="group change-card${hasConflicts ? " has-conflict" : ""}" data-change-card="${escapeHtml(row.changeId)}" data-change-entity="${escapeHtml(entity)}"${hasConflicts ? ' data-change-conflicted="1"' : ""}${noBulk ? ' data-change-no-bulk="1"' : ""}${row.needsPage === undefined ? "" : ` data-change-needs-page="${escapeHtml(row.needsPage)}"`} aria-labelledby="chg-title-${escapeHtml(row.changeId)}">
 <div class="change-card-head">
   <div>
     <div class="row-title"><h2 id="chg-title-${escapeHtml(row.changeId)}">${visibleHtml(title)}</h2><code class="ident">${visibleHtml(row.tool)}</code><span class="pill${hasConflicts ? " pill-warn" : ""}" data-change-pill>${hasConflicts ? "Conflict" : "Waiting"}</span></div>
@@ -146,22 +153,19 @@ export const CHANGES_SCRIPT = `
         try { parsed = rawText === "" ? undefined : JSON.parse(rawText); } catch {}
         return { ok: response.ok, status: response.status, json: parsed, text: rawText.trim() };
       } catch (error) {
-        return { ok: false, status: 0, json: undefined, text: "Could not reach the panel: " + (error && error.message ? error.message : String(error)) };
+        return { ok: false, status: 0, json: undefined, text: "Could not reach the Settings page: " + (error && error.message ? error.message : String(error)) };
       }
     };
+    const openCardsOf = () => [...queue.querySelectorAll("[data-change-card]:not([data-change-resolved])")];
+    const approvableCards = () =>
+      openCardsOf().filter((card) => card.dataset.changeConflicted !== "1" && card.dataset.changeNoBulk !== "1");
     const syncQueueUi = () => {
-      const openCards = [...queue.querySelectorAll("[data-change-card]:not([data-change-resolved])")];
-      const openCount = openCards.length;
+      const openCount = openCardsOf().length;
       for (const badge of document.querySelectorAll("[data-open-changes-count]")) {
         badge.textContent = String(openCount);
         badge.classList.toggle("count-alert", openCount > 0);
       }
-      if (approveAllBtn !== null) {
-        const approvable = openCards.filter(
-          (card) => card.dataset.changeConflicted !== "1" && card.dataset.changeNeedsPage !== "secret",
-        );
-        approveAllBtn.hidden = approvable.length === 0;
-      }
+      if (approveAllBtn !== null) approveAllBtn.hidden = approvableCards().length === 0;
     };
     const setCardBusy = (card, on, activeButton) => {
       for (const btn of card.querySelectorAll("button[data-change-action]")) {
@@ -190,6 +194,16 @@ export const CHANGES_SCRIPT = `
       if (status !== null) status.textContent = message || "Settings moved since this change was asked.";
       syncQueueUi();
     };
+    const TERMINAL_STATES = new Set(["applied", "declined", "withdrawn", "expired", "moved", "failed"]);
+    const closedStateFrom = (status, text) => {
+      if (status === 404) return "gone";
+      if (status !== 409) return null;
+      const body = typeof text === "string" ? text : "";
+      if (body.includes("approve again") || body.includes("being applied")) return null;
+      const match = body.match(/this change is already (applied|declined|withdrawn|expired|moved|failed)/i);
+      if (match !== null) return match[1].toLowerCase();
+      return "closed";
+    };
     const resolvedMeta = {
       applied: { label: "Applied", cls: "pill pill-ok", text: "Applied." },
       declined: { label: "Declined", cls: "pill", text: "Declined: nothing changed." },
@@ -197,6 +211,8 @@ export const CHANGES_SCRIPT = `
       expired: { label: "Expired", cls: "pill", text: "Expired: nothing changed." },
       moved: { label: "Moved", cls: "pill pill-warn", text: "Not applied: the settings moved." },
       failed: { label: "Failed", cls: "pill pill-err", text: "Not applied: " },
+      gone: { label: "Closed", cls: "pill", text: "This change is no longer open." },
+      closed: { label: "Closed", cls: "pill", text: "Already answered elsewhere." },
     };
     const resolveCard = (card, answer) => {
       const state = typeof answer?.status === "string" ? answer.status : "applied";
@@ -259,11 +275,16 @@ export const CHANGES_SCRIPT = `
           }
           if (!answer.ok) {
             const msg = answer.status === 0 ? answer.text : "Refused (" + answer.status + "): " + answer.text;
+            const closedState = closedStateFrom(answer.status, answer.text);
+            if (closedState !== null) {
+              resolveCard(card, { status: closedState, error: answer.text });
+              notify("err", msg);
+              return;
+            }
             const status = card.querySelector("[data-change-status]");
             if (status !== null) status.textContent = msg;
             notify("err", msg);
-            if (answer.status !== 409) setCardBusy(card, false, null);
-            else for (const btn of card.querySelectorAll("button[data-change-action]")) btn.setAttribute("aria-busy", "false");
+            setCardBusy(card, false, null);
             return;
           }
           if (answer.json && typeof answer.json.authorizationUrl === "string") {
@@ -283,9 +304,7 @@ export const CHANGES_SCRIPT = `
     }
     if (approveAllBtn !== null) {
       approveAllBtn.addEventListener("click", async () => {
-        const targets = [...queue.querySelectorAll("[data-change-card]:not([data-change-resolved])")].filter(
-          (card) => card.dataset.changeConflicted !== "1" && card.dataset.changeNeedsPage !== "secret",
-        );
+        const targets = approvableCards();
         if (targets.length === 0) { syncQueueUi(); return; }
         const ids = targets.map((card) => card.dataset.changeCard);
         busy(approveAllBtn, true);
@@ -317,11 +336,19 @@ export const CHANGES_SCRIPT = `
         for (const entry of failed) {
           handled.add(entry.changeId);
           const card = byCard.get(entry.changeId);
-          if (card !== undefined) {
-            setCardBusy(card, false, null);
-            const status = card.querySelector("[data-change-status]");
-            if (status !== null) status.textContent = String(entry.error || entry.status || "Failed");
+          if (card === undefined) continue;
+          if (typeof entry.status === "string" && TERMINAL_STATES.has(entry.status)) {
+            resolveCard(card, entry);
+            continue;
           }
+          const closedState = closedStateFrom(entry.httpStatus, entry.error);
+          if (closedState !== null) {
+            resolveCard(card, { status: closedState, error: entry.error });
+            continue;
+          }
+          setCardBusy(card, false, null);
+          const status = card.querySelector("[data-change-status]");
+          if (status !== null) status.textContent = String(entry.error || entry.status || "Failed");
         }
         for (const card of targets) {
           if (!handled.has(card.dataset.changeCard)) setCardBusy(card, false, null);
