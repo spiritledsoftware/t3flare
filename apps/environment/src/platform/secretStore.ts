@@ -18,6 +18,33 @@ import type { WorkspaceRpc } from "../agents/rpc.ts";
 
 export const secretStorageKey = (name: string): string => `t3flare/secret/${name}`;
 
+/** Per-storage FIFO async mutex shared by `ServerSecretStore` and `makeSecretRefConsumer` for `secret-request-*` keys. */
+export class AsyncMutex {
+  #tail: Promise<void> = Promise.resolve();
+  run<A>(fn: () => Promise<A>): Promise<A> {
+    const next = this.#tail.then(fn, fn);
+    this.#tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+const secretRequestLocks = new WeakMap<object, AsyncMutex>();
+
+/** Returns the single per-storage serialization lock shared by `ServerSecretStore` and `secretRefs.ts`. */
+export const secretRequestLockFor = (storage: object): AsyncMutex => {
+  let lock = secretRequestLocks.get(storage);
+  if (lock === undefined) {
+    lock = new AsyncMutex();
+    secretRequestLocks.set(storage, lock);
+  }
+  return lock;
+};
+
+const isSecretRequestName = (name: string): boolean => name.startsWith("secret-request-");
+
 /** Reads one UTF-8 secret from DO KV storage without booting t3's Effect runtime (SPI-1462). */
 export const readSecretText = async (
   storage: Pick<DurableObjectStorage, "get">,
@@ -73,13 +100,16 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
       // Cloudflare DO input gates block new external requests during storage I/O, not already-admitted Effect fibers
       // (e.g., concurrent requests yielding on WebCrypto before calling `create`), so one Semaphore serializes writes.
       const writeLock = yield* Semaphore.make(1);
+      const refLock = secretRequestLockFor(storage);
+      const runForSecretRequest = <A>(name: string, fn: () => Promise<A>): Promise<A> =>
+        isSecretRequestName(name) ? refLock.run(fn) : fn();
       const keyOf = (name: string): Effect.Effect<string, ServerSecretStore.SecretStoreNameError> =>
         /[/\\\0]/.test(name)
           ? Effect.fail(new ServerSecretStore.SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
           : Effect.succeed(secretStorageKey(name));
       const readKey = (name: string, key: string) =>
         Effect.tryPromise({
-          try: () => storage.get<ArrayBuffer | Uint8Array>(key),
+          try: () => runForSecretRequest(name, () => storage.get<ArrayBuffer | Uint8Array>(key)),
           catch: (cause) => new ServerSecretStore.SecretStoreReadError({ resource: name, cause }),
         }).pipe(
           Effect.map((value) =>
@@ -88,7 +118,7 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
         );
       const writeKey = (name: string, key: string, value: Uint8Array) =>
         Effect.tryPromise({
-          try: () => storage.put(key, Uint8Array.from(value)),
+          try: () => runForSecretRequest(name, () => storage.put(key, Uint8Array.from(value))),
           catch: (cause) => new ServerSecretStore.SecretStorePersistError({ resource: name, cause }),
         });
       const withWriteLock = <A, E>(name: string, run: (key: string) => Effect.Effect<A, E>) =>
@@ -119,7 +149,7 @@ export const layer = (storage: DurableObjectStorage, workspaceOf?: ThreadWorkspa
       const remove = (name: string) =>
         withWriteLock(name, (key) =>
           Effect.tryPromise({
-            try: () => storage.delete(key),
+            try: () => runForSecretRequest(name, () => storage.delete(key)),
             catch: (cause) => new ServerSecretStore.SecretStoreRemoveError({ resource: name, cause }),
           }).pipe(Effect.asVoid),
         );

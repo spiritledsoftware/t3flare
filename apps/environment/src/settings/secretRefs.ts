@@ -7,7 +7,7 @@
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
 import { isRecord } from "@t3flare/harness-registry";
 
-import { secretStorageKey } from "../platform/secretStore.ts";
+import { type AsyncMutex, secretRequestLockFor, secretStorageKey } from "../platform/secretStore.ts";
 
 /** Upstream `SecretRequests.ts` prefix and 32-hex-char pattern. */
 export const SECRET_REF_PREFIX = "secret-ref:";
@@ -119,24 +119,20 @@ const decodeStoredSecret = (raw: unknown): StoredSecretRecord | undefined => {
 
 /**
  * Creates a serialized one-use `secretRef` consumer backed by `storage` (the Environment DO's KV storage).
- * Mirrors `t3code/apps/server/src/secrets/SecretRequests.ts`:
+ * Shares the per-storage lock (`secretRequestLockFor(storage)`) with `platform/secretStore.ts` and mirrors
+ * `t3code/apps/server/src/secrets/SecretRequests.ts`:
  * - Serializes read+delete in FIFO order so concurrent consumers cannot read the same ref.
  * - Checks `projectId` binding BEFORE deleting so another project cannot steal or burn a ref.
  * - Enforces the 24h TTL (`SECRET_REF_TTL_MS`) and deletes expired refs.
  * - Fails closed if `storage.delete` throws or returns `false` (never returns the secret value).
  */
-export const makeSecretRefConsumer = (storage: SecretRefStorage, now: () => number = Date.now): SecretRefConsumer => {
-  let queue: Promise<void> = Promise.resolve();
-  const serialize = <A>(run: () => Promise<A>): Promise<A> => {
-    const next = queue.then(run, run);
-    queue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
+export const makeSecretRefConsumer = (
+  storage: SecretRefStorage,
+  now: () => number = Date.now,
+  lock: AsyncMutex = secretRequestLockFor(storage),
+): SecretRefConsumer => {
   return (input) =>
-    serialize(async (): Promise<SecretRefConsumeResult> => {
+    lock.run(async (): Promise<SecretRefConsumeResult> => {
       if (!SECRET_REF_PATTERN.test(input.ref)) {
         return { ok: false, reason: "invalid_ref", error: "That secretRef is not valid." };
       }
@@ -172,6 +168,51 @@ export const makeSecretRefConsumer = (storage: SecretRefStorage, now: () => numb
       }
       return { ok: true, value: decoded.value };
     });
+};
+
+/** Live t3 `SecretRequests.consume` adapter used when the Environment DO's Effect runtime is running. */
+export type RuntimeSecretRefConsume = (input: {
+  readonly ref: string;
+  readonly projectId: string;
+}) => Promise<SecretRefConsumeResult>;
+
+/**
+ * Coordinates one-use `secretRef` consumption across both a live t3 runtime (`SecretRequests.consume`, sharing t3's
+ * `consumeLock` with `t3_mcp_server_update` and `saveToFile`) and cold DO KV storage (`makeSecretRefConsumer`, sharing
+ * `secretRequestLockFor(storage)` with `platform/secretStore.ts`), preventing cross-consumer double-use races.
+ */
+export const makeCoordinatedSecretRefConsumer = (options: {
+  readonly storage: SecretRefStorage;
+  readonly now?: () => number;
+  readonly liveConsume: () => Promise<RuntimeSecretRefConsume | undefined>;
+}): SecretRefConsumer => {
+  const lock = secretRequestLockFor(options.storage);
+  const direct = makeSecretRefConsumer(options.storage, options.now ?? Date.now, lock);
+  return async (input) => {
+    if (!SECRET_REF_PATTERN.test(input.ref)) {
+      return { ok: false, reason: "invalid_ref", error: "That secretRef is not valid." };
+    }
+    const consumeLive = await options.liveConsume();
+    if (consumeLive === undefined) return direct(input);
+    let projectId = input.projectId;
+    if (projectId === undefined) {
+      // External Owner call while t3 is live: peek `projectId` non-destructively under the shared storage lock, then
+      // delegate consumption to `SecretRequests.consume` so `SecretRequests.consumeLock` serializes every consumer.
+      const key = secretRefStorageKey(input.ref);
+      let raw: unknown;
+      try {
+        raw = await lock.run(() => options.storage.get<ArrayBuffer | Uint8Array>(key));
+      } catch {
+        return { ok: false, reason: "read_failed", error: "Could not read the secret." };
+      }
+      const decoded = decodeStoredSecret(raw);
+      if (decoded === undefined) {
+        return { ok: false, reason: "ref_unavailable", error: REF_UNAVAILABLE_MESSAGE };
+      }
+      projectId = decoded.projectId;
+    }
+    return consumeLive({ ref: input.ref, projectId });
+  };
 };
 
 /**

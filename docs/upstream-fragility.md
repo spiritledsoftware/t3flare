@@ -2216,6 +2216,17 @@ Moved from U58 when its Commissary readers went (SPI-1176).
 - **Blast radius**: high if `AlreadyExists` breaks (DPoP replay protection fails open); medium if marker format/prefixes drift (DO KV stops pruning expired markers and logs warnings).
 - **Fix**: update `platform/secretStore.ts` or `platform/replayMarkers.ts` to match the upstream change, re-run `test/secretStore.workerd.test.ts` and `test/dpopRenewal.test.ts`, and refresh `upstream-fingerprint.json`.
 
+### U123. Settings MCP `secretRef` consumption over t3's `SecretRequests` store and thread projection (#363)
+
+- **Where**: `apps/environment/src/settings/secretRefs.ts` (`makeSecretRefConsumer`, `makeCoordinatedSecretRefConsumer`, `threadProjectIdFrom`), `apps/environment/src/platform/secretStore.ts` (`secretRequestLockFor`), and `apps/environment/src/environmentDO.ts` (`#settingsDeps`).
+- **Leans on**:
+  - `t3code/apps/server/src/secrets/SecretRequests.ts`: `REF_PATTERN` (`/^secret-ref:[0-9a-f]{32}$/`), store name `secret-request-<hex32>` (persisted in DO KV under `t3flare/secret/secret-request-<hex32>` by `platform/secretStore.ts`), UTF-8 JSON payload `{ projectId, value, savedAt }`, 24 h `SECRET_REF_TTL_MS`, and `SecretRequests.consume` service contract (`SecretRequests.consumeLock` when t3's runtime is live).
+  - `orchestration_v2_projection_threads.project_id` and `deleted_at` (also read by [U2](#u2-the-idle-checks-private-table-reads-and-status-lists) and [U60](#u60-port-discovery-container-proc-scans-attribution-and-configured-urls-g11)) for project-scoping own-agent `secretRef` calls (fails closed to `undefined` if missing or renamed).
+- **Breaks when**: t3 changes `SecretRequests`'s ref pattern, storage slot name, JSON payload shape, TTL, or `consume` signature/error reasons, or renames `orchestration_v2_projection_threads.project_id`.
+- **Detection**: typecheck pins `SecretRequests.consume` and `SecretRequestError` reasons in `environmentDO.ts`; `apps/environment/test/settingsSecretRef.test.ts` exercises live `SecretRequests.layer` + `SecretStore.layer` concurrent consumption alongside `makeCoordinatedSecretRefConsumer`, TTL, project scoping, and `threadProjectIdFrom`. **Silent**: a changed payload field or renamed table column fails closed (`ref_unavailable` / unknown project).
+- **Blast radius**: medium. Settings MCP `{ secretRef }` inputs fail closed until updated; direct string inputs and stock `t3_mcp_server_update` continue working.
+- **Fix**: align `apps/environment/src/settings/secretRefs.ts` and `EnvironmentDO.#settingsDeps()` with `t3code/apps/server/src/secrets/SecretRequests.ts` and `ProjectionStore.ts`.
+
 ## Retired entries
 
 Entries whose dependency is gone. Their ids are not reused.

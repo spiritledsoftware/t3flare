@@ -951,6 +951,39 @@ export interface HarnessChange {
   readonly settings?: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * The stored Harness settings as a read shows them (ADR-0046): any secret extension setting's `SealedValue` blob
+ * (`iv`, `data`) is redacted to `{ secret: true, valueRedacted: true, fingerprint }` so raw ciphertext never leaves
+ * the Environment DO via `GET /api/settings`.
+ */
+export const readStoredHarness = (stored: StoredHarness): Readonly<Record<string, unknown>> => {
+  const redactLayer = (layer: HarnessLayer) => {
+    if (layer.extensions === undefined) return layer;
+    const extensions = Object.fromEntries(
+      Object.entries(layer.extensions).map(([id, choice]) => {
+        if (choice.settings === undefined) return [id, choice];
+        const settings = Object.fromEntries(
+          Object.entries(choice.settings).map(([key, value]) => [
+            key,
+            isSealedValue(value)
+              ? { secret: true as const, valueRedacted: true as const, fingerprint: value.fingerprint }
+              : value,
+          ]),
+        );
+        return [id, { ...choice, settings }];
+      }),
+    );
+    return { ...layer, extensions };
+  };
+  return {
+    ...stored,
+    global: redactLayer(stored.global),
+    overrides: Object.fromEntries(
+      Object.entries(stored.overrides).map(([projectId, layer]) => [projectId, redactLayer(layer)]),
+    ),
+  };
+};
+
 /** `stored` with `change` applied to Global and the revision bumped, or why it is refused. */
 export const applyChange = (
   stored: StoredHarness,

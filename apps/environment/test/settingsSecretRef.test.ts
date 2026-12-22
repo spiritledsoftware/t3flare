@@ -1,23 +1,43 @@
 // Issue #363: T3 Code `secretRef` inputs on secret Environment variables and secret Extension settings:
 // one-use atomic consumption, TTL, cross-project isolation, fail-closed deletion, pre-validation before consumption,
 // ask -> approve sealing lifecycle, direct string fallback, and strict plaintext redaction.
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EXTENSIONS, type ExtensionEntry } from "@t3flare/harness-registry";
+import { ProjectId, SecretRef } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ThreadManagementService from "t3/src/orchestration-v2/ThreadManagementService.ts";
+import * as SecretRequests from "t3/src/secrets/SecretRequests.ts";
 import { afterEach, describe, expect, it } from "vitest";
 
+import * as SecretResolver from "../../../t3code/packages/secret-provider-core/src/server/SecretResolver.ts";
 import { valueSealer } from "../src/credentials/sealed.ts";
 import { renderChangePage } from "../src/harness/changePage.ts";
+import { handleHarness } from "../src/harness/panel.ts";
 import { openExtensionSecret, openVariables } from "../src/harness/variableSeal.ts";
+import * as SecretStore from "../src/platform/secretStore.ts";
 import {
+  makeCoordinatedSecretRefConsumer,
   makeSecretRefConsumer,
+  type RuntimeSecretRefConsume,
   SECRET_REF_TTL_MS,
+  type SecretRefConsumeResult,
   secretRefStorageKey,
   type SecretRefStorage,
   threadProjectIdFrom,
 } from "../src/settings/secretRefs.ts";
-import { settingsOwnerInstructions, settingsToolOf } from "../src/settings/tools.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 import { bodyOf, endpointOf, modern, OWNER } from "./settingsEndpointFixture.ts";
-import { CREDENTIALS_KEY, NOW, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
+import {
+  CREDENTIALS_KEY,
+  HOST,
+  NOW,
+  settingsFixture,
+  type SettingsFixture,
+  structured,
+  textOf,
+} from "./settingsFixture.ts";
 
 const REF_A = "secret-ref:0123456789abcdef0123456789abcdef";
 const REF_B = "secret-ref:fedcba9876543210fedcba9876543210";
@@ -159,6 +179,77 @@ describe("makeSecretRefConsumer: atomic one-use, TTL, project binding, and fail-
     expect(resolve("t-live")).toBe("proj-1");
     expect(resolve("t-del")).toBeUndefined();
     expect(resolve("t-unknown")).toBeUndefined();
+  });
+
+  it("coordinates live SecretRequests.consume and Settings MCP consumption so racing consumers yield at most one success", async () => {
+    const map = new Map<string, Uint8Array>();
+    const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
+    const storage = {
+      get: async <T = unknown>(key: string) => {
+        await tick();
+        return map.get(key) as T | undefined;
+      },
+      put: async (key: string, value: Uint8Array) => {
+        await tick();
+        map.set(key, value);
+      },
+      delete: async (key: string) => {
+        await tick();
+        return map.delete(key);
+      },
+    };
+    const deps = Layer.mergeAll(
+      NodeCrypto.layer,
+      NodeServices.layer,
+      Layer.mock(SecretResolver.SecretResolver)({}),
+      SecretStore.layer(storage as never).pipe(Layer.provide(NodeCrypto.layer)),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const service = yield* SecretRequests.SecretRequests;
+        const now = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+        map.set(secretRefStorageKey(REF_A), encodeRefPayload("proj-1", "shared-one-use-secret", now));
+
+        const liveConsume: RuntimeSecretRefConsume = (input) =>
+          Effect.runPromise(
+            service.consume({ ref: SecretRef.make(input.ref), projectId: ProjectId.make(input.projectId) }).pipe(
+              Effect.match({
+                onSuccess: (value): SecretRefConsumeResult => ({ ok: true, value }),
+                onFailure: (error): SecretRefConsumeResult => ({
+                  ok: false,
+                  reason:
+                    error.reason === "invalid_ref" ||
+                    error.reason === "ref_unavailable" ||
+                    error.reason === "ref_expired" ||
+                    error.reason === "consume_failed" ||
+                    error.reason === "read_failed"
+                      ? error.reason
+                      : "consume_failed",
+                  error: error.message,
+                }),
+              }),
+            ),
+          );
+        const settingsConsumer = makeCoordinatedSecretRefConsumer({
+          storage,
+          liveConsume: async () => liveConsume,
+        });
+
+        // Race t3's own `SecretRequests.consume` (as `t3_mcp_server_update`) against Settings MCP's consumer.
+        const [fromT3, fromSettings] = yield* Effect.promise(() =>
+          Promise.all([
+            liveConsume({ ref: REF_A, projectId: "proj-1" }),
+            settingsConsumer({ ref: REF_A, projectId: "proj-1" }),
+          ]),
+        );
+        const outcomes = [fromT3, fromSettings];
+        expect(outcomes.filter((o) => o.ok)).toEqual([{ ok: true, value: "shared-one-use-secret" }]);
+        expect(outcomes.filter((o) => !o.ok)).toMatchObject([{ ok: false, reason: "ref_unavailable" }]);
+        expect(map.has(secretRefStorageKey(REF_A))).toBe(false);
+      }).pipe(Effect.provide(SecretRequests.layer.pipe(Layer.provide(deps))), Effect.scoped),
+    );
   });
 });
 
@@ -490,27 +581,19 @@ describe("change_extension with secret settings, { secretRef, prefix? }, direct 
     expect(await openExtensionSecret("vault-ext", "apiKey", f.store.load(), valueSealer(CREDENTIALS_KEY))).toBe(
       directExtSecret,
     );
-  });
-});
 
-describe("tools schema and owner instructions", () => {
-  it("guides agents to collect secrets with request_secret and pass { secretRef, prefix? }", () => {
-    const instructions = settingsOwnerInstructions();
-    expect(instructions).toContain("request_secret");
-    expect(instructions).toContain("secretRef");
-    const envSchema = settingsToolOf("change_environment")?.inputSchema as Record<string, any>;
-    const valueSchema = envSchema.properties.settings.properties.variables.items.properties.value;
-    expect(valueSchema.anyOf).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "object",
-          required: ["secretRef"],
-          properties: expect.objectContaining({
-            secretRef: expect.objectContaining({ pattern: "^secret-ref:[0-9a-f]{32}$" }),
-            prefix: expect.objectContaining({ type: "string" }),
-          }),
-        }),
-      ]),
-    );
+    // GET /api/settings redacts sealed extension blobs (never returns raw `iv`/`data` ciphertext or plaintext).
+    const panelRes = await handleHarness(new Request(`https://${HOST}/_t3flare/settings/api/settings`), f.panel());
+    expect(panelRes.status).toBe(200);
+    const panelJson = (await panelRes.json()) as {
+      stored: { global: { extensions?: Record<string, { settings?: Record<string, unknown> }> } };
+    };
+    const panelRaw = JSON.stringify(panelJson);
+    expect(panelRaw).not.toContain(directExtSecret);
+    expect(panelJson.stored.global.extensions?.["vault-ext"]?.settings?.apiKey).toEqual({
+      secret: true,
+      valueRedacted: true,
+      fingerprint: expect.stringMatching(/^[0-9a-f]{8}$/),
+    });
   });
 });

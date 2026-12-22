@@ -37,6 +37,7 @@ import {
   ownEntry,
   PAGE_TOKEN_HOURS,
   readStoredEnvironment,
+  readStoredHarness,
   resolveHarness,
   SETTINGS_SERVER,
 } from "@t3flare/harness-registry";
@@ -500,7 +501,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
         registry: EXTENSIONS,
         tools: BUILTIN_TOOLS,
         t3Tools: deps.store.lastT3Tools() ?? null,
-        stored,
+        stored: readStoredHarness(stored),
       });
     }
     if (path === `${SETTINGS_PAGE_PATH}/api/environment`) {

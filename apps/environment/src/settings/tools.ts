@@ -35,7 +35,7 @@ const PURGE_NOTE =
 
 /** How agents should supply secret values on `change_environment` and `change_extension` (issue #363). */
 const SECRET_REF_NOTE =
-  "For secret Environment variables (secret: true) or secret Extension settings, collect the value from the user with T3 Code's request_secret tool and pass { secretRef, prefix? } rather than asking for raw secrets in chat.";
+  "For secret Variables (secret: true) or secret Extension settings, collect the value from the owner with T3 Code's request_secret tool and pass { secretRef, prefix? } rather than asking for raw secrets in chat.";
 
 /**
  * Instructions for callers of the Settings Streamable HTTP MCP endpoint (`/_t3flare/mcp` and `/mcp/up/settings`).

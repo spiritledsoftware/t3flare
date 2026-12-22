@@ -78,7 +78,13 @@ import type { SkillsApiDeps } from "./skills/api.ts";
 import type { SettingsMcpCaller } from "./settings/caller.ts";
 import type { OwnerClients } from "./settings/clients.ts";
 import type { ChangeState } from "./settings/changes.ts";
-import { makeSecretRefConsumer, type SecretRefConsumer, threadProjectIdFrom } from "./settings/secretRefs.ts";
+import {
+  makeCoordinatedSecretRefConsumer,
+  type RuntimeSecretRefConsume,
+  type SecretRefConsumer,
+  type SecretRefConsumeResult,
+  threadProjectIdFrom,
+} from "./settings/secretRefs.ts";
 import type { SettingsServerDeps } from "./settings/server.ts";
 import { githubReader, readAccessFor } from "./skills/contents.ts";
 import { type SkillStore, skillStore } from "./skills/store.ts";
@@ -1039,8 +1045,52 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       changeClosed: (id, state) => this.#parkedChangeClosed(id, state),
       // `list_workspaces` and `purge_workspace` (ADR-0044 §5): the Settings page's reads and acts.
       workspaces: (await this.workspacesApi()).deps,
-      // Issue #363: serialized one-use `secretRef` consumption from DO KV, project-scoped per calling thread.
-      consumeSecretRef: (this.#secretRefConsumer ??= makeSecretRefConsumer(this.ctx.storage, () => Date.now())),
+      // Issue #363: coordinated one-use `secretRef` consumption (live `SecretRequests.consume` when booted, shared
+      // per-storage lock when cold) and thread-to-project binding.
+      consumeSecretRef: (this.#secretRefConsumer ??= makeCoordinatedSecretRefConsumer({
+        storage: this.ctx.storage,
+        now: () => Date.now(),
+        liveConsume: async (): Promise<RuntimeSecretRefConsume | undefined> => {
+          const runtimePromise = this.#runtime;
+          if (runtimePromise === undefined) return undefined;
+          let runtime: Runtime;
+          try {
+            runtime = await runtimePromise;
+          } catch {
+            return undefined;
+          }
+          const [{ SecretRequests }, { ProjectId, SecretRef }, Effect] = await Promise.all([
+            import("t3/src/secrets/SecretRequests.ts"),
+            import("@t3tools/contracts"),
+            import("effect/Effect"),
+          ]);
+          return (input) =>
+            runtime.run(
+              Effect.flatMap(SecretRequests, (service) =>
+                service.consume({
+                  ref: SecretRef.make(input.ref),
+                  projectId: ProjectId.make(input.projectId),
+                }),
+              ).pipe(
+                Effect.match({
+                  onSuccess: (value): SecretRefConsumeResult => ({ ok: true, value }),
+                  onFailure: (error): SecretRefConsumeResult => ({
+                    ok: false,
+                    reason:
+                      error.reason === "invalid_ref" ||
+                      error.reason === "ref_unavailable" ||
+                      error.reason === "ref_expired" ||
+                      error.reason === "consume_failed" ||
+                      error.reason === "read_failed"
+                        ? error.reason
+                        : "consume_failed",
+                    error: error.message,
+                  }),
+                }),
+              ),
+            );
+        },
+      })),
       threadProjectId: threadProjectIdFrom(this.ctx.storage.sql),
     };
   }

@@ -405,7 +405,7 @@ owner-only answer, single-answer atomicity, the revision CAS, secret sealing, th
 
 ## Refinement (#363, 2026-12-22): T3 Code `secretRef` inputs on secret Variables and secret Extension settings
 
-Agents can pass `{ secretRef, prefix? }` (matching stock `t3_mcp_server_update`) for secret Environment variables
+Agents can pass `{ secretRef, prefix? }` (matching stock `t3_mcp_server_update`) for secret Variables
 (`change_environment`, `settings.variables` entries with `secret: true`) and secret Extension settings
 (`change_extension`, text settings flagged `secret: true` in `@t3flare/harness-registry`):
 
