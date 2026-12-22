@@ -2,7 +2,14 @@
 // fail-closed runtime mode, project trust pinning, and unauthorized extension/session refusal.
 import { describe, expect, it } from "vitest";
 
-import { PI_SESSIONS, type PiRelay, type ProfileContext, profileLaunch } from "../src/agents/cliProfiles.ts";
+import {
+  PI_SESSIONS,
+  piRepoResourceArgs,
+  type PiRelay,
+  type ProfileContext,
+  profileLaunch,
+} from "../src/agents/cliProfiles.ts";
+import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 
 const EXTENSION = "export default function (pi) {}\n";
 const STATE_EXTENSION = "/t3/state/cache/pi-t3-mcp-extension.ts";
@@ -146,5 +153,22 @@ describe("pi profile security", () => {
       if ("refused" in isolated) throw new Error(isolated.refused);
       expect(isolated.files!.some((file) => file.path.endsWith("mcp.json"))).toBe(false);
     }
+  });
+});
+
+describe("Environment skills mounts (#362)", () => {
+  it("names pi its own skill directory by flag, first, and links Codex's own", () => {
+    // pi: `--skill` the agent's own directory, before any repo root, so an Environment skill beats a Repo namesake.
+    const args = piRepoResourceArgs("/w/demo");
+    expect(args.slice(0, 2)).toEqual(["--skill", "/workspace/.t3flare/skills/pi"]);
+    expect(args.filter((_, index) => args[index - 1] === "--skill")).not.toContain("/workspace/.agents/skills");
+    // Codex: its user-level root links to its own directory, never the mount's parent or another agent's.
+    const answer = launch("codex", ["app-server"]);
+    if ("refused" in answer) throw new Error(answer.refused);
+    expect(answer.links).toContainEqual({
+      path: `${CLI_HOMES}/proc-1/codex/skills/t3flare-environment`,
+      target: "/workspace/.t3flare/skills/codex",
+    });
+    expect(JSON.stringify(answer.links)).not.toContain("/workspace/.agents/skills");
   });
 });

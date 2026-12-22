@@ -16,7 +16,7 @@ import * as path from "node:path";
 
 import { antigravityRelayTargetId } from "@t3flare/models/relay";
 import { PROCESS_SHELL, processCommand } from "@t3flare/sandbox-image/process";
-import { CLI_ROOTS, discoverSkills, SKILLS_MOUNT } from "@t3flare/skills";
+import { agentSkillsMount, CLI_ROOTS, discoverSkills } from "@t3flare/skills";
 import { memoryFiles } from "@t3flare/skills/testing";
 import { beforeAll, describe, expect, it } from "vitest";
 
@@ -274,7 +274,7 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
         "-v",
         `${workspace}:/workspace`,
         "-v",
-        `${envSkills}:${SKILLS_MOUNT}:ro`,
+        `${envSkills}:${agentSkillsMount("antigravity")}:ro`,
         "--entrypoint",
         "node",
         IMAGE,
@@ -385,7 +385,7 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
         "-v",
         `${workspace}:/workspace`,
         "-v",
-        `${envSkills}:${SKILLS_MOUNT}:ro`,
+        `${envSkills}:${agentSkillsMount("antigravity")}:ro`,
         "--entrypoint",
         "node",
         IMAGE,

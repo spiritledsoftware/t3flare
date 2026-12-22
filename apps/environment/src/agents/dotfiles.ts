@@ -3,7 +3,7 @@
 // it; the profile's files and links then go over it, so t3flare's model routing and managed settings stay on top. Pure.
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import type { ProcessCheck, ProcessSeed } from "@t3flare/sandbox-image/process";
-import { SKILLS_MOUNT } from "@t3flare/skills";
+import { agentSkillsMount } from "@t3flare/skills";
 
 export type DotfilesCli = "claude" | "codex" | "opencode" | "pi" | "antigravity";
 
@@ -36,7 +36,7 @@ export const dotfilesSeed = (cli: DotfilesCli, home: string): ReadonlyArray<Proc
           from: `${OWNER_HOME}/.pi/agent`,
           to: `${home}/agent`,
           skip: ["sessions", "auth.json"],
-          shadow: { dir: "skills", by: SKILLS_MOUNT },
+          shadow: { dir: "skills", by: agentSkillsMount("pi") },
         },
       ];
     case "antigravity":

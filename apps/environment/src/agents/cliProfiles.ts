@@ -6,7 +6,7 @@
 import { isSignIn, type ModelEndpoint, parseEndpointSlug, SETUP_HINT, SIGN_IN_COMPAT } from "@t3flare/models/endpoints";
 import { endpointProviderId, MODEL_HANDLE_ENV, modelRelayUrl, type RelayedEndpoint } from "@t3flare/models/relay";
 import { DEFAULT_PI_SESSION_RETENTION_DAYS, RESERVED_SERVER_NAMES } from "@t3flare/harness-registry";
-import { CLI_ROOTS, directoriesUp, SKILLS_MOUNT } from "@t3flare/skills";
+import { agentSkillsMount, CLI_ROOTS, directoriesUp } from "@t3flare/skills";
 import { HARNESS_ROOT, normalize, REPO_ROOT, toWorkspace } from "@t3flare/workspace-client";
 
 import { codexModelRoute, type CodexRouteEndpoint } from "../provider/cli/codexGuard.ts";
@@ -172,9 +172,9 @@ export type LaunchAnswer = Launch | { readonly refused: string };
 const homeOf = (key: string) => `${CLI_HOMES}/${key}`;
 
 /**
- * Where Codex gets the set: a directory inside its user-level root (`$CODEX_HOME/skills`, SPI-1151's M0 table), which
- * Codex walks following directory links. Not the root itself: Codex installs its bundled Skills into `skills/.system`
- * at start, which a read-only root would refuse (SPI-1153 M0).
+ * Where Codex gets its own Environment skills (#362): a directory inside its user-level root (`$CODEX_HOME/skills`,
+ * SPI-1151's M0 table), which Codex walks following directory links. Not the root itself: Codex installs its bundled
+ * Skills into `skills/.system` at start, which a read-only root would refuse (SPI-1153 M0).
  */
 export const CODEX_ENVIRONMENT_SKILLS = "codex/skills/t3flare-environment";
 
@@ -366,7 +366,7 @@ const codexLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer 
     files: [codexConfig(home, context)],
     links: [
       { path: `${home}/codex/sessions`, target: CODEX_SESSIONS },
-      environmentSkillsLink(`${home}/${CODEX_ENVIRONMENT_SKILLS}`),
+      environmentSkillsLink(`${home}/${CODEX_ENVIRONMENT_SKILLS}`, "codex"),
     ],
     ...(thread === undefined ? {} : { thread }),
     modelRelay: endpoints.map((endpoint) => endpoint.id),
@@ -515,10 +515,11 @@ export const piRepoResourceArgs = (cwd: string): ReadonlyArray<string> => {
   const base = normalize(cwd);
   const root = repoRootOf(base);
   return [
-    // SPI-1153: the Environment skill set first: pi keeps the first Skill of a name, so an Environment skill beats a
-    // Repo skill of its name (SPI-1001's rule; pi's flag order is the one precedence t3flare chooses).
+    // SPI-1153: the Environment skills scoped to pi, first (#362): pi keeps the first Skill of a name, so an
+    // Environment skill beats a Repo skill of its name (SPI-1001's rule; pi's flag order is the one precedence t3flare
+    // chooses).
     "--skill",
-    SKILLS_MOUNT,
+    agentSkillsMount("pi"),
     ...directoriesUp(base, root).flatMap((directory, depth) =>
       CLI_ROOTS.pi.skills
         .filter((skillRoot) => depth === 0 || !skillRoot.cwdOnly)

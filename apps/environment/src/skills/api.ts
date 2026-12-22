@@ -1,7 +1,8 @@
-// The Settings page's Environment skills API (SPI-1148, plan §5), under `/_t3flare/settings/api/skills`: the list, a view,
-// and the owner's changes (preview, install, check, update, remove, enable). `panel.ts` routes here after its guards
-// (Access, JSON, Origin, `Sec-Fetch-Site`, CSRF), so these answer only well-formed requests. A GitHub failure is a 502
-// whose text is the failure's whole message; a request that runs out of time keeps nothing.
+// The Settings page's Environment skills API (SPI-1148, plan §5; #362 the agent scope), under
+// `/_t3flare/settings/api/skills`: the list, a view, and the owner's changes (preview, install, check, update, remove,
+// enable, agents). `panel.ts` routes here after its guards (Access, JSON, Origin, `Sec-Fetch-Site`, CSRF), so these
+// answer only well-formed requests. A GitHub failure is a 502 whose text is the failure's whole message; a request
+// that runs out of time keeps nothing.
 import {
   checkSkills,
   fetchSkills,
@@ -16,6 +17,7 @@ import { parseSkillSource } from "./source.ts";
 import type { ReadAccess } from "./contents.ts";
 import type { AuditActor } from "../harness/store.ts";
 import type { ChangeAnswer, EnvironmentSkillRow, SkillStore } from "./store.ts";
+import { type SkillAgentScope, normalizeSkillAgentScope, skillAgentScopeProblem } from "@t3flare/skills";
 
 /** The preview's word on files other than `SKILL.md` (plan A8). */
 export const OTHER_FILES_NOTE = "Other files are checked when the skill is installed.";
@@ -92,6 +94,20 @@ export const viewSkill = (deps: Pick<SkillsApiDeps, "store">, name: string): Ski
 
 const stringField = (body: Record<string, unknown>, key: string): string | undefined =>
   typeof body[key] === "string" ? body[key] : undefined;
+
+/**
+ * The `agents` field of a write (#362): `"all"` when absent, or the scope the store keeps. A subset is normalized
+ * (deduplicated, `SKILL_AGENTS`' order); an unknown ID or an empty array is the request's own mistake.
+ */
+const scopeFromBody = (
+  body: Record<string, unknown>,
+): { readonly ok: true; readonly agents: SkillAgentScope } | { readonly ok: false; readonly error: string } => {
+  if (body.agents === undefined) return { ok: true, agents: "all" };
+  const problem = skillAgentScopeProblem(body.agents);
+  return problem === undefined
+    ? { ok: true, agents: normalizeSkillAgentScope(body.agents as SkillAgentScope) }
+    : { ok: false, error: `agents ${problem}` };
+};
 
 /** `POST …/skills/preview` `{ source }`: the candidates at the resolved commit, each with what it would replace. */
 const preview = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promise<SkillsAnswer> => {
@@ -174,6 +190,9 @@ const install = async (deps: SkillsApiDeps, body: Record<string, unknown>): Prom
     ? body.folders.filter((folder): folder is string => typeof folder === "string")
     : [];
   if (folders.length === 0) return refuse(400, "folders names at least one skill's folder from the preview");
+  // #362: the scope every installed skill takes; `"all"` when the request names none.
+  const scope = scopeFromBody(body);
+  if (!scope.ok) return refuse(400, scope.error);
   const { source } = parsed;
   const { reader } = await deps.reader({ owner: source.owner, name: source.name });
   const fetched = await fetchSkills(reader, { repo: { owner: source.owner, name: source.name }, commit, folders });
@@ -190,7 +209,12 @@ const install = async (deps: SkillsApiDeps, body: Record<string, unknown>): Prom
   let expected = deps.expectedRevision;
   for (const skill of fetched.skills) {
     const answer = await deps.store.apply(
-      { kind: "install", skill, source: { repo: source.repo, path: skill.path, ref: source.ref, commit } },
+      {
+        kind: "install",
+        skill,
+        source: { repo: source.repo, path: skill.path, ref: source.ref, commit },
+        agents: scope.agents,
+      },
       deps.caller,
       deps.now(),
       expected,
@@ -271,13 +295,16 @@ const check = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promis
   });
 };
 
-/** `POST …/skills/update` `{ name, commit }`: the kept skill's folder at that commit, under the same name. */
+/** `POST …/skills/update` `{ name, commit, agents? }`: the kept skill's folder at that commit, under the same name. */
 const update = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promise<SkillsAnswer> => {
   const name = stringField(body, "name") ?? "";
   const commit = stringField(body, "commit") ?? "";
   const row = deps.store.get(name);
   if (row === undefined) return refuse(404, `No Environment skill is named ${name}.`);
   if (!/^[0-9a-f]{40}$/.test(commit)) return refuse(400, "commit is the 40-hex commit the check answered");
+  // #362: the scope the updated skill keeps, or the one the request moves it to.
+  const scope = body.agents === undefined ? { ok: true as const, agents: row.agents } : scopeFromBody(body);
+  if (!scope.ok) return refuse(400, scope.error);
   const [owner = "", repoName = ""] = row.repo.split("/");
   const { reader } = await deps.reader({ owner, name: repoName });
   const fetched = await fetchSkills(reader, { repo: { owner, name: repoName }, commit, folders: [row.path] });
@@ -298,7 +325,7 @@ const update = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promi
   const before = new Map(deps.store.files(name).map((file) => [file.path, file.blob]));
   const after = new Map(Object.entries(skill.files).map(([path, file]) => [path, file.blob]));
   const answer = await deps.store.apply(
-    { kind: "install", skill, source: { repo: row.repo, path: row.path, ref: row.ref, commit } },
+    { kind: "install", skill, source: { repo: row.repo, path: row.path, ref: row.ref, commit }, agents: scope.agents },
     deps.caller,
     deps.now(),
     deps.expectedRevision,
@@ -336,8 +363,31 @@ const removeOrEnable = async (
   return answer.ok ? ok(answer) : (movedAnswer(answer) ?? refuse(404, `${answer.error}.`));
 };
 
+/** `POST …/skills/agents` `{ name, agents }` (#362): an installed skill's agent scope. */
+const changeAgents = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promise<SkillsAnswer> => {
+  const name = stringField(body, "name") ?? "";
+  if (body.agents === undefined) return refuse(400, "the body is { name, agents }");
+  const scope = scopeFromBody(body);
+  if (!scope.ok) return refuse(400, scope.error);
+  const answer = await deps.store.apply(
+    { kind: "scope", name, agents: scope.agents },
+    deps.caller,
+    deps.now(),
+    deps.expectedRevision,
+  );
+  return answer.ok ? ok(answer) : (movedAnswer(answer) ?? refuse(404, `${answer.error}.`));
+};
+
 /** The write routes, by their path after `/api/skills`. */
-export const SKILLS_WRITE_ROUTES = ["/preview", "/install", "/check", "/update", "/remove", "/enable"] as const;
+export const SKILLS_WRITE_ROUTES = [
+  "/preview",
+  "/install",
+  "/check",
+  "/update",
+  "/remove",
+  "/enable",
+  "/agents",
+] as const;
 
 /** A write route's answer to `body` (already through the panel's guards). */
 export const skillsChange = (
@@ -358,5 +408,7 @@ export const skillsChange = (
       return removeOrEnable(deps, body, "remove");
     case "/enable":
       return removeOrEnable(deps, body, "enable");
+    case "/agents":
+      return changeAgents(deps, body);
   }
 };

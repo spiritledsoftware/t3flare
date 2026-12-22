@@ -4,6 +4,7 @@
 export * from "./cliRoots.ts";
 export * from "./discovery.ts";
 export * from "./listing.ts";
+export * from "./skillAgents.ts";
 export * from "./templates.ts";
 export * from "./skillSet.ts";
 export * from "./take.ts";

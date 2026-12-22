@@ -644,7 +644,7 @@ and field shapes it leans on fail typecheck rather than silently.
     `ProviderRegistry.refreshWorkspaceSnapshot`, with the directory `ProjectService.workspaceScanDirectory` passes; the
     composer's `$name` insertion (`apps/web/src/components/chat/ChatComposer.tsx`).
   - Environment skills (SPI-1148): the snapshot lists them with `scope: "user"` and a `path` outside `/w/<id>`
-    (`/workspace/.agents/skills/<name>/SKILL.md`), which t3's chip opens with `projects.readFile` in the project's cwd
+    (`/workspace/.t3flare/skills/<agent>/<name>/SKILL.md`, #362), which t3's chip opens with `projects.readFile` in the project's cwd
     (`apps/web/src/components/chat/SkillInlineText.tsx` `skillInstructionsOpener`) and answers with its own read error
     (`steps-evidence-1:docs/steps/spi-1001/env-install-public.json`); their expansion embeds the Environment's own row under that path.
 - **Breaks when**: t3 renames or re-types the hook, `ProviderDriverError` or the snapshot's fields; changes the mention

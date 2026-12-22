@@ -52,7 +52,13 @@ import type {
   TerminalAnswer,
   TerminalOpenInput,
 } from "@t3flare/workspace-client";
-import { type CliAgent, isCliAgent, type PromptTemplate, type SkillDiscovery, SKILLS_MOUNT } from "@t3flare/skills";
+import {
+  type CliAgent,
+  isCliAgent,
+  type PromptTemplate,
+  type SkillDiscovery,
+  SKILLS_MOUNT_ROOT,
+} from "@t3flare/skills";
 import { describeFailure, gitOutputCut, HARNESS_ROOT, REPO_ROOT, startRefusal } from "@t3flare/workspace-client";
 
 import * as git from "isomorphic-git";
@@ -424,7 +430,7 @@ const ContainerHost = withWorkspaceContainer(class extends DurableObject<Workspa
 
 export class WorkspaceDO extends ContainerHost {
   readonly #workspace: ComputerWorkspace;
-  /** The Environment skill set the mount at `SKILLS_MOUNT` serves (SPI-1148): empty until one is handed over. */
+  /** The Environment skill set the mount at `SKILLS_MOUNT_ROOT` serves, one directory per agent (#362): empty until one is handed over. */
   readonly #skillSet: ReturnType<typeof skillSetStore>;
   /** What the Workspace had at the mount before it existed, moved aside once (`#ready`). */
   #priorChecked: Promise<void> | undefined;
@@ -748,9 +754,9 @@ export class WorkspaceDO extends ContainerHost {
           return run(NOOP_SPAN);
         },
       },
-      // The Environment skill set appears read-only: a write under the mount fails with EROFS, and a set of another
-      // hash replaces the copy (`takeEnvironmentSkills`).
-      mounts: { [SKILLS_MOUNT]: skillSetMount(skillSet) },
+      // The Environment skill set appears read-only, one directory per agent (#362): a write under the mount fails with
+      // EROFS, and a set of another hash replaces the copy (`takeEnvironmentSkills`).
+      mounts: { [SKILLS_MOUNT_ROOT]: skillSetMount(skillSet) },
       // The Variables under every command computer runs, on either backend (SPI-1152, `variables.ts`).
       backends: [
         this.#withVariables(new WorkerShellBackend({ loader: env.LOADER, workspace: ref, ctx })),
@@ -1165,7 +1171,7 @@ export class WorkspaceDO extends ContainerHost {
     return runtime;
   }
 
-  /** Ensures `/workspace/.agents/skills` is bind-mounted read-only and submodule dirs exist once per Container runtime. */
+  /** Ensures `/workspace/.t3flare/skills` is bind-mounted read-only and submodule dirs exist once per Container runtime. */
   async #ensureSkillsLocked(runtime?: string, patterns?: ReadonlyArray<string>): Promise<void> {
     const container = this.ctx.container;
     if (container === undefined || !container.running) return;
@@ -1336,7 +1342,7 @@ export class WorkspaceDO extends ContainerHost {
   async #ready(): Promise<void> {
     this.#priorChecked ??= keepPriorSkills({
       fs: this.#workspace.fs,
-      mount: SKILLS_MOUNT,
+      mount: SKILLS_MOUNT_ROOT,
       indexed: () => this.#mountIndexed(),
       warn: (message) => console.warn(JSON.stringify({ t3flare: "skills-prior-moved", message })),
     }).then(
@@ -1357,7 +1363,9 @@ export class WorkspaceDO extends ContainerHost {
   /** Whether computer has indexed the skills' mount (its own table); a table it cannot read counts as indexed. */
   #mountIndexed(): boolean {
     try {
-      return this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", SKILLS_MOUNT).toArray().length > 0;
+      return (
+        this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", SKILLS_MOUNT_ROOT).toArray().length > 0
+      );
     } catch {
       return true;
     }
@@ -1381,11 +1389,11 @@ export class WorkspaceDO extends ContainerHost {
 
   /**
    * Takes the Environment skill set when `hash` (the Environment's, carried by a turn) differs from the one held, and
-   * serves it read-only at `SKILLS_MOUNT` (SPI-1148, ADR-0033, plan §4.1-§4.2). A set this Workspace refused is not read
-   * again until the hash moves. A set that is no set, or cannot be mounted, is refused, reported to the Environment, and
-   * the Workspace keeps the one it held (else the empty set). Then, outside `blockConcurrencyWhile` (inside it, the
-   * command's own calls to this object would wait for it), a running Container's copy is waited for; a stopped one is
-   * never started. Never throws for the set's sake.
+   * serves it read-only at `SKILLS_MOUNT_ROOT`, one directory per agent (#362; SPI-1148, ADR-0033, plan §4.1-§4.2). A
+   * set this Workspace refused is not read again until the hash moves. A set that is no set, or cannot be mounted, is
+   * refused, reported to the Environment, and the Workspace keeps the one it held (else the empty set). Then, outside
+   * `blockConcurrencyWhile` (inside it, the command's own calls to this object would wait for it), a running
+   * Container's copy is waited for; a stopped one is never started. Never throws for the set's sake.
    */
   async takeEnvironmentSkills(hash: string): Promise<TakeAnswer> {
     this.#alive();

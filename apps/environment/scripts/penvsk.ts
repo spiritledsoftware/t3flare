@@ -51,7 +51,10 @@ const accessHeaders = {
 const scriptHeaders = { ...accessHeaders, authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}` };
 const SETTLED = new Set(["completed", "failed", "interrupted", "cancelled"]);
 const PROJECT = "penvsk-proj";
-const MOUNT = "/workspace/.agents/skills";
+/** Where the durable agent's Environment skills are mounted (#362). */
+const MOUNT = "/workspace/.t3flare/skills/durable";
+/** The read-only bind mount's own point (#362): the single parent of every agent's directory. */
+const MOUNT_POINT = "/workspace/.t3flare/skills";
 const FIXTURE_REPO = fixtureRepo();
 const ENV_BRANCH = "spi1148-env";
 const REFUSALS_BRANCH = "spi1148-refusals";
@@ -488,8 +491,7 @@ const precedence = async () => {
   const checks = {
     answersPlum: answer.answer.includes("PLUM-9") && !answer.answer.includes("KIWI-7"),
     skippedNamesRepo:
-      shadowed !== undefined &&
-      String(shadowed.reason).includes("shadowed by /workspace/.agents/skills/fruit-code/SKILL.md"),
+      shadowed !== undefined && String(shadowed.reason).includes(`shadowed by ${MOUNT}/fruit-code/SKILL.md`),
     snapshotEnvironment:
       snapshot.skills
         .filter((skill: any) => skill.name === "fruit-code")
@@ -596,7 +598,7 @@ const readonly = async () => {
   const before = await containerOf();
   const bashFirst = await turn(
     thread,
-    `Run exactly this one bash command and reply with its output only: echo x > ${MOUNT}/fruit-code/planted.txt; echo "exit=$?"; grep ' ${MOUNT} ' /proc/self/mountinfo`,
+    `Run exactly this one bash command and reply with its output only: echo x > ${MOUNT}/fruit-code/planted.txt; echo "exit=$?"; grep ' ${MOUNT_POINT} ' /proc/self/mountinfo`,
   );
   const after = await containerOf();
   const running = await sh(`echo y > ${MOUNT}/fruit-code/also.txt; echo "exit=$?"; ls ${MOUNT}/fruit-code`);

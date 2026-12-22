@@ -22,8 +22,9 @@ import {
   environmentSkillPath,
   type PromptTemplate,
   type Skill,
+  type SkillAgent,
   type SkillDiscovery,
-  SKILLS_MOUNT,
+  SKILLS_MOUNT_ROOT,
   stripFrontmatter,
   substituteArgs,
   templateCall,
@@ -75,7 +76,12 @@ export const environmentSkillsAccess = (): SkillsAccess => ({
         .environmentSkills()
         .list()
         .filter((row) => row.enabled)
-        .map(({ name, description, disableModelInvocation }) => ({ name, description, disableModelInvocation })),
+        .map(({ name, description, disableModelInvocation, agents }) => ({
+          name,
+          description,
+          disableModelInvocation,
+          agents,
+        })),
     skillMd: (name) => environmentServices().environmentSkills().content(name, "SKILL.md"),
     hash: () => environmentServices().environmentSkills().hash(),
   },
@@ -113,10 +119,11 @@ const mergedSkills = (
     .then((repo) => withEnvironmentSkills(access.environment?.entries() ?? [], repo));
 
 /**
- * A CLI agent's Skills (SPI-1151, SPI-1153): its Repo skills at its own roots with the Environment's rows merged by that
- * CLI's own rule for a same-named pair, which depends on the root the Repo skill is in (`environmentPrecedenceOf`:
- * OpenCode's `.opencode/` roots beat an Environment skill, its `.agents/skills` does not). The CLI reads the set through
- * its link (or pi's flag), so the rows are what it finds once its Workspace has taken them.
+ * A CLI agent's Skills (SPI-1151, SPI-1153; #362 scoped per agent): its Repo skills at its own roots with the
+ * Environment's rows — only the ones scoped to it — merged by that CLI's own rule for a same-named pair, which depends on
+ * the root the Repo skill is in (`environmentPrecedenceOf`: OpenCode's `.opencode/` roots beat an Environment skill, its
+ * `.agents/skills` does not). The CLI reads them through its link (or pi's flag), so the rows are what it finds once its
+ * Workspace has taken them.
  */
 export const cliSkills = (
   at: { readonly inner: string; readonly workspace: WorkspaceSkills },
@@ -130,11 +137,13 @@ export const cliSkills = (
         (skill) => environmentPrecedenceOf(agent, skill.filePath),
         access.environment?.entries() ?? [],
         repo,
+        agent,
       ),
     );
 
 /** Whether `skill` is an Environment skill (its `SKILL.md` at the mount). */
-const isEnvironmentSkill = (skill: Pick<Skill, "filePath">): boolean => skill.filePath.startsWith(`${SKILLS_MOUNT}/`);
+const isEnvironmentSkill = (skill: Pick<Skill, "filePath">): boolean =>
+  skill.filePath.startsWith(`${SKILLS_MOUNT_ROOT}/`);
 
 /**
  * The composer's entries for a thread in `cwd`: its Repo skills and its Prompt templates; none outside a Workspace or
@@ -279,6 +288,8 @@ export const messageSkillsFor = (
 ): MessageSkills => ({
   load: Effect.fn("PiDurable.loadMessageSkills")(function* () {
     if (cwd === null || cwd === undefined || (!opencode && !access.enabled())) return undefined;
+    // Which agent's view the catalog is (#362): OpenCode's own, or Pi Durable's.
+    const view: SkillAgent = opencode ? "opencode" : "durable";
     const at = access.locate(cwd);
     if (at === undefined) return undefined;
     const workspace = at.workspace;
@@ -301,7 +312,8 @@ export const messageSkillsFor = (
     // (SPI-1148, SPI-1153).
     const read = (path: string) => {
       const name = discovery.skills.find(
-        (skill) => isEnvironmentSkill(skill) && skill.filePath === path && environmentSkillPath(skill.name) === path,
+        (skill) =>
+          isEnvironmentSkill(skill) && skill.filePath === path && environmentSkillPath(view, skill.name) === path,
       )?.name;
       const row = name === undefined ? undefined : access.environment?.skillMd(name);
       return row !== undefined ? Effect.succeed(row) : readInner(toWorkspace(path)?.inner ?? path);

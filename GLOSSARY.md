@@ -453,6 +453,10 @@ _Avoid_: skills folder, skill path
 A Skill installed into the Cloud Environment by the Owner, or at an agent's asking, offered to every agent in every Project: Durable agents and CLI agents alike.
 _Avoid_: global skill, owner skill, personal skill
 
+**Agent scope**:
+Which agents see an Environment skill: `"all"`, or a non-empty subset of the canonical agent IDs (`durable` and the CLI agents). Served per agent under `/workspace/.t3flare/skills/<agent>`.
+_Avoid_: skill target, agent filter
+
 **Skill source**:
 Where an Environment skill was installed from: a GitHub repository, the Skill's folder, the ref named and the commit it is pinned to.
 _Avoid_: upstream, origin

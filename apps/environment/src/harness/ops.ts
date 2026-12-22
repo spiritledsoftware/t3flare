@@ -237,11 +237,12 @@ export const changeMcp = (deps: OpsDeps, change: McpChange, options: OpOptions):
 };
 
 /** The skills routes that change the Environment skills (the others, preview and check, only read GitHub). */
-const SKILLS_CHANGES: ReadonlySet<string> = new Set(["/install", "/update", "/remove", "/enable"]);
+const SKILLS_CHANGES: ReadonlySet<string> = new Set(["/install", "/update", "/remove", "/enable", "/agents"]);
 
 /**
- * One of the Environment skills' routes (ADR-0033): preview and check read; install, update, remove and enable change the
- * skills and bump the Environment settings' revision. A moved `expectedRevision` is refused before GitHub is read.
+ * One of the Environment skills' routes (ADR-0033): preview and check read; install, update, remove, enable and agents
+ * change the skills and bump the Environment settings' revision. A moved `expectedRevision` is refused before GitHub is
+ * read.
  */
 export const changeSkills = async (
   deps: OpsDeps,

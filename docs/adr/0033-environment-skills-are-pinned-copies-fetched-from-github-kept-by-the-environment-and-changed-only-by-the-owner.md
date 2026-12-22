@@ -37,8 +37,10 @@ the Environment and fetched from GitHub: one Environment, the owner's changes on
    a path under the mount 512 bytes with no part over 255. Text only; files that look like a credential or a local
    path, links and submodules are refused.
 5. **Served read-only in every Workspace, no Container needed.**
-   - Each Workspace DO keeps a copy of the enabled set and serves it at `/workspace/.agents/skills/<name>`, outside the
-     repo, as computer's read-only mount. Discovery and the agent's file tools read it without a Container (ADR-0009).
+   - Each Workspace DO keeps a copy of the enabled set and serves it at `/workspace/.t3flare/skills/<agent>/<name>`
+     (#362), outside the repo and under a name no CLI reads as one of its own roots, as computer's read-only mount:
+     one directory per agent, holding only the skills scoped to it. Discovery and the agent's file tools read it
+     without a Container (ADR-0009).
    - **When it changes:** a Pi Durable turn carries the set's hash; when it differs from the one the Workspace holds,
      the Session has the Workspace take the set before the agent runs (bounded; never failing the turn). "At a turn's
      start" means any thread's turn start in that Workspace: threads share a Workspace, so one thread's turn can change

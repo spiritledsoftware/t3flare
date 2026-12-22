@@ -1,7 +1,7 @@
-// A Workspace's take of the Environment skill set (SPI-1148, ADR-0033, plan §4.1-§4.2), apart from the Durable Object so
-// it is tested with fakes (`test/skillSetTake.test.ts`); `WorkspaceDO.takeEnvironmentSkills` wires it to its storage,
-// the Environment DO, computer's remount inside `blockConcurrencyWhile`, and its own `exec`.
-import { skillSetProblem, SKILLS_MOUNT, type SkillSet } from "@t3flare/skills";
+// A Workspace's take of the Environment skill set (SPI-1148, ADR-0033, plan §4.1-§4.2; #362 scoped per agent), apart
+// from the Durable Object so it is tested with fakes (`test/skillSet.test.ts`); `WorkspaceDO.takeEnvironmentSkills`
+// wires it to its storage, the Environment DO, computer's remount inside `blockConcurrencyWhile`, and its own `exec`.
+import { agentProjectedFiles, skillSetProblem, SKILLS_MOUNT_ROOT, type SkillSet } from "@t3flare/skills";
 import { SKILLS_LOCK_FAILED } from "@t3flare/workspace-client";
 
 import { WORKSPACE_ROOT } from "./constants.ts";
@@ -14,6 +14,7 @@ import {
   skillsWaitScript,
   type WaitAnswer,
 } from "./skillSetWait.ts";
+import type { SkillAgentScope } from "@t3flare/skills";
 
 /** How far apart the wait for a running Container's copy looks, in ms (`skillsWaitScript`'s `sleep 0.2`). */
 export const SKILLS_LOOK_MS = 200;
@@ -42,6 +43,8 @@ export interface TakeDeps {
   readonly store: {
     hash(): string;
     files(): Record<string, string>;
+    /** Each held skill's agent scope, by name (#362); empty when every skill is `"all"`. */
+    agents(): Readonly<Record<string, SkillAgentScope>>;
     refused(): { readonly hash: string; readonly message: string } | undefined;
     refuse(refusal: { readonly hash: string; readonly message: string }): void;
     clearRefused(): void;
@@ -95,11 +98,15 @@ export const takeSkillSet = async (deps: TakeDeps, hash: string): Promise<TakeAn
   }
   const valid = set as SkillSet;
   if (valid.hash === held) return { taken: false, hash: held };
-  const previous = store.files();
+  // The Container's copy is the mounted view (#362): files projected one directory per agent, so a scope change alone
+  // is a difference the wait looks for, and stale entries are part of the expectation.
+  const previous = agentProjectedFiles(store.files(), store.agents());
   const mounted = await deps.mount(valid);
   if (mounted.error !== undefined) return refuse(valid.hash, mounted.error);
   store.clearRefused();
-  const container = await deps.awaitContainer(await expectationOf(previous, valid.files));
+  const container = await deps.awaitContainer(
+    await expectationOf(previous, agentProjectedFiles(valid.files, valid.agents)),
+  );
   return { taken: true, hash: valid.hash, ...(container === undefined ? {} : { container }) };
 };
 
@@ -133,7 +140,7 @@ export const awaitContainerCopy = async (
   if (!deps.running()) return "stopped";
   const result = await deps
     .exec({
-      script: skillsWaitScript(SKILLS_MOUNT, skillsWaitLooks(deps.waitMs), SKILLS_LOCK_FAILED),
+      script: skillsWaitScript(SKILLS_MOUNT_ROOT, skillsWaitLooks(deps.waitMs), SKILLS_LOCK_FAILED),
       stdin: expectationInput(expectation),
       cwd: WORKSPACE_ROOT,
       passive: true,

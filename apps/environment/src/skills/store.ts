@@ -1,15 +1,23 @@
 // @effect-diagnostics globalConsole:off
 // The Environment skills the Environment DO keeps (SPI-1148, ADR-0033): one row per Skill (its Skill source, commit,
-// digest, switch), one row per file (its text, GitHub's blob SHA, its size and SHA-256), and the hash of the enabled
-// set. Part of the Environment settings entity (ADR-0032): every change bumps that entity's revision and is audited with
-// `entity: "environment"`, never with file content.
+// digest, switch and agent scope, #362), one row per file (its text, GitHub's blob SHA, its size and SHA-256), and the
+// hash of the enabled set's mounted view, projected per agent. Part of the Environment settings entity (ADR-0032):
+// every change bumps that entity's revision and is audited with `entity: "environment"`, never with file content.
 //
 // A change is one synchronous block (`transactionSync`): the revision is checked unmoved, the limits are checked against
 // the rows as they are, then the rows, the set's hash, the revision and the audit entry are written. The set's hash is
 // made before it, from the files' SHA-256s (no content read), against the revision read then; a moved revision makes it
 // again. So two installs cannot interleave.
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
-import { EMPTY_SKILL_SET_HASH, type SkillSet, skillSetHash } from "@t3flare/skills";
+import {
+  agentsOfScope,
+  EMPTY_SKILL_SET_HASH,
+  normalizeSkillAgentScope,
+  type SkillAgentScope,
+  type SkillSet,
+  skillAgentScopeProblem,
+  skillSetHash,
+} from "@t3flare/skills";
 
 import type { AuditActor, AuditEntry, HarnessStore } from "../harness/store.ts";
 import { setProblem } from "./checks.ts";
@@ -19,6 +27,8 @@ import type { FetchedSkill } from "./fetch.ts";
 export interface EnvironmentSkillRow {
   readonly name: string;
   readonly description: string;
+  /** Which agents see the skill (#362): `"all"`, or a non-empty subset of `SKILL_AGENTS`. */
+  readonly agents: SkillAgentScope;
   /** `owner/name`. */
   readonly repo: string;
   /** Its folder in the repo (`""` at the root). */
@@ -53,9 +63,15 @@ export interface SkillSource {
 }
 
 export type SkillChange =
-  | { readonly kind: "install"; readonly skill: FetchedSkill; readonly source: SkillSource }
+  | {
+      readonly kind: "install";
+      readonly skill: FetchedSkill;
+      readonly source: SkillSource;
+      readonly agents: SkillAgentScope;
+    }
   | { readonly kind: "remove"; readonly name: string }
-  | { readonly kind: "enable"; readonly name: string; readonly enabled: boolean };
+  | { readonly kind: "enable"; readonly name: string; readonly enabled: boolean }
+  | { readonly kind: "scope"; readonly name: string; readonly agents: SkillAgentScope };
 
 export type ChangeAnswer =
   | {
@@ -66,6 +82,7 @@ export type ChangeAnswer =
         | "skill-remove"
         | "skill-enable"
         | "skill-disable"
+        | "skill-scope"
         | "unchanged";
       readonly revision: number;
       readonly hash: string;
@@ -88,22 +105,56 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS t3flare_env_skills (
     name TEXT PRIMARY KEY, description TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, ref TEXT, commit_sha TEXT NOT NULL,
     digest TEXT NOT NULL, enabled INTEGER NOT NULL, disable_model_invocation INTEGER NOT NULL, saved_at INTEGER NOT NULL,
-    bytes INTEGER NOT NULL, files INTEGER NOT NULL)`,
+    bytes INTEGER NOT NULL, files INTEGER NOT NULL, agents TEXT)`,
   `CREATE TABLE IF NOT EXISTS t3flare_env_skill_files (
     name TEXT NOT NULL, path TEXT NOT NULL, blob TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, content TEXT NOT NULL,
     PRIMARY KEY (name, path))`,
   `CREATE TABLE IF NOT EXISTS t3flare_env_skill_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 ];
 
+/** A scope as the `agents` column holds it (#362): `null` is `"all"`; a subset is its sorted, deduplicated JSON. */
+const scopeToDb = (scope: SkillAgentScope): string | null =>
+  scope === "all" ? null : JSON.stringify(normalizeSkillAgentScope(scope));
+
+/**
+ * Whether two scopes are the same one (#362): `"all"`, or the same IDs in order — a stored scope is normalized, so the
+ * JSON is canonical and two arrays naming the same agents compare equal whatever made them.
+ */
+const sameScope = (before: SkillAgentScope, after: SkillAgentScope): boolean =>
+  before === after || JSON.stringify(before) === JSON.stringify(after);
+
+/**
+ * The scope a row's `agents` column holds (#362): `null` (or a row from before the column existed) is `"all"`; a subset
+ * is read back as it was written, sorted. A value that is not a scope (a corrupted row, not one a write made) is
+ * `"all"`, the column's own absent meaning.
+ */
+const scopeOf = (raw: unknown): SkillAgentScope => {
+  if (typeof raw !== "string") return "all";
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return skillAgentScopeProblem(parsed) === undefined ? normalizeSkillAgentScope(parsed as SkillAgentScope) : "all";
+  } catch {
+    return "all";
+  }
+};
+
 /** A SQL value as text (every text column holds text; a number is printed). */
 const str = (value: unknown): string =>
   typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
 
-/** What an audit entry says of a Skill: its source and switch, never its files. */
+/** What an audit entry says of a Skill: its source, its switch and its agent scope, never its files. */
 const auditView = (row: EnvironmentSkillRow | undefined) =>
   row === undefined
     ? null
-    : { repo: row.repo, path: row.path, ref: row.ref, commit: row.commit, digest: row.digest, enabled: row.enabled };
+    : {
+        repo: row.repo,
+        path: row.path,
+        ref: row.ref,
+        commit: row.commit,
+        digest: row.digest,
+        enabled: row.enabled,
+        agents: row.agents,
+      };
 
 export interface SkillStoreOptions {
   readonly sql: SqlStorage;
@@ -118,6 +169,14 @@ export type SkillStore = ReturnType<typeof skillStore>;
 export const skillStore = (options: SkillStoreOptions) => {
   const { sql, harness } = options;
   for (const statement of SCHEMA) sql.exec(statement);
+  // A table made before #362 has no `agents` column: added in place, its NULL meaning "all" as a fresh table's does.
+  const columns = new Set(
+    sql
+      .exec("PRAGMA table_info(t3flare_env_skills)")
+      .toArray()
+      .map((row) => str(row.name)),
+  );
+  if (!columns.has("agents")) sql.exec("ALTER TABLE t3flare_env_skills ADD COLUMN agents TEXT");
 
   const rowOf = (row: Record<string, unknown>): EnvironmentSkillRow => ({
     name: str(row.name),
@@ -132,6 +191,7 @@ export const skillStore = (options: SkillStoreOptions) => {
     savedAt: Number(row.saved_at),
     bytes: Number(row.bytes),
     files: Number(row.files),
+    agents: scopeOf(row.agents),
   });
 
   const list = (): ReadonlyArray<EnvironmentSkillRow> =>
@@ -156,21 +216,37 @@ export const skillStore = (options: SkillStoreOptions) => {
     return row === undefined ? EMPTY_SKILL_SET_HASH : str(row.value);
   };
 
-  /** The enabled skills' files' SHA-256s by their path under the mount, with `change` applied: what the set's hash is made of. */
+  /**
+   * The enabled, in-scope skills' files' SHA-256s by their path under the mount (#362: `<agent>/<name>/<path>`, one
+   * entry per agent the skill is scoped to, so the set's hash moves the moment a scope does), with `change` applied:
+   * what the set's hash is made of.
+   */
   const digestsAfter = (change: SkillChange): Record<string, string> => {
-    const enabled = new Map(list().map((row) => [row.name, row.enabled]));
-    if (change.kind === "install") enabled.set(change.skill.name, enabled.get(change.skill.name) ?? true);
-    if (change.kind === "remove") enabled.delete(change.name);
+    const rows = list();
+    const enabled = new Map(rows.map((row) => [row.name, row.enabled]));
+    const scopes = new Map(rows.map((row) => [row.name, row.agents]));
+    if (change.kind === "install") {
+      enabled.set(change.skill.name, enabled.get(change.skill.name) ?? true);
+      scopes.set(change.skill.name, change.agents);
+    }
+    if (change.kind === "remove") {
+      enabled.delete(change.name);
+      scopes.delete(change.name);
+    }
     if (change.kind === "enable") enabled.set(change.name, change.enabled);
+    if (change.kind === "scope") scopes.set(change.name, change.agents);
     const digests: Record<string, string> = {};
     for (const row of sql.exec("SELECT name, path, sha256 FROM t3flare_env_skill_files").toArray()) {
       const name = str(row.name);
       if (change.kind === "install" && name === change.skill.name) continue;
-      if (enabled.get(name) === true) digests[`${name}/${str(row.path)}`] = str(row.sha256);
+      if (enabled.get(name) === true)
+        for (const agent of agentsOfScope(scopes.get(name) ?? "all"))
+          digests[`${agent}/${name}/${str(row.path)}`] = str(row.sha256);
     }
     if (change.kind === "install" && enabled.get(change.skill.name) === true) {
       for (const [path, file] of Object.entries(change.skill.files))
-        digests[`${change.skill.name}/${path}`] = file.sha256;
+        for (const agent of agentsOfScope(change.agents))
+          digests[`${agent}/${change.skill.name}/${path}`] = file.sha256;
     }
     return digests;
   };
@@ -186,7 +262,8 @@ export const skillStore = (options: SkillStoreOptions) => {
         before.digest === skill.digest &&
         before.repo === source.repo &&
         before.path === source.path &&
-        before.ref === source.ref
+        before.ref === source.ref &&
+        sameScope(before.agents, change.agents)
       ) {
         return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
       }
@@ -197,11 +274,11 @@ export const skillStore = (options: SkillStoreOptions) => {
       if (problem !== undefined) return { ok: false, error: `${skill.name} was not kept: ${problem}` };
       sql.exec("DELETE FROM t3flare_env_skill_files WHERE name = ?", skill.name);
       sql.exec(
-        `INSERT INTO t3flare_env_skills (name, description, repo, path, ref, commit_sha, digest, enabled, disable_model_invocation, saved_at, bytes, files)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO t3flare_env_skills (name, description, repo, path, ref, commit_sha, digest, enabled, disable_model_invocation, saved_at, bytes, files, agents)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET description = excluded.description, repo = excluded.repo, path = excluded.path, ref = excluded.ref,
            commit_sha = excluded.commit_sha, digest = excluded.digest, disable_model_invocation = excluded.disable_model_invocation,
-           saved_at = excluded.saved_at, bytes = excluded.bytes, files = excluded.files`,
+           saved_at = excluded.saved_at, bytes = excluded.bytes, files = excluded.files, agents = excluded.agents`,
         skill.name,
         skill.description,
         source.repo,
@@ -214,6 +291,7 @@ export const skillStore = (options: SkillStoreOptions) => {
         at,
         skill.bytes,
         Object.keys(skill.files).length,
+        scopeToDb(change.agents),
       );
       for (const [path, file] of Object.entries(skill.files)) {
         sql.exec(
@@ -234,10 +312,18 @@ export const skillStore = (options: SkillStoreOptions) => {
       action = "skill-remove";
     } else {
       if (before === undefined) return { ok: false, error: `no Environment skill is named ${change.name}` };
-      if (before.enabled === change.enabled)
-        return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
-      sql.exec("UPDATE t3flare_env_skills SET enabled = ? WHERE name = ?", change.enabled ? 1 : 0, change.name);
-      action = change.enabled ? "skill-enable" : "skill-disable";
+      if (change.kind === "enable") {
+        if (before.enabled === change.enabled)
+          return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
+        sql.exec("UPDATE t3flare_env_skills SET enabled = ? WHERE name = ?", change.enabled ? 1 : 0, change.name);
+        action = change.enabled ? "skill-enable" : "skill-disable";
+      } else {
+        // #362: an installed skill's agent scope, which the set's hash covers, so every Workspace remounts at once.
+        if (sameScope(before.agents, change.agents))
+          return { ok: true, action: "unchanged", revision: harness.loadEnvironment().revision, hash: hash() };
+        sql.exec("UPDATE t3flare_env_skills SET agents = ? WHERE name = ?", scopeToDb(change.agents), change.name);
+        action = "skill-scope";
+      }
     }
     sql.exec(
       "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -267,17 +353,22 @@ export const skillStore = (options: SkillStoreOptions) => {
     content,
     /** The enabled set's hash: what a turn carries (plan §4.2). */
     hash,
-    /** The enabled set with every file's text, keyed `<name>/<path>`: what a Workspace takes. */
+    /** The enabled set with every file's text, keyed `<name>/<path>`, and each skill's scope (#362): what a Workspace takes. */
     set: (): SkillSet => {
       const files: Record<string, string> = {};
+      const agents: Record<string, SkillAgentScope> = {};
       for (const row of sql
         .exec(
-          "SELECT f.name AS name, f.path AS path, f.content AS content FROM t3flare_env_skill_files f JOIN t3flare_env_skills s ON s.name = f.name WHERE s.enabled = 1",
+          "SELECT f.name AS name, f.path AS path, f.content AS content, s.agents AS scope FROM t3flare_env_skill_files f JOIN t3flare_env_skills s ON s.name = f.name WHERE s.enabled = 1",
         )
         .toArray()) {
-        files[`${str(row.name)}/${str(row.path)}`] = str(row.content);
+        const name = str(row.name);
+        files[`${name}/${str(row.path)}`] = str(row.content);
+        // `"all"` is the wire contract's default, left out so a set of only `"all"` skills reads as an older Environment's.
+        const scope = scopeOf(row.scope);
+        if (scope !== "all") agents[name] = scope;
       }
-      return { hash: hash(), files };
+      return { hash: hash(), files, ...(Object.keys(agents).length === 0 ? {} : { agents }) };
     },
     /**
      * Applies `change` as one synchronous block (see the header). Without `expectedRevision` it tries again (three tries in

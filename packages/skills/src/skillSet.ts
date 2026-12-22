@@ -1,18 +1,38 @@
-// The Environment skill set as it travels and is served (SPI-1148, ADR-0033): each file's text by its path under the
-// mount (`<skill>/SKILL.md`, …) and a hash of the whole, which says whether two sets differ without comparing their
-// files. The Environment DO makes it from its rows; each Workspace DO keeps a copy and serves it read-only at
-// `SKILLS_MOUNT`.
+// The Environment skill set as it travels and is served (SPI-1148, ADR-0033; #362 scopes it per agent): each file's
+// text by its path under the skill's name (`<skill>/SKILL.md`, …), each skill's agent scope, and a hash of the whole
+// mounted view, which says whether two sets differ without comparing their files. The Environment DO makes it from its
+// rows; each Workspace DO keeps a copy and serves it read-only at `SKILLS_MOUNT_ROOT`, one directory per agent, so an
+// agent's CLI finds only the skills scoped to it and no `.agents/skills` up-walk leaks another's.
 
 import type { EnvironmentPrecedence } from "./cliRoots.ts";
 import { parseSkill, type Skill, type SkillDiscovery } from "./discovery.ts";
+import {
+  agentsOfScope,
+  scopeIncludes,
+  type SkillAgent,
+  type SkillAgentScope,
+  skillAgentScopeProblem,
+} from "./skillAgents.ts";
 
-/** Where every Workspace serves the Environment skill set, read-only: outside the repo at `/workspace/repo`. */
-export const SKILLS_MOUNT = "/workspace/.agents/skills";
+/**
+ * Where every Workspace serves the Environment skill set's agent directories, read-only (#362): outside the repo at
+ * `/workspace/repo`, under a name no CLI reads as one of its own roots, so the set cannot leak through a repo
+ * `.agents/skills` up-walk.
+ */
+export const SKILLS_MOUNT_ROOT = "/workspace/.t3flare/skills";
+
+/** Where `agent` sees the Environment skills scoped to it (#362): one directory under the mount root. */
+export const agentSkillsMount = (agent: SkillAgent): string => `${SKILLS_MOUNT_ROOT}/${agent}`;
 
 export interface SkillSet {
-  /** SHA-256 over the files' paths and SHA-256s (`skillSetHash`). */
+  /** SHA-256 over the mounted view's paths and SHA-256s (`skillSetHash` over `agentProjectedFiles`). */
   readonly hash: string;
   readonly files: Readonly<Record<string, string>>;
+  /**
+   * Each enabled skill's scope by name (#362); a skill with no entry is `"all"`. Absent as a whole: an older
+   * Environment's set, every skill `"all"`.
+   */
+  readonly agents?: Readonly<Record<string, SkillAgentScope>>;
 }
 
 /** The hash of a set with no file: SHA-256 of nothing. Never a version computer recorded for a mount that held files. */
@@ -57,6 +77,21 @@ export const skillSetOf = async (files: Readonly<Record<string, string>>): Promi
 });
 
 /**
+ * The set's files as the mount serves them (#362): each file under `<agent>/<name>/<path>` for every agent its skill is
+ * scoped to, so one agent's directory holds only its own skills and a scope change moves the file at once. `agents`
+ * names each skill's scope; a skill with no entry is `"all"`.
+ */
+export const agentProjectedFiles = (
+  files: Readonly<Record<string, string>>,
+  agents: Readonly<Record<string, SkillAgentScope>> = {},
+): Record<string, string> => {
+  const mounted: Record<string, string> = {};
+  for (const [path, text] of Object.entries(files))
+    for (const agent of agentsOfScope(agents[path.split("/")[0] ?? ""] ?? "all")) mounted[`${agent}/${path}`] = text;
+  return mounted;
+};
+
+/**
  * Why `path` is not a file's path under the mount as a walk of it lists it, or undefined: segments joined by `/`, none
  * empty, `.` or `..`, no `\` and no NUL (computer would normalize some of these, so the listing would name a path the
  * mount lacks); at most `MAX_SKILL_PATH_BYTES`, and each segment at most `MAX_SKILL_SEGMENT_BYTES`. The install and every
@@ -89,10 +124,10 @@ export const pathAlsoDirectory = (paths: ReadonlyArray<string>): string | undefi
   return paths.find((path) => directories.has(path));
 };
 
-/** Why `set` (from RPC) is not a set the mount can serve, or undefined: its shape, its paths, a path both file and directory. */
+/** Why `set` (from RPC) is not a set the mount can serve, or undefined: its shape, its paths and scopes, a path both file and directory. */
 export const skillSetProblem = (set: unknown): string | undefined => {
   if (set === null || typeof set !== "object") return "not a Skill set";
-  const { hash, files } = set as { hash?: unknown; files?: unknown };
+  const { hash, files, agents } = set as { hash?: unknown; files?: unknown; agents?: unknown };
   if (typeof hash !== "string" || hash === "") return "not a Skill set: no hash";
   if (files === null || typeof files !== "object" || Array.isArray(files)) return "not a Skill set: no files";
   const paths = Object.keys(files);
@@ -103,6 +138,13 @@ export const skillSetProblem = (set: unknown): string | undefined => {
   }
   const both = pathAlsoDirectory(paths);
   if (both !== undefined) return `Skill file path ${both} is also a directory`;
+  if (agents !== undefined) {
+    if (agents === null || typeof agents !== "object" || Array.isArray(agents)) return "not a Skill set: no agents";
+    for (const [name, scope] of Object.entries(agents as Record<string, unknown>)) {
+      const problem = skillAgentScopeProblem(scope);
+      if (problem !== undefined) return `Skill ${name}'s agents ${problem}`;
+    }
+  }
   return undefined;
 };
 
@@ -111,46 +153,53 @@ export interface EnvironmentSkillEntry {
   readonly name: string;
   readonly description: string;
   readonly disableModelInvocation: boolean;
+  /** Which agents see the skill (#362). */
+  readonly agents: SkillAgentScope;
 }
 
-/** Where an Environment skill's `SKILL.md` is in every Workspace. */
-export const environmentSkillPath = (name: string): string => `${SKILLS_MOUNT}/${name}/SKILL.md`;
+/** Where an Environment skill's `SKILL.md` is for `agent` in every Workspace (#362). */
+export const environmentSkillPath = (agent: SkillAgent, name: string): string =>
+  `${agentSkillsMount(agent)}/${name}/SKILL.md`;
 
 /**
- * `repo` (a Workspace's Repo-only discovery) with `environment` first: an Environment skill beats a Repo skill of the
- * same name (SPI-1001), which goes to `skipped`. Anything the Workspace listed under `SKILLS_MOUNT` (one that predates
- * Repo-only discovery) is dropped: the Environment's rows are the current set, so a removed or disabled Environment
- * skill un-shadows its Repo namesake at once. The Repo skills' cap and `omitted` are untouched. Pi Durable's merge.
+ * `repo` (a Workspace's Repo-only discovery) with `environment` first, each skill scoped to Pi Durable (#362): an
+ * Environment skill beats a Repo skill of the same name (SPI-1001), which goes to `skipped`. Anything the Workspace
+ * listed under `SKILLS_MOUNT_ROOT` (one that predates Repo-only discovery) is dropped: the Environment's rows are the
+ * current set, so a removed, disabled or de-scoped Environment skill un-shadows its Repo namesake at once. The Repo
+ * skills' cap and `omitted` are untouched. Pi Durable's merge.
  */
 export const withEnvironmentSkills = (
   environment: ReadonlyArray<EnvironmentSkillEntry>,
   repo: SkillDiscovery,
-): SkillDiscovery => withEnvironmentSkillsFor(() => "environment", environment, repo);
+): SkillDiscovery => withEnvironmentSkillsFor(() => "environment", environment, repo, "durable");
 
 /**
- * `repo` (a Repo-only discovery) with `environment` merged, each same-named pair settled by `precedenceOf` its Repo
- * skill (SPI-1153: a CLI agent's own rule, by the root the Repo skill is in, `environmentPrecedenceOf`), so the composer
- * shows what the CLI loads. `environment`: the Environment's is listed, first, and the Repo's goes to `skipped`; `repo`:
- * the Repo's is kept and the Environment's goes to `skipped`; `both`: both are listed, the Repo's first, as Codex lists
- * them (t3's menu shows the first of a name). An Environment skill without a Repo namesake is listed first. Anything
- * the Workspace listed under `SKILLS_MOUNT` is dropped: the rows are the set.
+ * `repo` (a Repo-only discovery) with `environment` merged, only the skills `agent` is scoped to (#362), each
+ * same-named pair settled by `precedenceOf` its Repo skill (SPI-1153: a CLI agent's own rule, by the root the Repo skill
+ * is in, `environmentPrecedenceOf`), so the composer shows what the CLI loads. `environment`: the Environment's is
+ * listed, first, and the Repo's goes to `skipped`; `repo`: the Repo's is kept and the Environment's goes to `skipped`;
+ * `both`: both are listed, the Repo's first, as Codex lists them (t3's menu shows the first of a name). An Environment
+ * skill without a Repo namesake is listed first. Anything the Workspace listed under `SKILLS_MOUNT_ROOT` is dropped:
+ * the rows are the set.
  */
 export const withEnvironmentSkillsFor = (
   precedenceOf: (repoSkill: Skill) => EnvironmentPrecedence,
   environment: ReadonlyArray<EnvironmentSkillEntry>,
   repo: SkillDiscovery,
+  agent: SkillAgent,
 ): SkillDiscovery => {
-  const own = repo.skills.filter((skill) => !skill.filePath.startsWith(`${SKILLS_MOUNT}/`));
+  const own = repo.skills.filter((skill) => !skill.filePath.startsWith(`${SKILLS_MOUNT_ROOT}/`));
   const repoByName = new Map<string, Skill>();
   for (const skill of own) if (!repoByName.has(skill.name)) repoByName.set(skill.name, skill);
   const atMount = (skill: EnvironmentSkillEntry): Skill => ({
     name: skill.name,
     description: skill.description,
-    filePath: environmentSkillPath(skill.name),
+    filePath: environmentSkillPath(agent, skill.name),
     disableModelInvocation: skill.disableModelInvocation,
   });
   const by: Record<EnvironmentPrecedence, Array<EnvironmentSkillEntry>> = { environment: [], repo: [], both: [] };
   for (const skill of environment) {
+    if (!scopeIncludes(skill.agents, agent)) continue;
     const namesake = repoByName.get(skill.name);
     by[namesake === undefined ? "environment" : precedenceOf(namesake)].push(skill);
   }
@@ -169,22 +218,29 @@ export const withEnvironmentSkillsFor = (
           reason: `"${skill.name}" is shadowed by the Environment skill ${skill.name}`,
         })),
       ...by.repo.map((skill) => ({
-        path: environmentSkillPath(skill.name),
+        path: environmentSkillPath(agent, skill.name),
         reason: `"${skill.name}" is shadowed by the Repo skill at ${repoByName.get(skill.name)!.filePath}`,
       })),
-      ...repo.skipped.filter((skip) => !skip.path.startsWith(`${SKILLS_MOUNT}/`)),
+      ...repo.skipped.filter((skip) => !skip.path.startsWith(`${SKILLS_MOUNT_ROOT}/`)),
     ],
     omitted: repo.omitted,
     ...(repo.repoSkills === undefined ? {} : { repoSkills: repo.repoSkills }),
   };
 };
 
-/** The Skills a set's files declare, each `<name>/SKILL.md` read as at `SKILLS_MOUNT`: the model's listing of a Workspace's set. */
-export const listingOfSet = (files: Readonly<Record<string, string>>): ReadonlyArray<Skill> =>
+/**
+ * The Skills a set's files declare for `agent` (#362), each `<agent>/<name>/SKILL.md` of its projected files read as at
+ * the mount root: the model's listing of a Workspace's set, which is Pi Durable's view. `files` are projected
+ * (`agentProjectedFiles`).
+ */
+export const listingOfSet = (
+  files: Readonly<Record<string, string>>,
+  agent: SkillAgent = "durable",
+): ReadonlyArray<Skill> =>
   Object.keys(files)
-    .filter((path) => /^[^/]+\/SKILL\.md$/.test(path))
+    .filter((path) => path.startsWith(`${agent}/`) && /^[^/]+\/[^/]+\/SKILL\.md$/.test(path))
     .sort()
     .flatMap((path) => {
-      const parsed = parseSkill(`${SKILLS_MOUNT}/${path}`, files[path]!);
+      const parsed = parseSkill(`${SKILLS_MOUNT_ROOT}/${path}`, files[path]!);
       return "reason" in parsed ? [] : [parsed];
     });

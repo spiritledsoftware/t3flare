@@ -1,5 +1,6 @@
 /*
- * t3flare-lock-skills: binds /workspace/.agents/skills over itself read-only once per Container launch.
+ * t3flare-lock-skills: binds /workspace/.t3flare/skills (the single parent of the per-agent Environment skill
+ * directories, #362) over itself read-only once per Container launch.
  *
  * Replaces the 8-fork shell snippet in SKILLS_LOCK_SCRIPT on the Container's first command (~1.5 ms vs ~30 ms)
  * and writes /run/t3flare-skills-locked (cleared by t3flare-supervise on every boot) so subsequent commands
@@ -21,7 +22,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#define SKILLS_DIR "/workspace/.agents/skills"
+#define SKILLS_DIR "/workspace/.t3flare/skills"
 #define LOCK_FILE "/tmp/t3flare-skills.lock"
 #define DONE_FILE "/run/t3flare-skills-locked"
 #define FAILED_FILE "/tmp/t3flare-skills-lock.failed"

@@ -47,7 +47,8 @@ import { fixtureRepo } from "./lib/scriptSettings.ts";
 
 type Cli = "codex" | "pi" | "claude" | "opencode";
 const SONNET = process.env.T3FLARE_PCLIENV_MODEL ?? "anthropic/claude-sonnet-5-5";
-const MOUNT = "/workspace/.agents/skills";
+/** Where each CLI's own Environment skills are mounted (#362: `/workspace/.t3flare/skills/<agent>`). */
+const mountOf = (cli: Cli): string => `/workspace/.t3flare/skills/${cli}`;
 /** Each CLI: its instance, model, and where its process reads the set (pi: none, its flag names the mount). */
 const CLIS: Readonly<
   Record<Cli, { readonly instanceId: string; readonly driver: string; readonly model: string; readonly linked: string }>
@@ -348,7 +349,7 @@ const touches = (step: { tools: ReadonlyArray<string> }, name: string) =>
 
 /** Where the CLI's live process reads the set: its linked root in its home (pi: the mount its flag names), and the link's target. */
 const linkedRoot = async (cli: Cli) => {
-  if (CLIS[cli].linked === "") return { at: MOUNT, target: null, live: null };
+  if (CLIS[cli].linked === "") return { at: mountOf(cli), target: null, live: null };
   const found = await sh(
     `for d in /var/lib/t3flare/cli/proc-*/${CLIS[cli].linked}; do [ -L "$d" ] && echo "$d $(readlink "$d")"; done`,
   );
@@ -371,6 +372,7 @@ const agrees = (side: string, expected: EnvironmentPrecedence) =>
 
 const probeCli = async (cli: Cli) => {
   const spec = CLIS[cli];
+  const MOUNT = mountOf(cli);
   await wsCall(cookie, "server.updateSettings", {
     patch: {},
     providerInstanceMutation: {

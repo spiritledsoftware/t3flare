@@ -92,4 +92,17 @@ describe("Antigravity CLI profile security boundaries", () => {
     expect(answer.droppedEnv).toEqual(["T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "T3_MCP_TOOL_EXPOSURE"]);
     expect(JSON.stringify(answer.files)).not.toContain("t3-secret-token");
   });
+
+  it("links its highest-precedence Skill root to its own directory (#362)", () => {
+    // Both auth branches link the same root; the relay one needs no sign-in.
+    const answer = launch(["acp"], {}, context({ authMethod: "gemini-api-key", relayTargetId: TARGET_ID }));
+    if ("refused" in answer) throw new Error(answer.refused);
+    expect(answer.links).toEqual([
+      {
+        path: "/var/lib/t3flare/cli/proc-ag-1/gemini/config/skills",
+        target: "/workspace/.t3flare/skills/antigravity",
+        merge: true,
+      },
+    ]);
+  });
 });

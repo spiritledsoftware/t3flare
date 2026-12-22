@@ -4,7 +4,7 @@ import { Workspace, type BackendHandle, type WorkspaceBackend } from "@cloudflar
 import { DurableObject } from "cloudflare:workers";
 
 import { ContainerBudget } from "../src/budget.ts";
-import { SKILLS_MOUNT, type SkillSet } from "@t3flare/skills";
+import { SKILLS_MOUNT_ROOT, type SkillSet } from "@t3flare/skills";
 import { REPO_ROOT } from "@t3flare/workspace-client";
 
 import { scrollbackStore } from "../src/workspace/agentScrollback.ts";
@@ -720,7 +720,7 @@ export class SkillSetProbe extends DurableObject {
     storage: this.ctx.storage,
     backends: [],
     mounts: {
-      [SKILLS_MOUNT]: {
+      [SKILLS_MOUNT_ROOT]: {
         ...this.#mount,
         materialize: (api) => {
           const files = this.#store.files();
@@ -763,7 +763,7 @@ export class SkillSetProbe extends DurableObject {
 
   async find(): Promise<ReadonlyArray<string>> {
     await this.#workspace.ready();
-    return (await this.#workspace.fs.find(SKILLS_MOUNT).catch(() => [])).map((entry) => entry.path).sort();
+    return (await this.#workspace.fs.find(SKILLS_MOUNT_ROOT).catch(() => [])).map((entry) => entry.path).sort();
   }
 }
 

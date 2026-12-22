@@ -155,3 +155,27 @@ describe("OpenCode's profile security", () => {
     expect(agents.plan!.permissions.at(-1)).toEqual({ action: "edit", resource: "*", effect: "deny" });
   });
 });
+
+describe("Environment skills mounts (#362)", () => {
+  it("links Claude Code's and OpenCode's user-level roots to their own directories", () => {
+    const claude = launch("claude", []);
+    if ("refused" in claude) throw new Error(claude.refused);
+    // dotfiles are on by default, so Claude Code's link merges over the Owner's copied Skills.
+    expect(claude.links).toContainEqual({
+      path: "/var/lib/t3flare/cli/proc-7/claude/skills",
+      target: "/workspace/.t3flare/skills/claude",
+      merge: true,
+    });
+    const opencode = launch("opencode", ["acp"]);
+    if ("refused" in opencode) throw new Error(opencode.refused);
+    expect(opencode.links).toEqual([
+      {
+        path: "/var/lib/t3flare/cli/proc-7/config/opencode/skills",
+        target: "/workspace/.t3flare/skills/opencode",
+        merge: true,
+      },
+    ]);
+    for (const answer of [claude, opencode])
+      expect(JSON.stringify(answer.links)).not.toContain("/workspace/.agents/skills");
+  });
+});

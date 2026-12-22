@@ -33,7 +33,7 @@ import {
 } from "@t3flare/models/relay";
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
-import { SKILLS_MOUNT } from "@t3flare/skills";
+import { agentSkillsMount, type SkillAgent } from "@t3flare/skills";
 import { HARNESS_ROOT } from "@t3flare/workspace-client";
 
 import {
@@ -53,16 +53,17 @@ const CLI_BIN = "/opt/t3flare/bin";
 const homeOf = (key: string) => `${CLI_HOMES}/${key}`;
 
 /**
- * SPI-1153: the Environment skill set in a CLI's user-level Skill root, linked to the Workspace's read-only mount, never
- * copied, so a CLI process lists the set the Workspace holds when it starts (all four CLIs list skills only at process
- * start; a running Claude Code or OpenCode keeps serving what it cached). The launcher makes the link in the process's fresh home;
- * nothing writes through it (the mount is read-only from the Container's first command, SPI-1148's lock). Every
- * profile's (`cliProfiles.ts` imports it from here). `merge` (ADR-0047 §9): over the Owner's own Skills the seed copied
- * there, each Environment skill linked in by name, so it wins a name clash.
+ * SPI-1153: the Environment skills scoped to `agent` (#362) in a CLI's user-level Skill root, linked to the agent's own
+ * read-only directory under the Workspace's mount, never copied, so a CLI process lists the skills the Workspace holds
+ * for it when it starts (all four CLIs list skills only at process start; a running Claude Code or OpenCode keeps serving
+ * what it cached). The launcher makes the link in the process's fresh home; nothing writes through it (the mount is
+ * read-only from the Container's first command, SPI-1148's lock). Every profile's (`cliProfiles.ts` imports it from
+ * here). `merge` (ADR-0047 §9): over the Owner's own Skills the seed copied there, each Environment skill linked in by
+ * name, so it wins a name clash.
  */
-export const environmentSkillsLink = (path: string, merge = false) => ({
+export const environmentSkillsLink = (path: string, agent: SkillAgent, merge = false) => ({
   path,
-  target: SKILLS_MOUNT,
+  target: agentSkillsMount(agent),
   ...(merge ? { merge } : {}),
 });
 
@@ -384,10 +385,10 @@ const claudeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnswer
         text: `${JSON.stringify(claudeManagedSettings(mode, spawn), null, 1)}\n`,
       },
     ],
-    // SPI-1153: the Environment skill set as Claude Code's user-level root (`$CLAUDE_CONFIG_DIR/skills`).
+    // SPI-1153: the Environment skills scoped to Claude Code (#362) as its user-level root (`$CLAUDE_CONFIG_DIR/skills`).
     links: [
       { path: `${home}/claude/projects`, target: CLAUDE_PROJECTS },
-      environmentSkillsLink(`${home}/claude/skills`, dotfilesOn(context.dotfiles)),
+      environmentSkillsLink(`${home}/claude/skills`, "claude", dotfilesOn(context.dotfiles)),
     ],
     // SPI-1389: a parked card's session outlives Claude Code's own cleanup (`cleanupPeriodDays`).
     ...parkedKeepOf(CLAUDE_PROJECTS, context),
@@ -527,8 +528,8 @@ const opencodeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnsw
         text: `${JSON.stringify(opencodeConfig(mode), null, 1)}\n`,
       },
     ],
-    // SPI-1153: the Environment skill set as OpenCode's user-level root (`$XDG_CONFIG_HOME/opencode/skills`).
-    links: [environmentSkillsLink(`${home}/config/opencode/skills`, dotfilesOn(context.dotfiles))],
+    // SPI-1153: the Environment skills scoped to OpenCode (#362) as its user-level root (`$XDG_CONFIG_HOME/opencode/skills`).
+    links: [environmentSkillsLink(`${home}/config/opencode/skills`, "opencode", dotfilesOn(context.dotfiles))],
     ...(thread === undefined ? {} : { thread }),
     // SPI-1169: the Workspace DO gives the process a model handle for these endpoints, in its environment only.
     modelRelay: mode.relay.endpoints.filter(opencodeServes).map((endpoint) => endpoint.id),
@@ -602,7 +603,7 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
           mode: 0o600,
         },
       ],
-      links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
+      links: [environmentSkillsLink(`${geminiHome}/config/skills`, "antigravity", dotfilesOn(context.dotfiles))],
       ...(thread === undefined ? {} : { thread }),
       authFiles: config.authFiles!,
       droppedEnv: oauthDroppedEnv,
@@ -635,8 +636,9 @@ const antigravityLaunch = (input: LaunchInput, context: ProfileContext): LaunchA
         mode: 0o600,
       },
     ],
-    // SPI-1463: Environment skills in Antigravity's highest-precedence Owner Skill root (`$GEMINI_HOME/config/skills`).
-    links: [environmentSkillsLink(`${geminiHome}/config/skills`, dotfilesOn(context.dotfiles))],
+    // SPI-1463: Environment skills scoped to Antigravity (#362) in its highest-precedence Owner Skill root
+    // (`$GEMINI_HOME/config/skills`).
+    links: [environmentSkillsLink(`${geminiHome}/config/skills`, "antigravity", dotfilesOn(context.dotfiles))],
     ...(thread === undefined ? {} : { thread }),
     modelRelay: [targetId],
     droppedEnv: dropped(input.env),

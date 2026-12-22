@@ -1,15 +1,17 @@
 // The Container's copy of the Environment skill set, read-only from a launch's first command (SPI-1148, ADR-0033):
 // computerd serves the Workspace's read-only mount writable in the Container, so every command that reaches the
-// Container starts with this snippet. It binds the directory over itself and remounts it read-only, once per launch
-// (`flock` makes two first commands share one attempt), and costs one `grep` after that. It guards against accident, not
-// against an agent set on it: the agent is root and could remount, and its writes would still never reach the Workspace.
+// Container starts with this snippet. It binds the single parent of the per-agent skill directories (#362,
+// `@t3flare/skills`' `SKILLS_MOUNT_ROOT`, `/workspace/.t3flare/skills`) over itself and remounts it read-only — every
+// agent's directory under it in one mount — once per launch (`flock` makes two first commands share one attempt), and
+// costs one `grep` after that. It guards against accident, not against an agent set on it: the agent is root and could
+// remount, and its writes would still never reach the Workspace.
 //
 // It prints nothing and leaves the command's status alone. A failure (a Container that may not mount) is written to
 // `SKILLS_LOCK_FAILED` and not tried again in that launch; the Workspace reads the marker with a passive command and
 // logs it once.
 
-/** Where every Workspace serves the Environment skill set (`@t3flare/skills`' `SKILLS_MOUNT`, pinned equal by a test). */
-export const ENVIRONMENT_SKILLS_DIR = "/workspace/.agents/skills";
+/** Where every Workspace serves the Environment skill set's agent directories (`@t3flare/skills`' `SKILLS_MOUNT_ROOT`). */
+export const ENVIRONMENT_SKILLS_DIR = "/workspace/.t3flare/skills";
 
 /** The marker written in `/run` once the read-only bind mount is active (cleared by `t3flare-supervise` on every boot). */
 export const SKILLS_LOCK_DONE = "/run/t3flare-skills-locked";
