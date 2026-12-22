@@ -230,10 +230,13 @@ describe("tierOf fail-closed authorization boundaries", () => {
         change: { op: "set_agents", name: "a", before: ["durable", "codex"], after: ["codex", "durable"] },
       }).tier,
     ).toBe("unchanged");
-    // Malformed empty scope fails closed to asked.
+    // Malformed empty or blank-ID scope fails closed to asked.
     expect(tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: "all", after: [] } }).tier).toBe(
       "asked",
     );
+    expect(
+      tierOf({ entity: "skills", change: { op: "set_agents", name: "a", before: "all", after: ["", "  "] } }).tier,
+    ).toBe("asked");
   });
 
   it("judges the Environment settings' narrowing directions (#364): shrinking and clearing free, widening asked", () => {

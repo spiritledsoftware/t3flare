@@ -415,7 +415,8 @@ const environmentTier = (stored: StoredEnvironment, change: EnvironmentChange): 
 const shownSkillScope = (scope: SkillAgentScopeTier): string => (scope === "all" ? "all agents" : scope.join(", "));
 
 const isValidScopeTier = (scope: unknown): scope is SkillAgentScopeTier =>
-  scope === "all" || (Array.isArray(scope) && scope.length > 0 && scope.every((id) => typeof id === "string"));
+  scope === "all" ||
+  (Array.isArray(scope) && scope.length > 0 && scope.every((id) => typeof id === "string" && id.trim() !== ""));
 
 const skillsTier = (change: SkillsTierChange): TierVerdict => {
   const name = change.name === undefined ? "skills" : change.name;

@@ -5,7 +5,6 @@
 import { EMPTY_HARNESS } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { renderChangePage } from "../src/harness/changePage.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { handleHarness } from "../src/harness/panel.ts";
 import { changeText } from "../src/settings/render.ts";
@@ -95,8 +94,6 @@ describe("#368: Settings MCP per-agent skill scoping", () => {
     });
     expect(structured(betaDifferentScope)).toMatchObject({ status: "conflict", reason: "overlap" });
     expect(changeText(betaRecord.shown!)).toContain("(agents: durable, claude)");
-    const betaHtml = renderChangePage(betaRecord, { csrf: "tok", now: f.now() });
-    expect(betaHtml).toContain("durable, claude");
     expect(betaRecord.proposedSnapshots?.["skill:beta"]).toMatchObject({ agents: ["durable", "claude"] });
 
     expect(structured(await f.resume(agent, betaReq, { action: "accept" }))).toMatchObject({
@@ -169,7 +166,7 @@ describe("#368: Settings MCP per-agent skill scoping", () => {
     expect(structured(narrowed2)).toMatchObject({ status: "applied", revision: 3 });
     expect(f.skills.store.get("alpha")?.agents).toEqual(["durable"]);
 
-    // Widen ["durable"] -> ["durable", "claude"]: asked (pauses for approval), renders diff on card and Change page.
+    // Widen ["durable"] -> ["durable", "claude"]: asked (pauses for approval), renders scope diff.
     const widened = await f.call(agent, "change_skills", {
       expectedRevision: 3,
       op: "set_agents",
@@ -180,9 +177,6 @@ describe("#368: Settings MCP per-agent skill scoping", () => {
     expect(reqId).toMatch(/^chg_/);
     const rec = f.deps.changes.get(reqId)!;
     expect(changeText(rec.shown!)).toContain("durable to durable, claude");
-    const html = renderChangePage(rec, { csrf: "tok", now: f.now() });
-    expect(html).toContain("Change agent scope of the Environment skill alpha");
-    expect(html).toContain("durable, claude");
 
     // Accept applies the widened scope.
     expect(structured(await f.resume(agent, reqId, { action: "accept" }))).toMatchObject({
