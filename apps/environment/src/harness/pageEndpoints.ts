@@ -296,7 +296,7 @@ if (endpointForm !== null) {
     button.addEventListener("click", () => { fill(JSON.parse(button.dataset.endpointPreset), false); syncEndpointDirty(); });
   }
   for (const button of document.querySelectorAll("button[data-endpoint-edit]")) {
-    button.addEventListener("click", () => { fill(JSON.parse(button.dataset.endpointEdit), true); syncEndpointDirty(); endpointForm.scrollIntoView(); input("label").focus(); });
+    button.addEventListener("click", () => { fill(JSON.parse(button.dataset.endpointEdit), true); markFormClean(endpointForm); endpointForm.scrollIntoView(); input("label").focus(); });
   }
   endpointForm.querySelector("[data-endpoint-reset]").addEventListener("click", () => { fill({ api: "openai-completions" }, false); markFormClean(endpointForm); });
   const discover = endpointForm.querySelector("[data-endpoint-discover]");
@@ -310,6 +310,7 @@ if (endpointForm !== null) {
     const answer = await response.json();
     if (!answer.ok) { note.textContent = "Could not read it: " + answer.error; return; }
     input("models").value = answer.models.map((model) => model.id).join("\\n");
+    syncEndpointDirty();
     const known = answer.models.filter((model) => model.known).length;
     note.textContent = "Listed " + answer.models.length + " models, " + known + " known to pi-ai. Keep the ones you want, then save.";
   });

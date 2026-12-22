@@ -54,7 +54,7 @@ const graceForm = (escape: Escape, time: Time, view: WorkspacesView): string => 
 <div class="row-extra"><fieldset class="grace-choices"><legend class="sr">When the Sweep purges</legend>
 <div class="inline-field"><input type="radio" id="grace-days" name="grace" value="days"${view.purging ? " checked" : ""}><label for="grace-days">Purge after</label><input type="number" inputmode="numeric" id="grace-days-n" data-grace-days aria-label="Grace in days" required min="1" max="${MAX_GRACE_DAYS}" step="1" value="${escape(String(view.graceDays === 0 ? DEFAULT_GRACE_DAYS : view.graceDays))}"><span class="hint">days</span></div>
 <div class="inline-field"><input type="radio" id="grace-never" name="grace" value="never"${view.purging ? "" : " checked"}><label for="grace-never">Never purge</label></div>
-<p class="hint">${state}</p></fieldset>
+<p class="hint" data-grace-state>${state}</p></fieldset>
 <div class="save"><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div></div></div>
 ${overridden}</form>`;
 };
@@ -119,7 +119,7 @@ const workspaceRow = (escape: Escape, time: Time, view: WorkspacesView, row: Wor
   ].filter((action) => action !== "");
   return `<tr data-workspace="${escape(row.id)}"${nested ? ' class="wt"' : ""}><td data-label="Workspace"><div><strong>${pathHtml(escape, row.title)}</strong><span class="src"><code>${pathHtml(escape, row.id)}</code>${facts === "" ? "" : ` · ${facts}`}</span></div></td><td data-label="Status"><div><span class="pill${pill === "" ? "" : ` ${pill}`}">${escape(row.status)}</span>${
     row.lastError === null ? "" : `<span class="src">${escape(row.lastError)}</span>`
-  }</div></td><td data-label="Referenced by"><div>${references}</div></td><td data-label="Purged"><div>${purgeCell(escape, time, view, row)}</div></td><td class="files" data-label="Files"><div data-workspace-usage="${escape(row.id)}">—</div></td><td class="actions" data-label="Act"><div class="workspace-actions">${actions.join("")}</div></td></tr>`;
+  }</div></td><td data-label="Referenced by"><div>${references}</div></td><td data-label="Purged"><div data-workspace-purged="${escape(row.id)}">${purgeCell(escape, time, view, row)}</div></td><td class="files" data-label="Files"><div data-workspace-usage="${escape(row.id)}">—</div></td><td class="actions" data-label="Act"><div class="workspace-actions">${actions.join("")}</div></td></tr>`;
 };
 
 /** The typed-name dialog (ADR-0044 §4): the script fills it from the Purge button's data, and posts the typed name. */
@@ -169,6 +169,54 @@ ${PURGE_DIALOG}
 /** The section's behaviour, appended to the page's one script: answers go in with textContent, never as HTML. */
 export const WORKSPACES_SCRIPT = `
 // The Workspaces section (ADR-0044): the Grace's control, the Files column, the typed-name Purge, Restore, Stop, the Sweep.
+const localTimeNode = (ms) => {
+  const at = new Date(ms);
+  const node = el("time", format.format(at));
+  node.dateTime = at.toISOString();
+  node.title = at.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  return node;
+};
+const refreshWorkspaceDeadlines = async () => {
+  const view = await getJson("/_t3flare/settings/api/workspaces");
+  const stateEl = graceForm?.querySelector("[data-grace-state]");
+  if (stateEl !== null && stateEl !== undefined) {
+    if (!view.purging) {
+      stateEl.textContent = "Never purge: the Sweep marks what nothing references and purges nothing. Purge after offers ${DEFAULT_GRACE_DAYS} days, the default.";
+    } else if (view.purgingSince === null) {
+      stateEl.textContent = "Purging starts its Grace at the next Sweep: nothing is purged before one Grace after it.";
+    } else {
+      stateEl.replaceChildren(
+        document.createTextNode("Purging since "),
+        localTimeNode(view.purgingSince),
+        document.createTextNode(": nothing is purged before "),
+        localTimeNode(view.purgingSince + view.graceMs),
+        document.createTextNode("."),
+      );
+    }
+  }
+  const allRows = view.rows.flatMap((row) => [row, ...row.worktrees]);
+  for (const row of allRows) {
+    const cell = document.querySelector('[data-workspace-purged="' + CSS.escape(row.id) + '"]');
+    if (cell === null) continue;
+    const nodes = [];
+    if (row.purgeDue !== null) {
+      nodes.push(localTimeNode(row.purgeDue));
+    } else {
+      const label = row.status === "in use"
+        ? "never while referenced"
+        : row.status === "tombstone (kept)"
+          ? "never: kept"
+          : !view.purging
+            ? "never: purging is off"
+            : row.status === "unreferenced"
+              ? "dated at the next Sweep"
+              : "—";
+      nodes.push(document.createTextNode(label));
+      if (row.status !== "in use" && row.planned && row.planned.why) nodes.push(el("span", row.planned.why, "src"));
+    }
+    cell.replaceChildren(...nodes);
+  }
+};
 const graceForm = document.querySelector("form[data-grace]");
 if (graceForm !== null) {
   const save = graceForm.querySelector("[data-save]");
@@ -191,10 +239,9 @@ if (graceForm !== null) {
     const answer = await response.json().catch(() => undefined);
     if (answer && typeof answer.revision === "number") setRevision("environment", answer.revision);
     markFormClean(graceForm, "Saved");
+    try { await refreshWorkspaceDeadlines(); } catch {}
   });
 }
-// A size never breaks across lines (a no-break space before its unit); what follows it wraps in a narrow cell.
-const sizeOf = (bytes) => (bytes < 1048576 ? (bytes / 1024).toFixed(1) + "\u00a0KiB" : (bytes / 1048576).toFixed(1) + "\u00a0MiB");
 // A running Container, and what it started from (SPI-1333); an older agents Worker does not say.
 const runningText = (usage) => (!usage.containerRunning ? "" : usage.startedFrom === "base" ? ", Container running from the Base snapshot" : usage.startedFrom === "image" ? ", Container running from the Workspace image" : ", Container running");
 // Bounded parallel disk-usage fetches after the table renders (ADR-0044 §1): none starts a Container. A row's Stop
@@ -209,7 +256,7 @@ const runningText = (usage) => (!usage.containerRunning ? "" : usage.startedFrom
         const stop = cell.closest("tr")?.querySelector("button[data-workspace-stop]");
         try {
           const usage = await getJson("/_t3flare/settings/api/workspaces/usage?id=" + encodeURIComponent(cell.dataset.workspaceUsage));
-          cell.textContent = sizeOf(usage.bytes) + runningText(usage);
+          cell.textContent = formatBytes(usage.bytes, "\u00a0") + runningText(usage);
           if (stop) stop.hidden = !usage.containerRunning;
         } catch (error) {
           cell.textContent = "unknown";

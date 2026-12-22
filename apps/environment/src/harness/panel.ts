@@ -322,6 +322,16 @@ const lightweightAuditCount = (store: HarnessStore): string => {
   return slice.length > AUDIT_PAGE ? `${AUDIT_PAGE}+` : String(slice.length);
 };
 
+/** Lightweight sidebar Workspaces count: degrades to omitted on registry failure (ADR-0044 §1) so other routes never 500. */
+const lightweightWorkspacesCount = (deps: HarnessDeps): number | undefined => {
+  if (deps.workspaces === undefined) return undefined;
+  try {
+    return deps.workspaces.deps.registry.list().length;
+  } catch {
+    return undefined;
+  }
+};
+
 /** Renders one of the 10 dedicated Settings routes, loading only the active route's data plus lightweight sidebar counts. */
 const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<string> => {
   const subject = deps.caller.kind === "owner" ? deps.caller.subject : "";
@@ -330,6 +340,7 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
   const storedHarness = deps.store.load();
   const storedEnvironment = deps.store.loadEnvironment();
   const openChangesCount = deps.changes === undefined ? undefined : deps.changes.list().length;
+  const workspacesCount = lightweightWorkspacesCount(deps);
   const auditData = slug === "audit" ? auditPage(deps.store, { limit: AUDIT_PAGE }) : undefined;
   const auditCount =
     auditData !== undefined
@@ -350,7 +361,7 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
       tools: BUILTIN_TOOLS.length,
       extensions: SWITCHED_EXTENSIONS_COUNT,
       ...(deps.endpoints === undefined ? {} : { endpoints: deps.endpoints.store.load().endpoints.length }),
-      ...(deps.workspaces === undefined ? {} : { workspaces: deps.workspaces.deps.registry.list().length }),
+      ...(workspacesCount === undefined ? {} : { workspaces: workspacesCount }),
       audit: auditCount,
     },
   };

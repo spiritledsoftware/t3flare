@@ -1133,3 +1133,21 @@ Extends the SPI-1388 refinement's "ls, find and grep as pi" item; nothing above 
   (`SEARCH_QUERY_STORED_BYTES`, a sanity bound under the Session row, ADR-0048), marked when cut. The model's own call
   arguments and the query sent to the search model keep it whole. The stored result lists' budget never goes below
   zero.
+
+## Refinement (#361, 2026-12-22): ten dedicated per-sidebar-item Settings routes
+
+Supersedes the single stacked Settings page layout while keeping the same entities, keys, revisions, Access/CSRF/Origin
+guards, hash-pinned zero-framework SSR architecture, and audit log.
+
+- **Ten dedicated routes under `/_t3flare/settings/<slug>`.** A shared shell (`renderShell`) renders the sidebar in three
+  groups — Overview (`/status`, `/changes`), Agent & Runtime (`/environment`, `/skills`, `/tools`, `/extensions`,
+  `/endpoints`), and Operations (`/workspaces`, `/settings-server`, `/audit`) — with server-rendered `aria-current="page"`
+  and 404 on unknown slugs.
+- **Default redirect and `#hash` shim.** `GET /_t3flare/settings` redirects to `/_t3flare/settings/changes` when Open
+  changes exist and otherwise `/_t3flare/settings/status`, via a CSP hash-pinned shim that maps legacy `#<section>` and
+  known element-prefix hashes to their new route before falling back to the default.
+- **Per-route data loading and in-place ergonomics.** Each route fetches only its own data plus lightweight sidebar
+  counts (degrading Workspaces' count on registry failure per ADR-0044 §1). Toggles, selects, presets, and settings saves
+  update the DOM in place without `location.reload()`, guarded by a `beforeunload` dirty-form prompt only while a form
+  has unsaved edits. Reversible Web UI actions drop redundant `window.confirm()` dialogs; irreversible Workspace Purge
+  keeps its typed-name dialog.

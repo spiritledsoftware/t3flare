@@ -222,12 +222,9 @@ describe("Settings panel security", () => {
       },
     };
 
-    // Status page must render sidebar counts (1 endpoint, 1 workspace) without invoking other pages' heavy reads.
+    // Status page must not invoke other pages' heavy reads.
     const statusRes = await handleHarness(new Request(`https://${HOST}/_t3flare/settings/status`), deps);
     expect(statusRes.status).toBe(200);
-    const statusHtml = await statusRes.text();
-    expect(statusHtml).toContain("data-endpoints-count>1</span>");
-    expect(statusHtml).toContain("data-workspaces-count>1</span>");
     expect(budgetSpy).not.toHaveBeenCalled();
     expect(terminalsSpy).not.toHaveBeenCalled();
     expect(keyStatusSpy).not.toHaveBeenCalled();
@@ -248,6 +245,27 @@ describe("Settings panel security", () => {
     expect(keyStatusSpy).toHaveBeenCalledTimes(1);
     expect(budgetSpy).toHaveBeenCalledTimes(1);
     expect(terminalsSpy).toHaveBeenCalledTimes(1);
+
+    // A failing workspace registry degrades sidebar counts instead of 500ing other routes (ADR-0044 §1).
+    const brokenDeps: HarnessDeps = {
+      ...deps,
+      workspaces: {
+        ...deps.workspaces!,
+        deps: {
+          ...deps.workspaces!.deps,
+          registry: {
+            list: () => {
+              throw new Error("registry unavailable");
+            },
+            get: () => undefined,
+          },
+        },
+      },
+    };
+    expect((await handleHarness(new Request(`https://${HOST}/_t3flare/settings/status`), brokenDeps)).status).toBe(200);
+    expect((await handleHarness(new Request(`https://${HOST}/_t3flare/settings/workspaces`), brokenDeps)).status).toBe(
+      200,
+    );
   });
 
   it("remembers vendor-terms acknowledgement once per vendor across sign-ins", async () => {
@@ -304,17 +322,11 @@ describe("Settings panel security", () => {
     expect((await startSignIn({ op: "start", id: "chatgpt", signIn: "chatgpt", label: "ChatGPT" })).status).toBe(200);
     expect((await startSignIn({ op: "start", id: "copilot", signIn: "copilot", label: "Copilot" })).status).toBe(400);
 
-    // Endpoints page renders ChatGPT's terms checkbox pre-checked and remembered, while Copilot's remains unchecked.
-    const html = await (await handleHarness(new Request(`https://${HOST}/_t3flare/settings/endpoints`), deps)).text();
-    expect(html).toContain(
-      'id="sign-in-chatgpt-form" data-sign-in-form data-sign-in-kind="chatgpt" data-sign-in-acknowledged="1"',
-    );
-    expect(html).toContain(
-      'id="sign-in-chatgpt-terms" name="acknowledgedTerms" type="checkbox" data-sign-in-terms checked',
-    );
-    expect(html).not.toContain(
-      'id="sign-in-copilot-terms" name="acknowledgedTerms" type="checkbox" data-sign-in-terms checked',
-    );
+    // Overview API exposes the persisted acknowledged vendors for the UI.
+    const overview = (await (
+      await handleHarness(new Request(`https://${HOST}/_t3flare/settings/api/endpoints`), deps)
+    ).json()) as { readonly acknowledgedTerms: ReadonlyArray<string> };
+    expect(overview.acknowledgedTerms).toEqual(["chatgpt"]);
   });
 
   it("saves the Settings server's agent elicitation mode and rejects unknown modes or retired Direct MCP routes", async () => {

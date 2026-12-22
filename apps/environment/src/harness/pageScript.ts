@@ -137,6 +137,7 @@ const serializeForm = (form) => {
     }
     return parts.join("\\0");
   }
+  const keepDisabled = form.hasAttribute("data-extension");
   for (const field of form.querySelectorAll("[data-setting]")) {
     if (field.dataset.kind === "variables") {
       for (const row of field.querySelectorAll("[data-variable]")) {
@@ -146,14 +147,15 @@ const serializeForm = (form) => {
         const st = row.dataset.variableStored ?? "";
         parts.push("var:" + n + "|" + v + "|" + s + "|" + st);
       }
-    } else if (!field.disabled) {
+    } else if (keepDisabled || !field.disabled) {
       parts.push(field.dataset.setting + "=" + (field.type === "checkbox" ? field.checked : field.value));
     }
   }
   return parts.join("\\0");
 };
 const updateFormDirty = (form) => {
-  const dirty = serializeForm(form) !== formClean.get(form);
+  const hiddenExtra = form.hasAttribute("data-extension") && form.querySelector("[data-extension-extra]")?.hidden === true;
+  const dirty = !hiddenExtra && serializeForm(form) !== formClean.get(form);
   if (dirty) dirtyForms.add(form);
   else dirtyForms.delete(form);
   const save = form.querySelector("[data-save]");
@@ -372,6 +374,13 @@ const fallbackText = (exposure, codemodeOff, searchOff) => {
   if (exposure === "deferred" && searchOff) return "Tool search is hidden: offered direct.";
   return "";
 };
+const syncExtensionSave = (form) => {
+  const saveBar = form.querySelector("[data-conditional-save]");
+  if (saveBar === null) return;
+  const hasVisibleField = [...form.querySelectorAll(".fields > .field")].some((f) => !f.hidden && !f.closest("details:not([open])"));
+  const advOpen = [...form.querySelectorAll("details[data-advanced]")].some((d) => !d.hidden && d.open);
+  saveBar.hidden = !(hasVisibleField || advOpen);
+};
 const syncToolsUi = () => {
   const codemodeSel = document.querySelector('select[data-tool-exposure="codemode"]:not([data-t3])');
   const searchSel = document.querySelector('select[data-tool-exposure="tool_search"]:not([data-t3])');
@@ -409,7 +418,7 @@ const syncToolsUi = () => {
       fb.textContent = note;
       fb.hidden = note === "";
     }
-    if (!dirtyForms.has(form)) formClean.set(form, serializeForm(form));
+    syncExtensionSave(form);
   }
   for (const sel of document.querySelectorAll("select[data-tool-exposure][data-t3]")) {
     const name = sel.dataset.toolExposure;
@@ -755,7 +764,12 @@ for (const form of document.querySelectorAll("form[data-extension]")) {
       adv.hidden = !on;
       for (const input of adv.querySelectorAll("[data-setting]")) input.disabled = !on;
     }
+    syncExtensionSave(form);
   };
+  for (const adv of form.querySelectorAll("details[data-advanced]")) {
+    adv.addEventListener("toggle", () => syncExtensionSave(form));
+  }
+  syncExtensionSave(form);
   if (switched !== null) {
     switched.addEventListener("change", async () => {
       const on = switched.checked;
@@ -765,7 +779,7 @@ for (const form of document.querySelectorAll("form[data-extension]")) {
       const answer = await response.json().catch(() => undefined);
       if (answer && typeof answer.revision === "number") setRevision("harness", answer.revision);
       syncExtensionExtra(on);
-      if (!on || !dirtyForms.has(form)) markFormClean(form);
+      updateFormDirty(form);
     });
   }
   watchUnsaved(form);
@@ -791,7 +805,7 @@ const el = (tag, text, className) => {
   if (className !== undefined) node.className = className;
   return node;
 };
-const kib = (bytes) => (bytes / 1024).toFixed(1) + " KiB";
+const formatBytes = (bytes, sep = " ") => (bytes < 1024 ? bytes + sep + "B" : bytes < 1048576 ? (bytes / 1024).toFixed(1) + sep + "KiB" : (bytes / 1048576).toFixed(1) + sep + "MiB");
 const show = (out, ...nodes) => { out.replaceChildren(...nodes); };
 const failed = (out, text) => show(out, el("p", text, "err"));
 const getJson = async (path) => {
@@ -823,7 +837,7 @@ if (installing !== null && preview !== null) {
       box.checked = !blocked;
       const text = el("span");
       text.append(el("strong", skill.name), el("span", " " + skill.description));
-      const notes = [skill.files + (skill.files === 1 ? " file, " : " files, ") + kib(skill.bytes)];
+      const notes = [skill.files + (skill.files === 1 ? " file, " : " files, ") + formatBytes(skill.bytes)];
       if (skill.unchanged === true) notes.push("unchanged: installed with these files from this source");
       if (skill.replaces !== undefined) notes.push("replaces " + skill.name + " from " + skill.replaces.repo + (skill.replaces.path === "" ? "" : "/" + skill.replaces.path) + " at " + skill.replaces.commit);
       for (const problem of skill.problems) notes.push("cannot be installed: " + problem);
@@ -902,8 +916,8 @@ for (const button of document.querySelectorAll("button[data-skill-view]")) {
           link.href = file.url;
           link.rel = "noopener noreferrer";
           link.target = "_blank";
-          item.append(link, el("span", " " + kib(file.size)));
-        } else item.textContent = file.path + " " + kib(file.size);
+          item.append(link, el("span", " " + formatBytes(file.size)));
+        } else item.textContent = file.path + " " + formatBytes(file.size);
         list.append(item);
       }
       // A found update stays under the view, still applicable.
@@ -984,7 +998,6 @@ for (const button of document.querySelectorAll("button[data-skill-check]")) {
     else if (answer.note !== undefined) notify("ok", answer.note);
   }));
 }
-const formatSize = (bytes) => (bytes < 1024 ? bytes + " B" : bytes < 1048576 ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / 1048576).toFixed(1) + " MiB");
 const syncSkillTotals = () => {
   const rows = [...document.querySelectorAll("[data-skill-row]")];
   const count = rows.length;
@@ -1000,7 +1013,7 @@ const syncSkillTotals = () => {
   const totals = document.querySelector("[data-skill-totals]");
   if (totals !== null) {
     const maxBytes = Number(totals.dataset.skillMaxBytes || 0);
-    totals.textContent = count + (count === 1 ? " skill" : " skills") + " (" + enabled + " enabled, " + disabled + " disabled); " + formatSize(bytes) + " of " + formatSize(maxBytes) + (disabled === 0 ? "" : ", " + formatSize(disabledBytes) + " of it disabled") + ". Disabled skills count toward the limit.";
+    totals.textContent = count + (count === 1 ? " skill" : " skills") + " (" + enabled + " enabled, " + disabled + " disabled); " + formatBytes(bytes) + " of " + formatBytes(maxBytes) + (disabled === 0 ? "" : ", " + formatBytes(disabledBytes) + " of it disabled") + ". Disabled skills count toward the limit.";
   }
   const sideCount = document.querySelector("[data-skills-count]");
   if (sideCount !== null) sideCount.textContent = String(count);

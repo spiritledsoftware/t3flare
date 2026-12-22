@@ -71,7 +71,16 @@ import type { AuditEntry } from "./store.ts";
 
 import { brand, FAVICON } from "./pageBrand.ts";
 import { ICON_SPRITE, icon, type IconName } from "./pageIcons.ts";
-import { changePagePath, SETTINGS_PAGE_PATH, SETTINGS_SLUGS, type SettingsSlug, settingsPagePath } from "./paths.ts";
+import {
+  changePagePath,
+  SETTINGS_PAGE_PATH,
+  SETTINGS_ROUTE_BY_SLUG,
+  SETTINGS_ROUTES,
+  SETTINGS_SLUGS,
+  type SettingsNavGroup,
+  type SettingsSlug,
+  settingsPagePath,
+} from "./paths.ts";
 import {
   budgetNote,
   ENTITY_LABELS,
@@ -86,35 +95,21 @@ import { endpointsSection, type EndpointsView } from "./pageEndpoints.ts";
 import { workspacesSection, type WorkspacesSectionInput } from "./pageWorkspaces.ts";
 import { STYLE } from "./pageStyle.ts";
 
+const REDIRECT_ROUTES = Object.fromEntries(SETTINGS_ROUTES.map((route) => [route.slug, settingsPagePath(route.slug)]));
+const REDIRECT_PREFIXES = SETTINGS_ROUTES.flatMap((route) =>
+  "legacyPrefixes" in route
+    ? route.legacyPrefixes.map((prefix) => [prefix, settingsPagePath(route.slug)] as const)
+    : [],
+);
+
 /**
  * Legacy `#<section>` redirect shim script served on `GET /_t3flare/settings` (hash-pinned in CSP):
  * maps known `#hash` deep links to `/_t3flare/settings/<slug>` (preserving sub-anchors where relevant),
  * and falls back to the server-chosen default route (`/changes` when open changes exist, else `/status`).
  */
 export const REDIRECT_SCRIPT = `"use strict";
-const routes = {
-  status: "/_t3flare/settings/status",
-  changes: "/_t3flare/settings/changes",
-  environment: "/_t3flare/settings/environment",
-  skills: "/_t3flare/settings/skills",
-  tools: "/_t3flare/settings/tools",
-  extensions: "/_t3flare/settings/extensions",
-  endpoints: "/_t3flare/settings/endpoints",
-  workspaces: "/_t3flare/settings/workspaces",
-  "settings-server": "/_t3flare/settings/settings-server",
-  audit: "/_t3flare/settings/audit",
-};
-const prefixes = [
-  ["environment-", "/_t3flare/settings/environment"],
-  ["skill-", "/_t3flare/settings/skills"],
-  ["install-skill", "/_t3flare/settings/skills"],
-  ["endpoint-", "/_t3flare/settings/endpoints"],
-  ["sign-in-", "/_t3flare/settings/endpoints"],
-  ["srv-", "/_t3flare/settings/settings-server"],
-  ["mcp-t3-code", "/_t3flare/settings/tools"],
-  ["ext-", "/_t3flare/settings/extensions"],
-  ["grace-", "/_t3flare/settings/workspaces"],
-];
+const routes = ${JSON.stringify(REDIRECT_ROUTES)};
+const prefixes = ${JSON.stringify(REDIRECT_PREFIXES)};
 const raw = location.hash.slice(1);
 let target = document.querySelector('meta[name="t3flare-default"]').getAttribute("content");
 if (raw !== "") {
@@ -308,19 +303,23 @@ const extensionFields = (
   readonly shown: ReadonlyArray<string>;
   readonly advanced: ReadonlyArray<string>;
   readonly hasVisible: boolean;
+  readonly shownVisible: boolean;
 } => {
   const shown: Array<string> = [];
   const advanced: Array<string> = [];
   let hasVisible = false;
+  let shownVisible = false;
   for (const [key, setting] of Object.entries(entry.settings)) {
     if (setting.disclosure === "advanced") {
       advanced.push(field(entry.id, key, setting, current?.settings[key], !state.enabled));
     } else if (setting.disclosure === "visible") {
       hasVisible = true;
+      shownVisible = true;
       shown.push(field(entry.id, key, setting, current?.settings[key], false));
     } else {
       const cond = setting.disclosure.contextual;
       const holds = conditionHolds(cond, {}, state);
+      if (holds) shownVisible = true;
       const attr =
         "toolOn" in cond
           ? ` data-shown-tool="${escapeHtml(cond.toolOn)}"`
@@ -334,20 +333,22 @@ const extensionFields = (
       shown.push(drawn);
     }
   }
-  return { shown, advanced, hasVisible };
+  return { shown, advanced, hasVisible, shownVisible };
 };
 
 const SAVE = `<div class="save"><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div>`;
 
 /**
  * An extension row's settings: those shown, its Advanced ones collapsed, and Save. With none shown, Save is under
- * Advanced, so a collapsed row offers no Save with nothing to save.
+ * Advanced; when all shown fields are hidden contextual fields, Save stays hidden until a contextual field appears or
+ * Advanced is opened.
  */
 const extensionSettings = (
   entry: ExtensionEntry,
   shown: ReadonlyArray<string>,
   advanced: ReadonlyArray<string>,
   advancedHidden = false,
+  shownVisible = true,
 ): string => {
   const inside = shown.length === 0;
   const collapsed = advancedSettings(
@@ -357,7 +358,10 @@ const extensionSettings = (
     entry.title,
     advancedHidden,
   );
-  return `${shown.length === 0 ? "" : `<div class="fields">${shown.join("")}</div>`}${collapsed}${inside ? "" : SAVE}`;
+  const outerSave = inside
+    ? ""
+    : `<div class="save" data-conditional-save${shownVisible ? "" : " hidden"}><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div>`;
+  return `${shown.length === 0 ? "" : `<div class="fields">${shown.join("")}</div>`}${collapsed}${outerSave}`;
 };
 
 const extensionRow = (resolved: ResolvedHarness, entry: ExtensionEntry): string => {
@@ -378,7 +382,7 @@ const extensionRow = (resolved: ResolvedHarness, entry: ExtensionEntry): string 
   const extra =
     fields.shown.length + fields.advanced.length === 0
       ? ""
-      : `<div class="row-extra" data-extension-extra${enabled ? "" : " hidden"}>${extensionSettings(entry, fields.shown, fields.advanced, !enabled)}</div>`;
+      : `<div class="row-extra" data-extension-extra${enabled ? "" : " hidden"}>${extensionSettings(entry, fields.shown, fields.advanced, !enabled, fields.shownVisible)}</div>`;
   return `<form class="row" data-extension="${escapeHtml(entry.id)}" aria-labelledby="${titleId}" novalidate>${head}<div class="row-control">${control}</div>${extra}</form>`;
 };
 
@@ -469,7 +473,7 @@ const toolsRow = (resolved: ResolvedHarness, tools: ResolvedTools, entry: Extens
     fields.shown.length + fields.advanced.length === 0
       ? ""
       : `<p class="desc off-note" data-off-note${on ? " hidden" : ""}>Every tool is hidden, so the extension is off: ${offText}</p>`;
-  const save = `${offNote}${fields.shown.length + fields.advanced.length === 0 ? "" : extensionSettings(entry, fields.shown, fields.advanced, !on)}`;
+  const save = `${offNote}${fields.shown.length + fields.advanced.length === 0 ? "" : extensionSettings(entry, fields.shown, fields.advanced, !on, fields.shownVisible)}`;
   return `<form class="row" data-extension="${escapeHtml(entry.id)}" aria-labelledby="${titleId}" novalidate><div><div class="row-title"><h3 id="${titleId}">${escapeHtml(entry.title)}</h3><span class="ident">${escapeHtml(entry.id)}</span></div>
 <p class="desc">${escapeHtml(entry.description)}</p></div><div class="row-control"><span class="pill${on ? " pill-ok" : ""}" data-extension-pill${on ? "" : ' title="Every tool hidden"'}>${on ? "On" : "Off"}</span></div>
 <div class="row-extra"><div class="table-wrap tools-wide"><table class="stacked tools-table"><thead><tr><th scope="col">Tool</th><th scope="col">Exposure</th></tr></thead><tbody>${rows}</tbody></table></div>${save}</div></form>`;
@@ -1323,18 +1327,11 @@ export interface ShellMeta {
   readonly hasSettingsServer?: boolean;
 }
 
-const PAGE_TITLES: Readonly<Record<SettingsSlug, string>> = {
-  status: "Status",
-  changes: "Open changes",
-  environment: "Environment",
-  skills: "Skills",
-  tools: "Tools",
-  extensions: "Extensions",
-  endpoints: "Model endpoints",
-  workspaces: "Workspaces",
-  "settings-server": "Settings server",
-  audit: "Audit log",
-};
+const NAV_GROUPS: ReadonlyArray<readonly [SettingsNavGroup, string]> = [
+  ["overview", "Overview"],
+  ["agent", "Agent &amp; Runtime"],
+  ["operations", "Operations"],
+];
 
 const navLink = (slug: SettingsSlug, activeSlug: SettingsSlug, label: string, name: IconName, after = "") =>
   `<a href="${settingsPagePath(slug)}"${slug === activeSlug ? ' aria-current="page"' : ""}>${icon(name)}${label}${after}</a>`;
@@ -1345,107 +1342,66 @@ const unavailableSection = (slug: SettingsSlug, iconName: IconName, heading: str
 <div class="group"><div class="empty"><span class="empty-icon">${icon(iconName)}</span><h3>Not configured</h3><p>${escapeHtml(detail)}</p></div></div>
 </section>`;
 
+const navCountBadge = (slug: SettingsSlug, counts: SidebarCounts): string => {
+  switch (slug) {
+    case "changes":
+      return counts.openChanges === undefined
+        ? ""
+        : `<span class="count${counts.openChanges > 0 ? " count-alert" : ""}" data-open-changes-count>${counts.openChanges}</span>`;
+    case "skills":
+      return counts.skills === undefined ? "" : `<span class="count" data-skills-count>${counts.skills}</span>`;
+    case "tools":
+      return `<span class="count">${counts.tools ?? BUILTIN_TOOLS.length}</span>`;
+    case "extensions":
+      return `<span class="count">${counts.extensions ?? SWITCHED.length}</span>`;
+    case "endpoints":
+      return counts.endpoints === undefined
+        ? ""
+        : `<span class="count" data-endpoints-count>${counts.endpoints}</span>`;
+    case "workspaces":
+      return counts.workspaces === undefined
+        ? ""
+        : `<span class="count" data-workspaces-count>${counts.workspaces}</span>`;
+    case "audit":
+      return counts.audit === undefined
+        ? ""
+        : `<span class="count" data-audit-count>${escapeHtml(counts.audit)}</span>`;
+    default:
+      return "";
+  }
+};
+
+const navVisible = (slug: SettingsSlug, activeSlug: SettingsSlug, meta: ShellMeta): boolean => {
+  if (slug === activeSlug) return true;
+  if (slug === "changes") return meta.hasOpenChanges !== false;
+  if (slug === "skills") return meta.hasSkills !== false;
+  if (slug === "endpoints") return meta.hasEndpoints !== false;
+  if (slug === "workspaces") return meta.hasWorkspaces !== false;
+  if (slug === "settings-server") return meta.hasSettingsServer !== false;
+  return true;
+};
+
 /** The shared Settings shell around one active route's body HTML. */
 export const renderShell = (activeSlug: SettingsSlug, meta: ShellMeta, bodyHtml: string): string => {
-  const { counts } = meta;
-  const openChangesItem =
-    meta.hasOpenChanges === false && activeSlug !== "changes"
-      ? ""
-      : navLink(
-          "changes",
-          activeSlug,
-          "Open changes",
-          "alert",
-          counts.openChanges === undefined
-            ? ""
-            : `<span class="count${counts.openChanges > 0 ? " count-alert" : ""}" data-open-changes-count>${counts.openChanges}</span>`,
-        );
-  const skillsItem =
-    meta.hasSkills === false && activeSlug !== "skills"
-      ? ""
-      : navLink(
-          "skills",
-          activeSlug,
-          "Skills",
-          "skills",
-          counts.skills === undefined ? "" : `<span class="count" data-skills-count>${counts.skills}</span>`,
-        );
-  const endpointsItem =
-    meta.hasEndpoints === false && activeSlug !== "endpoints"
-      ? ""
-      : navLink(
-          "endpoints",
-          activeSlug,
-          "Model endpoints",
-          "key",
-          counts.endpoints === undefined ? "" : `<span class="count" data-endpoints-count>${counts.endpoints}</span>`,
-        );
-  const workspacesItem =
-    meta.hasWorkspaces === false && activeSlug !== "workspaces"
-      ? ""
-      : navLink(
-          "workspaces",
-          activeSlug,
-          "Workspaces",
-          "folder",
-          counts.workspaces === undefined
-            ? ""
-            : `<span class="count" data-workspaces-count>${counts.workspaces}</span>`,
-        );
-  const settingsServerItem =
-    meta.hasSettingsServer === false && activeSlug !== "settings-server"
-      ? ""
-      : navLink("settings-server", activeSlug, "Settings server", "server");
-  const overviewLinks = [navLink("status", activeSlug, "Status", "status"), openChangesItem].filter(Boolean).join("\n");
-  const agentLinks = [
-    navLink("environment", activeSlug, "Environment", "container"),
-    skillsItem,
-    navLink(
-      "tools",
-      activeSlug,
-      "Tools",
-      "extensions",
-      `<span class="count">${counts.tools ?? BUILTIN_TOOLS.length}</span>`,
-    ),
-    navLink(
-      "extensions",
-      activeSlug,
-      "Extensions",
-      "extensions",
-      `<span class="count">${counts.extensions ?? SWITCHED.length}</span>`,
-    ),
-    endpointsItem,
-  ]
-    .filter(Boolean)
-    .join("\n");
-  const opsLinks = [
-    workspacesItem,
-    settingsServerItem,
-    navLink(
-      "audit",
-      activeSlug,
-      "Audit log",
-      "audit",
-      counts.audit === undefined ? "" : `<span class="count" data-audit-count>${escapeHtml(counts.audit)}</span>`,
-    ),
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const navGroups = NAV_GROUPS.map(([group, label]) => {
+    const links = SETTINGS_ROUTES.filter((route) => route.group === group && navVisible(route.slug, activeSlug, meta))
+      .map((route) => navLink(route.slug, activeSlug, route.title, route.icon, navCountBadge(route.slug, meta.counts)))
+      .join("\n");
+    return `<div class="nav-group"><div class="nav-group-label">${label}</div>${links}</div>`;
+  }).join("\n");
 
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="t3flare-csrf" content="${escapeHtml(meta.csrf)}">
-<title>${PAGE_TITLES[activeSlug]} · Settings · t3flare</title>${FAVICON}<style>${STYLE}</style></head>
+<title>${SETTINGS_ROUTE_BY_SLUG[activeSlug].title} · Settings · t3flare</title>${FAVICON}<style>${STYLE}</style></head>
 <body>${ICON_SPRITE}
 <a class="skip" href="#main">Skip to content</a>
 <div class="shell">
 <aside class="side">
 ${brand(SETTINGS_PAGE_PATH)}
 <nav class="nav" aria-label="Sections">
-<div class="nav-group"><div class="nav-group-label">Overview</div>${overviewLinks}</div>
-<div class="nav-group"><div class="nav-group-label">Agent &amp; Runtime</div>${agentLinks}</div>
-<div class="nav-group"><div class="nav-group-label">Operations</div>${opsLinks}</div>
+${navGroups}
 </nav>
 <p class="side-foot">Harness revision <strong data-harness-revision>${meta.harnessRevision}</strong>, applied at each thread's next turn. Environment revision <strong data-environment-revision>${meta.environmentRevision}</strong>: each setting applies when it says, most at each Container's next start; Environment skills at each thread's next turn.</p>
 </aside>

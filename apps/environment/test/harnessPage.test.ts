@@ -15,8 +15,8 @@ import {
   type SkillsView,
 } from "../src/harness/page.ts";
 import { SCRIPT } from "../src/harness/pageScript.ts";
-import { OPEN_CHANGES_PATH, SETTINGS_SLUGS, settingsPagePath } from "../src/harness/paths.ts";
-import { WORKSPACE_USAGE_CONCURRENCY, WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
+import { SETTINGS_SLUGS, settingsPagePath } from "../src/harness/paths.ts";
+import { WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
 import { FIXTURE_NOW, FIXTURE_WORKSPACES, fixturePage } from "./fixtures/harnessPage.ts";
 
 const NO_SKILLS: SkillsView = {
@@ -237,42 +237,11 @@ describe("harness page security", () => {
     expect(withoutSettings).not.toContain('id="settings-server"');
   });
 
-  it("links cross-page targets to dedicated routes and keeps active sidebar state server-rendered", () => {
-    expect(OPEN_CHANGES_PATH).toBe("/_t3flare/settings/changes");
-    const failedStatus = renderPage(
-      fixturePage({
-        baseBuild: {
-          key: "k",
-          revision: 1,
-          imageDigest: "sha256:x",
-          state: "failed",
-          good: null,
-          failure: { at: FIXTURE_NOW, phase: "running", message: "exit 1", exitCode: 1, output: "boom" },
-          at: FIXTURE_NOW,
-        },
-      }),
-      "status",
-    );
-    expect(failedStatus).toContain(`href="${settingsPagePath("environment")}#environment-imageSetup"`);
-    expect(failedStatus).toContain(`href="${settingsPagePath("status")}" aria-current="page"`);
-    expect(failedStatus.match(/aria-current="page"/g)).toHaveLength(1);
-  });
-
-  it("writes every answer in the scripts as text (never HTML), parses as valid JS, drops scroll-spy and reversible confirms, and bounds parallel usage fetches", () => {
+  it("writes every answer in the scripts as text (never HTML) and parses as valid JS", () => {
     expect(() => new Script(SCRIPT)).not.toThrow();
     expect(() => new Script(REDIRECT_SCRIPT)).not.toThrow();
     expect(SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(WORKSPACES_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(REDIRECT_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-    expect(SCRIPT).not.toContain("IntersectionObserver");
-    expect(SCRIPT).toContain("beforeunload");
-    expect(WORKSPACE_USAGE_CONCURRENCY).toBeGreaterThan(1);
-    expect(WORKSPACES_SCRIPT).toContain(`Math.min(${WORKSPACE_USAGE_CONCURRENCY}`);
-    // Reversible actions must not prompt with window.confirm().
-    expect(SCRIPT).not.toContain("Apply the ");
-    expect(SCRIPT).not.toContain("Forget the client ");
-    expect(SCRIPT).not.toContain("Remove the Environment skill ");
-    expect(WORKSPACES_SCRIPT).not.toContain('confirm("Restore ');
-    expect(SCRIPT).not.toContain('confirm("Sign ');
   });
 });

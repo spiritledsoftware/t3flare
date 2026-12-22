@@ -192,3 +192,12 @@ change, none of them in the broker:
   [`docs/research/oss-release-facts.md`](../research/oss-release-facts.md) Part D.
 - The Harness panel shows the same text where a sign-in starts, and the Owner ticks an acknowledgement before it starts.
 - The README names API keys only; the sign-ins are documented in `docs/model-endpoints.md`.
+
+## Refinement (#361, 2026-12-22): vendor terms acknowledgement is remembered once per vendor
+
+Refines the open-source release refinement's second bullet: once the Owner acknowledges a sign-in vendor's terms on the
+Model endpoints route (`POST /_t3flare/settings/api/endpoints/sign-in` `{ op: "start", acknowledgedTerms: true }`), the
+Environment DO records that vendor in KV (`t3flare:endpoints:terms-acknowledged`). Subsequent sign-ins for that vendor
+do not re-prompt or refuse requests that omit `acknowledgedTerms: true`, while any vendor not yet acknowledged still
+requires explicit acknowledgement on its first start and the vendor's terms text and docs link remain visible on the
+page.
