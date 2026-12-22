@@ -57,7 +57,6 @@ import {
   RETENTION_SETTING_KEYS,
   SWEEP_SETTING_KEYS,
   conditionHolds,
-  visible,
   DEFAULT_AGENT_ELICITATION_MODE,
   ELICITATION_MODES,
   type ElicitationMode,
@@ -67,14 +66,15 @@ import { SKILL_AGENTS, type SkillAgentScope } from "@t3flare/skills";
 import { CONTAINER_PRICES, type ContainerCostTable, containerCostTable } from "./containerCost.ts";
 import { OWNER_MODES, type OwnerMode } from "../settings/changes.ts";
 import type { OwnerClientEntry } from "../settings/clients.ts";
-import type { PageReason } from "../settings/types.ts";
-import { type AskedBy, askedByText, sizeText } from "../settings/render.ts";
+import { sizeText } from "../settings/render.ts";
 import type { AuditEntry } from "./store.ts";
 
+import { escapeHtml, visibleHtml } from "./changeRender.ts";
 import { brand, FAVICON } from "./pageBrand.ts";
+import { type OpenChangeRow, openChangesSection } from "./pageChanges.ts";
 import { ICON_SPRITE, icon, type IconName } from "./pageIcons.ts";
 import {
-  changePagePath,
+  OPEN_CHANGES_PATH,
   SETTINGS_PAGE_PATH,
   SETTINGS_ROUTE_BY_SLUG,
   SETTINGS_ROUTES,
@@ -145,17 +145,8 @@ export const renderRedirectShim = (defaultPath: string): string => {
 </body></html>`;
 };
 
-/** `text` safe in HTML, with every control and format character shown as `\u{…}` (a hostile value is inert). */
-export const visibleHtml = (text: string): string => escapeHtml(visible(text));
-
-/** `text` safe in HTML text and in a double-quoted attribute. */
-export const escapeHtml = (text: string): string =>
-  text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+export { escapeHtml, visibleHtml };
+export type { OpenChangeRow };
 
 const sha256 = async (text: string): Promise<string> =>
   btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))));
@@ -1380,38 +1371,10 @@ const auditSection = (audit: ReadonlyArray<AuditEntry>, before?: number): string
 </section>`;
 };
 
-/** The panel's Open changes list (plan D10): each change, who asked, and its page. */
-export interface OpenChangeRow {
-  readonly changeId: string;
-  readonly subject: string;
-  readonly tool: string;
-  readonly reasons: ReadonlyArray<string>;
-  readonly door: AskedBy["door"];
-  readonly principal?: AskedBy["principal"];
-  readonly thread?: string;
-  readonly agent?: string;
-  readonly client?: { readonly name: string; readonly source: string };
-  readonly needsPage?: PageReason;
-  readonly createdAt: string;
-  readonly expiresAt: string;
-}
-
-/** The Open changes: each waits until the Owner answers it (SPI-1389). */
-const openChangesSection = (rows: ReadonlyArray<OpenChangeRow>): string => {
-  const body =
-    rows.length === 0
-      ? `<div class="empty"><h3>No open changes</h3><p>When an agent asks for wider access, the request waits here and on its card until you answer it, for at most a week.</p></div>`
-      : `<div class="table-wrap"><table class="stacked"><thead><tr><th scope="col">Asked</th><th scope="col">Change</th><th scope="col">By</th><th scope="col">Expires</th><th scope="col"><span class="sr">Open</span></th></tr></thead><tbody>${rows
-          .map(
-            (row) =>
-              `<tr><td data-label="Asked"><div>${time(Date.parse(row.createdAt))}</div></td><td data-label="Change"><div><code>${visibleHtml(row.tool)}</code>: ${visibleHtml(row.reasons.join("; "))}</div></td><td data-label="By"><div>${visibleHtml(askedByText(row))}</div></td><td data-label="Expires"><div>${time(Date.parse(row.expiresAt))}</div></td><td data-label="Open"><div><a class="btn btn-sm" href="${changePagePath(row.changeId)}">Open</a></div></td></tr>`,
-          )
-          .join("")}</tbody></table></div>`;
-  return `<section id="changes" aria-labelledby="changes-title">
-<div class="section-head"><h1 id="changes-title">${icon("alert")}Open changes</h1></div>
-<p class="section-desc">Changes agents asked for that wait for your answer, here or on their card. The first answer wins.</p>
-<div class="group">${body}</div>
-</section>`;
+/** Slim top banner shown across non-`changes` Settings routes while one or more Open changes wait for approval (#367). */
+const pendingChangesBanner = (activeSlug: SettingsSlug, openChangesCount: number | undefined): string => {
+  if (activeSlug === "changes" || openChangesCount === undefined || openChangesCount <= 0) return "";
+  return `<div class="pending-banner" role="region" aria-label="Pending open changes" data-pending-changes-banner><div class="pending-banner-msg">${icon("alert")}<span><strong>${openChangesCount} ${openChangesCount === 1 ? "open change" : "open changes"}</strong> waiting for approval</span></div><a class="btn btn-sm" href="${OPEN_CHANGES_PATH}">Review open changes</a></div>\n`;
 };
 
 /** Lightweight sidebar counts and metadata needed by every Settings route without loading other pages' full data. */
@@ -1516,7 +1479,7 @@ ${navGroups}
 <p class="side-foot">Harness revision <strong data-harness-revision>${meta.harnessRevision}</strong>, applied at each thread's next turn. Environment revision <strong data-environment-revision>${meta.environmentRevision}</strong>: each setting applies when it says, most at each Container's next start; Environment skills at each thread's next turn.</p>
 </aside>
 <main id="main" tabindex="-1"><div class="content">
-<div id="result" class="notice" role="status" aria-live="polite" hidden><span class="notice-ico-ok">${icon("check")}</span><span class="notice-ico-err">${icon("alert")}</span><p class="msg"></p><button type="button" class="btn btn-ghost btn-sm" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>
+${pendingChangesBanner(activeSlug, meta.counts.openChanges)}<div id="result" class="notice" role="status" aria-live="polite" hidden><span class="notice-ico-ok">${icon("check")}</span><span class="notice-ico-err">${icon("alert")}</span><p class="msg"></p><button type="button" class="btn btn-ghost btn-sm" data-dismiss aria-label="Dismiss">${icon("x")}</button></div>
 ${bodyHtml}
 </div></main>
 </div>
@@ -1542,7 +1505,7 @@ export const renderChangesPage = (
     meta,
     input.openChanges === undefined
       ? unavailableSection("changes", "alert", "Open changes", "Open changes are not enabled on this Environment.")
-      : openChangesSection(input.openChanges),
+      : openChangesSection(input.openChanges, time),
   );
 
 export const renderEnvironmentPage = (

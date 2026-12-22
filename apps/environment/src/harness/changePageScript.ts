@@ -1,8 +1,9 @@
-// The Change page's one script (plan D10), allowed by its SHA-256 hash in the page's CSP, so it is a constant. It only
-// sends the owner's Approve or Decline (with a typed header value, for a change that takes one) to the page's JSON API
-// with the CSRF token from the meta tag, and shows the answer with `textContent`, never as HTML. A sign-in's approval
-// answers its authorization URL, and the script sends the browser there (https only), as the panel's own sign-in does.
-// No script computes a diff: the page is rendered by the server.
+// The Change page's one script (plan D10, #367), allowed by its SHA-256 hash in the page's CSP, so it is a constant. It
+// sends the Owner's Approve, Decline, Dismiss, or Apply over new value (with a typed header value, for a change that
+// takes one) to the page's JSON API with the CSRF token from the meta tag, renders out-of-band moved-key conflict diffs
+// using safe DOM (`textContent` / `createElement`, never HTML sinks), and redirects to an https OAuth sign-in URL when
+// returned.
+import { CONFLICT_DOM_HELPER } from "./changeRender.ts";
 import { CHANGES_API_PATH } from "./paths.ts";
 import { TOKEN_PATH } from "./pageScript.ts";
 
@@ -20,6 +21,7 @@ const freshToken = async () => {
     return false;
   }
 };
+${CONFLICT_DOM_HELPER}
 const form = document.querySelector("form[data-change]");
 const out = document.getElementById("result");
 const say = (tone, text) => { out.dataset.tone = tone; out.textContent = text; out.hidden = false; };
@@ -34,12 +36,19 @@ const outcomes = {
 if (form !== null) {
   const secret = document.querySelector("input[name=value]");
   const buttons = [...form.querySelectorAll("button[data-action]")];
+  const conflictPanel = document.querySelector("[data-change-conflict]");
+  const conflictBody = document.querySelector("[data-change-conflict-body]");
+  const normalActions = form.querySelector("[data-change-actions-normal]");
+  const conflictActions = form.querySelector("[data-change-actions-conflict]");
   form.addEventListener("submit", (event) => event.preventDefault());
   for (const button of buttons) {
     button.addEventListener("click", async () => {
-      const action = button.dataset.action;
-      const body = { action };
-      if (action === "approve" && secret !== null) {
+      const kind = button.dataset.action;
+      const isApprove = kind === "approve" || kind === "apply-over";
+      const body = isApprove
+        ? { action: "approve", ...(kind === "apply-over" ? { applyOver: true } : {}) }
+        : { action: "decline" };
+      if (isApprove && secret !== null) {
         if (secret.value === "") { say("err", "Type the header value first."); secret.focus(); return; }
         body.value = secret.value;
       }
@@ -63,7 +72,19 @@ if (form !== null) {
       }
       if (secret !== null) secret.value = "";
       if (!response.ok) {
-        say("err", "Refused (" + response.status + "): " + (await response.text()).trim());
+        const rawText = await response.text();
+        let parsed;
+        try { parsed = rawText === "" ? undefined : JSON.parse(rawText); } catch {}
+        if (response.status === 409 && parsed && parsed.status === "conflict" && Array.isArray(parsed.conflicts)) {
+          if (conflictBody !== null) conflictBody.replaceChildren(buildConflictTable(parsed.conflicts));
+          if (conflictPanel !== null) conflictPanel.hidden = false;
+          if (normalActions !== null) normalActions.hidden = true;
+          if (conflictActions !== null) conflictActions.hidden = false;
+          for (const each of buttons) each.disabled = false;
+          say("err", typeof parsed.error === "string" && parsed.error !== "" ? parsed.error : "Settings moved since this change was asked.");
+          return;
+        }
+        say("err", "Refused (" + response.status + "): " + rawText.trim());
         if (response.status !== 409) for (const each of buttons) each.disabled = false;
         return;
       }
@@ -75,8 +96,15 @@ if (form !== null) {
         location.assign(target.toString());
         return;
       }
-      const text = (outcomes[answer.status] || answer.status) + (answer.status === "failed" ? String(answer.error || "") : "") + (answer.revision === undefined ? "" : " Revision " + answer.revision + ".");
+      const baseText =
+        answer.status === "applied" && answer.appliedOver === true
+          ? "Applied over new value."
+          : answer.status === "applied" && answer.rebased === true
+            ? "Applied (rebased)."
+            : outcomes[answer.status] || answer.status;
+      const text = baseText + (answer.status === "failed" ? String(answer.error || "") : "") + (answer.revision === undefined ? "" : " Revision " + answer.revision + ".");
       say(answer.status === "applied" || answer.status === "declined" ? "ok" : "err", text);
+      if (conflictPanel !== null) conflictPanel.hidden = true;
       form.hidden = true;
     });
   }

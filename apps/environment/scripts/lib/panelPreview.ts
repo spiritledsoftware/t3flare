@@ -30,7 +30,7 @@ import { chatgptSignIn } from "../../src/credentials/chatgpt.ts";
 import { copilotSignIn } from "../../src/credentials/copilot.ts";
 import { sealedStore } from "../../src/credentials/sealed.ts";
 import { ENDPOINTS_KEY, endpointStore } from "../../src/endpoints/store.ts";
-import { changeSkills } from "../../src/harness/ops.ts";
+import { changeEnvironment, changeSkills } from "../../src/harness/ops.ts";
 import { handleHarness, type HarnessDeps, WORKSPACES_API_PATH } from "../../src/harness/panel.ts";
 import { SETTINGS_PAGE_PATH } from "../../src/harness/paths.ts";
 import { AUDIT_KEY } from "../../src/harness/store.ts";
@@ -201,6 +201,71 @@ export const panelPreview = async (options: PreviewOptions) => {
     );
     if (scoped.status !== 200)
       throw new Error(`the preview's tdd skill could not be scoped: ${JSON.stringify(scoped)}`);
+
+    // Seed baseline Environment settings + 3 Open changes (#367): two disjoint non-conflicting changes (one scalar +
+    // plain Variable, one Container setup script diff) and one change whose touched keys (containerBudget + a secret
+    // Variable) moved out-of-band, so inline cards, Approve all, conflict diffs, and the slim banner all work live.
+    const seededEnv = await changeEnvironment(
+      fixture.deps.ops,
+      {
+        containerBudget: 3,
+        containerSetup: "#!/usr/bin/env bash\nset -euo pipefail\necho workspace-ready\n",
+        variables: [{ name: "DEPLOY_TOKEN", value: "sk-preview-initial-token", secret: true }],
+      },
+      { actor },
+    );
+    if (!seededEnv.ok) throw new Error(`the preview's baseline environment failed: ${seededEnv.error}`);
+    const baseRev = seededEnv.revision;
+    const agent = fixture.durable("thread-preview");
+    await fixture.call(
+      agent,
+      "change_environment",
+      {
+        expectedRevision: baseRev,
+        settings: {
+          containerSize: "standard-4",
+          variables: [
+            { name: "DEPLOY_TOKEN", value: "", secret: true, valueRedacted: true },
+            { name: "PREVIEW_ENV", value: "staging", secret: false },
+          ],
+        },
+      },
+      { mode: "browser" },
+    );
+    await fixture.call(
+      agent,
+      "change_environment",
+      {
+        expectedRevision: baseRev,
+        settings: {
+          containerSetup:
+            "#!/usr/bin/env bash\nset -euo pipefail\nexport CI=true\nmkdir -p ~/.cache/preview\necho workspace-ready\n",
+        },
+      },
+      { mode: "browser" },
+    );
+    await fixture.call(
+      agent,
+      "change_environment",
+      {
+        expectedRevision: baseRev,
+        settings: {
+          containerBudget: 5,
+          variables: [{ name: "DEPLOY_TOKEN", value: "sk-preview-agent-token", secret: true }],
+        },
+      },
+      { mode: "browser" },
+    );
+    // Out-of-band Owner edit moves containerBudget (3 -> 8) and rotates DEPLOY_TOKEN, creating a live conflict on #3.
+    const movedEnv = await changeEnvironment(
+      fixture.deps.ops,
+      {
+        containerBudget: 8,
+        variables: [{ name: "DEPLOY_TOKEN", value: "sk-preview-owner-token", secret: true }],
+      },
+      { actor },
+    );
+    if (!movedEnv.ok) throw new Error(`the preview's out-of-band edit failed: ${movedEnv.error}`);
   });
 
   // The simulated Builder (ADR-0047 §4–§8): its records are made here, the panel keeps them as it keeps the real one's.

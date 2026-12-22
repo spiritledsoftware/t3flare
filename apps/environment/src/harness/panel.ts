@@ -374,13 +374,20 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
         ...(deps.store.lastBaseBuild() === undefined ? {} : { baseBuild: deps.store.lastBaseBuild()! }),
         ...(deps.rebuildBase === undefined ? {} : { canRebuild: true }),
       });
-    case "changes":
+    case "changes": {
+      const changes = deps.changes;
       return renderChangesPage(
         meta,
-        deps.changes === undefined
+        changes === undefined
           ? {}
-          : { openChanges: deps.changes.list().map((record) => openChangeSummary(record, undefined)) },
+          : {
+              openChanges: changes.list().map((record) => ({
+                ...openChangeSummary(record, undefined, changes.conflictsOf?.(record)),
+                ...(record.shown === undefined ? {} : { shown: record.shown }),
+              })),
+            },
       );
+    }
     case "environment": {
       // A secret Variable as set, or as unreadable when this credentials key does not open it (ADR-0046).
       const environment = await resolvedForRead(storedEnvironment, deps.variableSealer);
@@ -458,6 +465,8 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       const subject = deps.caller.kind === "owner" ? deps.caller.subject : "";
       const csrf = subject === "" ? "" : await csrfToken(deps.store.csrfKey(), subject, deps.now?.() ?? Date.now());
       const record = isChangeId(id) ? deps.changes.get(id) : undefined;
+      const conflicts =
+        record !== undefined && record.state === "open" ? deps.changes.conflictsOf?.(record) : undefined;
       const html =
         record === undefined || record.tier !== "asked"
           ? renderGonePage(csrf, deps.changes.keptMs())
@@ -466,6 +475,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
               now: deps.now?.() ?? Date.now(),
               environment: deps.store.loadEnvironment(),
               harness: deps.store.load(),
+              ...(conflicts === undefined || conflicts.length === 0 ? {} : { conflicts }),
             });
       return new Response(html, {
         status: record === undefined ? 404 : 200,
@@ -491,15 +501,14 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     if (path === CHANGES_API_PATH && deps.changes !== undefined) {
       const changes = deps.changes;
       return json({
-        changes: changes
-          .list()
-          .map((record) =>
-            openChangeSummary(
-              record,
-              `https://${deps.host}${changePagePath(record.id)}`,
-              changes.conflictsOf?.(record),
-            ),
+        changes: changes.list().map((record) => ({
+          ...openChangeSummary(
+            record,
+            `https://${deps.host}${changePagePath(record.id)}`,
+            changes.conflictsOf?.(record),
           ),
+          ...(record.shown === undefined ? {} : { shown: record.shown }),
+        })),
       });
     }
     if (path === `${SETTINGS_PAGE_PATH}/api/settings`) {

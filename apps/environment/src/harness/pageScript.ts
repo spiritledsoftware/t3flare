@@ -3,6 +3,7 @@
 // progress and outcome. It writes server answers with `textContent`, never as HTML. Without it the page still reads.
 import { SKILL_AGENTS, type SkillAgent } from "@t3flare/skills";
 
+import { CHANGES_SCRIPT } from "./pageChanges.ts";
 import { ENDPOINTS_SCRIPT } from "./pageEndpoints.ts";
 import { WORKSPACES_SCRIPT } from "./pageWorkspaces.ts";
 
@@ -1341,5 +1342,6 @@ const activeNav = document.querySelector(".nav a[aria-current=page]");
 if (activeNav !== null && activeNav.closest(".nav")?.scrollWidth > activeNav.closest(".nav")?.clientWidth) {
   activeNav.scrollIntoView({ inline: "center", block: "nearest" });
 }` +
+  CHANGES_SCRIPT +
   ENDPOINTS_SCRIPT +
   WORKSPACES_SCRIPT;

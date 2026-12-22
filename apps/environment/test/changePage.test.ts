@@ -2,8 +2,9 @@
 // T-page (plan §5; ADR-0035, plan D6, D10), M4 (SPI-1199): the Change page. Every kind renders escaped, and a hostile
 // value (`<script>`, a bidi control) is inert; the POST's guards; the page's CSP is hash-only and its script hash matches.
 import { createHash } from "node:crypto";
+import { Script } from "node:vm";
 
-import { CARD_WAIT_MS } from "@t3flare/harness-registry";
+import { CARD_WAIT_MS, EMPTY_HARNESS } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AccessCaller } from "../src/access.ts";
@@ -11,10 +12,10 @@ import { renderChangePage } from "../src/harness/changePage.ts";
 import { CHANGE_SCRIPT } from "../src/harness/changePageScript.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { handleHarness } from "../src/harness/panel.ts";
-import { CHANGES_API_PATH, changePagePath } from "../src/harness/paths.ts";
+import { CHANGES_API_PATH, changePagePath, settingsPagePath } from "../src/harness/paths.ts";
 import { type ChangeRecord, newChangeId } from "../src/settings/changes.ts";
 import type { ChangeItem } from "../src/settings/types.ts";
-import { HOST, NOW, settingsFixture, type SettingsFixture } from "./settingsFixture.ts";
+import { HOST, NOW, settingsFixture, type SettingsFixture, structured } from "./settingsFixture.ts";
 
 let fixture: SettingsFixture | undefined;
 afterEach(() => {
@@ -192,6 +193,140 @@ describe("the Change page's CSP", () => {
     expect(response.headers.get("cache-control")).toBe("no-store");
     const html = await response.text();
     expect(html).toContain(`<script>${CHANGE_SCRIPT}</script>`);
+    expect(() => new Script(CHANGE_SCRIPT)).not.toThrow();
     expect(CHANGE_SCRIPT).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  });
+});
+
+describe("#367: inline Open changes queue, conflict redaction, and pending-changes banner", () => {
+  const postPanel = async (run: SettingsFixture, path: string, body: unknown) =>
+    handleHarness(
+      new Request(`https://${HOST}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: `https://${HOST}`,
+          "sec-fetch-site": "same-origin",
+          "x-t3flare-csrf": await csrfToken(run.store.csrfKey(), "owner-sub", run.now()),
+        },
+        body: JSON.stringify(body),
+      }),
+      run.panel(),
+    );
+
+  const getHtml = async (run: SettingsFixture, path: string) => {
+    const res = await handleHarness(new Request(`https://${HOST}${path}`), run.panel());
+    expect(res.status).toBe(200);
+    return res.text();
+  };
+
+  it("renders inline diff cards with redacted out-of-band conflicts, gates the slim banner on open count & route, and supports selective approve-all", async () => {
+    fixture = settingsFixture({ harness: EMPTY_HARNESS });
+    const run = fixture;
+    const secretBefore = "sk-initial-secret-367";
+    const secretAgent = "sk-agent-secret-367";
+    const secretOwner = "sk-owner-secret-367";
+
+    // No open changes initially: banner is absent on non-changes routes.
+    expect(await getHtml(run, settingsPagePath("status"))).not.toContain("data-pending-changes-banner");
+
+    // Seed baseline secret Variable.
+    expect(
+      (
+        await postPanel(run, "/_t3flare/settings/api/environment", {
+          settings: { variables: [{ name: "API_KEY", value: secretBefore, secret: true }] },
+        })
+      ).status,
+    ).toBe(200);
+
+    const agent = run.durable("thread-367");
+    const cleanId = structured(
+      await run.call(agent, "change_environment", {
+        expectedRevision: 1,
+        settings: { containerSize: "standard-4" },
+      }),
+    ).requestId as string;
+    const conflictId = structured(
+      await run.call(agent, "change_environment", {
+        expectedRevision: 1,
+        settings: {
+          containerBudget: 5,
+          variables: [{ name: "API_KEY", value: secretAgent, secret: true }],
+        },
+      }),
+    ).requestId as string;
+
+    // Out-of-band edit moves containerBudget and rotates API_KEY.
+    expect(
+      (
+        await postPanel(run, "/_t3flare/settings/api/environment", {
+          settings: {
+            containerBudget: 8,
+            variables: [{ name: "API_KEY", value: secretOwner, secret: true }],
+          },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Non-changes routes show the slim pending-changes banner; /changes itself never does.
+    const statusHtml = await getHtml(run, settingsPagePath("status"));
+    expect(statusHtml).toContain("data-pending-changes-banner");
+    expect(statusHtml).toContain(`href="${settingsPagePath("changes")}"`);
+    const envHtml = await getHtml(run, settingsPagePath("environment"));
+    expect(envHtml).toContain("data-pending-changes-banner");
+
+    // /changes renders inline diff cards, Approve all, and redacted conflict table with zero secret leakage.
+    const changesHtml = await getHtml(run, settingsPagePath("changes"));
+    expect(changesHtml).not.toContain("data-pending-changes-banner");
+    expect(changesHtml).toContain(`data-change-card="${cleanId}"`);
+    expect(changesHtml).toContain(`data-change-card="${conflictId}"`);
+    expect(changesHtml).toContain("data-approve-all");
+    expect(changesHtml).toContain("[redacted]");
+    expect(changesHtml).toContain('data-change-action="apply-over"');
+    expect(changesHtml).toContain('data-change-action="dismiss"');
+    for (const secret of [secretBefore, secretAgent, secretOwner]) expect(changesHtml).not.toContain(secret);
+
+    // Standalone Change page for conflicted change also renders live conflict table without leaking secrets.
+    const standaloneHtml = await getHtml(run, changePagePath(conflictId));
+    expect(standaloneHtml).toContain("env:containerBudget");
+    expect(standaloneHtml).toContain("env:var:API_KEY");
+    expect(standaloneHtml).toContain("[redacted]");
+    expect(standaloneHtml).toContain('data-action="apply-over"');
+    expect(standaloneHtml).toContain('data-action="dismiss"');
+    for (const secret of [secretBefore, secretAgent, secretOwner]) expect(standaloneHtml).not.toContain(secret);
+
+    // GET /api/changes includes `shown` and redacted live `conflicts` without leaking secrets.
+    const apiRes = await handleHarness(new Request(`https://${HOST}${CHANGES_API_PATH}`), run.panel());
+    expect(apiRes.status).toBe(200);
+    const apiText = await apiRes.text();
+    for (const secret of [secretBefore, secretAgent, secretOwner]) expect(apiText).not.toContain(secret);
+    const apiJson = JSON.parse(apiText) as {
+      changes: ReadonlyArray<{ changeId: string; shown?: { items: unknown[] }; conflicts?: unknown[] }>;
+    };
+    expect(apiJson.changes.find((c) => c.changeId === cleanId)?.shown?.items.length).toBeGreaterThan(0);
+    expect(apiJson.changes.find((c) => c.changeId === conflictId)?.conflicts?.length).toBe(2);
+
+    // Approve all approves the clean change while leaving the conflicted one open, then apply-over clears the queue.
+    const batch = await postPanel(run, `${CHANGES_API_PATH}/approve-all`, {});
+    expect(batch.status).toBe(200);
+    expect(await batch.json()).toMatchObject({ applied: [cleanId], conflicts: [{ changeId: conflictId }] });
+    expect(await getHtml(run, settingsPagePath("status"))).toContain("data-pending-changes-banner");
+
+    const appliedOver = await postPanel(run, `${CHANGES_API_PATH}/${conflictId}`, {
+      action: "approve",
+      applyOver: true,
+    });
+    expect(appliedOver.status).toBe(200);
+    // Once count returns to 0, the pending-changes banner disappears.
+    expect(await getHtml(run, settingsPagePath("status"))).not.toContain("data-pending-changes-banner");
+  });
+
+  it("escapes hostile values in out-of-band conflict diffs on both Change page and inline queue", () => {
+    const hostileConflict = [{ key: HOSTILE, expectedBefore: HOSTILE, currentValue: HOSTILE, proposedValue: HOSTILE }];
+    const html = renderChangePage(record(EVERY_KIND), { csrf: "tok", now: NOW, conflicts: hostileConflict });
+    expect(scripts(html)).toHaveLength(1);
+    expect(html).not.toContain("<script>alert");
+    expect(html).not.toContain("\u202E");
+    expect(html).not.toMatch(/<[^>]*\son[a-z]+=/i);
   });
 });
