@@ -140,6 +140,7 @@ import { layerAcpRegistry } from "../provider/acpRegistry.ts";
 import * as DurableObjectDatabaseStorage from "./databaseStorage.ts";
 import * as DeletionWake from "./deletionWake.ts";
 import { layerDelegateBaseFetch } from "./delegateBaseFetch.ts";
+import { layerWorktreeCreateRetry } from "./worktreeCreateRetry.ts";
 import { layerCloudHandoffGit, layerCloudHandoffImport } from "./handoffGit.ts";
 import * as ProviderTokens from "./providerTokens.ts";
 import * as RepositoryLookup from "./repositoryLookup.ts";
@@ -522,11 +523,11 @@ export const make = (options: CompositionOptions) => {
     Layer.provide(layerPullRequestService.pipe(Layer.provide(RuntimeLayer.layerProjectService))),
     Layer.provideMerge(RuntimeLayer.layerProjectSetupScriptRunner),
     Layer.provideMerge(WorktreeSetupTracker.layer),
-    Layer.provideMerge(GitVcsDriver.layer),
+    Layer.provideMerge(layerWorktreeCreateRetry),
     Layer.provideMerge(layerSourceControlProviderRegistry),
     Layer.provideMerge(TextGeneration.layer.pipe(Layer.provide(layerSourceControlProviderRegistry))),
   );
-  const layerGit = Layer.empty.pipe(Layer.provideMerge(layerGitManager), Layer.provideMerge(GitVcsDriver.layer));
+  const layerGit = Layer.empty.pipe(Layer.provideMerge(layerGitManager), Layer.provideMerge(layerWorktreeCreateRetry));
   const layerGitWorkflow = GitWorkflowService.layer.pipe(
     Layer.provideMerge(layerVcsDriverRegistry),
     Layer.provideMerge(layerGit),

@@ -11,6 +11,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "t3/src/vcs/GitVcsDriver.ts";
 
+import { layerWorktreeCreateRetry } from "./worktreeCreateRetry.ts";
+
 /**
  * Guards the base-commit fetch for `delegate_task`: long enough for a stopped project Container to start and fetch in
  * one call, so the first delegation needs no retry (t3's default git timeout, 30 s, is not). Owner-approved, SPI-1454.
@@ -85,4 +87,4 @@ export const layerDelegateBaseFetch = Layer.effect(
   Effect.gen(function* () {
     return withBaseFetch(yield* GitVcsDriver.GitVcsDriver);
   }),
-).pipe(Layer.provide(GitVcsDriver.layer));
+).pipe(Layer.provide(layerWorktreeCreateRetry));
