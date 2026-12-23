@@ -208,6 +208,7 @@ export interface WorkspaceRpc {
     readonly ref: string;
     readonly tips: ReadonlyArray<string>;
     readonly name: string;
+    readonly extraRefs?: ReadonlyArray<string>;
     /** SPI-1324: the checkpoint time limit (`checkpointMinutes`) in ms; absent, the Workspace DO's default. */
     readonly timeoutMs?: number;
   }): Promise<{
@@ -223,6 +224,8 @@ export interface WorkspaceRpc {
     readonly ref: string;
     readonly commit: string;
     readonly config: ReadonlyArray<string>;
+    readonly detach?: boolean;
+    readonly noCheckout?: boolean;
     /** SPI-1324: the clone time limit (`cloneMinutes`) in ms; absent, the Workspace DO's default. */
     readonly timeoutMs?: number;
   }): Promise<{ readonly ok: boolean; readonly head?: string; readonly error?: string }>;

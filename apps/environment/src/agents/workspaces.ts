@@ -176,7 +176,7 @@ export const workspaceRegistry = (sql: SqlStorage) => {
     createWorktree(input: {
       readonly id: string;
       readonly parent: WorkspaceRecord;
-      readonly branch: string;
+      readonly branch: string | null;
     }): WorkspaceRecord {
       ensure();
       if (!isWorktreeId(input.id)) throw new Error(`t3flare: "${input.id}" is not a worktree Workspace name`);

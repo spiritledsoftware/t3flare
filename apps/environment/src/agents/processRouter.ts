@@ -14,7 +14,6 @@ import {
   startRefusal,
   toWorkspace,
   utf8AtLeast,
-  WORKTREES_ROOT,
 } from "@t3flare/workspace-client";
 import { containerGitHubPermissions, ENVIRONMENT_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import * as Clock from "effect/Clock";
@@ -38,6 +37,7 @@ import {
   cloneRequestOf,
   gitEnvOf,
   gitOutputCapOf,
+  gitStartsContainerOf,
   intoWorkspace,
   isRefsSnapshot,
   mayStartContainer,
@@ -51,6 +51,7 @@ import {
   worktreeCommandOf,
   type WorktreeEntry,
   worktreeDestinationOf,
+  worktreeExtraRefsOf,
   worktreeListPorcelain,
   withWorktreeBranches,
 } from "./gitRoutes.ts";
@@ -352,7 +353,7 @@ const git = async (
       route: "no-workspace",
     };
   }
-  const startContainer = options.action === true || mayStartContainer(args);
+  const startContainer = options.action === true || mayStartContainer(args) || gitStartsContainerOf(env);
   // Drafts whose t3 copy is gone lose their bridged folders (never one in flight); t3's polls make this prompt.
   void gitBridge
     .reap()
@@ -498,23 +499,21 @@ const scratchAdd = async (
 };
 
 /** t3's `git worktree add -- <path> <ref>` in a project: provisions the worktree Workspace (plan section 3.2). */
-const worktreeAdd = async (cwd: string, command: Extract<WorktreeCommand, { verb: "add" }>): Promise<Answer> => {
+const worktreeAdd = async (
+  cwd: string,
+  command: Extract<WorktreeCommand, { verb: "add" }>,
+  env: Readonly<Record<string, unknown>> | undefined,
+): Promise<Answer> => {
   const services = environmentServices();
-  if (command.detach) {
-    // Review F6: only t3's scratch checkouts are detached (`scratchAdd`); a worktree Workspace is made on a branch.
-    return fail(
-      `${T3FLARE_FATAL}a detached worktree is made only in a scratch directory t3 made in ${WORKTREES_ROOT} (asked for '${command.path}')`,
-      "detached refused",
-    );
-  }
   const destination = worktreeDestinationOf(cwd, command.path);
   if ("refused" in destination) return fail(destination.refused, "destination refused");
   const project = toWorkspace(cwd);
   const parent = project === null ? undefined : services.workspaces.resolve(project.id);
   if (parent === undefined || parent.kind !== "project")
     return fail(`${T3FLARE_FATAL}the project at ${cwd} is not a Workspace`);
-  const ref = command.newBranch ?? command.ref;
-  if (ref === null) return fail(`${T3FLARE_FATAL}a worktree needs a branch`);
+  const ref = command.detach ? command.ref : (command.newBranch ?? command.ref);
+  if (ref === null) return fail(`${T3FLARE_FATAL}a worktree needs a branch or commit`);
+  const extraRefs = worktreeExtraRefsOf(env);
   const id = destination.id;
   const existing = services.workspaces.get(id);
   if (existing !== undefined) {
@@ -523,6 +522,12 @@ const worktreeAdd = async (cwd: string, command: Extract<WorktreeCommand, { verb
     // Review F5: t3 makes a worktree's path from its branch, and re-creates a missing one at the same path. A tombstone
     // there is restored (its work kept); a removal still under way is finished first; a failed attempt starts again.
     if (existing.state === "tombstoned") {
+      if (extraRefs.length > 0 || command.noCheckout) {
+        return fail(
+          `${T3FLARE_FATAL}'${command.path}' is a Tombstone (its work is kept): restore or purge it before making it again`,
+          "tombstone refused",
+        );
+      }
       const { restoreWorkspace } = await import("./deletion.ts");
       const restoreError = await restoreWorkspace(id).then(
         () => undefined,
@@ -546,7 +551,7 @@ const worktreeAdd = async (cwd: string, command: Extract<WorktreeCommand, { verb
     } else services.workspaces.remove(id);
   }
   const started = Date.now();
-  services.workspaces.createWorktree({ id, parent, branch: ref });
+  services.workspaces.createWorktree({ id, parent, branch: command.detach ? null : ref });
   const timings: Record<string, number> = {};
   const step = async <A>(name: string, run: () => Promise<A>): Promise<A> => {
     const at = Date.now();
@@ -581,7 +586,13 @@ const worktreeAdd = async (cwd: string, command: Extract<WorktreeCommand, { verb
       .join("");
     const projectRpc = workspaceRpc(parent.id);
     const bundled = await step("bundle", () =>
-      projectRpc.worktreeBundle({ ref, tips: cloned.tips, name, timeoutMs: checkpointMsNow() }),
+      projectRpc.worktreeBundle({
+        ref,
+        tips: cloned.tips,
+        name,
+        ...(extraRefs.length > 0 ? { extraRefs } : {}),
+        timeoutMs: checkpointMsNow(),
+      }),
     );
     if (!bundled.ok || bundled.commit === undefined) {
       const raw = `bundle: ${bundled.error ?? "failed"}`;
@@ -594,6 +605,8 @@ const worktreeAdd = async (cwd: string, command: Extract<WorktreeCommand, { verb
         ref,
         commit: bundled.commit!,
         config: bundled.config ?? [],
+        ...(command.detach ? { detach: true } : {}),
+        ...(command.noCheckout ? { noCheckout: true } : {}),
         timeoutMs: cloneMsNow(),
       }),
     );
@@ -615,7 +628,7 @@ const worktreeAdd = async (cwd: string, command: Extract<WorktreeCommand, { verb
     return {
       exitCode: 0,
       stdout: "",
-      stderr: `Preparing worktree (checking out '${ref}')\nHEAD is now at ${bundled.commit.slice(0, 7)}\n`,
+      stderr: `Preparing worktree (${command.detach ? "detached HEAD" : `checking out '${ref}'`})\nHEAD is now at ${bundled.commit.slice(0, 7)}\n`,
       route: "worktree",
       detail,
     };
@@ -765,7 +778,7 @@ const worktreeRouteOf = (args: ReadonlyArray<string>, cwd: string): RouteRun | n
     case "add":
       if (command.detach && isScratchDir(command.path.replace(/\/[^/]+\/?$/, "")))
         return (env) => scratchAdd(args, cwd, command, env);
-      return () => worktreeAdd(cwd, command);
+      return (env) => worktreeAdd(cwd, command, env);
     case "list":
       return (env) => worktreeList(args, cwd, env, command);
     case "prune":

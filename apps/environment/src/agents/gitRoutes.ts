@@ -296,6 +296,7 @@ export type WorktreeCommand =
       readonly path: string;
       readonly ref: string | null;
       readonly detach: boolean;
+      readonly noCheckout: boolean;
       readonly newBranch: string | null;
     }
   | { readonly verb: "list"; readonly porcelain: boolean; readonly z: boolean }
@@ -315,6 +316,7 @@ export const worktreeCommandOf = (args: ReadonlyArray<string>): WorktreeCommand 
     case "add": {
       const words: Array<string> = [];
       let detach = false;
+      let noCheckout = false;
       let newBranch: string | null = null;
       for (let i = 0; i < tail.length; i++) {
         const arg = tail[i]!;
@@ -323,13 +325,14 @@ export const worktreeCommandOf = (args: ReadonlyArray<string>): WorktreeCommand 
           break;
         }
         if (arg === "--detach" || arg === "-d") detach = true;
+        else if (arg === "--no-checkout") noCheckout = true;
         else if (ADD_WITH_VALUE.has(arg)) {
           if (arg === "-b" || arg === "-B") newBranch = tail[i + 1] ?? null;
           i++;
         } else if (!arg.startsWith("-")) words.push(arg);
       }
       if (words.length === 0) return { verb: "unsupported", name: "add" };
-      return { verb: "add", path: words[0]!, ref: words[1] ?? null, detach, newBranch };
+      return { verb: "add", path: words[0]!, ref: words[1] ?? null, detach, noCheckout, newBranch };
     }
     case "list":
       return { verb: "list", porcelain: tail.includes("--porcelain"), z: tail.includes("-z") };
@@ -363,6 +366,40 @@ export const gitOutputCapOf = (env: Readonly<Record<string, unknown>> | undefine
   if (typeof value !== "string" || !/^\d+$/.test(value)) return undefined;
   const cap = Number(value);
   return Number.isSafeInteger(cap) ? cap : undefined;
+};
+
+/**
+ * Internal router env marker for explicit foreground git workflows (such as thread handoff) whose read-only git
+ * subcommands (`rev-parse`, `config`, `ls-tree`, …) must start a stopped Container. Never forwarded into the Container:
+ * `gitEnvOf` passes on only git's own variables.
+ */
+export const GIT_START_CONTAINER_ENV = "T3FLARE_GIT_START_CONTAINER";
+
+/** Whether `env` marks this git invocation as an explicit action that may start a stopped Container. */
+export const gitStartsContainerOf = (env: Readonly<Record<string, unknown>> | undefined): boolean =>
+  env?.[GIT_START_CONTAINER_ENV] === "1";
+
+/**
+ * Internal router env marker listing extra full ref names in the project repo (JSON string array, e.g. thread handoff
+ * snapshot and staged-index refs) to carry into a new worktree Workspace's seed bundle. Never forwarded into the
+ * Container.
+ */
+export const WORKTREE_EXTRA_REFS_ENV = "T3FLARE_WORKTREE_EXTRA_REFS";
+
+/** Full ref names carried by `WORKTREE_EXTRA_REFS_ENV`, restricted to safe `refs/...` characters without `..`. */
+export const worktreeExtraRefsOf = (env: Readonly<Record<string, unknown>> | undefined): ReadonlyArray<string> => {
+  const raw = env?.[WORKTREE_EXTRA_REFS_ENV];
+  if (typeof raw !== "string" || raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is string =>
+        typeof entry === "string" && /^refs\/[A-Za-z0-9._/-]+$/.test(entry) && !entry.includes(".."),
+    );
+  } catch {
+    return [];
+  }
 };
 
 /**
