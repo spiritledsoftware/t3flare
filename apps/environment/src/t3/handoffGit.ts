@@ -206,7 +206,12 @@ const containerStat = (at: Located, method: string, path: string, follow: boolea
       : `p=${shellWord(at.inner)}; if [ -L "$p" ]; then echo S; elif [ -d "$p" ]; then echo D; elif [ -f "$p" ]; then echo F; elif [ -e "$p" ]; then echo O; else exit 2; fi`,
   ).pipe(
     Effect.flatMap((result) => {
-      if (result.exitCode !== 0) return Effect.fail(fsPlatformError(method, path, "NotFound", "ENOENT"));
+      if (result.exitCode === 2) return Effect.fail(fsPlatformError(method, path, "NotFound", "ENOENT"));
+      if (result.exitCode !== 0) {
+        return Effect.fail(
+          fsPlatformError(method, path, "Unknown", result.stderr.trim() || `stat failed (exit ${result.exitCode})`),
+        );
+      }
       const code = result.stdout.trim();
       const type: FileSystem.File.Type =
         code === "S" ? "SymbolicLink" : code === "D" ? "Directory" : code === "F" ? "File" : "Unknown";
@@ -231,7 +236,16 @@ const layerHandoffFileSystem = Layer.effect(
               Effect.flatMap((result) =>
                 result.exitCode === 0
                   ? Effect.void
-                  : Effect.fail(fsPlatformError("access", path, "NotFound", "ENOENT")),
+                  : result.exitCode === 1
+                    ? Effect.fail(fsPlatformError("access", path, "NotFound", "ENOENT"))
+                    : Effect.fail(
+                        fsPlatformError(
+                          "access",
+                          path,
+                          "Unknown",
+                          result.stderr.trim() || `test failed (exit ${result.exitCode})`,
+                        ),
+                      ),
               ),
             ),
       );
@@ -241,8 +255,20 @@ const layerHandoffFileSystem = Layer.effect(
         at === undefined
           ? base.exists(path)
           : containerExec(at, "exists", path, `test -e ${shellWord(at.inner)}`).pipe(
-              Effect.map((result) => result.exitCode === 0),
-              Effect.orElseSucceed(() => false),
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.succeed(true)
+                  : result.exitCode === 1
+                    ? Effect.succeed(false)
+                    : Effect.fail(
+                        fsPlatformError(
+                          "exists",
+                          path,
+                          "Unknown",
+                          result.stderr.trim() || `test failed (exit ${result.exitCode})`,
+                        ),
+                      ),
+              ),
             ),
       );
 
@@ -275,13 +301,27 @@ const layerHandoffFileSystem = Layer.effect(
       Effect.flatMap(containerTargetOf(path), (at) =>
         at === undefined || options?.recursive === true
           ? base.readDirectory(path, options)
-          : containerExec(at, "readDirectory", path, `ls -A1 ${shellWord(at.inner)}`).pipe(
+          : containerExec(
+              at,
+              "readDirectory",
+              path,
+              `p=${shellWord(at.inner)}; if [ ! -e "$p" ]; then exit 2; elif [ ! -d "$p" ]; then exit 3; else ls -A1 "$p"; fi`,
+            ).pipe(
               Effect.flatMap((result) =>
                 result.exitCode === 0
                   ? Effect.succeed(result.stdout.split("\n").filter((entry) => entry !== ""))
-                  : Effect.fail(
-                      fsPlatformError("readDirectory", path, "NotFound", result.stderr.trim() || "readdir failed"),
-                    ),
+                  : result.exitCode === 2
+                    ? Effect.fail(fsPlatformError("readDirectory", path, "NotFound", "ENOENT"))
+                    : result.exitCode === 3
+                      ? Effect.fail(fsPlatformError("readDirectory", path, "BadResource", "ENOTDIR"))
+                      : Effect.fail(
+                          fsPlatformError(
+                            "readDirectory",
+                            path,
+                            "Unknown",
+                            result.stderr.trim() || `readdir failed (exit ${result.exitCode})`,
+                          ),
+                        ),
               ),
             ),
       );

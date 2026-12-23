@@ -75,7 +75,7 @@ export const worktreeBundleScript = (input: {
       (extra) =>
         `git rev-parse --verify --quiet ${shellWord(`${extra}^{commit}`)} >/dev/null && refs+=(${shellWord(extra)})`,
     ),
-    `if [ \${#refs[@]} -gt 0 ]; then git bundle create --quiet ${bundle} "\${refs[@]}" "\${exclude[@]}" 2>/dev/null || git bundle create --quiet ${bundle} "\${refs[@]}" >&2 || exit 128; fi`,
+    `if [ \${#refs[@]} -gt 0 ]; then git bundle create --quiet ${bundle} "\${refs[@]}" \${exclude[@]+"\${exclude[@]}"} 2>/dev/null || git bundle create --quiet ${bundle} "\${refs[@]}" >&2 || exit 128; fi`,
     `echo "COMMIT $commit"`,
     `[ -f ${bundle} ] && echo "BUNDLE"`,
     `if [ $is_branch = 1 ]; then git config --get-regexp "^branch\\.$(printf '%s' "$ref" | sed 's/[.[\\*^$]/\\\\&/g')\\." | sed 's/^/CONFIG /'; fi`,
