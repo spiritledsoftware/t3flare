@@ -226,6 +226,7 @@ export interface WorkspaceRpc {
     readonly config: ReadonlyArray<string>;
     readonly detach?: boolean;
     readonly noCheckout?: boolean;
+    readonly carryBranches?: ReadonlyArray<{ readonly branch: string; readonly commit: string }>;
     /** SPI-1324: the clone time limit (`cloneMinutes`) in ms; absent, the Workspace DO's default. */
     readonly timeoutMs?: number;
   }): Promise<{ readonly ok: boolean; readonly head?: string; readonly error?: string }>;

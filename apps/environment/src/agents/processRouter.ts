@@ -48,11 +48,13 @@ import {
   subcommandOf,
   T3FLARE_FATAL,
   type WorktreeCommand,
+  worktreeCarryBranchesOf,
   worktreeCommandOf,
   type WorktreeEntry,
   worktreeDestinationOf,
   worktreeExtraRefsOf,
   worktreeListPorcelain,
+  worktreePurgeOnRemoveOf,
   withWorktreeBranches,
 } from "./gitRoutes.ts";
 import { makeGitBridge } from "./gitBridge.ts";
@@ -513,7 +515,10 @@ const worktreeAdd = async (
     return fail(`${T3FLARE_FATAL}the project at ${cwd} is not a Workspace`);
   const ref = command.detach ? command.ref : (command.newBranch ?? command.ref);
   if (ref === null) return fail(`${T3FLARE_FATAL}a worktree needs a branch or commit`);
-  const extraRefs = worktreeExtraRefsOf(env);
+  const carryBranches = worktreeCarryBranchesOf(env);
+  const extraRefs = [
+    ...new Set([...worktreeExtraRefsOf(env), ...carryBranches.map(({ branch }) => `refs/heads/${branch}`)]),
+  ];
   const id = destination.id;
   const existing = services.workspaces.get(id);
   if (existing !== undefined) {
@@ -607,6 +612,7 @@ const worktreeAdd = async (
         config: bundled.config ?? [],
         ...(command.detach ? { detach: true } : {}),
         ...(command.noCheckout ? { noCheckout: true } : {}),
+        ...(carryBranches.length > 0 ? { carryBranches } : {}),
         timeoutMs: cloneMsNow(),
       }),
     );
@@ -618,6 +624,7 @@ const worktreeAdd = async (
       (error: unknown) => ({ error: describeFailure(error) }),
     );
     services.workspaces.setState(id, "ready", { lastError: null });
+    worktreeEntriesMemo.delete(parent.id);
     const detail = JSON.stringify({
       ...timings,
       totalMs: Date.now() - started,
@@ -788,10 +795,24 @@ const worktreeRouteOf = (args: ReadonlyArray<string>, cwd: string): RouteRun | n
       // t3's own removal of a scratch checkout, as written, in the project's Container.
       if (scratchProjectOf(command.path) === at.id)
         return (env, _stdin, signal) => git(args, cwd, env, undefined, { action: true, route: "scratch", signal });
-      return async () => {
-        const { removeWorktree } = await import("./deletion.ts");
+      return async (env) => {
         const services = environmentServices();
+        if (worktreePurgeOnRemoveOf(env)) {
+          const target = toWorkspace(command.path);
+          const record = target === null ? undefined : services.workspaces.resolve(target.id);
+          if (record !== undefined && record.kind === "worktree" && record.parent === at.id) {
+            const { purgeWorkspace } = await import("./deletion.ts");
+            const purged = await purgeWorkspace(record.id, []);
+            worktreeEntriesMemo.delete(at.id);
+            if (!purged.destroyed) {
+              return fail(`${T3FLARE_FATAL}'${command.path}' could not be removed: ${purged.error ?? ""}`, "purge");
+            }
+            return { exitCode: 0, stdout: "", stderr: "", route: "worktree", detail: "rollback purged" };
+          }
+        }
+        const { removeWorktree } = await import("./deletion.ts");
         const answer = await removeWorktree(cwd, command.path, command.force, services.sql, services.sweep());
+        worktreeEntriesMemo.delete(at.id);
         return {
           exitCode: answer.exitCode,
           stdout: "",

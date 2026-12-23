@@ -10,11 +10,18 @@ import { describe, expect, it } from "vitest";
 
 import {
   alternatesInto,
+  GIT_START_CONTAINER_ENV,
   gitEnvOf,
   intoWorkspace,
   parseWorktreeList,
+  WORKTREE_CARRY_BRANCHES_ENV,
+  WORKTREE_EXTRA_REFS_ENV,
+  WORKTREE_PURGE_ON_REMOVE_ENV,
+  worktreeCarryBranchesOf,
   worktreeDestinationOf,
+  worktreeExtraRefsOf,
   worktreeListPorcelain,
+  worktreePurgeOnRemoveOf,
 } from "../src/agents/gitRoutes.ts";
 
 describe("gitRoutes path/env isolation & worktree escape refusal", () => {
@@ -28,8 +35,36 @@ describe("gitRoutes path/env isolation & worktree escape refusal", () => {
         GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: "/w/a/.git",
         GIT_TRACE2_EVENT: "/tmp/x",
+        [GIT_START_CONTAINER_ENV]: "1",
+        [WORKTREE_EXTRA_REFS_ENV]: '["refs/t3code/handoff/h1/snapshot"]',
+        [WORKTREE_CARRY_BRANCHES_ENV]: '[{"branch":"t3code/moved/a","commit":"' + "a".repeat(40) + '"}]',
+        [WORKTREE_PURGE_ON_REMOVE_ENV]: "1",
       }),
     ).toEqual({ GIT_OPTIONAL_LOCKS: "0", GIT_DIR: "/workspace/repo/.git" });
+
+    // Router env validators reject shell metacharacters, traversal, and non-commit hashes.
+    expect(
+      worktreeExtraRefsOf({
+        [WORKTREE_EXTRA_REFS_ENV]: JSON.stringify([
+          "refs/t3code/handoff/h1/snapshot",
+          "refs/heads/$(evil)",
+          "refs/heads/a..b",
+          "not-a-ref",
+        ]),
+      }),
+    ).toEqual(["refs/t3code/handoff/h1/snapshot"]);
+    const validSha = "a".repeat(40);
+    expect(
+      worktreeCarryBranchesOf({
+        [WORKTREE_CARRY_BRANCHES_ENV]: JSON.stringify([
+          { branch: "t3code/moved/1-sub", commit: validSha },
+          { branch: "$(evil)", commit: validSha },
+          { branch: "t3code/moved/bad", commit: "not-a-sha" },
+        ]),
+      }),
+    ).toEqual([{ branch: "t3code/moved/1-sub", commit: validSha }]);
+    expect(worktreePurgeOnRemoveOf({ [WORKTREE_PURGE_ON_REMOVE_ENV]: "1" })).toBe(true);
+    expect(worktreePurgeOnRemoveOf({})).toBe(false);
   });
 
   it("refuses worktree destinations outside /w/.wt/<project> or nested inside worktrees", () => {

@@ -35,6 +35,10 @@ export const isWorktreeId = (value: string): boolean => {
 /** Any Workspace id: a project's or a worktree's. */
 export const isAnyWorkspaceId = (value: string): boolean => isWorkspaceId(value) || isWorktreeId(value);
 
+/** Safe full git ref name (`refs/...`) with no shell metacharacters, glob characters, whitespace, or `..`. */
+export const isFullRefName = (value: string): boolean =>
+  /^refs\/[A-Za-z0-9._/-]+$/.test(value) && !value.includes("..");
+
 /** The directories t3 sees above worktree Workspaces (`/w/.wt`, `/w/.wt/<project dir>`), which hold no files of their own. */
 export const worktreeDirOf = (path: string): { readonly project: string | null } | null => {
   const normal = normalize(path);

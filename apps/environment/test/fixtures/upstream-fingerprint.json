@@ -562,6 +562,36 @@
       "literal": "value: stringToBytes(DateTime.formatIso(now))",
       "ourFile": "apps/environment/src/platform/replayMarkers.ts",
       "entry": "U122"
+    },
+    {
+      "file": "apps/server/src/peer/handoff/HandoffGit.ts",
+      "literal": "`refs/t3code/handoff/${handoffId}/${name}`",
+      "ourFile": "apps/environment/src/t3/handoffGit.ts",
+      "entry": "U124"
+    },
+    {
+      "file": "apps/server/src/peer/handoff/HandoffGit.ts",
+      "literal": "handoffRef(input.handoffId, \"snapshot\")",
+      "ourFile": "apps/environment/src/t3/handoffGit.ts",
+      "entry": "U124"
+    },
+    {
+      "file": "apps/server/src/peer/handoff/HandoffGit.ts",
+      "literal": "handoffRef(input.handoffId, \"index\")",
+      "ourFile": "apps/environment/src/t3/handoffGit.ts",
+      "entry": "U124"
+    },
+    {
+      "file": "apps/server/src/peer/handoff/HandoffGit.ts",
+      "literal": "[\"worktree\", \"add\", \"--no-checkout\", \"--detach\", input.worktreePath, input.tip]",
+      "ourFile": "apps/environment/src/t3/handoffGit.ts",
+      "entry": "U124"
+    },
+    {
+      "file": "apps/server/src/peer/handoff/HandoffImport.ts",
+      "literal": "fileSystem.exists(preferred)",
+      "ourFile": "apps/environment/src/t3/handoffGit.ts",
+      "entry": "U124"
     }
   ],
   "files": {
@@ -579,6 +609,8 @@
     "apps/server/src/orchestration-v2/messageSearchIndex.ts": "2062d0c7f4eb14590aca13b6bd17aedc1beb411f",
     "apps/server/src/peer/PeerLinks.ts": "d51b165cc748e0760a9f9c9f2d96f3bf78cc28ff",
     "apps/server/src/peer/PeerNameLookup.ts": "7b578885b8e6abdf4e31bf3cab0b451fdc8d4839",
+    "apps/server/src/peer/handoff/HandoffGit.ts": "204a68112a35b8e2bec7b32d3d1123280a6342f5",
+    "apps/server/src/peer/handoff/HandoffImport.ts": "7a55446507bc83ebf80a37e374925c14de42a60e",
     "apps/server/src/provider/AntigravityAuth.ts": "6663bfddd9e42ac2a3c70ba68fec14ce15ecf00c",
     "apps/server/src/provider/AntigravityProvider.ts": "f9162eca94bf03c2383b4af36159e86ba519cc43",
     "apps/server/src/provider/ClaudeModelCatalog.ts": "1f4f2c7da75ffda3ff5a5ce55f54e3070b1b8b81",

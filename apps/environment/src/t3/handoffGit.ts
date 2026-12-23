@@ -1,26 +1,45 @@
-// t3's `HandoffGit` service over the Cloud Environment's Workspaces:
+// t3's `HandoffGit` and `HandoffImport` adapted for the Cloud Environment's Workspaces (fragility U124):
 //
-// 1. `canPack(cwd)` checks a Workspace's `HEAD` through `worktreeHead()` without starting a stopped Container, so
-//    opening the Move-thread menu on a cold Workspace answers accurately without waking it.
-// 2. `apply(input)` (and `pack(input)`) runs its git commands with `GIT_START_CONTAINER_ENV=1` on a fiber-local
-//    `VcsProcess` wrapper so read-only git steps (`rev-parse`, `config`, `worktree list`, `ls-tree`, …) start a cold
-//    project/worktree Container instead of failing with `container_stopped` (`git rev-parse failed.`), while leaving
-//    background polls passive.
-// 3. `apply(input)` stages the uploaded bundle from the Environment DO's State directory into the project Workspace's
-//    `/workspace/.t3flare/tmp/` in 4 MiB chunks (under DO RPC's 32 MiB limit) so the Container's git can verify and
-//    fetch it, and passes the temporary handoff snapshot/index refs via `WORKTREE_EXTRA_REFS_ENV` so `worktreeAdd`
-//    carries those objects into the new Worktree Workspace's separate clone.
-import { HARNESS_ROOT, isUnderW, toWorkspace } from "@t3flare/workspace-client";
+// 1. `layerCloudHandoffGit` scopes internal router env markers via a fiber-local `Context.Reference` around `apply`
+//    (and its returned `undo`) so handoff git reads wake a cold Container (`GIT_START_CONTAINER_ENV`), `worktreeAdd`
+//    carries snapshot/index refs (`WORKTREE_EXTRA_REFS_ENV`) and moved subagent branches (`WORKTREE_CARRY_BRANCHES_ENV`)
+//    into the new Worktree Workspace's separate clone, and rollback removals purge instead of tombstoning
+//    (`WORKTREE_PURGE_ON_REMOVE_ENV`). Background polls remain passive.
+// 2. `apply` resolves the target project through `locate()` (never reaching an unlisted or non-resolving Workspace DO),
+//    stages the uploaded bundle from the Environment DO's State directory into `/workspace/.t3flare/tmp/` with a
+//    per-attempt random suffix in 4 MiB chunks (under DO RPC's 32 MiB limit), and removes it in `Effect.ensuring`.
+// 3. Submodule verification paths strictly below the new `worktreePath` are answered against the Worktree Container's
+//    disk via `rpc.exec` so `.git/modules` and `<subPath>/**` remain Container-only (`containerOnly.ts`).
+// 4. `layerCloudHandoffImport` makes `HandoffImport`'s collision probe (`fileSystem.exists(preferred)`) treat a
+//    tombstoned or deleting Worktree Workspace root as occupied, so a fresh handoff on the same branch lands at
+//    `${preferred}-${handoffId.slice(0, 8)}` without disturbing the Tombstone.
+import {
+  fromWorkspace,
+  HARNESS_ROOT,
+  normalize,
+  REPO_ROOT,
+  toWorkspace,
+  type FsAnswer,
+} from "@t3flare/workspace-client";
+import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as HandoffGit from "t3/src/peer/handoff/HandoffGit.ts";
+import * as HandoffImport from "t3/src/peer/handoff/HandoffImport.ts";
 import * as VcsProcess from "t3/src/vcs/VcsProcess.ts";
 
-import { GIT_START_CONTAINER_ENV, WORKTREE_EXTRA_REFS_ENV } from "../agents/gitRoutes.ts";
-import { workspaceRpc } from "../agents/workspaceClient.ts";
+import { environmentServices } from "../agents/bindings.ts";
+import {
+  GIT_START_CONTAINER_ENV,
+  WORKTREE_CARRY_BRANCHES_ENV,
+  WORKTREE_EXTRA_REFS_ENV,
+  WORKTREE_PURGE_ON_REMOVE_ENV,
+} from "../agents/gitRoutes.ts";
+import { locate, type Located } from "../agents/workspaceClient.ts";
 
 /**
  * Sanity bound (ADR-0048) for streaming an uploaded handoff bundle from the Environment DO's State directory into a
@@ -32,11 +51,18 @@ const BUNDLE_STAGE_CHUNK_BYTES = 4 * 1024 * 1024;
 interface HandoffVcsContext {
   readonly startContainer: boolean;
   readonly worktreeExtraRefs: ReadonlyArray<string>;
+  readonly worktreeCarryBranches: ReadonlyArray<{ readonly branch: string; readonly commit: string }>;
+  readonly purgeWorktreeOnRemove: boolean;
+  /** Normalized `worktreePath` during `apply`; paths strictly below it check the Worktree Container's disk. */
+  readonly containerFsWorktreeRoot: string | null;
 }
 
 const DEFAULT_HANDOFF_VCS_CONTEXT: HandoffVcsContext = {
   startContainer: false,
   worktreeExtraRefs: [],
+  worktreeCarryBranches: [],
+  purgeWorktreeOnRemove: false,
+  containerFsWorktreeRoot: null,
 };
 
 const HandoffVcsContextRef = Context.Reference<HandoffVcsContext>("t3flare/t3/HandoffVcsContext", {
@@ -45,10 +71,10 @@ const HandoffVcsContextRef = Context.Reference<HandoffVcsContext>("t3flare/t3/Ha
 
 const handoffRef = (handoffId: string, name: string) => `refs/t3code/handoff/${handoffId}/${name}`;
 
-const failureMessage = (answer: unknown): string | undefined =>
-  answer !== null && typeof answer === "object" && "ok" in answer
-    ? undefined
-    : `${(answer as { error?: string } | undefined)?.error ?? "no answer"}: ${(answer as { message?: string } | undefined)?.message ?? ""}`.trim();
+const shellWord = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+const randomHex = (byteLength: number): string =>
+  Array.from(crypto.getRandomValues(new Uint8Array(byteLength)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
 const digestOf = (text: string) =>
   Effect.promise(async () => {
@@ -56,21 +82,30 @@ const digestOf = (text: string) =>
     return Array.from(bytes.subarray(0, 12), (byte) => byte.toString(16).padStart(2, "0")).join("");
   });
 
+const fsErrorOf = (answer: FsAnswer<unknown>): string | undefined =>
+  "ok" in answer ? undefined : `${answer.error}: ${answer.message}`.trim();
+
+const readBundleError = (cause: unknown) =>
+  new HandoffGit.HandoffGitStepError({
+    step: "bundle",
+    detail: "Could not read the uploaded handoff bundle.",
+    cause,
+  });
+
 /**
- * Copies `bundlePath` (in the Environment DO's State directory) into Workspace `workspaceId` at `stagedPath` in 4 MiB
+ * Copies `bundlePath` (in the Environment DO's State directory) into Workspace `project` at `stagedPath` in 4 MiB
  * chunks, without holding the whole bundle in memory.
  */
 const stageBundle = Effect.fn("t3flare.HandoffGit.stageBundle")(function* (
   fileSystem: FileSystem.FileSystem,
-  workspaceId: string,
+  project: Located,
   bundlePath: string,
   stagedPath: string,
 ) {
-  const rpc = workspaceRpc(workspaceId);
   const writeChunk = (data: Uint8Array, append: boolean) =>
     Effect.tryPromise({
       try: () =>
-        rpc.fs({
+        project.rpc.fs({
           op: "write",
           path: stagedPath,
           data,
@@ -79,18 +114,18 @@ const stageBundle = Effect.fn("t3flare.HandoffGit.stageBundle")(function* (
       catch: (cause) =>
         new HandoffGit.HandoffGitStepError({
           step: "bundle",
-          detail: `Could not transfer handoff bundle to Workspace ${workspaceId}.`,
+          detail: `Could not transfer handoff bundle to Workspace ${project.id}.`,
           cause,
         }),
     }).pipe(
       Effect.flatMap((answer) => {
-        const failure = failureMessage(answer);
+        const failure = fsErrorOf(answer);
         return failure === undefined
           ? Effect.void
           : Effect.fail(
               new HandoffGit.HandoffGitStepError({
                 step: "bundle",
-                detail: `Could not write handoff bundle to Workspace ${workspaceId}: ${failure}`,
+                detail: `Could not write handoff bundle to Workspace ${project.id}: ${failure}`,
               }),
             );
       }),
@@ -98,28 +133,10 @@ const stageBundle = Effect.fn("t3flare.HandoffGit.stageBundle")(function* (
 
   yield* Effect.scoped(
     Effect.gen(function* () {
-      const file = yield* fileSystem.open(bundlePath, { flag: "r" }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new HandoffGit.HandoffGitStepError({
-              step: "bundle",
-              detail: "Could not read the uploaded handoff bundle.",
-              cause,
-            }),
-        ),
-      );
+      const file = yield* fileSystem.open(bundlePath, { flag: "r" }).pipe(Effect.mapError(readBundleError));
       let wrote = false;
       while (true) {
-        const chunk = yield* file.readAlloc(BUNDLE_STAGE_CHUNK_BYTES).pipe(
-          Effect.mapError(
-            (cause) =>
-              new HandoffGit.HandoffGitStepError({
-                step: "bundle",
-                detail: "Could not read the uploaded handoff bundle.",
-                cause,
-              }),
-          ),
-        );
+        const chunk = yield* file.readAlloc(BUNDLE_STAGE_CHUNK_BYTES).pipe(Effect.mapError(readBundleError));
         if (Option.isNone(chunk)) break;
         yield* writeChunk(chunk.value, wrote);
         wrote = true;
@@ -131,11 +148,217 @@ const stageBundle = Effect.fn("t3flare.HandoffGit.stageBundle")(function* (
   );
 });
 
-const removeStagedBundle = (workspaceId: string, stagedPath: string) =>
+const removeStagedBundle = (project: Located, stagedPath: string) =>
   Effect.tryPromise({
-    try: () => workspaceRpc(workspaceId).fs({ op: "remove", path: stagedPath, options: { force: true } }),
+    try: () => project.rpc.fs({ op: "remove", path: stagedPath, options: { force: true } }),
     catch: () => undefined,
   }).pipe(Effect.ignore);
+
+const fsPlatformError = (
+  method: string,
+  path: string,
+  tag: "NotFound" | "BadResource" | "Unknown",
+  description: string,
+) => PlatformError.systemError({ _tag: tag, module: "FileSystem", method, pathOrDescriptor: path, description });
+
+const containerFileInfo = (kind: FileSystem.File.Type): FileSystem.File.Info => ({
+  type: kind,
+  mtime: Option.none(),
+  atime: Option.none(),
+  birthtime: Option.none(),
+  dev: 2n,
+  ino: Option.none(),
+  mode: kind === "Directory" ? 0o755 : 0o644,
+  nlink: Option.some(1n),
+  uid: Option.some(0),
+  gid: Option.some(0),
+  rdev: Option.none(),
+  size: ByteSize.bytes(0),
+  blksize: Option.none(),
+  blocks: Option.none(),
+});
+
+const containerExec = (at: Located, method: string, path: string, script: string, stdin?: string) =>
+  Effect.tryPromise({
+    try: () => at.rpc.exec({ script, cwd: REPO_ROOT, ...(stdin === undefined ? {} : { stdin }) }),
+    catch: (cause) => fsPlatformError(method, path, "Unknown", `t3flare: Workspace ${at.id}: ${String(cause)}`),
+  });
+
+/**
+ * Resolves `path` to the active handoff Worktree Workspace only when it sits strictly below `containerFsWorktreeRoot`
+ * (used for submodule paths and `.git/modules` probes that stay Container-only under `containerOnly.ts`).
+ */
+const containerTargetOf = (path: string) =>
+  Effect.map(HandoffVcsContextRef, (ctx) => {
+    if (ctx.containerFsWorktreeRoot === null) return undefined;
+    const normal = normalize(path);
+    if (!normal.startsWith(`${ctx.containerFsWorktreeRoot}/`)) return undefined;
+    return locate(normal);
+  });
+
+const containerStat = (at: Located, method: string, path: string, follow: boolean) =>
+  containerExec(
+    at,
+    method,
+    path,
+    follow
+      ? `p=${shellWord(at.inner)}; if [ -d "$p" ]; then echo D; elif [ -f "$p" ]; then echo F; elif [ -e "$p" ]; then echo O; else exit 2; fi`
+      : `p=${shellWord(at.inner)}; if [ -L "$p" ]; then echo S; elif [ -d "$p" ]; then echo D; elif [ -f "$p" ]; then echo F; elif [ -e "$p" ]; then echo O; else exit 2; fi`,
+  ).pipe(
+    Effect.flatMap((result) => {
+      if (result.exitCode !== 0) return Effect.fail(fsPlatformError(method, path, "NotFound", "ENOENT"));
+      const code = result.stdout.trim();
+      const type: FileSystem.File.Type =
+        code === "S" ? "SymbolicLink" : code === "D" ? "Directory" : code === "F" ? "File" : "Unknown";
+      return Effect.succeed(containerFileInfo(type));
+    }),
+  );
+
+/**
+ * `FileSystem` wrapper private to `HandoffGit.layer`: routes paths strictly below the new handoff worktree to that
+ * Worktree Workspace's Container disk so submodule checks and `.git/modules` probes see Container-only files.
+ */
+const layerHandoffFileSystem = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.gen(function* () {
+    const base = yield* FileSystem.FileSystem;
+
+    const access: FileSystem.FileSystem["access"] = (path, options) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined
+          ? base.access(path, options)
+          : containerExec(at, "access", path, `test -e ${shellWord(at.inner)}`).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.void
+                  : Effect.fail(fsPlatformError("access", path, "NotFound", "ENOENT")),
+              ),
+            ),
+      );
+
+    const exists: FileSystem.FileSystem["exists"] = (path) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined
+          ? base.exists(path)
+          : containerExec(at, "exists", path, `test -e ${shellWord(at.inner)}`).pipe(
+              Effect.map((result) => result.exitCode === 0),
+              Effect.orElseSucceed(() => false),
+            ),
+      );
+
+    const lstat: FileSystem.FileSystem["lstat"] = (path) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined ? base.lstat(path) : containerStat(at, "lstat", path, false),
+      );
+
+    const stat: FileSystem.FileSystem["stat"] = (path) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined ? base.stat(path) : containerStat(at, "stat", path, true),
+      );
+
+    const realPath: FileSystem.FileSystem["realPath"] = (path) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined
+          ? base.realPath(path)
+          : containerExec(at, "realPath", path, `realpath ${shellWord(at.inner)}`).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.succeed(fromWorkspace(at.id, result.stdout.trim()))
+                  : Effect.fail(
+                      fsPlatformError("realPath", path, "NotFound", result.stderr.trim() || "realpath failed"),
+                    ),
+              ),
+            ),
+      );
+
+    const readDirectory: FileSystem.FileSystem["readDirectory"] = (path, options) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined || options?.recursive === true
+          ? base.readDirectory(path, options)
+          : containerExec(at, "readDirectory", path, `ls -A1 ${shellWord(at.inner)}`).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.succeed(result.stdout.split("\n").filter((entry) => entry !== ""))
+                  : Effect.fail(
+                      fsPlatformError("readDirectory", path, "NotFound", result.stderr.trim() || "readdir failed"),
+                    ),
+              ),
+            ),
+      );
+
+    const makeDirectory: FileSystem.FileSystem["makeDirectory"] = (path, options) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined
+          ? base.makeDirectory(path, options)
+          : containerExec(
+              at,
+              "makeDirectory",
+              path,
+              `mkdir ${options?.recursive === true ? "-p " : ""}-- ${shellWord(at.inner)}`,
+            ).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.void
+                  : Effect.fail(
+                      fsPlatformError("makeDirectory", path, "BadResource", result.stderr.trim() || "mkdir failed"),
+                    ),
+              ),
+            ),
+      );
+
+    const writeFileString: FileSystem.FileSystem["writeFileString"] = (path, data, options) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined
+          ? base.writeFileString(path, data, options)
+          : containerExec(
+              at,
+              "writeFileString",
+              path,
+              `mkdir -p -- "$(dirname ${shellWord(at.inner)})" && cat > ${shellWord(at.inner)}`,
+              data,
+            ).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.void
+                  : Effect.fail(
+                      fsPlatformError("writeFileString", path, "BadResource", result.stderr.trim() || "write failed"),
+                    ),
+              ),
+            ),
+      );
+
+    const remove: FileSystem.FileSystem["remove"] = (path, options) =>
+      Effect.flatMap(containerTargetOf(path), (at) =>
+        at === undefined
+          ? base.remove(path, options)
+          : containerExec(
+              at,
+              "remove",
+              path,
+              `rm ${options?.recursive === true ? "-r " : ""}${options?.force === true ? "-f " : ""}-- ${shellWord(at.inner)}`,
+            ).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 0
+                  ? Effect.void
+                  : Effect.fail(fsPlatformError("remove", path, "BadResource", result.stderr.trim() || "rm failed")),
+              ),
+            ),
+      );
+
+    return FileSystem.FileSystem.of({
+      ...base,
+      access,
+      exists,
+      lstat,
+      stat,
+      realPath,
+      readDirectory,
+      makeDirectory,
+      writeFileString,
+      remove,
+    });
+  }),
+);
 
 /** Wraps `VcsProcess` so git calls inside a scoped handoff carry the router's internal start/extra-refs flags. */
 const layerHandoffVcsProcess = Layer.effect(
@@ -145,7 +368,12 @@ const layerHandoffVcsProcess = Layer.effect(
     return VcsProcess.VcsProcess.of({
       run: Effect.fn("t3flare.HandoffGit.vcsRun")(function* (input) {
         const ctx = yield* HandoffVcsContextRef;
-        if (!ctx.startContainer && ctx.worktreeExtraRefs.length === 0) {
+        if (
+          !ctx.startContainer &&
+          ctx.worktreeExtraRefs.length === 0 &&
+          ctx.worktreeCarryBranches.length === 0 &&
+          !ctx.purgeWorktreeOnRemove
+        ) {
           return yield* base.run(input);
         }
         return yield* base.run({
@@ -156,6 +384,10 @@ const layerHandoffVcsProcess = Layer.effect(
             ...(ctx.worktreeExtraRefs.length > 0
               ? { [WORKTREE_EXTRA_REFS_ENV]: JSON.stringify(ctx.worktreeExtraRefs) }
               : {}),
+            ...(ctx.worktreeCarryBranches.length > 0
+              ? { [WORKTREE_CARRY_BRANCHES_ENV]: JSON.stringify(ctx.worktreeCarryBranches) }
+              : {}),
+            ...(ctx.purgeWorktreeOnRemove ? { [WORKTREE_PURGE_ON_REMOVE_ENV]: "1" } : {}),
           },
         });
       }),
@@ -163,46 +395,30 @@ const layerHandoffVcsProcess = Layer.effect(
   }),
 );
 
-/** t3's `HandoffGit`, adapted for the Cloud Environment's Workspaces and separated Container storage. */
+/** t3's `HandoffGit`, adapted for remote handoff import into the Cloud Environment's Workspaces. */
 export const layerCloudHandoffGit = Layer.effect(
   HandoffGit.HandoffGit,
   Effect.gen(function* () {
     const stock = yield* HandoffGit.HandoffGit;
     const fileSystem = yield* FileSystem.FileSystem;
 
-    const canPack: HandoffGit.HandoffGit["Service"]["canPack"] = Effect.fn("t3flare.HandoffGit.canPack")(
-      function* (cwd) {
-        const ws = toWorkspace(cwd);
-        if (ws === null) return yield* stock.canPack(cwd);
-        const head = yield* Effect.tryPromise({
-          try: () => workspaceRpc(ws.id).worktreeHead(),
-          catch: () => ({ head: null, branch: null }),
-        }).pipe(Effect.orElseSucceed(() => ({ head: null, branch: null })));
-        return head.head !== null;
-      },
-    );
-
-    const pack: HandoffGit.HandoffGit["Service"]["pack"] = (input) =>
-      stock.pack(input).pipe(
-        Effect.provideService(HandoffVcsContextRef, {
-          startContainer: true,
-          worktreeExtraRefs: [],
-        }),
-      );
-
     const apply: HandoffGit.HandoffGit["Service"]["apply"] = Effect.fn("t3flare.HandoffGit.apply")(function* (input) {
-      const project = toWorkspace(input.repoRoot);
-      if (project === null) return yield* stock.apply(input);
+      // Only touch a listed, resolving Workspace DO (`locate`); unlisted/tombstoned paths fall through to stock
+      // (which hits `processRouter`'s `no-workspace` error without instantiating any DO).
+      const project = locate(normalize(input.repoRoot));
+      if (project === undefined) return yield* stock.apply(input);
 
       const extraRefs = [handoffRef(input.handoffId, "snapshot"), handoffRef(input.handoffId, "index")];
-      const needsStage = !isUnderW(input.bundlePath) && !input.bundlePath.startsWith("/workspace/");
+      const carryBranches = input.extras ?? [];
+      const needsStage = toWorkspace(input.bundlePath)?.id !== project.id;
       const stagedPath = needsStage
-        ? `${HARNESS_ROOT}/tmp/handoff-${yield* digestOf(`${input.handoffId}\0${input.bundlePath}`)}.bundle`
+        ? `${HARNESS_ROOT}/tmp/handoff-${yield* digestOf(`${input.handoffId}\0${input.bundlePath}`)}-${randomHex(6)}.bundle`
         : input.bundlePath;
 
+      const worktreeRoot = normalize(input.worktreePath);
       const runApply = Effect.gen(function* () {
         if (needsStage) {
-          yield* stageBundle(fileSystem, project.id, input.bundlePath, stagedPath);
+          yield* stageBundle(fileSystem, project, input.bundlePath, stagedPath);
         }
         const applied = yield* stock.apply({
           ...input,
@@ -214,6 +430,9 @@ export const layerCloudHandoffGit = Layer.effect(
             Effect.provideService(HandoffVcsContextRef, {
               startContainer: true,
               worktreeExtraRefs: [],
+              worktreeCarryBranches: [],
+              purgeWorktreeOnRemove: true,
+              containerFsWorktreeRoot: null,
             }),
           ),
         };
@@ -221,12 +440,48 @@ export const layerCloudHandoffGit = Layer.effect(
         Effect.provideService(HandoffVcsContextRef, {
           startContainer: true,
           worktreeExtraRefs: extraRefs,
+          worktreeCarryBranches: carryBranches,
+          purgeWorktreeOnRemove: true,
+          containerFsWorktreeRoot: worktreeRoot,
         }),
       );
 
-      return yield* needsStage ? runApply.pipe(Effect.ensuring(removeStagedBundle(project.id, stagedPath))) : runApply;
+      return yield* needsStage ? runApply.pipe(Effect.ensuring(removeStagedBundle(project, stagedPath))) : runApply;
     });
 
-    return HandoffGit.HandoffGit.of({ canPack, pack, apply });
+    return HandoffGit.HandoffGit.of({
+      canPack: stock.canPack,
+      pack: stock.pack,
+      apply,
+    });
   }),
-).pipe(Layer.provide(HandoffGit.layer.pipe(Layer.provide(layerHandoffVcsProcess))));
+).pipe(
+  Layer.provide(HandoffGit.layer.pipe(Layer.provide(Layer.merge(layerHandoffVcsProcess, layerHandoffFileSystem)))),
+);
+
+/** Whether `path` names a Worktree Workspace root whose registry row is `tombstoned` or `deleting`. */
+const isOccupiedNonResolvingWorktree = (path: string): boolean => {
+  const target = toWorkspace(path);
+  if (target === null || target.inner !== REPO_ROOT || !target.id.startsWith(".wt/")) return false;
+  const row = environmentServices().workspaces.get(target.id);
+  return row !== undefined && (row.state === "tombstoned" || row.state === "deleting");
+};
+
+/**
+ * `FileSystem` wrapper private to `HandoffImport.layer`: reports tombstoned/deleting Worktree Workspace roots as
+ * existing so `HandoffImport.applyBundle` avoids colliding with a Tombstone and suffixes `-${handoffId.slice(0, 8)}`.
+ */
+const layerHandoffImportFileSystem = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.gen(function* () {
+    const base = yield* FileSystem.FileSystem;
+    return FileSystem.FileSystem.of({
+      ...base,
+      access: (path, options) => (isOccupiedNonResolvingWorktree(path) ? Effect.void : base.access(path, options)),
+      exists: (path) => (isOccupiedNonResolvingWorktree(path) ? Effect.succeed(true) : base.exists(path)),
+    });
+  }),
+);
+
+/** t3's `HandoffImport` with Tombstone-aware worktree path collision avoidance. */
+export const layerCloudHandoffImport = HandoffImport.layer.pipe(Layer.provide(layerHandoffImportFileSystem));

@@ -2833,6 +2833,7 @@ export class WorkspaceDO extends ContainerHost {
     readonly config: ReadonlyArray<string>;
     readonly detach?: boolean;
     readonly noCheckout?: boolean;
+    readonly carryBranches?: ReadonlyArray<{ readonly branch: string; readonly commit: string }>;
     /** The clone time limit (`cloneMinutes`), carried by the Environment DO. */
     readonly timeoutMs?: number;
   }): Promise<{ readonly ok: boolean; readonly head?: string; readonly error?: string }> {
@@ -2850,6 +2851,7 @@ export class WorkspaceDO extends ContainerHost {
       config: input.config,
       ...(input.detach === undefined ? {} : { detach: input.detach }),
       ...(input.noCheckout === undefined ? {} : { noCheckout: input.noCheckout }),
+      ...(input.carryBranches === undefined ? {} : { carryBranches: input.carryBranches }),
     });
     try {
       const result = await this.exec({ script, cwd: REPO_ROOT, ...cloneLimit(input.timeoutMs, "worktree checkout") });
@@ -2866,8 +2868,9 @@ export class WorkspaceDO extends ContainerHost {
             .catch(() => undefined),
         );
       }
-      // The checkout's own `.gitmodules` now says which paths are submodules.
-      this.ctx.storage.kv.delete(SUBMODULE_HINT_KEY);
+      // The checkout's own `.gitmodules` now says which paths are submodules (keep the hint when `--no-checkout`
+      // deferred writing `.gitmodules` until the caller's checkout runs).
+      if (input.noCheckout !== true) this.ctx.storage.kv.delete(SUBMODULE_HINT_KEY);
       return { ok: true, head };
     } catch (error) {
       return { ok: false, error: describeFailure(error) };

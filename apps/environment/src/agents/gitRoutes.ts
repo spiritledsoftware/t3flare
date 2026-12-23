@@ -1,6 +1,6 @@
 // The rules of the Environment's process router (step 2a plan, section 2), kept pure for tests: which `git` argv may
 // start a Workspace's Container, how t3's clone becomes a Workspace, and how paths cross into a Workspace.
-import { REPO_ROOT, normalize, toWorkspace } from "@t3flare/workspace-client";
+import { isFullRefName, REPO_ROOT, normalize, toWorkspace } from "@t3flare/workspace-client";
 
 /** git's global options that take a value as the next word (`git -C <dir> …`, `git -c k=v …`). */
 const GLOBAL_WITH_VALUE = new Set([
@@ -393,14 +393,52 @@ export const worktreeExtraRefsOf = (env: Readonly<Record<string, unknown>> | und
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is string => typeof entry === "string" && isFullRefName(entry));
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Internal router env marker listing branch refs (`{ branch, commit }` JSON array, e.g. thread handoff's moved
+ * subagent branches) to bundle into and create in the new Worktree Workspace. Never forwarded into the Container.
+ */
+export const WORKTREE_CARRY_BRANCHES_ENV = "T3FLARE_WORKTREE_CARRY_BRANCHES";
+
+const COMMIT_OBJECT_ID = /^[0-9a-f]{40,64}$/;
+
+/** Validated `{ branch, commit }` entries from `WORKTREE_CARRY_BRANCHES_ENV`. */
+export const worktreeCarryBranchesOf = (
+  env: Readonly<Record<string, unknown>> | undefined,
+): ReadonlyArray<{ readonly branch: string; readonly commit: string }> => {
+  const raw = env?.[WORKTREE_CARRY_BRANCHES_ENV];
+  if (typeof raw !== "string" || raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
     return parsed.filter(
-      (entry): entry is string =>
-        typeof entry === "string" && /^refs\/[A-Za-z0-9._/-]+$/.test(entry) && !entry.includes(".."),
+      (entry): entry is { readonly branch: string; readonly commit: string } =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof (entry as { branch?: unknown }).branch === "string" &&
+        typeof (entry as { commit?: unknown }).commit === "string" &&
+        isFullRefName(`refs/heads/${(entry as { branch: string }).branch}`) &&
+        COMMIT_OBJECT_ID.test((entry as { commit: string }).commit),
     );
   } catch {
     return [];
   }
 };
+
+/**
+ * Internal router env marker for transactional rollback removals (such as `HandoffGit.apply`'s undo): purges a failed
+ * Worktree Workspace instead of tombstoning its uncommitted checkout. Never forwarded into the Container.
+ */
+export const WORKTREE_PURGE_ON_REMOVE_ENV = "T3FLARE_WORKTREE_PURGE_ON_REMOVE";
+
+/** Whether `env` marks a `git worktree remove` as a rollback that should purge instead of tombstoning. */
+export const worktreePurgeOnRemoveOf = (env: Readonly<Record<string, unknown>> | undefined): boolean =>
+  env?.[WORKTREE_PURGE_ON_REMOVE_ENV] === "1";
 
 /**
  * Where a project's worktree may go: `/w/.wt/<the cwd's project dir>/<one segment>` (t3 builds it from the basename of

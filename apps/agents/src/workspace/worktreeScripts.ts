@@ -1,11 +1,11 @@
 // The scripts that make a worktree Workspace (step 2b, plan section 3.2), kept pure so Node tests run them on real git:
 // a clone without checkout in the worktree's Container (its tips answered), a bundle of what that clone lacks in the
 // project's Container, and the checkout in the worktree's. Paths are parameters (the DO passes `/workspace/repo`).
+import { isFullRefName } from "@t3flare/workspace-client";
+
 import { shellWord } from "./checkpointScripts.ts";
 
 const isObjectId = (value: string) => /^[0-9a-f]{40,64}$/.test(value);
-/** Safe full ref name with no shell metacharacters, glob chars, whitespace, or `..`. */
-const isFullRefName = (value: string) => /^refs\/[A-Za-z0-9._/-]+$/.test(value) && !value.includes("..");
 
 /** In the worktree's Container: a fresh repo (clone without checkout, or `git init` with no remote); prints `TIPS` then its tips. */
 export const worktreeCloneScript = (input: {
@@ -56,23 +56,26 @@ export const worktreeBundleScript = (input: {
     'tmp_ref=""',
     'cleanup() { [ -n "$tmp_ref" ] && git update-ref -d "$tmp_ref" 2>/dev/null || true; }',
     "trap cleanup EXIT",
+    "trap 'cleanup; exit 130' INT",
+    "trap 'cleanup; exit 143' TERM",
     `ref=${shellWord(input.ref)}`,
     `commit=$(git rev-parse --verify --quiet "$ref^{commit}") || { echo "fatal: invalid reference: $ref" >&2; exit 128; }`,
     `mkdir -p "$(dirname ${bundle})" && rm -f ${bundle}`,
     `tips=${shellWord(input.tips.filter(isObjectId).join(" "))}`,
-    `exclude=""`,
-    `for tip in $tips; do git cat-file -e "$tip^{commit}" 2>/dev/null && exclude="$exclude ^$tip"; done`,
-    `is_branch=0; git rev-parse --verify --quiet "refs/heads/$ref" >/dev/null && is_branch=1`,
+    "exclude=()",
+    `for tip in $tips; do git cat-file -e "$tip^{commit}" 2>/dev/null && exclude+=("^$tip"); done`,
+    `is_branch=0; git show-ref --verify --quiet "refs/heads/$ref" && is_branch=1`,
     `have=0; for tip in $tips; do git merge-base --is-ancestor "$commit" "$tip" 2>/dev/null && have=1 && break; done`,
-    `refs=""`,
+    "refs=()",
     `if [ $have = 0 ]; then`,
-    `  if [ $is_branch = 1 ]; then refs="refs/heads/$ref";`,
-    `  else tmp_ref="refs/t3flare/wt-seed-$$"; git update-ref "$tmp_ref" "$commit" || exit 128; refs="$tmp_ref"; fi`,
+    `  if [ $is_branch = 1 ]; then refs+=("refs/heads/$ref");`,
+    `  else tmp_ref="refs/t3flare/wt-seed-$$"; git update-ref "$tmp_ref" "$commit" || exit 128; refs+=("$tmp_ref"); fi`,
     `fi`,
     ...extras.map(
-      (extra) => `git rev-parse --verify --quiet ${shellWord(`${extra}^{commit}`)} >/dev/null && refs="$refs ${extra}"`,
+      (extra) =>
+        `git rev-parse --verify --quiet ${shellWord(`${extra}^{commit}`)} >/dev/null && refs+=(${shellWord(extra)})`,
     ),
-    `if [ -n "$refs" ]; then git bundle create --quiet ${bundle} $refs $exclude 2>/dev/null || git bundle create --quiet ${bundle} $refs >&2 || exit 128; fi`,
+    `if [ \${#refs[@]} -gt 0 ]; then git bundle create --quiet ${bundle} "\${refs[@]}" "\${exclude[@]}" 2>/dev/null || git bundle create --quiet ${bundle} "\${refs[@]}" >&2 || exit 128; fi`,
     `echo "COMMIT $commit"`,
     `[ -f ${bundle} ] && echo "BUNDLE"`,
     `if [ $is_branch = 1 ]; then git config --get-regexp "^branch\\.$(printf '%s' "$ref" | sed 's/[.[\\*^$]/\\\\&/g')\\." | sed 's/^/CONFIG /'; fi`,
@@ -104,9 +107,13 @@ export const worktreeFinishScript = (input: {
   readonly config: ReadonlyArray<string>;
   readonly detach?: boolean;
   readonly noCheckout?: boolean;
+  readonly carryBranches?: ReadonlyArray<{ readonly branch: string; readonly commit: string }>;
 }): string => {
   if (!isObjectId(input.commit)) throw new Error(`t3flare: not a commit: ${input.commit}`);
-  const gitPrefix = input.noCheckout === true ? "git -c core.hooksPath=/dev/null" : "git";
+  const gitPrefix =
+    input.noCheckout === true
+      ? "git -c core.hooksPath=/dev/null -c hook.reference-transaction.enabled=false -c hook.post-checkout.enabled=false"
+      : "git";
   const config =
     input.detach === true
       ? []
@@ -127,6 +134,9 @@ export const worktreeFinishScript = (input: {
       : input.detach === true
         ? [`git checkout --quiet --detach ${input.commit}`]
         : [`git checkout --quiet -B ${shellWord(input.ref)} ${input.commit}`];
+  const carried = (input.carryBranches ?? [])
+    .filter(({ branch, commit }) => isFullRefName(`refs/heads/${branch}`) && isObjectId(commit))
+    .map(({ branch, commit }) => `${gitPrefix} update-ref ${shellWord(`refs/heads/${branch}`)} ${commit}`);
   return [
     "set -eu",
     ...(input.bundle === null
@@ -136,6 +146,7 @@ export const worktreeFinishScript = (input: {
           `rm -f ${shellWord(input.bundle)}`,
         ]),
     ...headSetup,
+    ...carried,
     `git for-each-ref --format='%(refname)' refs/t3flare/seed | while read -r seed; do ${gitPrefix} update-ref -d "$seed"; done`,
     ...config,
     "git rev-parse HEAD",
