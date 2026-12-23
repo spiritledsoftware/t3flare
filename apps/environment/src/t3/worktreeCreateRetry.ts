@@ -1,10 +1,11 @@
 // @effect-diagnostics globalConsole:off
 // Bounded retry with exponential backoff for transient cloud failures during `GitVcsDriver.createWorktree` and
-// `GitVcsDriver.createBranch`: Durable Object code-update resets, Container reconnects, and t3's 30 s default git
-// timeout when a cold project Container is still booting. Layered over stock `GitVcsDriver` (ADR-0001) so `t3code`
-// stays unmodified. Retries are idempotent: before retrying (and on `branch_already_exists` after an earlier transient
-// failure), a branch left behind at the exact start commit and not checked out in any worktree is removed so the next
-// attempt recreates it cleanly without touching any pre-existing user branch.
+// `GitVcsDriver.createBranch`: Durable Object code-update resets, Container/computer transport reconnects, and t3's
+// 30 s default git timeout when a cold project Container is still booting. Layered over stock `GitVcsDriver`
+// (ADR-0001) so `t3code` stays unmodified. Retries are idempotent and fail closed: before attempt 1 a live git probe
+// confirms whether `newBranch` was absent; recovery deletes an orphaned branch only when we know this call created (or
+// could have created) it, it still points at `startPoint`, and live `worktree list --porcelain` confirms no worktree
+// has it checked out — never touching any pre-existing branch belonging to the Owner.
 import type { GitCommandError } from "@t3tools/contracts";
 import { startRefusal } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
@@ -12,7 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as GitVcsDriver from "t3/src/vcs/GitVcsDriver.ts";
 
-import { parseWorktreeList } from "../agents/gitRoutes.ts";
+import { GIT_START_CONTAINER_ENV, parseWorktreeList } from "../agents/gitRoutes.ts";
 
 /**
  * Maximum attempts for `GitVcsDriver.createWorktree` and `GitVcsDriver.createBranch` when a transient cloud failure
@@ -41,6 +42,9 @@ const MAX_CAUSE_DEPTH = 10;
 /** t3's message for a git command that ran out of time (`GitVcsDriverCore.ts` `executeRaw`, fingerprinted U114). */
 const T3_TIMED_OUT = "Git command timed out.";
 
+/** Router env marker ensuring pre-flight and recovery git probes query the live Container, never stale/stopped cache. */
+const LIVE_GIT_ENV: Readonly<Record<string, string>> = { [GIT_START_CONTAINER_ENV]: "1" };
+
 /** Permanent cloud/router errors that must never be retried even if their wording mentions a Container or Workspace. */
 const PERMANENT_PATTERNS: ReadonlyArray<RegExp> = [
   /this Workspace was deleted/i,
@@ -52,13 +56,24 @@ const PERMANENT_PATTERNS: ReadonlyArray<RegExp> = [
   /ContainerBackend\([^)]*\)\s*\[stage=auth\]/i,
 ];
 
-/** Transient Cloudflare Durable Object, Container transport, and timeout signatures safe to retry. */
+/** Transient Cloudflare Durable Object, `@cloudflare/computer`, capnweb RPC, Container, and timeout signatures. */
 const TRANSIENT_PATTERNS: ReadonlyArray<RegExp> = [
   /Durable Object (?:reset|was reset|is overloaded|restarted)/i,
   /Durable Object(?:'s)? isolate exceeded/i,
   /Network connection lost/i,
   /The RPC receiver\b.*\bdisconnected/i,
   /cannot resolve\b.*\bDurable Object/i,
+  /\bWorkspacePreDispatchTransportError\b/,
+  /\bWorkspaceTransportError\b/,
+  /shell\.exec transport failed/i,
+  /RPC session was shut down/i,
+  /RPC was canceled/i,
+  /RPC stub after it has been disposed/i,
+  /WebSocket is not open/i,
+  /WebSocket closed/i,
+  /container exited/i,
+  /connection refused/i,
+  /sync: peer withdrew pack transport mid-operation/i,
   /ContainerBackend\([^)]*\)(?:: connect failed at stage=(?!auth\b)| \[stage=(?:connect|health|ws)\])/i,
   /the Container did not answer within\b/i,
   /computerd connect timed out/i,
@@ -85,10 +100,19 @@ const collectErrorTexts = (error: GitCommandError): ReadonlyArray<string> => {
     if (typeof current !== "object" || visited.has(current)) continue;
     visited.add(current);
     if (current instanceof Error) {
+      if (current.name.length > 0 && current.name !== "Error") texts.push(current.name);
       texts.push(current.message);
       if (current.cause !== undefined) queue.push({ value: current.cause, depth: next.depth + 1 });
     }
     const record = current as Record<string, unknown>;
+    if (
+      typeof record.name === "string" &&
+      !(current instanceof Error) &&
+      record.name.length > 0 &&
+      record.name !== "Error"
+    ) {
+      texts.push(record.name);
+    }
     if (typeof record.description === "string") texts.push(record.description);
     if (typeof record.message === "string" && !(current instanceof Error)) texts.push(record.message);
     if (record.reason !== undefined) queue.push({ value: record.reason, depth: next.depth + 1 });
@@ -100,9 +124,10 @@ const collectErrorTexts = (error: GitCommandError): ReadonlyArray<string> => {
 };
 
 /**
- * Whether `error` is a transient cloud failure (Durable Object reset/overload, Container connect/reconnect failure, or
- * git command timeout) that may succeed on retry. Semantic git failures (`error.reason`), Container budget/closed-gate
- * refusals (`startRefusal`), and permanent Workspace refusals always return `false`.
+ * Whether `error` is a transient cloud failure (Durable Object reset/overload, `@cloudflare/computer` / capnweb
+ * disconnect, Container connect/reconnect failure, or git command timeout) that may succeed on retry. Semantic git
+ * failures (`error.reason`), Container budget/closed-gate refusals (`startRefusal`), and permanent Workspace refusals
+ * always return `false`.
  */
 export const isTransientWorktreeCreateError = (error: GitCommandError): boolean => {
   if (error.reason !== undefined) return false;
@@ -124,9 +149,65 @@ export const worktreeCreateRetryDelayMs = (
 ): number => Math.min(baseDelayMs * 2 ** Math.max(0, retryIndex - 1), maxDelayMs);
 
 /**
- * Removes a partially created local branch `branchName` left behind by an earlier transiently failed attempt, ONLY when
- * it resolves to the exact same commit as `startPoint` and is not checked out in any worktree (including Worktree
- * Workspaces listed by `git worktree list --porcelain`). Returns `true` iff the orphaned branch was deleted.
+ * Whether `operation` is at or after branch creation in `createWorktree` / `createBranch` (excluding earlier
+ * read-only pre-probes such as `checkRoot`, `checkTracked`, `capabilities`, `readConfigValue`, and
+ * `resolveBranchName.*`).
+ */
+const operationReachedBranchCreation = (operation: string): boolean =>
+  operation === "GitVcsDriver.createWorktree" ||
+  operation === "GitVcsDriver.createBranch" ||
+  operation.startsWith("GitVcsDriver.createWorktree.createBranch") ||
+  operation.startsWith("GitVcsDriver.createBranch.") ||
+  operation === "GitVcsDriver.createWorktree.sparseCheckout" ||
+  operation === "GitVcsDriver.createWorktree.checkout";
+
+/**
+ * Probes live git before attempt 1 to confirm whether `refs/heads/${branchName}` is absent. Fails closed (`false`) on
+ * any error, Container refusal, or unexpected exit code so recovery never deletes a pre-existing branch.
+ */
+const probeBranchAbsent = Effect.fn("t3flare.worktreeCreateRetry.probeBranchAbsent")(function* (
+  stock: GitVcsDriver.GitVcsDriver["Service"],
+  cwd: string,
+  branchName: string,
+) {
+  const result = yield* stock
+    .execute({
+      operation: "t3flare.worktreeCreateRetry.probeBranchAbsent",
+      cwd,
+      args: ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`],
+      env: LIVE_GIT_ENV,
+      allowNonZeroExit: true,
+    })
+    .pipe(Effect.option);
+  if (Option.isNone(result)) return false;
+  // `git show-ref --verify --quiet <ref>` exits 0 when the ref exists and 1 when it does not; 128 means failure.
+  return result.value.exitCode === 1;
+});
+
+/** Resolves `revision^{commit}` against live git (never stale/stopped cache); returns `null` on missing or error. */
+const resolveLiveCommit = Effect.fn("t3flare.worktreeCreateRetry.resolveLiveCommit")(function* (
+  stock: GitVcsDriver.GitVcsDriver["Service"],
+  cwd: string,
+  revision: string,
+) {
+  const result = yield* stock
+    .execute({
+      operation: "t3flare.worktreeCreateRetry.resolveCommit",
+      cwd,
+      args: ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`],
+      env: LIVE_GIT_ENV,
+      allowNonZeroExit: true,
+    })
+    .pipe(Effect.option);
+  if (Option.isNone(result) || result.value.exitCode !== 0) return null;
+  const sha = result.value.stdout.trim();
+  return sha.length > 0 ? sha : null;
+});
+
+/**
+ * Removes a partially created local branch `branchName` left behind by an earlier transiently failed attempt, ONLY
+ * when live git confirms it resolves to the exact same commit as `startPoint` and live `git worktree list --porcelain`
+ * returns at least one worktree entry with none holding `refs/heads/${branchName}`. Returns `true` iff deleted.
  */
 const cleanupPartialBranch = Effect.fn("t3flare.worktreeCreateRetry.cleanupPartialBranch")(function* (
   stock: GitVcsDriver.GitVcsDriver["Service"],
@@ -134,24 +215,30 @@ const cleanupPartialBranch = Effect.fn("t3flare.worktreeCreateRetry.cleanupParti
   branchName: string,
   startPoint: string,
 ) {
-  const existing = yield* stock.resolveCommit({ cwd, revision: `refs/heads/${branchName}` }).pipe(Effect.option);
-  if (Option.isNone(existing)) return false;
+  const existingSha = yield* resolveLiveCommit(stock, cwd, `refs/heads/${branchName}`);
+  if (existingSha === null) return false;
 
   const resolvedStart = startPoint === "-" ? "@{-1}" : startPoint;
-  const target = yield* stock.resolveCommit({ cwd, revision: resolvedStart }).pipe(Effect.option);
-  if (Option.isNone(target) || existing.value.commitSha !== target.value.commitSha) return false;
+  const targetSha = yield* resolveLiveCommit(stock, cwd, resolvedStart);
+  if (targetSha === null || existingSha !== targetSha) return false;
 
   const worktreeList = yield* stock
     .execute({
       operation: "t3flare.worktreeCreateRetry.listWorktrees",
       cwd,
       args: ["worktree", "list", "--porcelain"],
+      env: LIVE_GIT_ENV,
+      allowNonZeroExit: true,
     })
     .pipe(Effect.option);
-  if (Option.isNone(worktreeList)) return false;
+  if (Option.isNone(worktreeList) || worktreeList.value.exitCode !== 0) return false;
+
+  const entries = parseWorktreeList(worktreeList.value.stdout, false);
+  // Fail closed when `worktree list --porcelain` yields no entries: a valid repo always lists at least its main entry.
+  if (entries.length === 0) return false;
 
   const fullRef = `refs/heads/${branchName}`;
-  if (parseWorktreeList(worktreeList.value.stdout, false).some((entry) => entry.branch === fullRef)) return false;
+  if (entries.some((entry) => entry.branch === fullRef)) return false;
 
   return yield* stock.deleteLocalBranch({ cwd, refName: branchName, force: true }).pipe(
     Effect.as(true),
@@ -168,8 +255,8 @@ export interface WorktreeCreateRetryOptions {
 
 /**
  * Wraps `stock` so `createWorktree` and `createBranch` retry boundedly with exponential backoff on transient cloud
- * failures (Durable Object resets, Container reconnects, and git timeouts) and idempotently recover from branches left
- * behind by transiently interrupted attempts.
+ * failures (Durable Object resets, Container/computer reconnects, and git timeouts) and idempotently recover from
+ * branches left behind by transiently interrupted attempts.
  */
 export const withWorktreeCreateRetry = (
   stock: GitVcsDriver.GitVcsDriver["Service"],
@@ -185,13 +272,17 @@ export const withWorktreeCreateRetry = (
     readonly newBranch: string | undefined;
     readonly startPoint: string;
     readonly isClaimed?: () => boolean;
+    readonly didCreateBranch?: () => boolean;
     readonly attemptRun: () => Effect.Effect<A, GitCommandError>;
   }) =>
     Effect.gen(function* () {
+      const branchAbsentBeforeStart =
+        params.newBranch !== undefined ? yield* probeBranchAbsent(stock, params.cwd, params.newBranch) : false;
       let hadTransientFailure = false;
+      let mayHaveCreatedBranch = false;
 
       for (let attempt = 1; ; attempt++) {
-        if (attempt > 1 && params.newBranch !== undefined) {
+        if (attempt > 1 && params.newBranch !== undefined && (mayHaveCreatedBranch || params.didCreateBranch?.())) {
           yield* cleanupPartialBranch(stock, params.cwd, params.newBranch, params.startPoint);
         }
 
@@ -202,15 +293,25 @@ export const withWorktreeCreateRetry = (
         if (params.isClaimed?.() === true) return yield* Effect.fail(error);
 
         const transient = isTransientWorktreeCreateError(error);
-        if (transient) hadTransientFailure = true;
+        if (transient) {
+          hadTransientFailure = true;
+          if (
+            params.didCreateBranch?.() === true ||
+            (branchAbsentBeforeStart && operationReachedBranchCreation(error.operation))
+          ) {
+            mayHaveCreatedBranch = true;
+          }
+        }
 
-        // If an earlier attempt failed transiently after creating `newBranch` (or while it was still in flight on the
-        // Container), the next attempt can hit `branch_already_exists` even when the pre-attempt check missed it.
-        // Recover only if `cleanupPartialBranch` confirms the branch matches `startPoint` and is not checked out.
+        // If an earlier attempt failed transiently at/after branch creation (or after `onBranchCreated` fired), the
+        // next attempt can observe `branch_already_exists` if the in-flight branch write landed after the pre-attempt
+        // check. Only attempt cleanup when we know the branch did not pre-exist (or we created it) and it still
+        // matches `startPoint` without being checked out in any worktree.
         let recoveredPartialBranch = false;
         if (
           !transient &&
           hadTransientFailure &&
+          (mayHaveCreatedBranch || params.didCreateBranch?.() === true) &&
           error.reason === "branch_already_exists" &&
           params.newBranch !== undefined &&
           attempt < maxAttempts
@@ -254,30 +355,41 @@ export const withWorktreeCreateRetry = (
 
   return {
     ...stock,
-    createWorktree: (input, options) => {
-      let claimed = false;
-      const wrappedOptions: GitVcsDriver.CreateWorktreeOptions = {
-        ...options,
-        progress: {
-          ...options?.progress,
-          onWorktreeClaimed: (worktreePath) =>
-            (options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void).pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  claimed = true;
-                }),
+    createWorktree: (input, options) =>
+      Effect.suspend(() => {
+        let claimed = false;
+        let branchCreatedByUs = false;
+        const wrappedOptions: GitVcsDriver.CreateWorktreeOptions = {
+          ...options,
+          progress: {
+            ...options?.progress,
+            onBranchCreated: () =>
+              (options?.progress?.onBranchCreated?.() ?? Effect.void).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    branchCreatedByUs = true;
+                  }),
+                ),
               ),
-            ),
-        },
-      };
-      return runWithRetry({
-        cwd: input.cwd,
-        newBranch: input.newRefName,
-        startPoint: input.refName,
-        isClaimed: () => claimed,
-        attemptRun: () => stock.createWorktree(input, wrappedOptions),
-      });
-    },
+            onWorktreeClaimed: (worktreePath) =>
+              (options?.progress?.onWorktreeClaimed?.(worktreePath) ?? Effect.void).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    claimed = true;
+                  }),
+                ),
+              ),
+          },
+        };
+        return runWithRetry({
+          cwd: input.cwd,
+          newBranch: input.newRefName,
+          startPoint: input.refName,
+          isClaimed: () => claimed,
+          didCreateBranch: () => branchCreatedByUs,
+          attemptRun: () => stock.createWorktree(input, wrappedOptions),
+        });
+      }),
     createBranch: (input) =>
       runWithRetry({
         cwd: input.cwd,

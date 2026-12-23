@@ -1,24 +1,29 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // Transient retry/backoff and idempotent recovery for `GitVcsDriver.createWorktree` and `createBranch`:
-// proves against real `GitVcsDriver.layer`, `ProcessRouter.layer`, and real git repos that DO resets,
-// Container reconnects, and 30 s git timeouts retry with bounded exponential backoff, permanent errors
-// (including Container budget refusals and pre-existing branches) never retry, and partially created
-// branches or Worktree Workspaces recover cleanly without deleting pre-existing user work.
-import { execFileSync } from "node:child_process";
+// proves against real `GitVcsDriver.layer` (including Patch-0008-patched `GitVcsDriverCore`), `ProcessRouter.layer`,
+// and real git repos that DO resets, `@cloudflare/computer` / capnweb transport failures, and 30 s git timeouts retry
+// with bounded exponential backoff, permanent errors (including Container budget refusals and pre-existing branches)
+// never retry, pre-flight and recovery probes query live git (`GIT_START_CONTAINER_ENV: "1"`), and pre-existing
+// Owner branches (even at the exact same SHA as `startPoint`) are never deleted.
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { GitCommandError } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerConfig from "t3/src/config.ts";
+import * as CheckoutCloner from "t3/src/vcs/CheckoutCloner.ts";
 import * as GitVcsDriver from "t3/src/vcs/GitVcsDriver.ts";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
+import { GIT_START_CONTAINER_ENV } from "../src/agents/gitRoutes.ts";
 import * as ProcessRouter from "../src/agents/processRouter.ts";
 import type { WorkspaceRecord, WorkspaceState } from "../src/agents/workspaces.ts";
 import {
@@ -29,8 +34,43 @@ import {
 } from "../src/t3/worktreeCreateRetry.ts";
 
 const REPO_ROOT = "/workspace/repo";
-const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "t3flare-wt-retry-")));
-afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+const PROJECT_ID = "example-repo";
+const PROJECT_CWD = `/w/${PROJECT_ID}`;
+const here = path.dirname(fileURLToPath(import.meta.url));
+const T3 = path.resolve(here, "../../../t3code");
+const VCS = path.join(T3, "apps/server/src/vcs");
+const PATCH_0008 = path.resolve(here, "../../../patches/0008-git-errors-keep-t3flares-reason.patch");
+const CORE_SOURCE = "apps/server/src/vcs/GitVcsDriverCore.ts";
+
+type MakeCore = () => Effect.Effect<GitVcsDriver.GitVcsDriver["Service"], never, never>;
+let patchedCore: MakeCore;
+let patchWork: string;
+const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "t3flare-wt-retry-")));
+
+afterAll(() => {
+  if (patchWork !== undefined) fs.rmSync(patchWork, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+beforeAll(async () => {
+  fs.mkdirSync(path.resolve(here, "../dist"), { recursive: true });
+  patchWork = fs.mkdtempSync(path.resolve(here, "../dist/wt-retry-patch-0008-"));
+  fs.mkdirSync(path.join(patchWork, path.dirname(CORE_SOURCE)), { recursive: true });
+  fs.copyFileSync(path.join(T3, CORE_SOURCE), path.join(patchWork, CORE_SOURCE));
+  execFileSync("git", ["init", "-q", patchWork]);
+  const applied = spawnSync("git", ["apply", "--whitespace=nowarn", PATCH_0008], { cwd: patchWork, encoding: "utf8" });
+  expect(applied.stderr).toBe("");
+  expect(applied.status).toBe(0);
+  const file = path.join(patchWork, CORE_SOURCE);
+  const text = fs
+    .readFileSync(file, "utf8")
+    .replace(
+      /from "(\.\.?\/[^"]+)"/g,
+      (_, specifier: string) => `from ${JSON.stringify(path.resolve(VCS, specifier))}`,
+    );
+  fs.writeFileSync(file, text);
+  patchedCore = ((await import(/* @vite-ignore */ file)) as { makeGitVcsDriverCore: MakeCore }).makeGitVcsDriverCore;
+});
 
 const ENV = {
   ...process.env,
@@ -60,17 +100,23 @@ const runRealGit = (cwd: string, args: ReadonlyArray<string>) => {
 };
 
 const makeProjectRepo = (name: string) => {
-  const dir = join(root, name);
+  const dir = path.join(root, name);
   runRealGit(root, ["init", "-q", "-b", "main", dir]);
-  fs.writeFileSync(join(dir, "README.md"), `# ${name}\n`);
+  fs.writeFileSync(path.join(dir, "README.md"), `# ${name}\n`);
   runRealGit(dir, ["add", "-A"]);
   runRealGit(dir, ["commit", "-q", "-m", "initial"]);
   const head = runRealGit(dir, ["rev-parse", "HEAD"]).stdout.trim();
   return { dir, head };
 };
 
+interface GitCall {
+  readonly argv: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly startContainer: boolean;
+}
+
 interface ProjectHarnessOptions {
-  readonly onGit?: (run: { readonly argv: ReadonlyArray<string>; readonly cwd: string }) => Promise<
+  readonly onGit?: (run: GitCall) => Promise<
     | {
         readonly ran: true;
         readonly exitCode: number;
@@ -90,24 +136,25 @@ interface ProjectHarnessOptions {
 const bindProjectHarness = (dir: string, head: string, options: ProjectHarnessOptions = {}) => {
   const inDir = (word: string) => word.replaceAll(REPO_ROOT, dir);
   const projectRecord = {
-    id: "t3flare",
+    id: PROJECT_ID,
     kind: "project",
     state: "ready",
     host: "github.com",
-    owner: "ian-pascoe",
-    name: "t3flare",
-    cloneUrl: "https://github.com/ian-pascoe/t3flare.git",
+    owner: "example-owner",
+    name: PROJECT_ID,
+    cloneUrl: `https://github.com/example-owner/${PROJECT_ID}.git`,
     createdAt: 1_763_700_000_000,
     workflows: false,
   } as unknown as WorkspaceRecord;
 
-  const records = new Map<string, WorkspaceRecord>([["t3flare", projectRecord]]);
+  const records = new Map<string, WorkspaceRecord>([[PROJECT_ID, projectRecord]]);
   const worktreeHeads = new Map<string, { readonly head: string; readonly branch: string }>();
+  const gitCalls: Array<GitCall> = [];
   for (const wt of options.existingWorktrees ?? []) {
     records.set(wt.id, {
       id: wt.id,
       kind: "worktree",
-      parent: "t3flare",
+      parent: PROJECT_ID,
       state: "ready",
       branch: wt.branch,
       createdAt: 1_763_700_001_000,
@@ -116,7 +163,8 @@ const bindProjectHarness = (dir: string, head: string, options: ProjectHarnessOp
   }
 
   const projectStub = {
-    git: async (run: { argv: ReadonlyArray<string>; cwd: string }) => {
+    git: async (run: GitCall) => {
+      gitCalls.push(run);
       const override = await options.onGit?.(run);
       if (override !== undefined) return override;
       const answer = runRealGit(inDir(run.cwd), run.argv.map(inDir));
@@ -185,17 +233,18 @@ const bindProjectHarness = (dir: string, head: string, options: ProjectHarnessOp
     agents: {
       WORKSPACES: {
         idFromName: (name: string) => name,
-        get: (name: string) => (name === "t3flare" ? projectStub : worktreeStubFor(name)),
+        get: (name: string) => (name === PROJECT_ID ? projectStub : worktreeStubFor(name)),
       },
     },
   } as unknown as EnvironmentServices);
 
-  return { records };
+  return { records, gitCalls };
 };
 
 const runWithRealDriver = <A, E>(
   retryOptions: WorktreeCreateRetryOptions,
   use: (git: GitVcsDriver.GitVcsDriver["Service"]) => Effect.Effect<A, E>,
+  mode: "stock" | "patched" = "stock",
 ) =>
   Effect.runPromise(
     Effect.gen(function* () {
@@ -203,7 +252,13 @@ const runWithRealDriver = <A, E>(
       return yield* use(withWorktreeCreateRetry(stock, retryOptions));
     }).pipe(
       Effect.provide(
-        GitVcsDriver.layer.pipe(
+        (mode === "stock"
+          ? GitVcsDriver.layer
+          : Layer.effect(
+              GitVcsDriver.GitVcsDriver,
+              Effect.map(patchedCore(), (core) => GitVcsDriver.GitVcsDriver.of(core)),
+            ).pipe(Layer.provide(CheckoutCloner.layer))
+        ).pipe(
           Layer.provideMerge(ServerConfig.layerTest(root, { prefix: "t3flare-wt-retry-config-" })),
           Layer.provideMerge(ProcessRouter.layer),
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -224,11 +279,43 @@ const fakeError = (
   new GitCommandError({
     operation: overrides.operation ?? "GitVcsDriver.createWorktree.createBranch",
     command: "git branch --no-track -- t3/test main",
-    cwd: "/w/t3flare",
+    cwd: PROJECT_CWD,
     detail: overrides.detail ?? "git branch failed",
     ...(overrides.reason !== undefined ? { reason: overrides.reason } : {}),
     ...(overrides.cause !== undefined ? { cause: overrides.cause } : {}),
   });
+
+const makeFakeStock = (overrides: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {}) =>
+  ({
+    execute: (input: { readonly args: ReadonlyArray<string> }) => {
+      if (input.args[0] === "show-ref") {
+        return Effect.succeed({ exitCode: 1, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false });
+      }
+      if (input.args[0] === "rev-parse") {
+        return Effect.succeed({
+          exitCode: 0,
+          stdout: `${"a".repeat(40)}\n`,
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        });
+      }
+      if (input.args[0] === "worktree" && input.args[1] === "list") {
+        return Effect.succeed({
+          exitCode: 0,
+          stdout: `worktree ${PROJECT_CWD}\nHEAD ${"a".repeat(40)}\nbranch refs/heads/main\n\n`,
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        });
+      }
+      return Effect.succeed({ exitCode: 0, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false });
+    },
+    deleteLocalBranch: () => Effect.void,
+    createBranch: () => Effect.void,
+    createWorktree: () => Effect.succeed({ worktree: { path: `/w/.wt/${PROJECT_ID}/ok`, refName: "t3/ok" } }),
+    ...overrides,
+  }) as unknown as GitVcsDriver.GitVcsDriver["Service"];
 
 beforeEach(() => {
   ProcessRouter.clearWorktreeEntries();
@@ -255,29 +342,33 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
 
     const result = await runWithRealDriver({ sleep: (ms) => Effect.sync(() => void sleeps.push(ms)) }, (git) =>
       git.createWorktree({
-        cwd: "/w/t3flare",
+        cwd: PROJECT_CWD,
         refName: "main",
         newRefName: "t3/retry-reset",
-        path: "/w/.wt/t3flare/retry-reset",
+        path: `/w/.wt/${PROJECT_ID}/retry-reset`,
       }),
     );
 
     expect(branchCalls).toBe(3);
     expect(sleeps).toEqual([WORKTREE_CREATE_RETRY_BASE_DELAY_MS, WORKTREE_CREATE_RETRY_BASE_DELAY_MS * 2]);
-    expect(result.worktree).toEqual({ path: "/w/.wt/t3flare/retry-reset", refName: "t3/retry-reset" });
+    expect(result.worktree).toEqual({ path: `/w/.wt/${PROJECT_ID}/retry-reset`, refName: "t3/retry-reset" });
   });
 
-  it("recovers idempotently when attempt 1 creates the branch in git before resetting, then retries cleanly", async () => {
+  it("recovers idempotently via live-Container probes when attempt 1 creates the branch before resetting", async () => {
     const { dir, head } = makeProjectRepo("partial-branch");
     let branchCalls = 0;
     const sleeps: Array<number> = [];
 
-    bindProjectHarness(dir, head, {
+    const { gitCalls } = bindProjectHarness(dir, head, {
       onGit: async (run) => {
+        // Simulate a stopped Container for passive reads: only calls with `startContainer: true` (via
+        // `GIT_START_CONTAINER_ENV: "1"` or writing git verbs) reach live git.
+        if (!run.startContainer && (run.argv[0] === "show-ref" || run.argv[0] === "worktree")) {
+          return { ran: false, reason: "container_stopped", detail: "no earlier answer" };
+        }
         if (run.argv[0] === "branch" && run.argv.includes("--no-track")) {
           branchCalls++;
           if (branchCalls === 1) {
-            // Simulate git branch succeeding in the Container right before the DO resets on the response path.
             const created = runRealGit(dir, run.argv);
             expect(created.exitCode).toBe(0);
             throw new Error("Durable Object reset because its code was updated");
@@ -289,83 +380,115 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
 
     const result = await runWithRealDriver({ sleep: (ms) => Effect.sync(() => void sleeps.push(ms)) }, (git) =>
       git.createWorktree({
-        cwd: "/w/t3flare",
+        cwd: PROJECT_CWD,
         refName: "main",
         newRefName: "t3/partial-recover",
-        path: "/w/.wt/t3flare/partial-recover",
+        path: `/w/.wt/${PROJECT_ID}/partial-recover`,
       }),
     );
 
     expect(branchCalls).toBe(2);
     expect(sleeps).toEqual([WORKTREE_CREATE_RETRY_BASE_DELAY_MS]);
-    expect(result.worktree).toEqual({ path: "/w/.wt/t3flare/partial-recover", refName: "t3/partial-recover" });
+    expect(result.worktree).toEqual({ path: `/w/.wt/${PROJECT_ID}/partial-recover`, refName: "t3/partial-recover" });
     expect(runRealGit(dir, ["rev-parse", "--verify", "refs/heads/t3/partial-recover"]).stdout.trim()).toBe(head);
+
+    // Every pre-flight (`show-ref`) and recovery (`rev-parse --verify --quiet`, `worktree list --porcelain`) probe
+    // ran with `startContainer: true` (set by `GIT_START_CONTAINER_ENV: "1"`).
+    const showRef = gitCalls.filter((call) => call.argv[0] === "show-ref");
+    const recoveryRevParse = gitCalls.filter(
+      (call) => call.argv[0] === "rev-parse" && call.argv.includes("--verify") && call.argv.includes("--quiet"),
+    );
+    const worktreeList = gitCalls.filter((call) => call.argv[0] === "worktree" && call.argv[1] === "list");
+    expect(showRef.length).toBeGreaterThan(0);
+    expect(recoveryRevParse.length).toBeGreaterThanOrEqual(2);
+    expect(worktreeList.length).toBeGreaterThan(0);
+    expect([...showRef, ...recoveryRevParse, ...worktreeList].every((call) => call.startContainer)).toBe(true);
   });
 
-  it("never deletes a pre-existing branch with its own commits or one checked out in another worktree", async () => {
-    // Case A: pre-existing branch pointing to a different commit than `main`, after a transient attempt 1 timeout.
-    const { dir: divergedDir, head: divergedHead } = makeProjectRepo("preserve-diverged");
-    runRealGit(divergedDir, ["checkout", "-q", "-b", "feature/keep-me"]);
-    fs.writeFileSync(join(divergedDir, "work.txt"), "important\n");
-    runRealGit(divergedDir, ["add", "-A"]);
-    runRealGit(divergedDir, ["commit", "-q", "-m", "user work"]);
-    const userCommit = runRealGit(divergedDir, ["rev-parse", "HEAD"]).stdout.trim();
-    runRealGit(divergedDir, ["checkout", "-q", "main"]);
+  it("never deletes a pre-existing Owner branch — even at the same SHA as startPoint, when pre-probe fails, or when checked out", async () => {
+    // Case A: pre-existing un-checked-out branch at the EXACT SAME SHA as `main`.
+    const { dir: sameShaDir, head: sameShaHead } = makeProjectRepo("preserve-same-sha");
+    runRealGit(sameShaDir, ["branch", "--no-track", "--", "feature/same-sha", "main"]);
 
-    let divergedBranchCalls = 0;
-    bindProjectHarness(divergedDir, divergedHead, {
+    let sameShaBranchCalls = 0;
+    bindProjectHarness(sameShaDir, sameShaHead, {
       onGit: async (run) => {
         if (run.argv[0] === "branch" && run.argv.includes("--no-track")) {
-          divergedBranchCalls++;
-          if (divergedBranchCalls === 1) {
-            throw new Error("Durable Object reset because its code was updated");
-          }
+          sameShaBranchCalls++;
+          if (sameShaBranchCalls === 1) throw new Error("Durable Object reset because its code was updated");
         }
         return undefined;
       },
     });
 
-    const divergedError = await runWithRealDriver({ sleep: () => Effect.void }, (git) =>
+    const sameShaError = await runWithRealDriver({ sleep: () => Effect.void }, (git) =>
       git
         .createWorktree({
-          cwd: "/w/t3flare",
+          cwd: PROJECT_CWD,
           refName: "main",
-          newRefName: "feature/keep-me",
-          path: "/w/.wt/t3flare/keep-me",
+          newRefName: "feature/same-sha",
+          path: `/w/.wt/${PROJECT_ID}/same-sha`,
         })
         .pipe(Effect.flip),
     );
-    expect(divergedError.reason).toBe("branch_already_exists");
-    expect(divergedBranchCalls).toBe(2);
-    expect(runRealGit(divergedDir, ["rev-parse", "--verify", "refs/heads/feature/keep-me"]).stdout.trim()).toBe(
-      userCommit,
+    expect(sameShaError.reason).toBe("branch_already_exists");
+    expect(sameShaBranchCalls).toBe(2);
+    expect(runRealGit(sameShaDir, ["rev-parse", "--verify", "refs/heads/feature/same-sha"]).stdout.trim()).toBe(
+      sameShaHead,
     );
 
-    // Case B: branch at `main`'s commit, already checked out in a ready Worktree Workspace.
+    // Case B: pre-probe fails closed (DO reset during pre-probe) on a pre-existing branch at the same SHA.
+    const { dir: failClosedDir, head: failClosedHead } = makeProjectRepo("preserve-fail-closed");
+    runRealGit(failClosedDir, ["branch", "--no-track", "--", "feature/fail-closed", "main"]);
+    let failClosedBranchCalls = 0;
+    bindProjectHarness(failClosedDir, failClosedHead, {
+      onGit: async (run) => {
+        if (run.argv[0] === "show-ref") throw new Error("Durable Object reset because its code was updated");
+        if (run.argv[0] === "branch" && run.argv.includes("--no-track")) {
+          failClosedBranchCalls++;
+          if (failClosedBranchCalls === 1) throw new Error("Durable Object reset because its code was updated");
+        }
+        return undefined;
+      },
+    });
+    const failClosedError = await runWithRealDriver({ sleep: () => Effect.void }, (git) =>
+      git
+        .createWorktree({
+          cwd: PROJECT_CWD,
+          refName: "main",
+          newRefName: "feature/fail-closed",
+          path: `/w/.wt/${PROJECT_ID}/fail-closed`,
+        })
+        .pipe(Effect.flip),
+    );
+    expect(failClosedError.reason).toBe("branch_already_exists");
+    expect(runRealGit(failClosedDir, ["rev-parse", "--verify", "refs/heads/feature/fail-closed"]).stdout.trim()).toBe(
+      failClosedHead,
+    );
+
+    // Case C: branch at `main`'s commit already checked out in a ready Worktree Workspace, plus pre-probe gating on
+    // early read-only `checkRoot` failure (must not delete a branch created externally before `createBranch` ran).
     const { dir: checkedOutDir, head: checkedOutHead } = makeProjectRepo("preserve-checked-out");
     runRealGit(checkedOutDir, ["branch", "--no-track", "--", "t3/in-use", "main"]);
 
     let checkedOutCalls = 0;
     bindProjectHarness(checkedOutDir, checkedOutHead, {
-      existingWorktrees: [{ id: ".wt/t3flare/in-use", branch: "t3/in-use", head: checkedOutHead }],
+      existingWorktrees: [{ id: `.wt/${PROJECT_ID}/in-use`, branch: "t3/in-use", head: checkedOutHead }],
       onGit: async (run) => {
         if (run.argv[0] === "branch" && run.argv.includes("--no-track")) {
           checkedOutCalls++;
-          if (checkedOutCalls === 1) {
-            throw new Error("Durable Object reset because its code was updated");
-          }
+          if (checkedOutCalls === 1) throw new Error("Durable Object reset because its code was updated");
         }
         return undefined;
       },
     });
-
     const checkedOutError = await runWithRealDriver({ sleep: () => Effect.void }, (git) =>
       git
         .createWorktree({
-          cwd: "/w/t3flare",
+          cwd: PROJECT_CWD,
           refName: "main",
           newRefName: "t3/in-use",
-          path: "/w/.wt/t3flare/in-use-2",
+          path: `/w/.wt/${PROJECT_ID}/in-use-2`,
         })
         .pipe(Effect.flip),
     );
@@ -374,75 +497,141 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
     expect(runRealGit(checkedOutDir, ["rev-parse", "--verify", "refs/heads/t3/in-use"]).stdout.trim()).toBe(
       checkedOutHead,
     );
+
+    // Case D: transient failure in an early read-only pre-probe (`checkRoot`) never deletes a branch that appeared
+    // before `createBranch` was ever reached.
+    let earlyDeleteCalls = 0;
+    let earlyAttempts = 0;
+    const earlyDriver = makeFakeStock({
+      deleteLocalBranch: () =>
+        Effect.sync(() => {
+          earlyDeleteCalls++;
+        }),
+      createWorktree: () =>
+        Effect.suspend(() => {
+          earlyAttempts++;
+          if (earlyAttempts === 1) {
+            return Effect.fail(
+              fakeError({ operation: "GitVcsDriver.createWorktree.checkRoot", detail: "Git command timed out." }),
+            );
+          }
+          return Effect.fail(fakeError({ reason: "branch_already_exists", detail: "git branch failed" }));
+        }),
+    });
+    const earlyFailure = await Effect.runPromise(
+      withWorktreeCreateRetry(earlyDriver, { sleep: () => Effect.void })
+        .createWorktree({ cwd: PROJECT_CWD, refName: "main", newRefName: "t3/external", path: null })
+        .pipe(Effect.flip),
+    );
+    expect(earlyFailure.reason).toBe("branch_already_exists");
+    expect(earlyAttempts).toBe(2);
+    expect(earlyDeleteCalls).toBe(0);
   });
 
-  it("retries 30 s git timeouts and Container/DO failures up to the bound, and never retries permanent errors", async () => {
-    // 1. Exhausts bounded retries on persistent 30 s git timeouts with capped exponential backoff.
+  it("retries GitVcsDriver.createBranch on transient failures and never retries permanent errors", async () => {
+    const { dir, head } = makeProjectRepo("create-branch-retry");
+    let branchCalls = 0;
+    const sleeps: Array<number> = [];
+
+    bindProjectHarness(dir, head, {
+      onGit: async (run) => {
+        if (run.argv[0] === "branch" && run.argv.includes("--no-track")) {
+          branchCalls++;
+          if (branchCalls === 1) {
+            // Partial branch created right before DO reset.
+            expect(runRealGit(dir, run.argv).exitCode).toBe(0);
+            throw new Error("Durable Object reset because its code was updated");
+          }
+        }
+        return undefined;
+      },
+    });
+
+    await runWithRealDriver({ sleep: (ms) => Effect.sync(() => void sleeps.push(ms)) }, (git) =>
+      git.createBranch({ cwd: PROJECT_CWD, branch: "t3/branch-only", startPoint: "main" }),
+    );
+    expect(branchCalls).toBe(2);
+    expect(sleeps).toEqual([WORKTREE_CREATE_RETRY_BASE_DELAY_MS]);
+    expect(runRealGit(dir, ["rev-parse", "--verify", "refs/heads/t3/branch-only"]).stdout.trim()).toBe(head);
+
+    // Permanent failure on `createBranch` (existing branch) fails immediately with zero retries.
+    const permSleeps: Array<number> = [];
+    const permError = await runWithRealDriver({ sleep: (ms) => Effect.sync(() => void permSleeps.push(ms)) }, (git) =>
+      git.createBranch({ cwd: PROJECT_CWD, branch: "t3/branch-only", startPoint: "main" }).pipe(Effect.flip),
+    );
+    expect(permError.reason).toBe("branch_already_exists");
+    expect(permSleeps).toEqual([]);
+  });
+
+  it("retries 30 s timeouts and @cloudflare/computer + capnweb disconnects up to the bound, and skips permanent errors", async () => {
+    // 1. Bounded retry exhaustion on persistent 30 s git timeouts with capped exponential backoff.
     let timeoutCalls = 0;
     const timeoutSleeps: Array<number> = [];
-    const baseDriver = {
-      resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
-      execute: () =>
-        Effect.succeed({ exitCode: 0, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false }),
-      deleteLocalBranch: () => Effect.void,
-      createBranch: () => Effect.void,
+    const timeoutDriver = makeFakeStock({
       createWorktree: () =>
         Effect.suspend(() => {
           timeoutCalls++;
           return Effect.fail(fakeError({ detail: "Git command timed out." }));
         }),
-    } as unknown as GitVcsDriver.GitVcsDriver["Service"];
-
+    });
     const exhausted = await Effect.runPromise(
-      withWorktreeCreateRetry(baseDriver, {
+      withWorktreeCreateRetry(timeoutDriver, {
         sleep: (ms) => Effect.sync(() => void timeoutSleeps.push(ms)),
       })
-        .createWorktree({ cwd: "/w/t3flare", refName: "main", newRefName: "t3/slow", path: null })
+        .createWorktree({ cwd: PROJECT_CWD, refName: "main", newRefName: "t3/slow", path: null })
         .pipe(Effect.flip),
     );
     expect(exhausted.detail).toBe("Git command timed out.");
     expect(timeoutCalls).toBe(WORKTREE_CREATE_MAX_ATTEMPTS);
     expect(timeoutSleeps).toEqual([1_000, 2_000, 4_000]);
 
-    // 2. Retries Patch-0008 worktree-add DO reset and Container reconnect errors, then succeeds.
-    let transientCalls = 0;
-    const transientDriver = {
-      ...baseDriver,
-      createWorktree: () =>
-        Effect.suspend(() => {
-          transientCalls++;
-          if (transientCalls === 1) {
-            return Effect.fail(
-              fakeError({
-                operation: "GitVcsDriver.createWorktree",
-                detail:
-                  "git worktree add failed: the worktree Workspace was not made: Error: Durable Object reset because its code was updated",
-              }),
-            );
-          }
-          if (transientCalls === 2) {
-            return Effect.fail(
-              fakeError({
-                operation: "GitVcsDriver.createWorktree.createBranch",
-                detail:
-                  "git branch failed: ContainerBackend(t3flare): connect failed at stage=health port=8080 attempt=3/3 restarts=1 timeoutMs=120000 lastError=ECONNRESET",
-              }),
-            );
-          }
-          return Effect.succeed({ worktree: { path: "/w/.wt/t3flare/ok", refName: "t3/ok" } });
-        }),
-    } as unknown as GitVcsDriver.GitVcsDriver["Service"];
-
-    const recovered = await Effect.runPromise(
-      withWorktreeCreateRetry(transientDriver, { sleep: () => Effect.void }).createWorktree({
-        cwd: "/w/t3flare",
-        refName: "main",
-        newRefName: "t3/ok",
-        path: null,
+    // 2. Real `@cloudflare/computer` and capnweb disconnect/reconnect errors (including raw Error.name on cause).
+    class WorkspaceTransportError extends Error {
+      override name = "WorkspaceTransportError";
+    }
+    class WorkspacePreDispatchTransportError extends Error {
+      override name = "WorkspacePreDispatchTransportError";
+    }
+    const transientCases: ReadonlyArray<GitCommandError> = [
+      fakeError({
+        detail: "Failed to read Git process exit code.",
+        cause: new WorkspaceTransportError("transport dropped"),
       }),
-    );
-    expect(transientCalls).toBe(3);
-    expect(recovered.worktree.path).toBe("/w/.wt/t3flare/ok");
+      fakeError({
+        detail: "Failed to read Git process exit code.",
+        cause: new WorkspacePreDispatchTransportError("not ready"),
+      }),
+      fakeError({ detail: "git branch failed: shell.exec transport failed" }),
+      fakeError({ detail: "git branch failed: RPC session was shut down" }),
+      fakeError({ detail: "git branch failed: RPC was canceled" }),
+      fakeError({ detail: "git branch failed: cannot call method on RPC stub after it has been disposed" }),
+      fakeError({ detail: "git branch failed: WebSocket is not open" }),
+      fakeError({ detail: "git branch failed: WebSocket closed (code 1006)" }),
+      fakeError({ detail: "git branch failed: container exited unexpectedly" }),
+      fakeError({ detail: "git branch failed: connection refused" }),
+      fakeError({ detail: "git branch failed: sync: peer withdrew pack transport mid-operation" }),
+    ];
+    for (const transient of transientCases) {
+      let calls = 0;
+      const driver = makeFakeStock({
+        createWorktree: () =>
+          Effect.suspend(() => {
+            calls++;
+            return calls === 1
+              ? Effect.fail(transient)
+              : Effect.succeed({ worktree: { path: `/w/.wt/${PROJECT_ID}/ok`, refName: "t3/ok" } });
+          }),
+      });
+      await Effect.runPromise(
+        withWorktreeCreateRetry(driver, { sleep: () => Effect.void }).createWorktree({
+          cwd: PROJECT_CWD,
+          refName: "main",
+          newRefName: "t3/ok",
+          path: null,
+        }),
+      );
+      expect(calls).toBe(2);
+    }
 
     // 3. Permanent errors fail on attempt 1 with zero retries and zero branch deletions.
     const permanentCases: ReadonlyArray<GitCommandError> = [
@@ -456,15 +645,13 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
       fakeError({
         operation: "GitVcsDriver.createWorktree.createBranch",
         detail:
-          "git branch failed: ContainerBackend(t3flare) [stage=auth]: container served an unauthenticated request",
+          "git branch failed: ContainerBackend(example-repo) [stage=auth]: container served an unauthenticated request",
       }),
     ];
-
     for (const permanent of permanentCases) {
       let calls = 0;
       let deletes = 0;
-      const permDriver = {
-        ...baseDriver,
+      const permDriver = makeFakeStock({
         deleteLocalBranch: () =>
           Effect.sync(() => {
             deletes++;
@@ -474,11 +661,10 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
             calls++;
             return Effect.fail(permanent);
           }),
-      } as unknown as GitVcsDriver.GitVcsDriver["Service"];
-
+      });
       const failure = await Effect.runPromise(
         withWorktreeCreateRetry(permDriver, { sleep: () => Effect.void })
-          .createWorktree({ cwd: "/w/t3flare", refName: "main", newRefName: "t3/perm", path: null })
+          .createWorktree({ cwd: PROJECT_CWD, refName: "main", newRefName: "t3/perm", path: null })
           .pipe(Effect.flip),
       );
       expect(failure).toBe(permanent);
@@ -487,64 +673,121 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
     }
   });
 
-  it("recovers from a partially created branch observed as branch_already_exists after a transient failure", async () => {
+  it("never retries after onWorktreeClaimed fires, and keeps Effect execution pure across reruns", async () => {
+    let calls = 0;
+    const claimedDriver = makeFakeStock({
+      createWorktree: (_input, options) =>
+        Effect.gen(function* () {
+          calls++;
+          if (calls === 1) {
+            yield* options?.progress?.onWorktreeClaimed?.(`/w/.wt/${PROJECT_ID}/claimed`) ?? Effect.void;
+            return yield* Effect.fail(fakeError({ detail: "Git command timed out." }));
+          }
+          if (calls === 2) {
+            // Second independent run of the SAME Effect value: must NOT inherit `claimed = true` from run 1.
+            return yield* Effect.fail(fakeError({ detail: "Git command timed out." }));
+          }
+          return { worktree: { path: `/w/.wt/${PROJECT_ID}/claimed`, refName: "t3/claimed" } };
+        }),
+    });
+
+    const retried = withWorktreeCreateRetry(claimedDriver, { sleep: () => Effect.void });
+    const effect = retried.createWorktree({ cwd: PROJECT_CWD, refName: "main", newRefName: "t3/claimed", path: null });
+
+    // Run 1: claimed before failing -> must NOT retry (still 1 call).
+    const first = await Effect.runPromise(effect.pipe(Effect.flip));
+    expect(first.detail).toBe("Git command timed out.");
+    expect(calls).toBe(1);
+
+    // Run 2 of the exact same Effect value: fresh `claimed = false`, so attempt 1 retries and succeeds on attempt 2.
+    const second = await Effect.runPromise(effect);
+    expect(second.worktree.path).toBe(`/w/.wt/${PROJECT_ID}/claimed`);
+    expect(calls).toBe(3);
+  });
+
+  it("recovers from a raced partial branch observed as branch_already_exists using live-Container probes", async () => {
     const branches = new Map<string, string>([["main", "a".repeat(40)]]);
+    const executeEnvs: Array<Readonly<Record<string, string | undefined>> | undefined> = [];
     let calls = 0;
     const sleeps: Array<number> = [];
 
-    const racingDriver = {
-      resolveCommit: ({ revision }: { readonly revision: string }) => {
-        const key = revision.startsWith("refs/heads/") ? revision.slice("refs/heads/".length) : revision;
-        const sha = branches.get(key);
-        return sha === undefined
-          ? Effect.fail(fakeError({ reason: "ref_not_found", detail: "not found" }))
-          : Effect.succeed({ commitSha: sha });
-      },
-      execute: () =>
-        Effect.succeed({
-          exitCode: 0,
-          stdout: "worktree /w/t3flare\nHEAD " + "a".repeat(40) + "\nbranch refs/heads/main\n\n",
+    const racingDriver = makeFakeStock({
+      execute: (input) => {
+        executeEnvs.push(input.env);
+        if (input.args[0] === "show-ref") {
+          const ref = input.args.at(-1)!.replace(/^refs\/heads\//, "");
+          return Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(branches.has(ref) ? 0 : 1),
+            stdout: "",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        }
+        if (input.args[0] === "rev-parse") {
+          const raw = input.args.at(-1)!.replace(/\^\{commit\}$/, "");
+          const key = raw.startsWith("refs/heads/") ? raw.slice("refs/heads/".length) : raw;
+          const sha = branches.get(key);
+          return Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(sha === undefined ? 1 : 0),
+            stdout: sha === undefined ? "" : `${sha}\n`,
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        }
+        if (input.args[0] === "worktree" && input.args[1] === "list") {
+          return Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdout: `worktree ${PROJECT_CWD}\nHEAD ${"a".repeat(40)}\nbranch refs/heads/main\n\n`,
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        }
+        return Effect.succeed({
+          exitCode: ChildProcessSpawner.ExitCode(0),
+          stdout: "",
           stderr: "",
           stdoutTruncated: false,
           stderrTruncated: false,
-        }),
-      deleteLocalBranch: ({ refName }: { readonly refName: string }) =>
+        });
+      },
+      deleteLocalBranch: ({ refName }) =>
         Effect.sync(() => {
           branches.delete(refName);
         }),
-      createBranch: () => Effect.void,
-      createWorktree: ({ newRefName }: { readonly newRefName?: string }) =>
+      createWorktree: ({ newRefName }) =>
         Effect.suspend(() => {
           calls++;
-          if (calls === 1) {
-            // Attempt 1 timed out while git branch was still in flight (branch not visible yet).
-            return Effect.fail(fakeError({ detail: "Git command timed out." }));
-          }
+          if (calls === 1) return Effect.fail(fakeError({ detail: "Git command timed out." }));
           if (calls === 2) {
-            // In-flight git branch landed right after pre-attempt check, so attempt 2 hits branch_already_exists.
             branches.set(newRefName!, "a".repeat(40));
             return Effect.fail(fakeError({ reason: "branch_already_exists", detail: "git branch failed" }));
           }
-          // Attempt 3 runs after cleanupPartialBranch removed the orphaned branch.
           expect(branches.has(newRefName!)).toBe(false);
           branches.set(newRefName!, "a".repeat(40));
-          return Effect.succeed({ worktree: { path: "/w/.wt/t3flare/raced", refName: newRefName! } });
+          return Effect.succeed({ worktree: { path: `/w/.wt/${PROJECT_ID}/raced`, refName: newRefName! } });
         }),
-    } as unknown as GitVcsDriver.GitVcsDriver["Service"];
+    });
 
     const result = await Effect.runPromise(
       withWorktreeCreateRetry(racingDriver, {
         sleep: (ms) => Effect.sync(() => void sleeps.push(ms)),
-      }).createWorktree({ cwd: "/w/t3flare", refName: "main", newRefName: "t3/raced", path: null }),
+      }).createWorktree({ cwd: PROJECT_CWD, refName: "main", newRefName: "t3/raced", path: null }),
     );
     expect(calls).toBe(3);
     expect(sleeps).toEqual([1_000, 2_000]);
-    expect(result.worktree.path).toBe("/w/.wt/t3flare/raced");
+    expect(result.worktree.path).toBe(`/w/.wt/${PROJECT_ID}/raced`);
+    expect(executeEnvs.length).toBeGreaterThanOrEqual(4);
+    expect(executeEnvs.every((env) => env?.[GIT_START_CONTAINER_ENV] === "1")).toBe(true);
   });
 
-  it("recreates a failed Worktree Workspace cleanly when worktreeAdd fails on a DO reset and is retried", async () => {
-    const { dir, head } = makeProjectRepo("worktree-add-reset");
+  it("retries end-to-end in a single call when worktreeAdd hits a DO reset (Patch 0008 + ProcessRouter + retry layer)", async () => {
+    const { dir, head } = makeProjectRepo("worktree-add-single-call");
     let cloneCalls = 0;
+    const sleeps: Array<number> = [];
+
     const { records } = bindProjectHarness(dir, head, {
       onWorktreeClone: async () => {
         cloneCalls++;
@@ -553,31 +796,21 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
       },
     });
 
-    // Attempt 1: worktreeAdd hits DO reset, leaves the Worktree Workspace in state "failed".
-    const first = await runWithRealDriver({ maxAttempts: 1 }, (git) =>
-      git
-        .createWorktree({
-          cwd: "/w/t3flare",
+    const result = await runWithRealDriver(
+      { sleep: (ms) => Effect.sync(() => void sleeps.push(ms)) },
+      (git) =>
+        git.createWorktree({
+          cwd: PROJECT_CWD,
           refName: "main",
           newRefName: "t3/wt-add-reset",
-          path: "/w/.wt/t3flare/wt-add-reset",
-        })
-        .pipe(Effect.flip),
+          path: `/w/.wt/${PROJECT_ID}/wt-add-reset`,
+        }),
+      "patched",
     );
-    expect(first.operation).toBe("GitVcsDriver.createWorktree");
-    expect(records.get(".wt/t3flare/wt-add-reset")?.state).toBe("failed");
 
-    // Attempt 2: worktreeAdd removes the "failed" Workspace row and provisions cleanly to "ready".
-    const second = await runWithRealDriver({ maxAttempts: 1 }, (git) =>
-      git.createWorktree({
-        cwd: "/w/t3flare",
-        refName: "main",
-        newRefName: "t3/wt-add-reset",
-        path: "/w/.wt/t3flare/wt-add-reset",
-      }),
-    );
     expect(cloneCalls).toBe(2);
-    expect(second.worktree).toEqual({ path: "/w/.wt/t3flare/wt-add-reset", refName: "t3/wt-add-reset" });
-    expect(records.get(".wt/t3flare/wt-add-reset")?.state).toBe("ready");
+    expect(sleeps).toEqual([WORKTREE_CREATE_RETRY_BASE_DELAY_MS]);
+    expect(result.worktree).toEqual({ path: `/w/.wt/${PROJECT_ID}/wt-add-reset`, refName: "t3/wt-add-reset" });
+    expect(records.get(`.wt/${PROJECT_ID}/wt-add-reset`)?.state).toBe("ready");
   });
 });
