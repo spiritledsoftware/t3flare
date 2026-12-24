@@ -201,3 +201,11 @@ instead of serializing behind them (13 Vitest runs in total; each package keeps 
 `scripts/check.ts` retains `VITEST_MAX_WORKERS=2` per Vitest run so the split gives each heavy package 2 Node workers
 plus 2 `workerd` workers concurrently without oversubscribing 4-vCPU CI runners with 4 simultaneous Miniflare SQLite
 workers per package; `VITEST_MAX_WORKERS` in the environment still overrides it.
+
+## Refinement (2026-12-24): keep `@t3flare/agents` on a single Vitest task
+
+Running `@t3flare/agents#test:workerd` at `t=0` alongside the initial `tsgo`/`oxlint` CPU spike caused its heavy SQLite
+compaction test (`vfsCompact.workerd.test.ts`) to time out at 30 s on 4-vCPU CI runners, while `@t3flare/agents#test`
+already finishes well ahead of the critical path (`@t3flare/environment#test:node`). `check:all` keeps the `test:node` /
+`test:workerd` split for `@t3flare/environment` only (12 Vitest runs in total) and returns `@t3flare/agents` to its
+single `test` task.
