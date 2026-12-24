@@ -7,8 +7,6 @@
     "typecheck": "effect-tsgo tsrs --noEmit",
     "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error src test scripts build.ts",
     "test": "vitest run",
-    "test:node": "vitest run --project node",
-    "test:workerd": "vitest run --project workerd",
     "build": "node build.ts"
   },
   "dependencies": {
