@@ -17,29 +17,19 @@ import { failureReport, type LastDetails } from "./lib/checkFailure.ts";
 const LAST_DETAILS_MAX_BYTES = 64 * 1024 * 1024;
 
 /**
- * The most worker processes each of the check's Vitest runs starts on a local machine, as Vitest's own
- * `VITEST_MAX_WORKERS`, which overrides every package's config; one already in the environment wins. The check starts
- * thirteen Vitest runs at once beside the typechecks and lints, and each would otherwise size its own pool to the
- * machine's cores less one. 2 bounds the test processes a full local check starts alongside tsgo and oxlint so shared
- * dev machines stay responsive; a machine can set another with `VITEST_MAX_WORKERS`. Tests run alone keep Vitest's
- * default.
+ * The most worker processes each of the check's Vitest runs starts, as Vitest's own `VITEST_MAX_WORKERS`, which
+ * overrides every package's config; one already in the environment wins. The check starts thirteen Vitest runs at once
+ * (splitting `node` and `workerd` projects for `@t3flare/environment` and `@t3flare/agents`) beside the typechecks and
+ * lints, and each would otherwise size its own pool to the machine's cores less one. 2 bounds the test processes a full
+ * check starts to about 13 runs × 2 (keeping concurrent `workerd` Miniflare SQLite workers from oversubscribing a
+ * 4-vCPU CI runner while letting `node` and `workerd` overlap); a machine can set another with `VITEST_MAX_WORKERS`.
+ * Tests run alone keep Vitest's default.
  */
-const LOCAL_CHECK_TEST_WORKERS = 2;
-
-/**
- * The most worker processes each of the check's Vitest runs starts in CI (`process.env.CI` set and not `"false"` or
- * `"0"`), as `VITEST_MAX_WORKERS`. Once the fast lint, typecheck, and smaller package test tasks finish, 4 saturates
- * the 4-vCPU CI runner for the remaining long-running suites; `VITEST_MAX_WORKERS` in the environment still overrides
- * both this and {@link LOCAL_CHECK_TEST_WORKERS}.
- */
-const CI_CHECK_TEST_WORKERS = 4;
-
-const isCI = Boolean(process.env.CI) && process.env.CI !== "false" && process.env.CI !== "0";
-const defaultTestWorkers = isCI ? CI_CHECK_TEST_WORKERS : LOCAL_CHECK_TEST_WORKERS;
+const CHECK_TEST_WORKERS = 2;
 
 const child = spawn("vp", ["run", "--log", "grouped", "--concurrency-limit", "16", "check:all"], {
   stdio: ["inherit", "pipe", "pipe"],
-  env: { ...process.env, VITEST_MAX_WORKERS: process.env.VITEST_MAX_WORKERS ?? String(defaultTestWorkers) },
+  env: { ...process.env, VITEST_MAX_WORKERS: process.env.VITEST_MAX_WORKERS ?? String(CHECK_TEST_WORKERS) },
 });
 const output: Array<Buffer> = [];
 child.stdout.on("data", (chunk: Buffer) => {

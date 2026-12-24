@@ -63,10 +63,10 @@ full run to CI, since several share one machine. When it fails, its last lines n
 failed, with its error, and list the tasks vp stopped because of it as stopped, not failed. Errors labelled `[t3, not
 failing]` are t3's own, which the typecheck reports and passes.
 
-The check caps each of its Vitest runs at 2 workers locally and 4 in CI, through Vitest's own `VITEST_MAX_WORKERS`: it
-starts them all at once — splitting `@t3flare/environment` and `@t3flare/agents` into `test:node` and `test:workerd`
-so Miniflare boots run alongside the Node suites — beside the typechecks and lints. Set `VITEST_MAX_WORKERS` yourself
-to run it with another cap. A test file run alone keeps Vitest's default, one worker for each core less one.
+The check caps each of its Vitest runs at 2 workers, through Vitest's own `VITEST_MAX_WORKERS`: it starts them all at
+once — splitting `@t3flare/environment` and `@t3flare/agents` into `test:node` and `test:workerd` so Miniflare boots
+run alongside the Node suites — beside the typechecks and lints. Set `VITEST_MAX_WORKERS` yourself to run it with
+another cap. A test file run alone keeps Vitest's default, one worker for each core less one.
 
 To check a change while you work, run only the checks it touches, from the root:
 
