@@ -200,6 +200,7 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       NPM_CONFIG_REGISTRY: "https://private.evil.example/",
       NPM_CONFIG_OMIT: "optional",
       npm_config_registry: "https://private.evil.example/",
+      Npm_Config_Registry: "https://private.evil.example/",
       NODE_OPTIONS: "--require=/nonexistent-owner-preload.cjs",
       HTTP_PROXY: "http://proxy.example:8080",
     };
@@ -233,8 +234,11 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       expect(inv.httpProxy).toBe("http://proxy.example:8080");
       expect(inv.args).toContain("install");
       expect(inv.args).toContain("--registry=https://registry.npmjs.org");
-      expect(inv.args).toContain("--userconfig=/dev/null");
-      expect(inv.args).toContain("--globalconfig=/dev/null");
+      const userconfigArg = inv.args.find((a) => a.startsWith("--userconfig="));
+      const globalconfigArg = inv.args.find((a) => a.startsWith("--globalconfig="));
+      expect(userconfigArg).toMatch(/\/userconfig$/);
+      expect(globalconfigArg).toMatch(/\/globalconfig$/);
+      expect(userconfigArg!.slice("--userconfig=".length)).not.toBe(globalconfigArg!.slice("--globalconfig=".length));
       expect(inv.args).toContain("--omit=dev");
       expect(inv.args).toContain("--ignore-scripts");
       expect(inv.args).toContain("--no-audit");

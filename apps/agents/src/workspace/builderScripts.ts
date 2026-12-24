@@ -136,7 +136,7 @@ scrub_npm_node_env() {
   local var=""
   for var in $(compgen -e); do
     case "$var" in
-      NPM_CONFIG_*|npm_config_*) unset "$var" ;;
+      [Nn][Pp][Mm]_[Cc][Oo][Nn][Ff][Ii][Gg]_*) unset "$var" ;;
     esac
   done
 }
@@ -159,7 +159,7 @@ verify_npm_pi() {
     return 1
   fi
   local probe_home="" out="" rc=0
-  probe_home="$(make_probe_home)"
+  probe_home="$(make_probe_home)" || return 1
   out="$(scrub_npm_node_env; HOME="$probe_home" XDG_CONFIG_HOME="\${probe_home}/.config" XDG_CACHE_HOME="\${probe_home}/.cache" PI_CODING_AGENT_DIR="\${probe_home}/.pi" PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 "$node_bin" "$entry_path" --version 2>&1)" || rc=$?
   rm -rf "$probe_home"
   if [ "$rc" -ne 0 ]; then
@@ -187,7 +187,7 @@ verify_npm_claude() {
     return 1
   fi
   local probe_home="" out="" rc=0
-  probe_home="$(make_probe_home)"
+  probe_home="$(make_probe_home)" || return 1
   out="$(scrub_npm_node_env; HOME="$probe_home" XDG_CONFIG_HOME="\${probe_home}/.config" XDG_CACHE_HOME="\${probe_home}/.cache" CLAUDE_CONFIG_DIR="\${probe_home}/.claude" CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 "$bin_path" --version 2>&1)" || rc=$?
   rm -rf "$probe_home"
   if [ "$rc" -ne 0 ]; then
@@ -416,7 +416,7 @@ stage_npm_install() {
   rm -rf "$stage_dir" "$npm_cache"
   mkdir -p "$stage_dir" "$npm_cache" "$parent_dir"
   printf '%s\\n' "$pkg_json_content" > "\${stage_dir}/package.json"
-  if ! (scrub_npm_node_env; cd "$stage_dir" && PATH="\${node_bin_dir}:\${PATH}" "$npm_bin" install --registry=https://registry.npmjs.org --userconfig=/dev/null --globalconfig=/dev/null --cache "$npm_cache" --omit=dev --ignore-scripts --no-audit --no-fund); then
+  if ! (scrub_npm_node_env; cd "$stage_dir" && PATH="\${node_bin_dir}:\${PATH}" "$npm_bin" install --registry=https://registry.npmjs.org --userconfig="\${npm_cache}/userconfig" --globalconfig="\${npm_cache}/globalconfig" --cache "$npm_cache" --omit=dev --ignore-scripts --no-audit --no-fund); then
     cleanup_npm_stage "$stage_dir" "$npm_cache"
     echo "t3flare: npm install failed for \${cli}" >&2
     return 1
