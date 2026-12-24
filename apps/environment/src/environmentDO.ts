@@ -98,7 +98,7 @@ import { closeLeftoverSessions } from "./preview/sessions.ts";
 import { previewStore } from "./preview/store.ts";
 import { limitStore, limitWiring } from "./usage/limits.ts";
 import { acceptUsage, usageStore } from "./usage/records.ts";
-import { environmentUpdates } from "./updates/environment.ts";
+import { environmentUpdates, updateActionsClient } from "./updates/environment.ts";
 
 /** SPI-1163: the model the text-generation setting was last pointed at as its default. */
 const SEEDED_TEXT_MODEL_KEY = "t3flare:text-generation-default";
@@ -677,11 +677,18 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    */
   async harness(request: Request, caller: AccessCaller): Promise<Response> {
     this.#ensureInitialized();
-    const [{ handleHarness }, { changesApiOf }, clients, { settingsMcpUrl }] = await Promise.all([
+    const [
+      { handleHarness },
+      { changesApiOf },
+      clients,
+      { settingsMcpUrl },
+      { redirectUrisDeployer, redirectUrisStore },
+    ] = await Promise.all([
       import("./harness/panel.ts"),
       import("./settings/server.ts"),
       this.#clientsTable(),
       import("./settings/endpointLayout.ts"),
+      import("./settings/redirectUris.ts"),
     ]);
     return handleHarness(request, {
       caller,
@@ -725,7 +732,22 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       clients,
       ...(this.env.T3FLARE_ACCESS_SETTINGS_AUD === undefined
         ? {}
-        : { ownerEndpoint: settingsMcpUrl(this.#configuredHost()) }),
+        : {
+            ownerEndpoint: settingsMcpUrl(this.#configuredHost()),
+            redirectUris: {
+              store: redirectUrisStore(this.ctx.storage.kv),
+              deployer: redirectUrisDeployer({
+                kv: this.ctx.storage.kv,
+                actions: updateActionsClient({
+                  target: this.env.T3FLARE_UPDATE_REPO,
+                  github: () => this.github,
+                  timeoutMs: () => this.#outsideRequestMs(),
+                }),
+                now: () => Date.now(),
+                newId: () => crypto.randomUUID(),
+              }),
+            },
+          }),
     });
   }
 

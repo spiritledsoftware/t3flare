@@ -148,3 +148,10 @@ layout and every probe above are unchanged. `docs/upstream-fragility.md` U74 rec
 OAuth DCR and connect as an Owner client to `https://<host>/_t3flare/mcp`. Loopback redirect URIs and
 `cursor://anysphere.cursor-mcp/oauth/callback` stay unchanged; only this single named HTTPS callback URI is added, not a
 wildcard.
+
+## Refinement: Settings-page seeded redirect URIs (2026-12-24)
+
+`SETTINGS_OAUTH_REDIRECT_URIS` now serves as the seeded default list for Owner-client redirect URIs in `EnvironmentDO`,
+editable on the Settings page (`/_t3flare/settings/settings-server`) and applied to `SettingsAccess` at deploy time
+([ADR-0053](0053-owner-client-redirect-uris-live-in-environment-do-and-sync-at-deploy-time.md)). Loopback allowances
+(`allowAnyOnLocalhost` and `allowAnyOnLoopback`) stay unchanged.

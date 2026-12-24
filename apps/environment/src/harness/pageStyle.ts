@@ -108,6 +108,19 @@ section{display:flex;flex-direction:column;gap:.625rem;scroll-margin-top:1.5rem}
 .variable-note{grid-area:note;font-size:.75rem;color:var(--muted-fg);margin-top:-.25rem}
 .variable-note[hidden]{display:none}
 .variable-unreadable{color:var(--err)}
+.redirect-uris-body{display:flex;flex-direction:column;align-items:stretch;gap:.75rem}
+.redirect-uris-callout{margin:0}
+.redirect-uris-callout[hidden]{display:none}
+.redirect-uris-callout .callout-actions{margin-top:.5rem;display:flex;flex-wrap:wrap;gap:.5rem}
+.redirect-uris{display:flex;flex-direction:column;gap:.5rem;max-width:none}
+.redirect-uri-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem;align-items:start}
+.redirect-uri-row textarea{width:100%;min-height:2.25rem;padding:.4375rem .625rem;font-family:var(--mono);font-size:.8125rem;line-height:1.4;resize:none;overflow:hidden;overflow-wrap:anywhere;word-break:break-all;field-sizing:content}
+.redirect-uri-row [data-redirect-uri-remove]{height:2.25rem;min-width:2.25rem}
+.redirect-uri-actions{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+[data-redirect-uris-form]>.card-foot{border-top:1px solid var(--row-border)}
+[data-redirect-uris-form] button[data-redirect-uri-save]:not(:disabled){border-color:var(--primary);background:var(--primary);color:var(--primary-fg)}
+[data-redirect-uris-form] button[data-redirect-uri-save]:not(:disabled):hover{background:color-mix(in oklab,var(--primary) 88%,var(--fg))}
+@media (max-width:640px),(pointer:coarse){.redirect-uri-row textarea{min-height:2.75rem;font-size:1rem;padding:.5rem .625rem}.redirect-uri-row [data-redirect-uri-remove]{min-height:2.75rem;min-width:2.75rem;height:auto}}
 .row>.save{grid-column:1/-1;justify-content:flex-end}
 /* A row's Save follows its last field, so a long form's Save is where its editing ends (SPI-1321). */
 .save{display:flex;align-items:center;gap:.75rem;align-self:end}

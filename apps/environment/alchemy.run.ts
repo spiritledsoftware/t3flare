@@ -35,6 +35,7 @@
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Output from "alchemy/Output";
+import * as State from "alchemy/State";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -48,7 +49,8 @@ import { MCP_WORKER_COMPATIBILITY } from "../mcp-worker/src/compatibility.ts";
 
 import { COMPATIBILITY } from "./build.ts";
 import { type DeploymentSettingName, optionalSetting, requiredSetting } from "./scripts/lib/deploymentSettings.ts";
-import { credentialsFile, standinFile } from "./stage-files.ts";
+import { fetchLiveRedirectUris } from "./scripts/lib/redirectUrisSync.ts";
+import { credentialsFile, redirectUrisHandoffFile, standinFile } from "./stage-files.ts";
 import { stageNames } from "./stage-names.ts";
 import {
   ownerEndpointOn,
@@ -203,13 +205,69 @@ export default Alchemy.Stack(
         },
       ],
     } as never);
-    // The Owner-client endpoint's own Access application (ADR-0036, plan D13; layout (B), src/settings/endpointLayout.ts),
-    // on every stage but `bump` (`ownerEndpoint`): `<host>/_t3flare/mcp` with managed OAuth, so the owner's MCP clients sign
-    // in to it. The more specific path wins over the application above (M0, P8). That its tokens are refused at the panel
-    // and the Change page was tested with a service-token stand-in and an OAuth bearer (owner step 1, passed 2026-11-15;
-    // m5a-stage-run.md items 1-4). Same policies as the admin application. Access does not bound the grant's lifetimes,
-    // so they are set here (M0 P11; `expires_in` is m5a-stage-run.md item 1). The redirect allowlist is any loopback port
-    // plus the named non-loopback URIs in `SETTINGS_OAUTH_REDIRECT_URIS` (ADR-0036).
+    // The Owner-client endpoint's own Access application (ADR-0036, ADR-0053, plan D13; layout (B),
+    // src/settings/endpointLayout.ts), on every stage but `bump` (`ownerEndpoint`): `<host>/_t3flare/mcp` with managed
+    // OAuth. On a brand-new stage (`SettingsAccess` absent from Alchemy state), seed `SETTINGS_OAUTH_REDIRECT_URIS`.
+    // On an existing stage, read the live Environment's redirect URIs via the stage service token + admin token; on a
+    // pre-feature Worker (404) or recovery deploy (5xx/timeout), omit `allowedUris` so Alchemy preserves Cloudflare's
+    // live `observed.allowedUris` untouched.
+    const adminTokenRedacted = yield* Config.Redacted("T3FLARE_ADMIN_TOKEN");
+    const liveRedirectUris = ownerEndpoint
+      ? Output.all(serviceToken.clientId, serviceToken.clientSecret).pipe(
+          Output.mapEffect(([clientId, clientSecret]) =>
+            Effect.gen(function* () {
+              const stateStore = yield* yield* State.State;
+              const existingSettingsAccess = yield* stateStore
+                .get({ stack: "t3flare", stage, fqn: "SettingsAccess" })
+                .pipe(Effect.orDie);
+              if (existingSettingsAccess === undefined) {
+                return {
+                  allowedUris: [...SETTINGS_OAUTH_REDIRECT_URIS] as ReadonlyArray<string> | undefined,
+                  applied: undefined as { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined,
+                };
+              }
+              if (clientSecret === undefined) {
+                console.warn(
+                  "t3flare: SettingsAccess service token secret unavailable; preserving observed allowedUris",
+                );
+                return {
+                  allowedUris: undefined as ReadonlyArray<string> | undefined,
+                  applied: undefined as { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined,
+                };
+              }
+              const live = yield* Effect.promise(() =>
+                fetchLiveRedirectUris({
+                  host,
+                  clientId,
+                  clientSecret: Redacted.value(clientSecret as Redacted.Redacted<string>),
+                  adminToken: Redacted.value(adminTokenRedacted),
+                }),
+              );
+              if (live.kind === "ok") {
+                return {
+                  allowedUris: [...live.uris] as ReadonlyArray<string> | undefined,
+                  applied: { revision: live.revision, uris: [...live.uris] } as
+                    | { readonly revision: number; readonly uris: ReadonlyArray<string> }
+                    | undefined,
+                };
+              }
+              if (live.kind === "upgrade") {
+                console.log(
+                  "t3flare: redirect-uris endpoint returned 404 (pre-feature Worker); preserving observed allowedUris",
+                );
+              } else {
+                console.warn(
+                  `t3flare: could not read live redirect URIs from https://${host} (${live.reason}); preserving observed allowedUris`,
+                );
+              }
+              return {
+                allowedUris: undefined as ReadonlyArray<string> | undefined,
+                applied: undefined as { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined,
+              };
+            }),
+          ),
+        )
+      : undefined;
     const settingsAccess = ownerEndpoint
       ? yield* Cloudflare.Access.Application("SettingsAccess", {
           name: `${name} settings`,
@@ -226,7 +284,10 @@ export default Alchemy.Stack(
               enabled: true,
               allowAnyOnLocalhost: true,
               allowAnyOnLoopback: true,
-              allowedUris: [...SETTINGS_OAUTH_REDIRECT_URIS],
+              allowedUris:
+                liveRedirectUris === undefined
+                  ? [...SETTINGS_OAUTH_REDIRECT_URIS]
+                  : Output.map(liveRedirectUris, (r) => r.allowedUris),
             },
           },
           policies: [
@@ -493,6 +554,19 @@ export default Alchemy.Stack(
         return path.relative(here, file);
       },
     );
+    const redirectUrisHandoff =
+      settingsAccess !== undefined && liveRedirectUris !== undefined
+        ? Output.map(Output.all(settingsAccess.aud, liveRedirectUris), ([, resolved]) => {
+            const file = redirectUrisHandoffFile(stage);
+            if (resolved.applied !== undefined) {
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.writeFileSync(file, JSON.stringify(resolved.applied), { mode: 0o600 });
+              return path.relative(here, file);
+            }
+            fs.rmSync(file, { force: true });
+            return null;
+          })
+        : undefined;
     return {
       url: environment.url,
       host,
@@ -500,6 +574,7 @@ export default Alchemy.Stack(
       ...(settingsAccess === undefined
         ? {}
         : { settingsAccessAud: settingsAccess.aud, settingsMcpUrl: settingsMcpUrl(host) }),
+      ...(redirectUrisHandoff === undefined ? {} : { redirectUrisHandoff }),
       credentials,
       agents: agents.workerName,
       ...(standin ? { standin: standinCredentials as never, standinHost } : {}),

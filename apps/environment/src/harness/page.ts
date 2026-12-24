@@ -66,6 +66,7 @@ import { SKILL_AGENTS, type SkillAgentScope } from "@t3flare/skills";
 import { CONTAINER_PRICES, type ContainerCostTable, containerCostTable } from "./containerCost.ts";
 import { OWNER_MODES, type OwnerMode } from "../settings/changes.ts";
 import type { OwnerClientEntry } from "../settings/clients.ts";
+import type { RedirectUrisView } from "../settings/redirectUris.ts";
 import { sizeText } from "../settings/render.ts";
 import type { AuditEntry } from "./store.ts";
 
@@ -1089,13 +1090,55 @@ ${defaultExposure}
 ${toolsTable(row)}${settingsLimits(row)}${owner !== undefined ? ownerClientsBlock(owner) : ""}</article>`;
 };
 
-const settingsServerSection = (rows: ReadonlyArray<McpRow>, owner?: OwnerClientsView): string => {
+const redirectUriRow = (value: string, index: number): string => {
+  const removeLabel = value === "" ? `Remove redirect URI ${index}` : `Remove redirect URI ${value}`;
+  return `<div class="redirect-uri-row" data-redirect-uri-row><textarea rows="1" data-redirect-uri-input aria-label="Redirect URI ${index}" aria-describedby="redirect-uris-policy" placeholder="https://example.com/oauth/callback" autocapitalize="none" spellcheck="false" autocomplete="off">${escapeHtml(value)}</textarea><button type="button" class="btn btn-sm btn-danger" data-redirect-uri-remove aria-label="${escapeHtml(removeLabel)}">${icon("trash")}</button></div>`;
+};
+
+const redirectUrisCard = (view: RedirectUrisView): string => {
+  const deploying = view.deploy !== null && view.deploy.outcome === null;
+  const failedPending = view.deploy?.outcome?.status === "failed" && view.pendingDeploy;
+  const pill = deploying
+    ? `<span class="pill pill-warn" data-redirect-uris-pill>${view.deploy!.startedAt === null ? "Deploy queued" : "Deploying"}</span>`
+    : failedPending
+      ? `<span class="pill pill-err" data-redirect-uris-pill>Deploy failed</span>`
+      : view.pendingDeploy
+        ? `<span class="pill pill-warn" data-redirect-uris-pill>Pending deploy</span>`
+        : `<span class="pill pill-ok" data-redirect-uris-pill>Applied</span>`;
+  const rows =
+    view.uris.length === 0
+      ? `<p class="empty-tools">No non-loopback redirect URIs configured (localhost, 127.0.0.1, and [::1] remain allowed).</p>`
+      : view.uris.map((uri, i) => redirectUriRow(uri, i + 1)).join("");
+  const stateJson = escapeHtml(JSON.stringify(view));
+  const defaultsJson = escapeHtml(JSON.stringify(view.defaults));
+  const showDeploy = view.canDispatch && !deploying && view.pendingDeploy;
+  const deployLabel = failedPending ? "Retry deploy" : "Deploy pending changes";
+  const saveLabel = view.canDispatch ? "Save & Deploy" : "Save";
+  return `<article class="group" aria-labelledby="redirect-uris-title" data-redirect-uris data-redirect-uri-can-dispatch="${view.canDispatch ? "true" : "false"}" data-redirect-uri-state="${stateJson}" data-redirect-uri-defaults="${defaultsJson}">
+<div class="server-head"><div><div class="server-name"><h3 id="redirect-uris-title">Owner-client redirect URIs</h3>${pill}</div><p class="desc">Non-loopback OAuth 2.1 Dynamic Client Registration callbacks allowed by Cloudflare Access on <code>/_t3flare/mcp</code>. Loopback URIs (<code>localhost</code>, <code>127.0.0.1</code>, <code>[::1]</code>) are always allowed automatically.</p></div></div>
+<form data-redirect-uris-form novalidate>
+<div class="row redirect-uris-body">
+<div class="callout redirect-uris-callout" data-redirect-uris-callout hidden></div>
+<p class="desc" id="redirect-uris-policy">Every URI listed here can receive OAuth authorization codes for your Settings server; an <code>https://…/*</code> entry matches every sub-path under that prefix. Custom schemes (such as <code>cursor://…</code>) match exactly.</p>
+<div class="redirect-uris" data-redirect-uri-rows>${rows}</div>
+<template data-redirect-uri-template>${redirectUriRow("", 0)}</template>
+<div class="redirect-uri-actions"><button type="button" class="btn btn-sm" data-redirect-uri-add>${icon("plus")}Add redirect URI</button><button type="button" class="btn btn-ghost btn-sm" data-redirect-uri-reset>Reset to defaults</button></div>
+</div>
+<div class="card-foot"><span class="save-note" data-redirect-uris-note aria-live="polite"></span><div class="card-foot-actions"><button type="button" class="btn btn-ghost btn-sm" data-redirect-uri-discard disabled>Discard</button><button type="button" class="btn btn-sm${showDeploy ? " btn-primary" : ""}" data-redirect-uri-deploy${showDeploy ? "" : " hidden"}>${deployLabel}</button><button type="submit" class="btn btn-sm" data-redirect-uri-save disabled>${saveLabel}</button></div></div>
+</form></article>`;
+};
+
+const settingsServerSection = (
+  rows: ReadonlyArray<McpRow>,
+  owner?: OwnerClientsView,
+  redirectUris?: RedirectUrisView,
+): string => {
   const settingsRow = rows.find((row) => row.setting.kind === "settings");
-  if (settingsRow === undefined && owner === undefined) return "";
+  if (settingsRow === undefined && owner === undefined && redirectUris === undefined) return "";
   return `<section id="settings-server" aria-labelledby="settings-server-title">
 <div class="section-head"><h1 id="settings-server-title">${icon("server")}Settings server</h1></div>
 <p class="section-desc">Controls t3flare's built-in <code>settings</code> MCP server (access, agent elicitation mode, rate limits, and external Owner clients). Manage third-party MCP servers in T3 Code's <strong>Settings → Tools</strong>.</p>
-<div class="stack">${settingsRow !== undefined ? settingsServerCard(settingsRow, owner) : ""}</div>
+<div class="stack">${settingsRow !== undefined ? settingsServerCard(settingsRow, owner) : ""}${redirectUris !== undefined ? redirectUrisCard(redirectUris) : ""}</div>
 </section>`;
 };
 
@@ -1572,9 +1615,13 @@ export const renderWorkspacesPage = (
 
 export const renderSettingsServerPage = (
   meta: ShellMeta,
-  input: { readonly mcp?: ReadonlyArray<McpRow>; readonly ownerClients?: OwnerClientsView },
+  input: {
+    readonly mcp?: ReadonlyArray<McpRow>;
+    readonly ownerClients?: OwnerClientsView;
+    readonly redirectUris?: RedirectUrisView;
+  },
 ): string => {
-  const section = settingsServerSection(input.mcp ?? [], input.ownerClients);
+  const section = settingsServerSection(input.mcp ?? [], input.ownerClients, input.redirectUris);
   return renderShell(
     "settings-server",
     meta,
@@ -1623,6 +1670,8 @@ export interface PageInput {
   readonly openChanges?: ReadonlyArray<OpenChangeRow>;
   /** The Owner clients and the endpoint's URL; shown on the Settings server's card when given. */
   readonly ownerClients?: OwnerClientsView;
+  /** The Owner-client redirect URIs card (ADR-0053); shown below the Settings server card when given. */
+  readonly redirectUris?: RedirectUrisView;
   /** t3's tools as a Session last listed them (the t3-code card); not listed yet when absent. */
   readonly t3Tools?: T3ToolListing;
   /** The Workspaces (ADR-0044 §1), or why they could not be read; the section is left out without them. */
@@ -1633,7 +1682,10 @@ export interface PageInput {
 export const renderPage = (input: PageInput, activeSlug: SettingsSlug = "status"): string => {
   const rows = input.mcp ?? [];
   const environment = input.environment ?? resolveEnvironment(EMPTY_ENVIRONMENT);
-  const hasSettingsServer = rows.some((row) => row.setting.kind === "settings") || input.ownerClients !== undefined;
+  const hasSettingsServer =
+    rows.some((row) => row.setting.kind === "settings") ||
+    input.ownerClients !== undefined ||
+    input.redirectUris !== undefined;
   const meta: ShellMeta = {
     csrf: input.csrf,
     harnessRevision: input.resolved.revision,
@@ -1689,6 +1741,7 @@ export const renderPage = (input: PageInput, activeSlug: SettingsSlug = "status"
       return renderSettingsServerPage(meta, {
         ...(input.mcp === undefined ? {} : { mcp: input.mcp }),
         ...(input.ownerClients === undefined ? {} : { ownerClients: input.ownerClients }),
+        ...(input.redirectUris === undefined ? {} : { redirectUris: input.redirectUris }),
       });
     case "audit":
       return renderAuditPage(meta, {

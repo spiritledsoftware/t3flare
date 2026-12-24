@@ -5,6 +5,7 @@ import { SKILL_AGENTS, type SkillAgent } from "@t3flare/skills";
 
 import { CHANGES_SCRIPT } from "./pageChanges.ts";
 import { ENDPOINTS_SCRIPT } from "./pageEndpoints.ts";
+import { REDIRECT_URIS_SCRIPT } from "./pageRedirectUris.ts";
 import { WORKSPACES_SCRIPT } from "./pageWorkspaces.ts";
 
 /** Canonical human-readable labels for `SKILL_AGENTS` on the Skills page (#368). */
@@ -1344,4 +1345,5 @@ if (activeNav !== null && activeNav.closest(".nav")?.scrollWidth > activeNav.clo
 }` +
   CHANGES_SCRIPT +
   ENDPOINTS_SCRIPT +
-  WORKSPACES_SCRIPT;
+  WORKSPACES_SCRIPT +
+  REDIRECT_URIS_SCRIPT;

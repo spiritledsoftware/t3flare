@@ -31,7 +31,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 
-import { credentialsFile, secretsFile as secretsFileOf, standinFile } from "../stage-files.ts";
+import { credentialsFile, redirectUrisHandoffFile, secretsFile as secretsFileOf, standinFile } from "../stage-files.ts";
+import { markAppliedRedirectUris } from "./lib/redirectUrisSync.ts";
 import { stageNameProblem } from "../stage-names.ts";
 import { buildWorker } from "../build.ts";
 import { t3ServerVersion, t3TrackSetting } from "../serverVersion.ts";
@@ -153,6 +154,45 @@ const setUpEndpoint = async (endpoint: ModelEndpointSpecResult): Promise<number>
   return 0;
 };
 
+/**
+ * ADR-0053: marks the Owner-client redirect URIs reconciled onto `SettingsAccess` during this deploy as applied in the
+ * Environment DO, using the stage handoff file written by `alchemy.run.ts`.
+ */
+const markRedirectUrisAppliedPostDeploy = async (): Promise<void> => {
+  const file = redirectUrisHandoffFile(stage);
+  if (!fs.existsSync(file)) return;
+  let applied: { readonly revision: number; readonly uris: ReadonlyArray<string> };
+  try {
+    applied = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      readonly revision: number;
+      readonly uris: ReadonlyArray<string>;
+    };
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+  const access = JSON.parse(fs.readFileSync(credentialsFile(stage), "utf8")) as {
+    url: string;
+    clientId: string;
+    clientSecret: string;
+  };
+  const admin = adminClient({
+    url: access.url,
+    adminToken: stageSecrets().T3FLARE_ADMIN_TOKEN!,
+    clientId: access.clientId,
+    clientSecret: access.clientSecret,
+  });
+  const result = await markAppliedRedirectUris(admin, applied, { waitMs: 60_000 });
+  if (result.ok) {
+    console.log(
+      `t3flare: marked Owner-client redirect URIs revision ${applied.revision} applied (${applied.uris.length} URIs)`,
+    );
+  } else {
+    console.warn(
+      `t3flare: deployed, but could not mark redirect URIs revision ${applied.revision} applied: ${result.error}`,
+    );
+  }
+};
+
 /** Runs alchemy, streaming its output live (it prints no secrets) while keeping a copy for the retry decision. */
 const alchemy = (args: Array<string>, env: Record<string, string>) =>
   new Promise<{ status: number; output: string }>((resolve) => {
@@ -243,6 +283,7 @@ switch (command) {
     }
     await buildWorker({ track });
     await buildAgentsWorker();
+    fs.rmSync(redirectUrisHandoffFile(stage), { force: true });
     const env = { ...stageSecrets(), ...plan.alchemyEnv };
     const attempt = await alchemy(["deploy"], env);
     let status = attempt.status;
@@ -261,6 +302,7 @@ switch (command) {
       process.exit(1);
     }
     if (status !== 0) process.exit(status);
+    await markRedirectUrisAppliedPostDeploy();
     process.exit(await setUpEndpoint(plan.endpoint));
   }
   case "run": {

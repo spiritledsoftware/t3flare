@@ -7,5 +7,7 @@ const dir = path.join(import.meta.dirname, ".alchemy", "stages");
 
 export const secretsFile = (stage: string) => path.join(dir, `${stage}.env.json`);
 export const credentialsFile = (stage: string) => path.join(dir, `${stage}.access.json`);
+/** ADR-0053: `{ revision, uris }` reconciled onto `SettingsAccess` during a deploy, for `stage.ts` to mark applied. */
+export const redirectUrisHandoffFile = (stage: string) => path.join(dir, `${stage}.redirect-uris.json`);
 /** SPI-1061: the stand-in's Cloudflare Tunnel token and hostname, for its container's `cloudflared` (never printed). */
 export const standinFile = (stage: string) => path.join(dir, `${stage}.standin.json`);

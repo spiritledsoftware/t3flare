@@ -38,8 +38,8 @@ clone. A Deployment deployed only from a laptop has none.
 _Avoid_: the repo, update target (the setting that names it)
 
 **Update target**:
-The Deployment repository `prod`'s in-app Updates dispatch CI on (`T3FLARE_UPDATE_REPO`); only `prod` takes one. A Stage
-without one updates only by being deployed again.
+The Deployment repository `prod` dispatches CI on (`T3FLARE_UPDATE_REPO`) for in-app Updates and Settings-page Access
+deploys; only `prod` takes one. A Stage without one applies changes by being deployed again.
 _Avoid_: update repo, release channel
 
 ## Environments
@@ -392,7 +392,7 @@ Access). A change records the door it came through.
 _Avoid_: entrypoint, channel (a Process channel is another thing), transport
 
 **Owner client**:
-An MCP client outside t3flare, such as Claude Code or Cursor on the Owner's own machine, that the Owner signed in to the
+An MCP client outside t3flare, such as Claude Code, Cursor, or hosted Executor Cloud, that the Owner signed in to the
 Settings server through Access. Its Elicitation mode is the Owner's setting for it on the Settings page, by its own
 name, which is a label, never proof of which client calls.
 _Avoid_: external agent, laptop client (the Laptop Environment is t3's), remote client

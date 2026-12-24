@@ -40,7 +40,7 @@ name: Deploy prod
 # T3FLARE_MODEL_ENDPOINT also reaches the "Mask the Model endpoint" step, which runs node on
 # apps/environment/scripts/mask-endpoint.ts alone (no dependency code) and writes only GitHub's mask commands to the log.
 
-run-name: ${{ inputs.checked_sha && format('Deploy {0} {1}', inputs.stage, inputs.checked_sha) || '' }}
+run-name: ${{ inputs.checked_sha && format('Deploy {0} {1}', inputs.stage, inputs.checked_sha) || (inputs.deploy_id && format('Deploy {0} settings {1}', inputs.stage || 'prod', inputs.deploy_id) || '') }}
 
 on:
   push:
@@ -57,6 +57,9 @@ on:
         default: prod
       checked_sha:
         description: "The commit to deploy (land.yml: the proven pin it landed); it must be main's tip"
+        required: false
+      deploy_id:
+        description: "Correlation id for Settings-page deploys (ADR-0053); used only in run-name"
         required: false
 
 permissions:

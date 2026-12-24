@@ -14,19 +14,26 @@ import { parseArgs } from "node:util";
 import { renderPage } from "../src/harness/page.ts";
 import { isSettingsSlug, type SettingsSlug } from "../src/harness/paths.ts";
 import { fixturePage } from "../test/fixtures/harnessPage.ts";
-import { DEFAULT_PREVIEW_PORT, servePreview } from "./lib/panelPreview.ts";
+import { DEFAULT_PREVIEW_PORT, type PreviewRedirectUrisState, servePreview } from "./lib/panelPreview.ts";
 
-const USAGE = `usage: panel-preview.ts serve [--port <n>]   (default port ${DEFAULT_PREVIEW_PORT})\n       panel-preview.ts <out.html> [empty|<slug>]`;
+const USAGE = `usage: panel-preview.ts serve [--port <n>] [--redirect-uris-state editable|laptop|pending|deploying|failed]   (default port ${DEFAULT_PREVIEW_PORT})\n       panel-preview.ts <out.html> [empty|<slug>]`;
 
 const [first, ...rest] = process.argv.slice(2);
 if (first === "serve") {
-  const { values } = parseArgs({ args: rest, options: { port: { type: "string" } } });
+  const { values } = parseArgs({
+    args: rest,
+    options: { port: { type: "string" }, "redirect-uris-state": { type: "string" } },
+  });
   const port = values.port === undefined ? DEFAULT_PREVIEW_PORT : Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     console.error(`--port is a TCP port, 0 to 65535 (0 takes a free one)\n${USAGE}`);
     process.exit(2);
   }
-  const preview = await servePreview({ port });
+  const redirectUrisState = values["redirect-uris-state"] as PreviewRedirectUrisState | undefined;
+  const preview = await servePreview({
+    port,
+    ...(redirectUrisState === undefined ? {} : { redirectUrisState }),
+  });
   console.log(
     `Settings page preview at ${preview.url} (127.0.0.1 only; state is in memory and resets on restart; Ctrl-C stops it)`,
   );

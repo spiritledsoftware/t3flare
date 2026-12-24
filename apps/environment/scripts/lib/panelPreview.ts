@@ -35,6 +35,16 @@ import { handleHarness, type HarnessDeps, WORKSPACES_API_PATH } from "../../src/
 import { SETTINGS_PAGE_PATH } from "../../src/harness/paths.ts";
 import { AUDIT_KEY } from "../../src/harness/store.ts";
 import { resolvedForRead } from "../../src/harness/variableSeal.ts";
+import { SETTINGS_OAUTH_REDIRECT_URIS } from "../../src/settings/endpointLayout.ts";
+import {
+  REDIRECT_URIS_DEPLOY_KEY,
+  REDIRECT_URIS_KEY,
+  type RedirectUrisApi,
+  redirectUrisDeployer,
+  redirectUrisRunName,
+  redirectUrisStore,
+} from "../../src/settings/redirectUris.ts";
+import type { WorkflowRun } from "../../src/updates/actions.ts";
 import { FIXTURE_AUDIT, FIXTURE_HARNESS, FIXTURE_T3_TOOLS } from "../../test/fixtures/harnessPage.ts";
 import { DAY, record, t3Tables, viewDeps } from "../../test/fixtures/workspaces.ts";
 import { CREDENTIALS_KEY, settingsFixture } from "../../test/settingsFixture.ts";
@@ -142,12 +152,16 @@ const seededWorkspaces = (now: number, sweep: () => SweepSettings): WorkspacesAp
   };
 };
 
+export type PreviewRedirectUrisState = "editable" | "laptop" | "pending" | "deploying" | "failed";
+
 export interface PreviewOptions {
   /** The port the preview listens on: its own origins are `http://127.0.0.1:<port>` and `http://localhost:<port>`. */
   readonly port: number;
   readonly now?: () => number;
   /** Where the simulated Builder and the Environment's pokes are told (the console by default). */
   readonly log?: (line: string) => void;
+  /** Initial state of the Owner-client redirect URIs card in preview mode (ADR-0053). */
+  readonly redirectUrisState?: PreviewRedirectUrisState;
 }
 
 /** The preview's request handler and its fixture, seeded. */
@@ -386,11 +400,116 @@ export const panelPreview = async (options: PreviewOptions) => {
       baseUrl: null,
     });
   });
+  const redirectStore = redirectUrisStore(fixture.kv);
+  let redirectDeploySince:
+    | {
+        readonly id: string;
+        readonly revision: number;
+        readonly uris: ReadonlyArray<string>;
+        readonly at: number;
+        readonly fail?: boolean;
+      }
+    | undefined;
+  let redirectCanDispatch = options.redirectUrisState !== "laptop";
+  const seedRedirectUrisState = (mode: PreviewRedirectUrisState) => {
+    fixture.kv.delete(REDIRECT_URIS_KEY);
+    fixture.kv.delete(REDIRECT_URIS_DEPLOY_KEY);
+    redirectDeploySince = undefined;
+    redirectCanDispatch = mode !== "laptop";
+    if (mode === "pending") {
+      redirectStore.save([...SETTINGS_OAUTH_REDIRECT_URIS, "https://app.example.com/oauth/callback"], 0);
+    } else if (mode === "deploying") {
+      const saved = redirectStore.save([...SETTINGS_OAUTH_REDIRECT_URIS, "https://app.example.com/oauth/callback"], 0);
+      if (saved.ok) {
+        redirectDeploySince = { id: "preview-run", revision: saved.state.revision, uris: saved.state.uris, at: now() };
+        fixture.kv.put(REDIRECT_URIS_DEPLOY_KEY, {
+          id: "preview-run",
+          targetRevision: saved.state.revision,
+          targetUris: saved.state.uris,
+          runName: redirectUrisRunName("preview-run"),
+          dispatchedAt: now() - 2_000,
+          run: { id: 4201, url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4201" },
+          startedAt: now() - 1_000,
+          outcome: null,
+        });
+      }
+    } else if (mode === "failed") {
+      const saved = redirectStore.save([...SETTINGS_OAUTH_REDIRECT_URIS, "https://app.example.com/oauth/callback"], 0);
+      if (saved.ok) {
+        fixture.kv.put(REDIRECT_URIS_DEPLOY_KEY, {
+          id: "preview-failed",
+          targetRevision: saved.state.revision,
+          targetUris: saved.state.uris,
+          runName: redirectUrisRunName("preview-failed"),
+          dispatchedAt: now() - 60_000,
+          run: { id: 4200, url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4200" },
+          startedAt: now() - 55_000,
+          outcome: {
+            status: "failed",
+            reason: 'The prod deploy failed at "deploy / Run pnpm run check".',
+            at: now() - 10_000,
+          },
+        });
+      }
+    }
+  };
+  if (options.redirectUrisState !== undefined) seedRedirectUrisState(options.redirectUrisState);
+  const simulatedRun = (): WorkflowRun => {
+    const active = redirectDeploySince;
+    const elapsed = active === undefined ? TEST_TAKES_MS : now() - active.at;
+    if (elapsed >= TEST_TAKES_MS) {
+      if (active !== undefined && active.fail !== true) redirectStore.markApplied(active.revision, active.uris);
+      return {
+        id: 4201,
+        url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4201",
+        status: "completed",
+        conclusion: active?.fail === true ? "failure" : "success",
+        started: true,
+      };
+    }
+    return {
+      id: 4201,
+      url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4201",
+      status: elapsed >= 1_000 ? "in_progress" : "queued",
+      conclusion: null,
+      started: elapsed >= 1_000,
+    };
+  };
+  const makeRedirectUrisApi = (): RedirectUrisApi => ({
+    store: redirectStore,
+    deployer: redirectUrisDeployer({
+      kv: fixture.kv,
+      actions: redirectCanDispatch
+        ? {
+            dispatch: async (_workflow, inputs) => {
+              const current = redirectStore.load();
+              redirectDeploySince = {
+                id: inputs.deploy_id ?? "preview",
+                revision: current.revision,
+                uris: current.uris,
+                at: now(),
+              };
+              log(
+                `preview: dispatched deploy-prod.yml for redirect URIs revision ${current.revision} (completes in ${TEST_TAKES_MS / 1000}s)`,
+              );
+            },
+            findRun: async () => simulatedRun(),
+            getRun: async () => simulatedRun(),
+            failedStep: async () => "deploy / Run pnpm run check",
+          }
+        : undefined,
+      now,
+      newId: () => `preview-${now()}`,
+    }),
+  });
   const deps: HarnessDeps = {
     ...fixture.panel({ kind: "owner", subject: PREVIEW_SUBJECT }),
     host,
     now,
     ownerEndpoint: `http://${host}/_t3flare/mcp`,
+    get redirectUris() {
+      return makeRedirectUrisApi();
+    },
     budget: async () => ({
       max: (await resolvedForRead(fixture.store.loadEnvironment(), undefined)).containerBudget,
       leases: [{ holder: "preview-lease", workspace: "live" }],
@@ -431,6 +550,17 @@ export const panelPreview = async (options: PreviewOptions) => {
   const handle = async (request: Request): Promise<Response> => {
     tick();
     const url = new URL(request.url);
+    const previewState = url.searchParams.get("preview_redirect_uris");
+    if (
+      request.method === "GET" &&
+      (previewState === "editable" ||
+        previewState === "laptop" ||
+        previewState === "pending" ||
+        previewState === "deploying" ||
+        previewState === "failed")
+    ) {
+      seedRedirectUrisState(previewState);
+    }
     // DNS rebinding: a page on another name that resolves here must not read the page (and its CSRF token).
     const requestHost = request.headers.get("host") ?? url.host;
     if (!hosts.includes(requestHost))
@@ -464,6 +594,7 @@ export interface ServeOptions {
   readonly port?: number;
   readonly now?: () => number;
   readonly log?: (line: string) => void;
+  readonly redirectUrisState?: PreviewRedirectUrisState;
 }
 
 /** Serves the preview on 127.0.0.1 alone (`port: 0` takes a free port); resolves once it listens and is seeded. */
@@ -515,6 +646,7 @@ export const servePreview = async (options: ServeOptions = {}) => {
       port,
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.log === undefined ? {} : { log: options.log }),
+      ...(options.redirectUrisState === undefined ? {} : { redirectUrisState: options.redirectUrisState }),
     }));
   } catch (error) {
     server.close();
