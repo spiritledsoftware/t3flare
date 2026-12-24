@@ -31,7 +31,8 @@ tested with a service-token stand-in in M0, and with a real OAuth bearer in owne
    - dynamic client registration on;
    - redirect URIs: any on `localhost` and any on loopback, plus `cursor://anysphere.cursor-mcp/oauth/callback` (older
      Cursor desktop releases, from third-party reports: **pending owner step 2**, since Cursor was not run in M0), kept
-     in one constant (`SETTINGS_OAUTH_REDIRECT_URIS`); no https redirect, since no named client is a web client;
+     in one constant (`SETTINGS_OAUTH_REDIRECT_URIS`); no https redirect, since no named client is a web client
+     (**Refined 2026-12-24** below: `https://executor.sh/api/oauth/callback` added for hosted Executor Cloud);
    - access tokens of 15 minutes and sessions of 168 hours, set explicitly because Access checks no bounds (the token's
      actual `expires_in` is m5a-stage-run.md item 1);
    - the same policies as the admin application: the owner's email, and the stage's service token as `non_identity`.
