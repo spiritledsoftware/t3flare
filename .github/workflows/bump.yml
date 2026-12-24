@@ -258,7 +258,7 @@ jobs:
   # already holds (review F2, B1). Never on a dry run (review B3).
   land:
     needs: [plan, publish]
-    if: always() && inputs.land && inputs.dry_run != true && needs.plan.result == 'success' && (needs.plan.outputs.mode == 'land' || (needs.publish.result == 'success' && needs.publish.outputs.changed == 'true'))
+    if: always() && inputs.land && inputs.poll != true && inputs.dry_run != true && needs.plan.result == 'success' && (needs.plan.outputs.mode == 'land' || (needs.publish.result == 'success' && needs.publish.outputs.changed == 'true'))
     permissions:
       contents: write
       actions: write

@@ -99,7 +99,7 @@ import { previewStore } from "./preview/store.ts";
 import { limitStore, limitWiring } from "./usage/limits.ts";
 import { acceptUsage, usageStore } from "./usage/records.ts";
 import { environmentUpdates, updateActionsClient } from "./updates/environment.ts";
-import { dispatchPollBump, type PollBumpResult } from "./updates/tagPoll.ts";
+import { pollBumpDispatcher, type PollBumpResult } from "./updates/tagPoll.ts";
 
 /** SPI-1163: the model the text-generation setting was last pointed at as its default. */
 const SEEDED_TEXT_MODEL_KEY = "t3flare:text-generation-default";
@@ -220,6 +220,8 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #parked: ParkedCards | undefined;
   /** SPI-1404: the runs that bring parked change cards in line with their closed changes, one at a time. */
   #parkedChangesCleared: Promise<void> = Promise.resolve();
+  /** Serializes hourly `pollBump` dispatches (#388) so concurrent RPCs cannot interleave across `await`. */
+  #pollBumper: ((tag: string, buildCommit: string) => Promise<PollBumpResult>) | undefined;
 
   constructor(ctx: DurableObjectState, env: EnvironmentEnv) {
     super(ctx, env);
@@ -948,21 +950,26 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /**
    * Hourly tag-poller RPC from the Worker's `scheduled()` handler (ADR-0037 §8, #388). Called only when a newer t3 tag
-   * exists on the Deployment's track; deduplicates dispatches per `(tag, buildCommit)` in DO KV and dispatches
-   * `bump.yml` with `poll: "true"`. Never boots t3.
+   * exists on the Deployment's track; serializes dispatches, deduplicates per `(tag, buildCommit)` in DO KV, and
+   * dispatches `bump.yml` with `poll: "true"`. Protected from `checkIdle()` via `adminInFlight`; never boots t3.
    */
   async pollBump(tag: string, buildCommit: string): Promise<PollBumpResult> {
-    return dispatchPollBump({
-      tag,
-      buildCommit,
+    this.#pollBumper ??= pollBumpDispatcher({
       store: this.ctx.storage.kv,
-      actions: updateActionsClient({
-        target: this.env.T3FLARE_UPDATE_REPO,
-        github: () => this.github,
-        timeoutMs: () => this.#outsideRequestMs(),
-      }),
+      actions: () =>
+        updateActionsClient({
+          target: this.env.T3FLARE_UPDATE_REPO,
+          github: () => this.github,
+          timeoutMs: () => this.#outsideRequestMs(),
+        }),
       now: () => Date.now(),
     });
+    Idle.activity.adminInFlight++;
+    try {
+      return await this.#pollBumper(tag, buildCommit);
+    } finally {
+      Idle.activity.adminInFlight = Math.max(0, Idle.activity.adminInFlight - 1);
+    }
   }
 
   /**

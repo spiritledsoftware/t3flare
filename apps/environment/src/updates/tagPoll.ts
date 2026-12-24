@@ -4,6 +4,8 @@
 // zero GitHub API rate limit). When the running build is already at or above the newest tag on its track, the Worker
 // short-circuits with zero EnvironmentDO wakeups; only when a newer tag exists does it wake the DO to dedup by
 // `(tag, buildCommit)` and dispatch `bump.yml` with `poll: "true"`.
+import { isTimeout, OUTSIDE_REQUEST_MS, outsideRequestTimedOut } from "@t3flare/harness-registry";
+
 import type { ActionsClient } from "./actions.ts";
 import { updateRepoOf } from "./actions.ts";
 import { COMMIT, compareVersions, newestOnTrack, T3_TAG, T3_VERSION, t3TrackOf } from "./pins.ts";
@@ -11,9 +13,6 @@ import type { UpdateStore } from "./records.ts";
 
 /** Upstream t3code Git smart-HTTP upload-pack endpoint (Git Protocol v2 `ls-refs`). */
 export const T3CODE_UPLOAD_PACK_URL = "https://github.com/pingdotgg/t3code.git/git-upload-pack";
-
-/** Bounds the Worker's outbound `ls-refs` request to GitHub so a hung connection does not stall the cron invocation. */
-const TAG_POLL_TIMEOUT_MS = 30_000;
 
 /** DO KV key storing the last poll dispatch's `(tag, buildCommit)` attempt count. */
 export const POLL_BUMP_KEY = "t3flare:poll-bump";
@@ -27,7 +26,7 @@ export const POLL_BUMP_MAX_ATTEMPTS = 2;
 const POLL_BUMP_WORKFLOW = "bump.yml";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8");
 
 /** Encodes one Git pkt-line (4-hex-digit byte length including the 4 length bytes). */
 export const pktLine = (payload: string): string => {
@@ -78,24 +77,19 @@ export const parseLsRefsTags = (bytes: Uint8Array): Map<string, string> => {
     const ref = parts[1];
     if (oid === undefined || ref === undefined || !COMMIT.test(oid)) continue;
 
-    const match = /^refs\/tags\/(.+?)(\^\{\})?$/.exec(ref);
-    if (match === null || !T3_TAG.test(match[1]!)) continue;
+    if (!ref.startsWith("refs/tags/")) continue;
+    const tag = ref.slice("refs/tags/".length);
+    if (!T3_TAG.test(tag)) continue;
 
-    const tag = match[1]!;
-    const isPeeledSuffix = match[2] !== undefined;
     let commit = oid;
-    let hasPeeledAttr = false;
     for (let i = 2; i < parts.length; i++) {
       const attr = parts[i]!;
       if (attr.startsWith("peeled:")) {
         const peeledOid = attr.slice("peeled:".length);
-        if (COMMIT.test(peeledOid)) {
-          commit = peeledOid;
-          hasPeeledAttr = true;
-        }
+        if (COMMIT.test(peeledOid)) commit = peeledOid;
       }
     }
-    if (hasPeeledAttr || isPeeledSuffix || !tags.has(tag)) tags.set(tag, commit);
+    tags.set(tag, commit);
   }
 
   if (!terminated) throw new Error("unterminated pkt-line stream (missing flush-pkt)");
@@ -105,13 +99,13 @@ export const parseLsRefsTags = (bytes: Uint8Array): Map<string, string> => {
 /** Fetches t3code release tags (`refs/tags/v*`) using Git Protocol v2 `ls-refs`. */
 export const fetchT3Tags = async (
   options: {
-    readonly url?: string;
     readonly fetch?: (input: string, init: RequestInit) => Promise<Response>;
     readonly timeoutMs?: number;
   } = {},
 ): Promise<Map<string, string>> => {
   const fetcher = options.fetch ?? ((input: string, init: RequestInit) => fetch(input, init));
-  const response = await fetcher(options.url ?? T3CODE_UPLOAD_PACK_URL, {
+  const limitMs = options.timeoutMs ?? OUTSIDE_REQUEST_MS;
+  const response = await fetcher(T3CODE_UPLOAD_PACK_URL, {
     method: "POST",
     headers: {
       "content-type": "application/x-git-upload-pack-request",
@@ -119,13 +113,21 @@ export const fetchT3Tags = async (
       "user-agent": "git/2.45.0",
     },
     body: LS_REFS_REQUEST_BODY,
-    signal: AbortSignal.timeout(options.timeoutMs ?? TAG_POLL_TIMEOUT_MS),
+    signal: AbortSignal.timeout(limitMs),
+  }).catch((error: unknown) => {
+    if (isTimeout(error)) throw new Error(`git ls-refs ${outsideRequestTimedOut(limitMs)}`);
+    throw error;
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(`git ls-refs failed with HTTP ${response.status}`);
   }
   return parseLsRefsTags(new Uint8Array(await response.arrayBuffer()));
 };
+
+export interface PollBumpStore extends UpdateStore {
+  delete(key: string): unknown;
+}
 
 export interface PollBumpRecord {
   readonly tag: string;
@@ -145,13 +147,14 @@ export type PollBumpResult =
     };
 
 /**
- * EnvironmentDO-side dedup and dispatch for a newly discovered t3 tag. Tracks attempts per `(tag, buildCommit)` in DO KV
- * and stops after `POLL_BUMP_MAX_ATTEMPTS` (2) so a permanently failing tag does not re-dispatch every hour.
+ * EnvironmentDO-side dedup and dispatch for a newly discovered t3 tag. Reserves the incremented `(tag, buildCommit)`
+ * attempt record in DO KV before dispatching (rolling back on dispatch error) and stops after `POLL_BUMP_MAX_ATTEMPTS`
+ * (2) so a permanently failing tag does not re-dispatch every hour.
  */
 export const dispatchPollBump = async (input: {
   readonly tag: string;
   readonly buildCommit: string;
-  readonly store: UpdateStore;
+  readonly store: PollBumpStore;
   readonly actions: ActionsClient | undefined;
   readonly now: () => number;
 }): Promise<PollBumpResult> => {
@@ -159,16 +162,15 @@ export const dispatchPollBump = async (input: {
   if (!T3_TAG.test(tag) || buildCommit === "") {
     return { dispatched: false, reason: "invalid-input", tag, buildCommit, attempts: 0 };
   }
-  const current = store.get(POLL_BUMP_KEY) as PollBumpRecord | undefined;
+  const previous = store.get(POLL_BUMP_KEY) as PollBumpRecord | undefined;
   const attempts =
-    current !== undefined && current.tag === tag && current.buildCommit === buildCommit ? current.attempts : 0;
+    previous !== undefined && previous.tag === tag && previous.buildCommit === buildCommit ? previous.attempts : 0;
   if (attempts >= POLL_BUMP_MAX_ATTEMPTS) {
     return { dispatched: false, reason: "attempt-limit", tag, buildCommit, attempts };
   }
   if (actions === undefined) {
     return { dispatched: false, reason: "no-update-target", tag, buildCommit, attempts };
   }
-  await actions.dispatch(POLL_BUMP_WORKFLOW, { poll: "true", land: "false", gate: "full" });
   const nextAttempts = attempts + 1;
   store.put(POLL_BUMP_KEY, {
     tag,
@@ -176,7 +178,36 @@ export const dispatchPollBump = async (input: {
     attempts: nextAttempts,
     lastDispatchedAt: now(),
   } satisfies PollBumpRecord);
+  try {
+    await actions.dispatch(POLL_BUMP_WORKFLOW, { poll: "true", land: "false", gate: "full" });
+  } catch (error) {
+    if (previous === undefined) store.delete(POLL_BUMP_KEY);
+    else store.put(POLL_BUMP_KEY, previous);
+    throw error;
+  }
   return { dispatched: true, tag, buildCommit, attempts: nextAttempts };
+};
+
+/** Serializes `dispatchPollBump` calls so concurrent DO invocations cannot interleave across `await`. */
+export const pollBumpDispatcher = (deps: {
+  readonly store: PollBumpStore;
+  readonly actions: () => ActionsClient | undefined;
+  readonly now: () => number;
+}): ((tag: string, buildCommit: string) => Promise<PollBumpResult>) => {
+  let queue: Promise<unknown> = Promise.resolve();
+  return (tag, buildCommit) => {
+    const run = queue.then(() =>
+      dispatchPollBump({
+        tag,
+        buildCommit,
+        store: deps.store,
+        actions: deps.actions(),
+        now: deps.now,
+      }),
+    );
+    queue = run.catch(() => undefined);
+    return run;
+  };
 };
 
 export interface BuildIdentityForPoll {
@@ -209,7 +240,6 @@ export const runScheduledTagPoll = async (
   options: {
     readonly build: BuildIdentityForPoll | undefined;
     readonly environmentName?: string;
-    readonly url?: string;
     readonly fetch?: (input: string, init: RequestInit) => Promise<Response>;
     readonly timeoutMs?: number;
   },
@@ -224,7 +254,6 @@ export const runScheduledTagPoll = async (
     return { outcome: "skipped", reason: "missing-build-info" };
   }
   const tags = await fetchT3Tags({
-    ...(options.url === undefined ? {} : { url: options.url }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
   });

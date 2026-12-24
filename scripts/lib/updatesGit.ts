@@ -127,19 +127,6 @@ export const provenGateOf = async (
     : { gate: undefined, reason: `its proof does not count: ${refusal}` };
 };
 
-/** The `run-name` (`display_title`) of poll/manual `bump.yml` runs, distinct from `Update <id>` runs (#388). */
-export const BUMP_POLL_RUN_TITLE = "t3 bump";
-
-export interface WorkflowRunSummary {
-  readonly id: number;
-  readonly display_title?: string;
-  readonly name?: string;
-}
-
-/** Keeps only `bump.yml` runs titled `"t3 bump"` (excluding in-app `"Update <id>"` runs). */
-export const filterPollBumpRuns = (runs: ReadonlyArray<WorkflowRunSummary>): ReadonlyArray<WorkflowRunSummary> =>
-  runs.filter((run) => (run.display_title ?? run.name) === BUMP_POLL_RUN_TITLE);
-
 /**
  * The reports of the newest `"t3 bump"` workflow_dispatch jobs on main (excluding `"Update <id>"` runs), newest first,
  * at most `count` (a plan that skipped ran no bump job and is passed over; a run whose report cannot be read counts as
@@ -151,12 +138,12 @@ export const recentBumpReports = async (count: number): Promise<Array<string | u
     (
       (await api(
         "GET",
-        "/actions/workflows/bump.yml/runs?event=workflow_dispatch&branch=main&status=completed&per_page=30",
+        "/actions/workflows/bump.yml/runs?event=workflow_dispatch&branch=main&status=completed&per_page=100",
       )) as {
-        workflow_runs?: Array<WorkflowRunSummary>;
+        workflow_runs?: Array<{ id: number; display_title?: string }>;
       }
     ).workflow_runs ?? [];
-  const runs = filterPollBumpRuns(allRuns);
+  const runs = allRuns.filter((run) => run.display_title === "t3 bump");
   const reports: Array<string | undefined> = [];
   for (const run of runs) {
     if (reports.length >= count) break;

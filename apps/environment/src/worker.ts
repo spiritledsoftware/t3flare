@@ -183,11 +183,14 @@ export default {
       });
       if (outcome.outcome === "do-invoked") {
         console.log(JSON.stringify({ t3flare: "tag-poll", ...outcome.result }));
+      } else if (outcome.reason === "missing-build-info" || outcome.reason === "no-track-tag") {
+        console.warn(JSON.stringify({ t3flare: "tag-poll-skipped", reason: outcome.reason }));
       }
     } catch (error) {
       console.error(
         JSON.stringify({ t3flare: "tag-poll-failed", error: error instanceof Error ? error.message : String(error) }),
       );
+      throw error;
     }
   },
 };
