@@ -1,4 +1,4 @@
-// Shared verified CLI override types & validators (ADR-0054 #385; extensible for #386 npm CLIs).
+// Shared verified CLI override types & validators (ADR-0054 #385, #386).
 // Kept as a leaf module with zero internal imports so both `environment.ts` and `baseBuild.ts` import it cleanly.
 
 /** Binary CLI agents updated in place via verified release tarballs (ADR-0054, #385). */
@@ -7,9 +7,16 @@ export type BinaryUpdateCli = (typeof BINARY_UPDATE_CLIS)[number];
 export const isBinaryUpdateCli = (value: unknown): value is BinaryUpdateCli =>
   typeof value === "string" && (BINARY_UPDATE_CLIS as ReadonlyArray<string>).includes(value);
 
+/** npm-installed CLI agents updated in place via staged `npm install --ignore-scripts` (ADR-0054, #386). */
+export const NPM_UPDATE_CLIS = ["pi", "claude"] as const;
+export type NpmUpdateCli = (typeof NPM_UPDATE_CLIS)[number];
+export const isNpmUpdateCli = (value: unknown): value is NpmUpdateCli =>
+  typeof value === "string" && (NPM_UPDATE_CLIS as ReadonlyArray<string>).includes(value);
+
 /**
- * Verified CLI override passed to the Builder (ADR-0054, #385; extensible for #386 npm CLIs).
- * Binary entries always carry an exact vendor release URL and verified cryptographic digest (fail-closed).
+ * Verified CLI override passed to the Builder (ADR-0054, #385, #386).
+ * Binary entries always carry an exact vendor release URL and verified cryptographic digest (fail-closed);
+ * npm entries carry exact resolved SemVer 2.0.0 package/SDK/CLI versions.
  */
 export type BuilderCliOverride =
   | {

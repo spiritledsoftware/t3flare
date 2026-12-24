@@ -11,7 +11,9 @@ import {
   builderCliOverride,
   builderCliOverrides,
 } from "@t3flare/harness-registry";
+import { CLIS } from "@t3flare/sandbox-image/clis";
 import { GLOBAL_MISE_SCRIPT } from "@t3flare/sandbox-image/globalMise";
+import { IMAGE_NODE } from "@t3flare/sandbox-image/leakscan";
 
 /** The Builder's work directory on its Container: on `/run`, which is tmpfs (not captured by a snapshot). */
 export const BUILDER_DIR = "/run/t3flare-builder";
@@ -40,9 +42,42 @@ export const CLI_BINARY_TARGETS: Readonly<
   },
 };
 
+/** Fixed install directories and entrypoints for npm-installed CLI agents in the Workspace image (Dockerfile). */
+export interface CliNpmTargets {
+  readonly pi: {
+    readonly targetDir: string;
+    readonly packageName: string;
+    readonly entrypoint: string;
+  };
+  readonly claude: {
+    readonly targetDir: string;
+    readonly packageName: string;
+    readonly entrypoint: string;
+    readonly sdkPackage: string;
+    readonly sdkLinuxPackage: string;
+    readonly nativeBinary: string;
+  };
+}
+
+export const CLI_NPM_TARGETS: CliNpmTargets = {
+  pi: {
+    targetDir: "/opt/t3flare/pi",
+    packageName: CLIS.pi.package,
+    entrypoint: `node_modules/${CLIS.pi.package}/dist/cli.js`,
+  },
+  claude: {
+    targetDir: "/opt/t3flare/claude",
+    packageName: CLIS.claude.package,
+    entrypoint: `node_modules/${CLIS.claude.package}/dist/index.js`,
+    sdkPackage: "@anthropic-ai/claude-agent-sdk",
+    sdkLinuxPackage: "@anthropic-ai/claude-agent-sdk-linux-x64",
+    nativeBinary: "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude",
+  },
+};
+
 const sq = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
-const versionMatchRegex = (cli: BinaryUpdateCli, version: string): string => {
+const versionMatchRegex = (cli: BuilderCliOverride["cli"], version: string): string => {
   const escaped = version.replaceAll(".", "\\.");
   const prefix =
     cli === "antigravity"
@@ -53,19 +88,16 @@ const versionMatchRegex = (cli: BinaryUpdateCli, version: string): string => {
 
 const validateOverridesForBuilder = (
   overrides: ReadonlyArray<BuilderCliOverride>,
-): ReadonlyArray<Extract<BuilderCliOverride, { readonly kind: "binary" }>> => {
-  const validated: Array<Extract<BuilderCliOverride, { readonly kind: "binary" }>> = [];
+): ReadonlyArray<BuilderCliOverride> => {
+  const validated: Array<BuilderCliOverride> = [];
   for (const raw of overrides) {
     const parsed = builderCliOverride(raw);
     if (parsed === undefined) {
       throw new Error(`t3flare: invalid CLI override handed to Builder: ${JSON.stringify(raw)}`);
     }
-    if (parsed.kind === "npm") {
-      throw new Error(`t3flare: npm CLI override (${parsed.cli}) is not yet supported in the Builder`);
-    }
     validated.push(parsed);
   }
-  return builderCliOverrides(validated) as ReadonlyArray<Extract<BuilderCliOverride, { readonly kind: "binary" }>>;
+  return builderCliOverrides(validated);
 };
 
 const builderFiles = (dir: string) =>
@@ -98,28 +130,41 @@ export const BUILDER_EXIT = DEFAULT_FILES.exit;
 export const LAYDOWN_SCRIPT = GLOBAL_MISE_SCRIPT;
 
 /**
- * Generates the Builder's CLI override install script (`BUILDER_FILES.cliInstall`, ADR-0054 #385).
+ * Generates the Builder's CLI override install script (`BUILDER_FILES.cliInstall`, ADR-0054 #385, #386).
  * Runs BEFORE Global mise and Image setup inside the Builder Container:
  * - Binary CLIs (`codex`, `opencode`, `antigravity`): download release tarball, verify exact SHA-256/SHA-512 checksum
  *   fail-closed, extract into `/run` staging dir, atomically swap into the fixed `/opt/t3flare/...` target path via
  *   same-directory rename, and verify executable + `<cli> --version` matches the target version.
- * - Designed with a `kind` switch so `#386` (npm CLIs: `pi`, `claude`) plugs directly in without refactoring.
+ * - npm CLIs (`pi`, `claude`): install exact versions into a fresh sibling staging directory under `/opt/t3flare` with
+ *   `npm install --omit=dev --ignore-scripts --no-audit --no-fund`, verify entrypoints, native binary (Claude),
+ *   installed `package.json` versions, and `--version` output BEFORE atomically swapping into `/opt/t3flare/pi` or
+ *   `/opt/t3flare/claude`, then remove staging/backup directories and npm caches.
  */
 export const cliInstallScript = (
   overrides: ReadonlyArray<BuilderCliOverride>,
   options: {
     readonly dir?: string;
     readonly targets?: Readonly<Record<BinaryUpdateCli, { readonly target: string; readonly extractedName: string }>>;
+    readonly npmTargets?: CliNpmTargets;
+    readonly nodeBin?: string;
+    readonly npmBin?: string;
   } = {},
 ): string => {
   if (overrides.length === 0) return "";
   const dir = options.dir ?? BUILDER_DIR;
   const targets = options.targets ?? CLI_BINARY_TARGETS;
+  const npmTargets = options.npmTargets ?? CLI_NPM_TARGETS;
+  const nodeBin = options.nodeBin ?? IMAGE_NODE;
+  const nodeBinDir = nodeBin.slice(0, nodeBin.lastIndexOf("/"));
+  const npmBin = options.npmBin ?? `${nodeBinDir}/npm`;
   const sorted = validateOverridesForBuilder(overrides);
-  const lines: Array<string> = [
-    "set -euo pipefail",
-    `dir=${sq(dir)}`,
-    `verify_cli_version() {
+  const hasBinary = sorted.some((entry) => entry.kind === "binary");
+  const hasNpm = sorted.some((entry) => entry.kind === "npm");
+  const lines: Array<string> = ["set -euo pipefail", `dir=${sq(dir)}`];
+
+  if (hasBinary) {
+    lines.push(
+      `verify_cli_version() {
   local cli="$1" binary="$2" expected="$3" pattern="$4"
   if [ ! -x "$binary" ]; then
     echo "t3flare: $cli binary is missing or not executable at $binary" >&2
@@ -258,12 +303,147 @@ install_binary_cli() {
   fi
   rm -rf "$stage_root"
 }`,
-  ];
-  for (const entry of sorted) {
-    const targetSpec = targets[entry.cli];
-    lines.push(
-      `install_binary_cli ${sq(entry.cli)} ${sq(entry.version)} ${sq(entry.url)} ${sq(entry.algorithm)} ${sq(entry.digest)} ${sq(targetSpec.extractedName)} ${sq(targetSpec.target)} ${sq(versionMatchRegex(entry.cli, entry.version))}`,
     );
+  }
+
+  if (hasNpm) {
+    lines.push(
+      `node_bin=${sq(nodeBin)}
+node_bin_dir=${sq(nodeBinDir)}
+npm_bin=${sq(npmBin)}
+verify_npm_pi() {
+  local install_dir="$1" pkg_name="$2" entrypoint="$3" expected_version="$4" pattern="$5"
+  local entry_path="\${install_dir}/\${entrypoint}"
+  local pkg_json="\${install_dir}/node_modules/\${pkg_name}/package.json"
+  if [ ! -f "$entry_path" ]; then
+    echo "t3flare: pi entrypoint missing at \${entry_path}" >&2
+    return 1
+  fi
+  if ! "$node_bin" -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (p.version !== process.argv[2]) { console.error("pi package.json version mismatch: expected " + process.argv[2] + ", got " + String(p.version)); process.exit(1); }' "$pkg_json" "$expected_version"; then
+    return 1
+  fi
+  local out=""
+  out="$("$node_bin" "$entry_path" --version 2>&1)" || {
+    echo "t3flare: pi --version failed: $out" >&2
+    return 1
+  }
+  if ! printf '%s\\n' "$out" | grep -Eq "$pattern"; then
+    echo "t3flare: pi --version mismatch: expected $expected_version, got: $out" >&2
+    return 1
+  fi
+}
+verify_npm_claude() {
+  local install_dir="$1" pkg_name="$2" entrypoint="$3" sdk_pkg="$4" sdk_linux_pkg="$5" native_bin="$6" expected_version="$7" expected_pkg_ver="$8" expected_sdk_ver="$9" pattern="\${10}"
+  local entry_path="\${install_dir}/\${entrypoint}"
+  local bin_path="\${install_dir}/\${native_bin}"
+  if [ ! -f "$entry_path" ]; then
+    echo "t3flare: claude ACP entrypoint missing at \${entry_path}" >&2
+    return 1
+  fi
+  if [ ! -x "$bin_path" ]; then
+    echo "t3flare: claude native binary missing or not executable at \${bin_path}" >&2
+    return 1
+  fi
+  if ! "$node_bin" -e 'const fs = require("node:fs"); const [acpPath, sdkPath, linuxPath, expPkg, expSdk, expVer] = process.argv.slice(1); const acp = JSON.parse(fs.readFileSync(acpPath, "utf8")); const sdk = JSON.parse(fs.readFileSync(sdkPath, "utf8")); const linux = JSON.parse(fs.readFileSync(linuxPath, "utf8")); if (acp.version !== expPkg) { console.error("claude-agent-acp version mismatch: expected " + expPkg + ", got " + String(acp.version)); process.exit(1); } if (sdk.version !== expSdk) { console.error("claude-agent-sdk version mismatch: expected " + expSdk + ", got " + String(sdk.version)); process.exit(1); } if (sdk.claudeCodeVersion !== expVer) { console.error("claudeCodeVersion mismatch: expected " + expVer + ", got " + String(sdk.claudeCodeVersion)); process.exit(1); } if (linux.version !== expSdk) { console.error("claude-agent-sdk-linux-x64 version mismatch: expected " + expSdk + ", got " + String(linux.version)); process.exit(1); }' "\${install_dir}/node_modules/\${pkg_name}/package.json" "\${install_dir}/node_modules/\${sdk_pkg}/package.json" "\${install_dir}/node_modules/\${sdk_linux_pkg}/package.json" "$expected_pkg_ver" "$expected_sdk_ver" "$expected_version"; then
+    return 1
+  fi
+  local out=""
+  out="$(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 "$bin_path" --version 2>&1)" || {
+    echo "t3flare: claude --version failed: $out" >&2
+    return 1
+  }
+  if ! printf '%s\\n' "$out" | grep -Eq "$pattern"; then
+    echo "t3flare: claude --version mismatch: expected $expected_version, got: $out" >&2
+    return 1
+  fi
+}
+swap_npm_stage() {
+  local cli="$1" stage_dir="$2" target_dir="$3" npm_cache="$4"
+  local parent_dir
+  parent_dir="$(dirname "$target_dir")"
+  local backup_dir="\${parent_dir}/.\${cli}.t3flare-old.$$"
+  rm -rf "$backup_dir"
+  if [ -e "$target_dir" ]; then
+    if ! mv "$target_dir" "$backup_dir"; then
+      rm -rf "$stage_dir" "$npm_cache"
+      if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi
+      echo "t3flare: failed to move previous \${cli} directory aside before swap" >&2
+      return 1
+    fi
+  fi
+  if ! mv "$stage_dir" "$target_dir"; then
+    if [ -e "$backup_dir" ]; then
+      mv "$backup_dir" "$target_dir" || true
+    fi
+    rm -rf "$stage_dir" "$npm_cache"
+    if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi
+    echo "t3flare: failed to swap staged \${cli} directory into \${target_dir}" >&2
+    return 1
+  fi
+  rm -rf "$backup_dir" "$npm_cache"
+  if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi
+}
+stage_npm_install() {
+  local cli="$1" target_dir="$2" pkg_json_content="$3" stage_dir="$4" npm_cache="$5"
+  local parent_dir
+  parent_dir="$(dirname "$target_dir")"
+  rm -rf "$stage_dir" "$npm_cache"
+  mkdir -p "$stage_dir" "$npm_cache" "$parent_dir"
+  printf '%s\\n' "$pkg_json_content" > "\${stage_dir}/package.json"
+  if ! (cd "$stage_dir" && PATH="\${node_bin_dir}:\${PATH}" "$npm_bin" install --cache "$npm_cache" --omit=dev --ignore-scripts --no-audit --no-fund); then
+    rm -rf "$stage_dir" "$npm_cache"
+    if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi
+    echo "t3flare: npm install failed for \${cli}" >&2
+    return 1
+  fi
+  if [ "$(id -u)" = "0" ]; then
+    chown -R 0:0 "$stage_dir"
+  fi
+}`,
+    );
+  }
+
+  for (const entry of sorted) {
+    if (entry.kind === "binary") {
+      const targetSpec = targets[entry.cli];
+      lines.push(
+        `install_binary_cli ${sq(entry.cli)} ${sq(entry.version)} ${sq(entry.url)} ${sq(entry.algorithm)} ${sq(entry.digest)} ${sq(targetSpec.extractedName)} ${sq(targetSpec.target)} ${sq(versionMatchRegex(entry.cli, entry.version))}`,
+      );
+      continue;
+    }
+    if (entry.cli === "pi") {
+      const spec = npmTargets.pi;
+      const pkgJson = JSON.stringify({
+        name: "t3flare-cli-agents",
+        private: true,
+        dependencies: { [spec.packageName]: entry.version },
+      });
+      lines.push(
+        `echo ${sq(`t3flare: installing pi ${entry.version}`)}`,
+        `pi_parent="$(dirname ${sq(spec.targetDir)})"`,
+        `pi_stage="\${pi_parent}/.pi.t3flare-stage.$$"`,
+        `pi_cache="\${dir}/cli-stage/npm-cache-pi"`,
+        `stage_npm_install 'pi' ${sq(spec.targetDir)} ${sq(pkgJson)} "$pi_stage" "$pi_cache"`,
+        `if ! verify_npm_pi "$pi_stage" ${sq(spec.packageName)} ${sq(spec.entrypoint)} ${sq(entry.version)} ${sq(versionMatchRegex("pi", entry.version))}; then rm -rf "$pi_stage" "$pi_cache"; if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi; exit 1; fi`,
+        `swap_npm_stage 'pi' "$pi_stage" ${sq(spec.targetDir)} "$pi_cache"`,
+      );
+    } else {
+      const spec = npmTargets.claude;
+      const pkgJson = JSON.stringify({
+        name: "t3flare-claude-agent",
+        private: true,
+        dependencies: { [spec.packageName]: entry.packageVersion },
+      });
+      lines.push(
+        `echo ${sq(`t3flare: installing claude ${entry.version} (${spec.packageName}@${entry.packageVersion}, ${spec.sdkPackage}@${entry.sdkVersion})`)}`,
+        `claude_parent="$(dirname ${sq(spec.targetDir)})"`,
+        `claude_stage="\${claude_parent}/.claude.t3flare-stage.$$"`,
+        `claude_cache="\${dir}/cli-stage/npm-cache-claude"`,
+        `stage_npm_install 'claude' ${sq(spec.targetDir)} ${sq(pkgJson)} "$claude_stage" "$claude_cache"`,
+        `if ! verify_npm_claude "$claude_stage" ${sq(spec.packageName)} ${sq(spec.entrypoint)} ${sq(spec.sdkPackage)} ${sq(spec.sdkLinuxPackage)} ${sq(spec.nativeBinary)} ${sq(entry.version)} ${sq(entry.packageVersion)} ${sq(entry.sdkVersion)} ${sq(versionMatchRegex("claude", entry.version))}; then rm -rf "$claude_stage" "$claude_cache"; if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi; exit 1; fi`,
+        `swap_npm_stage 'claude' "$claude_stage" ${sq(spec.targetDir)} "$claude_cache"`,
+      );
+    }
   }
   lines.push(`rm -rf "\${dir}/cli-stage"`);
   return `${lines.join("\n")}\n`;
@@ -337,20 +517,29 @@ export const TAIL_SCRIPT = `tail -c "$1" ${BUILDER_LOG} 2>/dev/null || true`;
 export const PROOF_SCRIPT = `grep -qx computerd /proc/[0-9]*/comm 2>/dev/null`;
 
 /**
- * Proof script for a candidate Base snapshot (ADR-0047 §2, ADR-0054 #385): verifies `computerd` is running AND every
- * active binary CLI override is executable, exits 0 on `--version`, and reports its expected version. Fails closed on
- * invalid override specifications.
+ * Proof script for a candidate Base snapshot (ADR-0047 §2, ADR-0054 #385, #386): verifies `computerd` is running AND
+ * every active binary or npm CLI override is present/executable, exits 0 on `--version`, and reports its expected
+ * version(s). Fails closed on invalid override specifications.
  */
 export const proofScript = (
   overrides: ReadonlyArray<BuilderCliOverride> = [],
   targets: Readonly<Record<BinaryUpdateCli, { readonly target: string }>> = CLI_BINARY_TARGETS,
+  options: {
+    readonly npmTargets?: CliNpmTargets;
+    readonly nodeBin?: string;
+  } = {},
 ): string => {
   if (overrides.length === 0) return PROOF_SCRIPT;
-  const binary = validateOverridesForBuilder(overrides);
-  const lines: Array<string> = [
-    "set -euo pipefail",
-    PROOF_SCRIPT,
-    `verify_proved_cli() {
+  const validated = validateOverridesForBuilder(overrides);
+  const npmTargets = options.npmTargets ?? CLI_NPM_TARGETS;
+  const nodeBin = options.nodeBin ?? IMAGE_NODE;
+  const hasBinary = validated.some((entry) => entry.kind === "binary");
+  const hasNpm = validated.some((entry) => entry.kind === "npm");
+  const lines: Array<string> = ["set -euo pipefail", PROOF_SCRIPT];
+
+  if (hasBinary) {
+    lines.push(
+      `verify_proved_cli() {
   local cli="$1" target="$2" pattern="$3" out=""
   test -x "$target" || return 1
   if [ "$cli" = "antigravity" ]; then
@@ -360,11 +549,51 @@ export const proofScript = (
   fi
   printf '%s\\n' "$out" | grep -Eq "$pattern"
 }`,
-  ];
-  for (const entry of binary) {
-    lines.push(
-      `verify_proved_cli ${sq(entry.cli)} ${sq(targets[entry.cli].target)} ${sq(versionMatchRegex(entry.cli, entry.version))}`,
     );
+  }
+
+  if (hasNpm) {
+    lines.push(
+      `node_bin=${sq(nodeBin)}
+verify_proved_npm_pi() {
+  local install_dir="$1" pkg_name="$2" entrypoint="$3" expected_version="$4" pattern="$5" out=""
+  local entry_path="\${install_dir}/\${entrypoint}"
+  test -f "$entry_path" || return 1
+  "$node_bin" -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (p.version !== process.argv[2]) process.exit(1);' "\${install_dir}/node_modules/\${pkg_name}/package.json" "$expected_version" || return 1
+  out="$("$node_bin" "$entry_path" --version 2>&1)" || return 1
+  printf '%s\\n' "$out" | grep -Eq "$pattern"
+}
+verify_proved_npm_claude() {
+  local install_dir="$1" pkg_name="$2" entrypoint="$3" sdk_pkg="$4" sdk_linux_pkg="$5" native_bin="$6" expected_version="$7" expected_pkg_ver="$8" expected_sdk_ver="$9" pattern="\${10}" out=""
+  local entry_path="\${install_dir}/\${entrypoint}"
+  local bin_path="\${install_dir}/\${native_bin}"
+  test -f "$entry_path" || return 1
+  test -x "$bin_path" || return 1
+  "$node_bin" -e 'const fs = require("node:fs"); const [acpPath, sdkPath, linuxPath, expPkg, expSdk, expVer] = process.argv.slice(1); const acp = JSON.parse(fs.readFileSync(acpPath, "utf8")); const sdk = JSON.parse(fs.readFileSync(sdkPath, "utf8")); const linux = JSON.parse(fs.readFileSync(linuxPath, "utf8")); if (acp.version !== expPkg || sdk.version !== expSdk || sdk.claudeCodeVersion !== expVer || linux.version !== expSdk) process.exit(1);' "\${install_dir}/node_modules/\${pkg_name}/package.json" "\${install_dir}/node_modules/\${sdk_pkg}/package.json" "\${install_dir}/node_modules/\${sdk_linux_pkg}/package.json" "$expected_pkg_ver" "$expected_sdk_ver" "$expected_version" || return 1
+  out="$(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 "$bin_path" --version 2>&1)" || return 1
+  printf '%s\\n' "$out" | grep -Eq "$pattern"
+}`,
+    );
+  }
+
+  for (const entry of validated) {
+    if (entry.kind === "binary") {
+      lines.push(
+        `verify_proved_cli ${sq(entry.cli)} ${sq(targets[entry.cli].target)} ${sq(versionMatchRegex(entry.cli, entry.version))}`,
+      );
+      continue;
+    }
+    if (entry.cli === "pi") {
+      const spec = npmTargets.pi;
+      lines.push(
+        `verify_proved_npm_pi ${sq(spec.targetDir)} ${sq(spec.packageName)} ${sq(spec.entrypoint)} ${sq(entry.version)} ${sq(versionMatchRegex("pi", entry.version))}`,
+      );
+    } else {
+      const spec = npmTargets.claude;
+      lines.push(
+        `verify_proved_npm_claude ${sq(spec.targetDir)} ${sq(spec.packageName)} ${sq(spec.entrypoint)} ${sq(spec.sdkPackage)} ${sq(spec.sdkLinuxPackage)} ${sq(spec.nativeBinary)} ${sq(entry.version)} ${sq(entry.packageVersion)} ${sq(entry.sdkVersion)} ${sq(versionMatchRegex("claude", entry.version))}`,
+      );
+    }
   }
   return lines.join("\n");
 };

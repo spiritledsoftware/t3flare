@@ -1,26 +1,33 @@
 // @effect-diagnostics globalDate:off globalTimers:off cryptoRandomUUID:off
-// Staged atomic in-place CLI updates for binary CLI agents (ADR-0054 #385):
+// Staged atomic in-place CLI updates for all five CLI agents (ADR-0054 #385, #386):
 // 1. Concurrency: same-CLI press re-attaches to the run in flight; different-CLI press refuses cleanly.
-// 2. Resolves latest release & verified cryptographic digest fail-closed (`binaryRelease.ts`).
+// 2. Resolves latest upstream release metadata fail-closed (`binaryRelease.ts` for Codex/OpenCode/Antigravity,
+//    `npmRelease.ts` for Pi/Claude Code).
 // 3. Checks t3code's bundled compatibility manifest (`cliCompatibility.ts`) before starting the Builder.
 // 4. Stages the candidate in the Builder (`builderStageCliUpdate`) OUTSIDE `EnvironmentDO`'s committed `cliOverrides`
 //    store so committed overrides, provider snapshots, advisories, and Workspaces' `lastGood` Base snapshot remain
 //    completely untouched while the Builder runs.
 // 5. Commits the override atomically in `EnvironmentDO` ONLY after Builder proof succeeds, notifies
-//    `cliOverridesChanged()` so provider cards update live with zero DO restart, then commits the Base snapshot in the
-//    Builder (`builderCommitCliUpdate`). On failure, leaves all committed state untouched.
-import type { BaseBuildRecord, BinaryUpdateCli, StagedCliBuildStatus } from "@t3flare/harness-registry";
+//    `cliOverridesChanged()` so provider cards and Claude's bundled model catalog update live with zero DO restart,
+//    then commits the Base snapshot in the Builder (`builderCommitCliUpdate`). On failure, leaves committed state untouched.
+import {
+  type BaseBuildRecord,
+  type BuilderCliOverride,
+  isBinaryUpdateCli,
+  type StagedCliBuildStatus,
+} from "@t3flare/harness-registry";
 
 import type { WorkspaceRpc } from "../agents/rpc.ts";
 import type { KvStorage } from "../harness/keys.ts";
-import { type BinaryCliOverride, type BinaryReleaseResult, resolveBinaryCliRelease } from "./binaryRelease.ts";
+import { resolveBinaryCliRelease } from "./binaryRelease.ts";
 import {
   checkCliCompatibility,
   type CliCompatibilityResult,
   formatCliCompatibilityFailure,
 } from "./cliCompatibility.ts";
 import { CLI_OVERRIDE_LABELS, type CliOverridesStore } from "./cliOverrides.ts";
-import { compareVersions } from "./pins.ts";
+import { resolveNpmCliRelease } from "./npmRelease.ts";
+import { compareVersions, type UpdatableCli } from "./pins.ts";
 
 /** Persisted in-flight staged CLI update record (outside `t3flare:cli:overrides`, survives DO resets). */
 export const IN_FLIGHT_CLI_UPDATE_KEY = "t3flare:cli:update:in-flight";
@@ -32,11 +39,15 @@ const DEFAULT_DEADLINE_MS = 31 * 60_000;
 /** Maximum log tail characters echoed back to t3's maintenance runner on Builder failure. */
 export const FAILURE_OUTPUT_TAIL_CHARS = 1_500;
 
+export type CliReleaseResult =
+  | { readonly ok: true; readonly release: BuilderCliOverride }
+  | { readonly ok: false; readonly error: string };
+
 export interface InFlightCliUpdate {
   readonly id: string;
-  readonly cli: BinaryUpdateCli;
+  readonly cli: UpdatableCli;
   readonly from: string;
-  readonly target: BinaryCliOverride;
+  readonly target: BuilderCliOverride;
   readonly startedAt: number;
 }
 
@@ -48,7 +59,7 @@ export interface InPlaceCliUpdateAnswer {
 }
 
 export interface InPlaceCliUpdater {
-  run(cli: BinaryUpdateCli): Promise<InPlaceCliUpdateAnswer>;
+  run(cli: UpdatableCli): Promise<InPlaceCliUpdateAnswer>;
 }
 
 export interface InPlaceCliUpdaterDeps {
@@ -61,8 +72,8 @@ export interface InPlaceCliUpdaterDeps {
   readonly noteBaseBuild?: (record: BaseBuildRecord) => void;
   /** Acquires an idle-reset hold for the duration of an active CLI update run and returns a release callback. */
   readonly holdIdle?: () => () => void;
-  readonly resolveRelease?: (cli: BinaryUpdateCli) => Promise<BinaryReleaseResult>;
-  readonly checkCompatibility?: (cli: BinaryUpdateCli, version: string) => CliCompatibilityResult;
+  readonly resolveRelease?: (cli: UpdatableCli) => Promise<CliReleaseResult>;
+  readonly checkCompatibility?: (cli: UpdatableCli, version: string) => CliCompatibilityResult;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly newId?: () => string;
@@ -70,7 +81,7 @@ export interface InPlaceCliUpdaterDeps {
   readonly deadlineMs?: number;
 }
 
-const formatBuilderFailure = (cli: BinaryUpdateCli, status: StagedCliBuildStatus): string => {
+const formatBuilderFailure = (cli: UpdatableCli, status: StagedCliBuildStatus): string => {
   const label = CLI_OVERRIDE_LABELS[cli];
   const failure = status.failure;
   if (failure === undefined) {
@@ -85,30 +96,56 @@ const formatBuilderFailure = (cli: BinaryUpdateCli, status: StagedCliBuildStatus
   return `${head}\n[output truncated to last ${FAILURE_OUTPUT_TAIL_CHARS} characters (FAILURE_OUTPUT_TAIL_CHARS)]\n${shown}\n`;
 };
 
+const isCandidateAhead = (candidate: BuilderCliOverride, store: CliOverridesStore): boolean => {
+  if (candidate.kind === "npm" && candidate.cli === "claude") {
+    const current = store.effectiveClaude();
+    const versionCmp = compareVersions(candidate.version, current.version);
+    const packageCmp = compareVersions(candidate.packageVersion, current.packageVersion);
+    const sdkCmp = compareVersions(candidate.sdkVersion, current.sdkVersion);
+    return versionCmp >= 0 && packageCmp >= 0 && sdkCmp >= 0 && (versionCmp > 0 || packageCmp > 0 || sdkCmp > 0);
+  }
+  return compareVersions(candidate.version, store.effectiveVersion(candidate.cli)) > 0;
+};
+
 export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdater => {
   const now = deps.now ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const newId = deps.newId ?? (() => crypto.randomUUID());
-  const resolveRelease = deps.resolveRelease ?? ((cli: BinaryUpdateCli) => resolveBinaryCliRelease(cli));
+  const resolveRelease =
+    deps.resolveRelease ??
+    ((cli: UpdatableCli) => (isBinaryUpdateCli(cli) ? resolveBinaryCliRelease(cli) : resolveNpmCliRelease(cli)));
   const checkCompat = deps.checkCompatibility ?? checkCliCompatibility;
   const pollMs = deps.pollMs ?? DEFAULT_POLL_MS;
   const deadlineMs = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
-  let activeRun: { readonly cli: BinaryUpdateCli; readonly promise: Promise<InPlaceCliUpdateAnswer> } | undefined;
+  let activeRun: { readonly cli: UpdatableCli; readonly promise: Promise<InPlaceCliUpdateAnswer> } | undefined;
 
   const commitProved = async (inFlight: InFlightCliUpdate): Promise<InPlaceCliUpdateAnswer> => {
     const label = CLI_OVERRIDE_LABELS[inFlight.cli];
     const { target } = inFlight;
-    const setResult = deps.cliOverrides.set(inFlight.cli, {
-      version: target.version,
-      artifact: {
-        url: target.url,
-        algorithm: target.algorithm,
-        digest: target.digest,
-        ...(target.build === undefined ? {} : { build: target.build }),
-      },
-      updatedAt: now(),
-    });
+    const setResult =
+      target.kind === "binary"
+        ? deps.cliOverrides.set(target.cli, {
+            version: target.version,
+            artifact: {
+              url: target.url,
+              algorithm: target.algorithm,
+              digest: target.digest,
+              ...(target.build === undefined ? {} : { build: target.build }),
+            },
+            updatedAt: now(),
+          })
+        : target.cli === "claude"
+          ? deps.cliOverrides.set("claude", {
+              version: target.version,
+              packageVersion: target.packageVersion,
+              sdkVersion: target.sdkVersion,
+              updatedAt: now(),
+            })
+          : deps.cliOverrides.set("pi", {
+              version: target.version,
+              updatedAt: now(),
+            });
     if (!setResult.ok) {
       deps.kv.delete(IN_FLIGHT_CLI_UPDATE_KEY);
       return { exitCode: 1, stdout: "", stderr: `Failed to commit ${label} override: ${setResult.error}\n` };
@@ -189,7 +226,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
     }
   };
 
-  const execute = async (cli: BinaryUpdateCli): Promise<InPlaceCliUpdateAnswer> => {
+  const execute = async (cli: UpdatableCli): Promise<InPlaceCliUpdateAnswer> => {
     const label = CLI_OVERRIDE_LABELS[cli];
     // Reconcile any persisted in-flight staged update from before a DO reset (fail closed on transient Builder errors).
     const persisted = deps.kv.get<InFlightCliUpdate>(IN_FLIGHT_CLI_UPDATE_KEY);
@@ -222,7 +259,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
       }
     }
 
-    // 1. Resolve upstream candidate release and cryptographic digest fail-closed.
+    // 1. Resolve upstream candidate release metadata fail-closed.
     const resolved = await resolveRelease(cli);
     if (!resolved.ok) {
       return { exitCode: 1, stdout: "", stderr: `${resolved.error}\n` };
@@ -231,7 +268,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
     const runningVersion = deps.cliOverrides.effectiveVersion(cli);
 
     // 2. Already up to date?
-    if (compareVersions(candidate.version, runningVersion) <= 0) {
+    if (!isCandidateAhead(candidate, deps.cliOverrides)) {
       return {
         exitCode: 0,
         stdout: `${label} is already at ${runningVersion} (the newest version).\n`,

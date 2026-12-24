@@ -16,6 +16,7 @@ import {
   CLIENTS_PER_KEY,
   extensionOf,
   GITHUB_RETRY_SECONDS,
+  isBinaryUpdateCli,
   MCP_RESULT_KIB,
   OUTSIDE_REQUEST_MS,
   parkAfterMsOf,
@@ -65,6 +66,7 @@ import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permis
 import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
 import { resolveBinaryCliRelease } from "./updates/binaryRelease.ts";
 import { inPlaceCliUpdater, type InPlaceCliUpdater } from "./updates/inPlaceCliUpdate.ts";
+import { resolveNpmCliRelease } from "./updates/npmRelease.ts";
 import { updateRepoOf } from "./updates/actions.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
@@ -826,7 +828,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     return undefined;
   }
 
-  /** In-place Base snapshot Builder CLI updater for binary CLIs (ADR-0054 #385). */
+  /** In-place Base snapshot Builder CLI updater for all five CLI agents (ADR-0054 #385, #386). */
   #inPlaceCliUpdater(): InPlaceCliUpdater {
     this.#inPlaceCliUpdates ??= inPlaceCliUpdater({
       kv: this.ctx.storage.kv,
@@ -843,11 +845,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         };
       },
       resolveRelease: (cli) =>
-        resolveBinaryCliRelease(cli, {
-          fetch: (url, init) => fetch(url, init),
-          githubToken: () => this.#readOnlyGitHubToken(),
-          timeoutMs: () => this.#outsideRequestMs(),
-        }),
+        isBinaryUpdateCli(cli)
+          ? resolveBinaryCliRelease(cli, {
+              fetch: (url, init) => fetch(url, init),
+              githubToken: () => this.#readOnlyGitHubToken(),
+              timeoutMs: () => this.#outsideRequestMs(),
+            })
+          : resolveNpmCliRelease(cli, {
+              fetch: (url, init) => fetch(url, init),
+              timeoutMs: () => this.#outsideRequestMs(),
+            }),
     });
     return this.#inPlaceCliUpdates;
   }

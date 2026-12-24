@@ -106,7 +106,7 @@ export const parseAntigravityReleaseManifest = (
     : null;
 };
 
-const fetchBounded = async (
+export const fetchBounded = async (
   fetchFn: ReleaseFetch,
   label: string,
   url: string,
@@ -122,7 +122,7 @@ const fetchBounded = async (
   }
 };
 
-const readJsonBounded = async (
+export const readJsonBounded = async (
   response: Response,
   label: string,
   timeoutMs: number,

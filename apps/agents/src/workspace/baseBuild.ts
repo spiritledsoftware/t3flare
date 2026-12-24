@@ -592,9 +592,6 @@ export class BaseBuild {
     if (parsed === undefined) {
       return Promise.reject(new Error("t3flare: invalid CLI override specification for staged Base build"));
     }
-    if (parsed.kind === "npm") {
-      return Promise.reject(new Error(`t3flare: npm CLI override (${parsed.cli}) is not yet supported in the Builder`));
-    }
     return this.#serial(async () => {
       const { storage } = this.#deps;
       await this.#settleLate();

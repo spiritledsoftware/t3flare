@@ -319,7 +319,30 @@ export const cliOverridesStore = (
     const active = load();
     const list: Array<BuilderCliOverride> = [];
     for (const cli of CLI_OVERRIDE_ORDER) {
-      if (!isBinaryUpdateCli(cli)) continue;
+      if (cli === "claude") {
+        const entry = active.claude;
+        if (entry === undefined) continue;
+        const validated = builderCliOverride({
+          kind: "npm",
+          cli: "claude",
+          version: entry.version,
+          packageVersion: entry.packageVersion,
+          sdkVersion: entry.sdkVersion,
+        });
+        if (validated !== undefined) list.push(validated);
+        continue;
+      }
+      if (cli === "pi") {
+        const entry = active.pi;
+        if (entry === undefined) continue;
+        const validated = builderCliOverride({
+          kind: "npm",
+          cli: "pi",
+          version: entry.version,
+        });
+        if (validated !== undefined) list.push(validated);
+        continue;
+      }
       const entry = active[cli];
       if (entry?.artifact === undefined) continue;
       const validated = builderCliOverride({

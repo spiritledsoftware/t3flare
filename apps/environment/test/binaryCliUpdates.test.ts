@@ -6,6 +6,7 @@
 import {
   type BaseBuildRecord,
   binaryCliArtifactUrl,
+  isBinaryUpdateCli,
   outsideRequestTimedOut,
   type StagedCliBuildStatus,
 } from "@t3flare/harness-registry";
@@ -260,17 +261,20 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
           return { key: "e".repeat(64), state: "ready", good: null, at: 1_700_000_000_000 } satisfies BaseBuildRecord;
         },
       }),
-      resolveRelease: async (cli) => ({
-        ok: true,
-        release: {
-          kind: "binary",
-          cli,
-          version: cli === "codex" ? "0.180.0" : "2.8.0",
-          url: binaryCliArtifactUrl(cli, cli === "codex" ? "0.180.0" : "2.8.0"),
-          algorithm: "sha256",
-          digest: "a".repeat(64),
-        },
-      }),
+      resolveRelease: async (cli) => {
+        if (!isBinaryUpdateCli(cli)) return { ok: false, error: `unexpected non-binary cli ${cli}` };
+        return {
+          ok: true,
+          release: {
+            kind: "binary",
+            cli,
+            version: cli === "codex" ? "0.180.0" : "2.8.0",
+            url: binaryCliArtifactUrl(cli, cli === "codex" ? "0.180.0" : "2.8.0"),
+            algorithm: "sha256",
+            digest: "a".repeat(64),
+          },
+        };
+      },
       checkCompatibility: (cli, version) =>
         version === "0.180.0" || version === "2.8.0"
           ? {
