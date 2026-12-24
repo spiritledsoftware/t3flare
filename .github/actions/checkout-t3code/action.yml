@@ -39,18 +39,15 @@ runs:
         fi
         git_dir=$(git rev-parse --git-dir)
         rm -rf t3code "$git_dir/modules/t3code"
+        git init --quiet t3code
+        git -C t3code remote add origin -- "$url"
         if [ "$CHECKOUT_MODE" = "history" ]; then
-          git init --quiet t3code
-          git -C t3code remote add origin -- "$url"
-          git -C t3code fetch --quiet --filter=blob:none --no-tags origin main
-          git -C t3code fetch --quiet --filter=blob:none origin 'refs/tags/v*:refs/tags/v*'
-          if ! git -C t3code cat-file -e "${sha}^{commit}" 2>/dev/null; then
+          git -C t3code fetch --quiet --filter=blob:none --no-tags origin main 'refs/tags/v*:refs/tags/v*'
+          if ! GIT_NO_LAZY_FETCH=1 git -C t3code cat-file -e "${sha}^{commit}" 2>/dev/null; then
             git -C t3code fetch --quiet --filter=blob:none --no-tags origin "$sha"
           fi
           git -C t3code checkout --quiet "$sha"
         else
-          git init --quiet t3code
-          git -C t3code remote add origin -- "$url"
           git -C t3code fetch --quiet --depth 1 --no-tags origin "$sha"
           git -C t3code checkout --quiet FETCH_HEAD
           if [ "$CHECKOUT_MODE" = "tags" ]; then

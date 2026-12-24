@@ -53,6 +53,7 @@ import {
   ciRunsOf,
   commitPullsOf,
   commitStatusesOf,
+  compareCommitsOf,
   deployProdRunsOf,
   git,
   gitCommitOf,
@@ -290,12 +291,34 @@ switch (command) {
     const headIsMainTip = mainTip.ok && COMMIT.test(sha) && mainTip.out === sha;
     const tree = COMMIT.test(sha) ? git(["rev-parse", "--verify", `${sha}^{tree}`], root) : undefined;
     const headTreeSha = tree !== undefined && tree.ok && COMMIT.test(tree.out) ? tree.out : undefined;
-    const diff = COMMIT.test(sha)
-      ? git(["-c", "core.quotePath=false", "diff", "--name-only", `${sha}~1`, sha], root)
+    const parent = COMMIT.test(sha) ? git(["rev-parse", "--verify", "--quiet", `${sha}^1`], root) : undefined;
+    const headParentSha = parent !== undefined && parent.ok && COMMIT.test(parent.out) ? parent.out : undefined;
+    const headHasSecondParent = COMMIT.test(sha)
+      ? git(["rev-parse", "--verify", "--quiet", `${sha}^2`], root).ok
       : undefined;
-    const changedFiles = diff !== undefined && diff.ok ? diff.raw.split("\n").filter((file) => file !== "") : undefined;
+    const diff =
+      COMMIT.test(sha) && headParentSha !== undefined
+        ? git(["-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", headParentSha, sha], root)
+        : undefined;
+    const changedFiles = diff !== undefined && diff.ok ? diff.raw.split("\0").filter((file) => file !== "") : undefined;
+    const rootPkgChanged = changedFiles?.includes("package.json") === true;
+    const basePkg =
+      rootPkgChanged && headParentSha !== undefined ? git(["show", `${headParentSha}:package.json`], root) : undefined;
+    const headPkg = rootPkgChanged && COMMIT.test(sha) ? git(["show", `${sha}:package.json`], root) : undefined;
     const decision = await resolveDeployFastPath(
-      { stage, ref, sha, headIsMainTip, repository, headTreeSha, changedFiles },
+      {
+        stage,
+        ref,
+        sha,
+        headIsMainTip,
+        repository,
+        headTreeSha,
+        headParentSha,
+        headHasSecondParent,
+        changedFiles,
+        basePackageJson: basePkg !== undefined && basePkg.ok ? basePkg.raw : undefined,
+        headPackageJson: headPkg !== undefined && headPkg.ok ? headPkg.raw : undefined,
+      },
       {
         statuses: commitStatusesOf,
         run: workflowRunOf,
@@ -303,6 +326,7 @@ switch (command) {
         deployProdRuns: deployProdRunsOf,
         commitPulls: commitPullsOf,
         gitCommit: gitCommitOf,
+        compareCommits: compareCommitsOf,
         ciRuns: ciRunsOf,
       },
     );

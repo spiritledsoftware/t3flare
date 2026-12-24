@@ -180,7 +180,7 @@ jobs:
           fi
           if [ -z "$run" ]; then echo "The deploy run never appeared."; exit 1; fi
           echo "Following $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-          gh run watch "$run" --interval 5 --exit-status
+          gh run watch "$run" --interval 8 --exit-status
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.check.outputs.mode }}
