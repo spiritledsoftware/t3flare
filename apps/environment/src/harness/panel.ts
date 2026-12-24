@@ -91,7 +91,7 @@ import {
   sameRedirectUriList,
   validateRedirectUris,
 } from "../settings/redirectUris.ts";
-import { type CliOverridesStore, describeCliOverrides } from "../updates/cliOverrides.ts";
+import { CLI_OVERRIDE_LABELS, type CliOverridesStore, describeCliOverrides } from "../updates/cliOverrides.ts";
 import { isUpdatableCli, UPDATABLE_CLIS } from "../updates/pins.ts";
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
 import type { OutOfBandConflict } from "../settings/scope.ts";
@@ -1096,6 +1096,11 @@ const resetCliOverrides = (
       before: outcome.before,
       after: outcome.after,
     });
+    deps.baseInputsChanged?.(
+      cli === undefined
+        ? "CLI overrides reset to Workspace image floor"
+        : `${CLI_OVERRIDE_LABELS[cli]} CLI override reset to Workspace image floor`,
+    );
   }
   return json({ ok: true, changed: outcome.changed, removed: outcome.removed, ...store.view() });
 };

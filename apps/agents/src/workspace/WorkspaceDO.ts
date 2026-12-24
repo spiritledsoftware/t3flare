@@ -71,6 +71,7 @@ import {
   AUTH_RUNNER,
   BASE_BUILD_TEXT_CHARACTERS,
   type BaseBuildRecord,
+  type BuilderCliOverride,
   BUILDERS,
   cliProcessesPerWorkspace,
   EMPTY_ENVIRONMENT,
@@ -83,6 +84,7 @@ import {
   resolveEnvironment,
   SETTINGS_READ_MS,
   SKILLS_WAIT_SECONDS,
+  type StagedCliBuildStatus,
   STOP_GRACE_SECONDS,
   TEMP_FILES_HOURS,
 } from "@t3flare/harness-registry";
@@ -1837,7 +1839,7 @@ export class WorkspaceDO extends ContainerHost {
       const kept = this.#keptSettings();
       let prefetchedRecord: Promise<BaseBuildRecord> | undefined;
       if (
-        (kept.imageSetup !== "" || kept.globalMiseConfig !== "") &&
+        (kept.imageSetup !== "" || kept.globalMiseConfig !== "" || (kept.cliOverrides?.length ?? 0) > 0) &&
         workspaceImage(this.ctx.container) !== undefined
       ) {
         prefetchedRecord = this.#builderStub().builderRecord();
@@ -3837,6 +3839,31 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /**
+   * Stages a candidate in-place CLI update in the Builder without mutating committed `good`/`current` (ADR-0054 #385).
+   */
+  async builderStageCliUpdate(input: {
+    readonly updateId: string;
+    readonly override: BuilderCliOverride;
+    readonly reason: string;
+  }): Promise<StagedCliBuildStatus> {
+    return this.#becomeBuilder().stageCliUpdate({
+      updateId: String(input.updateId),
+      override: input.override,
+      reason: reasonOf(input),
+    });
+  }
+
+  /** Status of a staged in-place CLI update in the Builder (ADR-0054 #385). */
+  async builderStagedCliStatus(input: { readonly updateId: string }): Promise<StagedCliBuildStatus> {
+    return this.#becomeBuilder().stagedCliStatus(String(input.updateId));
+  }
+
+  /** Promotes a proved staged CLI update snapshot into `good`/`current` after `EnvironmentDO` commits (ADR-0054 #385). */
+  async builderCommitCliUpdate(input: { readonly updateId: string }): Promise<BaseBuildRecord> {
+    return this.#becomeBuilder().commitCliUpdate(String(input.updateId));
+  }
+
+  /**
    * A Workspace's start (SPI-1333): it found no Base snapshot for its key (`missing`), the platform refused the one it
    * started from (`refused`, gone: built again), or a Container started from it (`restored`, SPI-1359: good 29 days from
    * now).
@@ -3889,6 +3916,12 @@ export class WorkspaceDO extends ContainerHost {
       container: platformAuthRunnerContainer(this.ctx),
       storage: this.ctx.storage.kv,
       image: () => workspaceImage(this.ctx.container),
+      builder: {
+        record: () => this.#builderStub().builderRecord(),
+        refused: (id) => this.#reportToBuilder({ kind: "refused", id }),
+        restored: (id) => this.#reportToBuilder({ kind: "restored", id }),
+      },
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
       setAlarm: async (at) => await this.ctx.storage.setAlarm(Math.max(at, Date.now())),
       deleteAlarm: async () => await this.ctx.storage.deleteAlarm(),
       epoch: this.#boot,

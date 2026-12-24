@@ -6,6 +6,8 @@
 // A secret Variable's value enters the key only as an HMAC under a random key the Builder keeps (ADR-0046): the key is
 // kept in storage and shown on Status, and a plain SHA-256 of a short secret could be guessed back.
 
+import { type BuilderCliOverride, builderCliOverrides } from "@t3flare/harness-registry";
+
 /** Bumped when what the Builder does to a Container changes, so every Base snapshot is built again. */
 export const BUILDER_FORMAT = 1;
 
@@ -16,6 +18,8 @@ export interface BaseKeyInputs {
   readonly globalMiseConfig: string;
   /** The Variables as a Container start gets them: secret values opened. */
   readonly variables: ReadonlyArray<{ readonly name: string; readonly value: string; readonly secret: boolean }>;
+  /** Active CLI overrides ahead of the Workspace image floor (ADR-0054, #385). */
+  readonly cliOverrides?: ReadonlyArray<BuilderCliOverride>;
 }
 
 /** `bytes` in lowercase hex. */
@@ -52,6 +56,10 @@ export const baseKey = async (
           ] as const,
       ),
   );
-  const canonical = JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables]);
+  const overrides = builderCliOverrides(inputs.cliOverrides);
+  const canonical =
+    overrides.length === 0
+      ? JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables])
+      : JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables, overrides]);
   return sha256Hex(canonical);
 };

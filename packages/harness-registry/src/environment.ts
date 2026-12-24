@@ -7,6 +7,7 @@
 // One schema (`ENVIRONMENT_SETTINGS`), one resolve (`resolveEnvironment`), one change (`applyEnvironmentChange`): a later
 // setting (the Global mise config, SPI-1150; Variables, SPI-1152) is one entry in `ENVIRONMENT_SETTINGS`. The resolved
 // type, the resolve, the validation and the panel's section all follow from it.
+import { type BuilderCliOverride, builderCliOverrides } from "./cliOverrides.ts";
 import {
   type EnvironmentSettingEntry,
   type EnvironmentValue,
@@ -1220,7 +1221,11 @@ type ValueOf<Schema> = Schema extends { readonly type: "enum"; readonly values: 
           : string;
 
 /** What a Workspace DO reads: every setting resolved, a stored value that no longer fits read as its default. */
-export type ResolvedEnvironment = { readonly revision: number } & {
+export type ResolvedEnvironment = {
+  readonly revision: number;
+  /** Active CLI overrides ahead of the Workspace image floor (ADR-0054, #385); omitted when none are active. */
+  readonly cliOverrides?: ReadonlyArray<BuilderCliOverride>;
+} & {
   readonly [Key in EnvironmentKey]: ValueOf<(typeof ENVIRONMENT_SETTINGS)[Key]["schema"]>;
 };
 
@@ -1260,6 +1265,8 @@ export const resolveEnvironment = (stored: {
   // The Sweep's switch, folded into the Grace (SPI-1387): purging turned off reads as a Grace of 0, never, until the
   // Grace is next set, so the fold purges nothing the Owner had kept.
   if (stored.settings[LEGACY_SWEEP_PURGES] === false) resolved.graceDays = 0;
+  const overrides = builderCliOverrides(stored.settings.cliOverrides);
+  if (overrides.length > 0) resolved.cliOverrides = overrides;
   // SAFETY: every key of the schema was set above, each to a value its schema accepts.
   return resolved as ResolvedEnvironment;
 };

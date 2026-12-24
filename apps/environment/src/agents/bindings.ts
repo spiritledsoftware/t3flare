@@ -26,6 +26,7 @@ import type { BrowserRunBinding, BrowserRunFetcher } from "../preview/browserRun
 import type { PreviewStore } from "../preview/store.ts";
 import type { Updates } from "../updates/records.ts";
 import type { CliOverridesStore } from "../updates/cliOverrides.ts";
+import type { InPlaceCliUpdater } from "../updates/inPlaceCliUpdate.ts";
 import { pinVersionOf, type UpdatableCli } from "../updates/pins.ts";
 import type { ParkedCards, ParkedChangeAnswer } from "../provider/cli/parked.ts";
 import type { CliSignInStore } from "../credentials/cliSignIn.ts";
@@ -125,6 +126,8 @@ export interface EnvironmentServices {
   readonly previewStore: PreviewStore;
   /** In-app Updates (ADR-0037): their records and dispatches. Absent (tests) or unconfigured (every stage but prod): none. */
   readonly updates?: Updates;
+  /** In-place Builder CLI updater for binary CLIs on every Stage with a Container Builder (ADR-0054 #385). */
+  readonly inPlaceCliUpdates?: InPlaceCliUpdater;
   /** Sparse per-CLI version overrides in DO KV (ADR-0054, #384). Absent (tests): Workspace image floors from `CLIS`. */
   readonly cliOverrides?: CliOverridesStore;
   /** Sealed CLI sign-in opaque auth file store (ADR-0051 §2, SPI-1461). Absent in unit tests that omit it. */

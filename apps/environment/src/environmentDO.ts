@@ -61,7 +61,11 @@ import { openVariables } from "./harness/variableSeal.ts";
 import { auditWorkspace, harnessStore } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
+import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
+import { resolveBinaryCliRelease } from "./updates/binaryRelease.ts";
+import { inPlaceCliUpdater, type InPlaceCliUpdater } from "./updates/inPlaceCliUpdate.ts";
+import { updateRepoOf } from "./updates/actions.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
 import { sealedStore, type ValueSealer, valueSealer } from "./credentials/sealed.ts";
@@ -137,6 +141,8 @@ export interface EnvironmentEnv extends AgentsBindings {
   readonly T3FLARE_UPDATE_REPO?: string;
   /** The t3 host as deployed (alchemy.run.ts): the panel's Origin, the OAuth redirect's host, the CLIs' `/mcp`. */
   readonly T3FLARE_HOST?: string;
+  /** Local workerd only (`wrangler.local.jsonc`, no Container Builder). */
+  readonly T3FLARE_LOCAL_MODE?: string;
   /** The MCP Worker's gateway fetch entrypoint (ADR-0028): every outbound MCP gateway, OAuth, and icon request runs there. */
   readonly MCP_GATEWAY?: McpGatewayFetchBinding;
   /** G11 (ADR-0031): Browser Run, t3's server browser and HTML renders. */
@@ -381,6 +387,9 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         github: () => this.github,
         timeoutMs: () => this.#outsideRequestMs(),
       }),
+      ...(env.WORKSPACES !== undefined && env.T3FLARE_LOCAL_MODE !== "true"
+        ? { inPlaceCliUpdates: this.#inPlaceCliUpdater() }
+        : {}),
       cliOverrides: this.#cliOverridesStore(),
     });
     // Prune any stored CLI overrides now superseded by a newer deployed Workspace image floor (ADR-0054, #384).
@@ -775,6 +784,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #broker: CredentialBroker | undefined;
   #cliSignIns: CliSignInStore | undefined;
   #cliOverrides: CliOverridesStore | undefined;
+  #inPlaceCliUpdates: InPlaceCliUpdater | undefined;
 
   /** Sparse per-CLI version overrides in DO KV (ADR-0054, #384). */
   #cliOverridesStore(): CliOverridesStore {
@@ -784,6 +794,53 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       },
     });
     return this.#cliOverrides;
+  }
+
+  /** Read-only (`metadata: "read"`) GitHub App token for Codex release digest lookups; undefined if unconfigured. */
+  async #readOnlyGitHubToken(): Promise<string | undefined> {
+    if (!this.github.configured) return undefined;
+    const candidates: Array<{ readonly owner: string; readonly name: string }> = [];
+    const targetRepo = updateRepoOf(this.env.T3FLARE_UPDATE_REPO);
+    if (targetRepo !== undefined) candidates.push(targetRepo);
+    for (const ws of workspaceRegistry(this.ctx.storage.sql).list()) {
+      if (ws.host === "github.com" && ws.owner !== null && ws.name !== null) {
+        candidates.push({ owner: ws.owner, name: ws.name });
+      }
+    }
+    const seen = new Set<string>();
+    for (const repo of candidates) {
+      const key = `${repo.owner}/${repo.name}`.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const minted = await this.github.mint({
+          owner: repo.owner.toLowerCase(),
+          repositories: [repo.name],
+          permissions: REPOSITORY_LOOKUP_GITHUB_PERMISSIONS,
+        });
+        return minted.token;
+      } catch {
+        // Try the next installed repo, else proceed unauthenticated.
+      }
+    }
+    return undefined;
+  }
+
+  /** In-place Base snapshot Builder CLI updater for binary CLIs (ADR-0054 #385). */
+  #inPlaceCliUpdater(): InPlaceCliUpdater {
+    this.#inPlaceCliUpdates ??= inPlaceCliUpdater({
+      kv: this.ctx.storage.kv,
+      cliOverrides: this.#cliOverridesStore(),
+      builder: () => this.#builder("base"),
+      noteBaseBuild: (record) => void harnessStore(this.ctx.storage.kv).noteBaseBuild(record),
+      resolveRelease: (cli) =>
+        resolveBinaryCliRelease(cli, {
+          fetch: (url, init) => fetch(url, init),
+          githubToken: () => this.#readOnlyGitHubToken(),
+          timeoutMs: () => this.#outsideRequestMs(),
+        }),
+    });
+    return this.#inPlaceCliUpdates;
   }
 
   /** Sealed CLI sign-in store (ADR-0051 §2, SPI-1461): opaque vendor auth files sealed under T3FLARE_CREDENTIALS_KEY. */
@@ -1263,7 +1320,12 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     // key does not open is left out, logged by name only.
     const { variables, unreadable } = await openVariables(stored, this.#variableSealer());
     if (unreadable.length > 0) console.warn(JSON.stringify({ t3flare: "variables-unreadable", names: unreadable }));
-    return { ...resolveEnvironment(stored), variables };
+    const cliOverrides = this.#cliOverridesStore().builderOverrides();
+    return {
+      ...resolveEnvironment(stored),
+      variables,
+      ...(cliOverrides.length === 0 ? {} : { cliOverrides }),
+    };
   }
 
   /** The Environment skills this Environment keeps (SPI-1148, ADR-0033). */

@@ -1,10 +1,10 @@
 // Auth runner security & race invariants (ADR-0051 §3, SPI-1461): validated loopback callback without query leaks,
 // single-read credential wipe + unconditional Container destruction, and stop()/capture race isolation across sessions.
 // @effect-diagnostics globalTimers:off
-import { AUTH_RUNNER_ALARM_MS, AUTH_TIMEOUT_MS } from "@t3flare/harness-registry";
+import { AUTH_RUNNER_ALARM_MS, AUTH_TIMEOUT_MS, type BaseBuildRecord } from "@t3flare/harness-registry";
 import { describe, expect, it } from "vitest";
 
-import { AuthRunner, type AuthRunnerContainer } from "../src/workspace/authRunner.ts";
+import { AuthRunner, type AuthRunnerBuilder, type AuthRunnerContainer } from "../src/workspace/authRunner.ts";
 import { type CliProcess } from "../src/workspace/processHost.ts";
 
 const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -29,21 +29,41 @@ const fakeProcess = () => {
   };
 };
 
-const makeHarness = (options: { captureGate?: Promise<void> } = {}) => {
+const makeHarness = (
+  options: {
+    captureGate?: Promise<void>;
+    builderRecord?: () => Promise<BaseBuildRecord>;
+    refuseSnapshotOnMonitor?: string;
+  } = {},
+) => {
   const alarms: Array<number | null> = [];
   const kv = new Map<string, unknown>();
   const logs: Array<Readonly<Record<string, unknown>>> = [];
   const execCalls: Array<{ argv: ReadonlyArray<string>; env: Readonly<Record<string, string>> | undefined }> = [];
+  const starts: Array<{ readonly image: string } | { readonly snapshot: string }> = [];
+  const restoredIds: Array<string> = [];
+  const refusedIds: Array<string> = [];
   const procs: Array<ReturnType<typeof fakeProcess>> = [];
   let running = false;
   let destroys = 0;
+  let lastStartWasSnapshot = false;
 
   const container: AuthRunnerContainer = {
     running: () => running,
-    start: () => void (running = true),
+    start: ({ from }) => {
+      starts.push(from);
+      lastStartWasSnapshot = "snapshot" in from;
+      running = true;
+    },
     exec: async (argv, opts) => {
       execCalls.push({ argv, env: opts.env });
-      if (argv[0] === "/usr/bin/true") return { exitCode: 0, stdout: "", stderr: "" };
+      if (argv[0] === "/usr/bin/true") {
+        if (lastStartWasSnapshot && options.refuseSnapshotOnMonitor !== undefined) {
+          // Simulate container never answering ready while monitor() rejects with snapshot refusal.
+          return await new Promise(() => {});
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
       const script = argv[2] ?? "";
       if (script.includes("captureRoot")) {
         if (options.captureGate !== undefined) await options.captureGate;
@@ -63,11 +83,26 @@ const makeHarness = (options: { captureGate?: Promise<void> } = {}) => {
       procs.push(p);
       return p.process;
     },
+    monitor: () => {
+      if (lastStartWasSnapshot && options.refuseSnapshotOnMonitor !== undefined) {
+        return Promise.reject(new Error(options.refuseSnapshotOnMonitor));
+      }
+      return new Promise(() => {});
+    },
     destroy: async () => {
       destroys++;
       running = false;
     },
   };
+
+  const builder: AuthRunnerBuilder | undefined =
+    options.builderRecord === undefined
+      ? undefined
+      : {
+          record: options.builderRecord,
+          restored: async (id) => void restoredIds.push(id),
+          refused: async (id) => void refusedIds.push(id),
+        };
 
   const runner = new AuthRunner({
     container,
@@ -77,6 +112,7 @@ const makeHarness = (options: { captureGate?: Promise<void> } = {}) => {
       delete: (key: string) => kv.delete(key),
     },
     image: () => "registry/workspace@sha256:abc",
+    ...(builder === undefined ? {} : { builder }),
     setAlarm: async (at) => void alarms.push(at),
     deleteAlarm: async () => void alarms.push(null),
     epoch: 1,
@@ -85,7 +121,19 @@ const makeHarness = (options: { captureGate?: Promise<void> } = {}) => {
     log: (event) => void logs.push(event),
   });
 
-  return { runner, kv, alarms, logs, execCalls, procs, running: () => running, destroys: () => destroys };
+  return {
+    runner,
+    kv,
+    alarms,
+    logs,
+    execCalls,
+    starts,
+    restoredIds,
+    refusedIds,
+    procs,
+    running: () => running,
+    destroys: () => destroys,
+  };
 };
 
 describe("AuthRunner", () => {
@@ -171,5 +219,91 @@ describe("AuthRunner", () => {
     expect(h.kv.size).toBe(1);
     expect(h.runner.result("proc-auth-s1")).toEqual({ done: true, epoch: 1, unknown: true });
     expect(h.runner.result("proc-auth-s2")).toEqual({ done: false, epoch: 1 });
+  });
+
+  it("boots from a valid Base snapshot and reports restored(id), falls back immediately on fast snapshot refusal, and never blocks on builds or reset-to-floor", async () => {
+    const goodSnapshot = {
+      id: "snap-base-1",
+      size: 12_345,
+      key: "k".repeat(64),
+      imageDigest: "registry/workspace@sha256:abc",
+      builtAt: 900_000,
+      tookMs: 5_000,
+    };
+
+    // 1. Valid Base snapshot on current imageDigest -> boots from snapshot & refreshes 30-day TTL via restored(id).
+    const hReady = makeHarness({
+      builderRecord: async () => ({
+        key: goodSnapshot.key,
+        imageDigest: goodSnapshot.imageDigest,
+        state: "ready",
+        good: goodSnapshot,
+        at: 1_000_000,
+      }),
+    });
+    expect(
+      (await hReady.runner.start({ key: "proc-auth-snap", environmentEpoch: 1, argv: ["/bin/true"], env: {} })).ok,
+    ).toBe(true);
+    expect(hReady.starts).toEqual([{ snapshot: "snap-base-1" }]);
+    expect(hReady.restoredIds).toEqual(["snap-base-1"]);
+    expect(hReady.refusedIds).toEqual([]);
+    hReady.procs[0]!.exit(0);
+    await tick();
+    expect(hReady.destroys()).toBe(1);
+
+    // 2. Fast snapshot refusal in monitor() -> destroys refused Container, reports refused(id), falls back immediately to image.
+    const hRefused = makeHarness({
+      builderRecord: async () => ({
+        key: goodSnapshot.key,
+        imageDigest: goodSnapshot.imageDigest,
+        state: "ready",
+        good: goodSnapshot,
+        at: 1_000_000,
+      }),
+      refuseSnapshotOnMonitor: 'Snapshot "snap-base-1" was not found.',
+    });
+    expect(
+      (await hRefused.runner.start({ key: "proc-auth-refuse", environmentEpoch: 1, argv: ["/bin/true"], env: {} })).ok,
+    ).toBe(true);
+    expect(hRefused.starts).toEqual([{ snapshot: "snap-base-1" }, { image: "registry/workspace@sha256:abc" }]);
+    expect(hRefused.refusedIds).toEqual(["snap-base-1"]);
+    expect(hRefused.restoredIds).toEqual([]);
+    hRefused.procs[0]!.exit(0);
+    await tick();
+    // 1 destroy for refused snapshot + 1 destroy in finally after exit.
+    expect(hRefused.destroys()).toBe(2);
+
+    // 3. In-flight build with no good snapshot on current imageDigest -> boots from image immediately without blocking.
+    const hBuilding = makeHarness({
+      builderRecord: async () => ({
+        key: goodSnapshot.key,
+        imageDigest: goodSnapshot.imageDigest,
+        state: "building",
+        phase: "running",
+        good: { ...goodSnapshot, imageDigest: "registry/workspace@sha256:old-image" },
+        at: 1_000_000,
+      }),
+    });
+    expect(
+      (await hBuilding.runner.start({ key: "proc-auth-build", environmentEpoch: 1, argv: ["/bin/true"], env: {} })).ok,
+    ).toBe(true);
+    expect(hBuilding.starts).toEqual([{ image: "registry/workspace@sha256:abc" }]);
+    expect(hBuilding.restoredIds).toEqual([]);
+
+    // 4. Overrides reset to floor (`nothingToBuild: true`) -> boots from image even if an old `good` snapshot remains.
+    const hNothing = makeHarness({
+      builderRecord: async () => ({
+        key: goodSnapshot.key,
+        imageDigest: goodSnapshot.imageDigest,
+        state: "none",
+        nothingToBuild: true,
+        good: goodSnapshot,
+        at: 1_000_000,
+      }),
+    });
+    expect(
+      (await hNothing.runner.start({ key: "proc-auth-floor", environmentEpoch: 1, argv: ["/bin/true"], env: {} })).ok,
+    ).toBe(true);
+    expect(hNothing.starts).toEqual([{ image: "registry/workspace@sha256:abc" }]);
   });
 });

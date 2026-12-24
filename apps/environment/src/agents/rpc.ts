@@ -1,6 +1,11 @@
 // The environment Worker's view of the agents Worker's Durable Objects (ADR-0014): their RPC methods, typed here so
 // this Worker never imports the agents Worker's code (which is typed against the Workers globals, not Node's).
-import type { BaseBuildRecord, ContainerInstance } from "@t3flare/harness-registry";
+import type {
+  BaseBuildRecord,
+  BuilderCliOverride,
+  ContainerInstance,
+  StagedCliBuildStatus,
+} from "@t3flare/harness-registry";
 import type { EndpointTextAnswer, EndpointTextRequest } from "@t3flare/models/endpoints";
 import type { PortScan } from "@t3flare/sandbox-image/ports";
 import type { CliAgent, PromptTemplate, SkillDiscovery } from "@t3flare/skills";
@@ -162,6 +167,14 @@ export interface WorkspaceRpc {
   builderRecord(): Promise<BaseBuildRecord>;
   builderPoke(input: { readonly reason: string }): Promise<BaseBuildRecord>;
   builderRebuild(input: { readonly reason: string }): Promise<BaseBuildRecord>;
+  /** Staged in-place CLI update RPCs on `BUILDERS.base` (ADR-0054 #385). */
+  builderStageCliUpdate(input: {
+    readonly updateId: string;
+    readonly override: BuilderCliOverride;
+    readonly reason: string;
+  }): Promise<StagedCliBuildStatus>;
+  builderStagedCliStatus(input: { readonly updateId: string }): Promise<StagedCliBuildStatus>;
+  builderCommitCliUpdate(input: { readonly updateId: string }): Promise<BaseBuildRecord>;
   /** The test Builder's (SPI-1334): a Test base build of a proposed Image setup. */
   builderTest(input: { readonly imageSetup: string; readonly reason: string }): Promise<BaseBuildRecord>;
   /** The Auth runner's (ADR-0051 §3, SPI-1461): one-shot interactive CLI sign-in, sign-out, or model refresh. */

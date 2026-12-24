@@ -7,6 +7,17 @@ import { MAX_SETUP_OUTPUT_KIB } from "./environment.ts";
 import { DO_VALUE_BYTES } from "./storedValue.ts";
 import { MAX_VARIABLES_BYTES } from "./variables.ts";
 
+/** Status of one staged in-place CLI update run in the Builder (ADR-0054, #385). */
+export interface StagedCliBuildStatus {
+  readonly updateId: string;
+  readonly state: "building" | "ready" | "failed" | "unknown";
+  readonly phase?: BaseBuildPhase;
+  readonly waitingForBudget?: boolean;
+  readonly snapshot?: BaseSnapshot;
+  readonly failure?: BaseBuildFailure;
+  readonly key?: string;
+}
+
 /**
  * The reserved names of the Builders (ADR-0047 §1, §8): instances of the Workspace DO's class that are never a Workspace.
  * A Workspace's id never holds a colon, so none can take one of these.
@@ -67,9 +78,14 @@ export interface BaseBuildRecord {
    * again, and waits for it as for a build on a new image. Absent before the Builder read any, or in an older record.
    */
   readonly imageDigest?: string;
+  /**
+   * Canonical signature of the active CLI overrides `key` was built for (ADR-0054, #385): absent or empty when all CLIs
+   * are at the Workspace image floor.
+   */
+  readonly cliOverridesKey?: string;
   /** What the Base snapshot is for `key`: none, being built, ready (`good` is for it), or its last build failed. */
   readonly state: "none" | "building" | "ready" | "failed";
-  /** `none` because there is nothing to build: no Image setup and no Global mise config. */
+  /** `none` because there is nothing to build: no Image setup, no Global mise config, and no active CLI overrides. */
   readonly nothingToBuild?: boolean;
   readonly phase?: BaseBuildPhase;
   /** When the build under way started. */
@@ -133,6 +149,7 @@ export const baseBuildRecord = (value: unknown): BaseBuildRecord | undefined => 
     (value.key === null || isText(value.key, 128)) &&
     (value.revision === undefined || (isTime(value.revision) && Number.isInteger(value.revision))) &&
     (value.imageDigest === undefined || isText(value.imageDigest, 512)) &&
+    (value.cliOverridesKey === undefined || isText(value.cliOverridesKey, 2048)) &&
     ["none", "building", "ready", "failed"].includes(value.state as string) &&
     (value.nothingToBuild === undefined || typeof value.nothingToBuild === "boolean") &&
     (value.phase === undefined || (BASE_BUILD_PHASES as ReadonlyArray<unknown>).includes(value.phase)) &&
@@ -176,7 +193,7 @@ export const describeBaseBuild = (record: BaseBuildRecord): string => {
   switch (record.state) {
     case "none":
       return record.nothingToBuild === true
-        ? "none: no Image setup and no Global mise config, so Containers start from the Workspace image"
+        ? "none: no Image setup, no Global mise config, and no active CLI overrides, so Containers start from the Workspace image"
         : "none yet";
     case "building": {
       const step =

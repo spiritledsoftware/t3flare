@@ -3,6 +3,12 @@
 // to the newer of the Workspace image's baked-in CLI pin (floor from `CLIS`) and any stored CLI override. Overrides at
 // or below the deployed Workspace image floor are ignored and automatically pruned so a newer Workspace image never
 // downgrades a CLI and restores a clean floor.
+import {
+  type BuilderCliOverride,
+  builderCliOverride,
+  builderCliOverrides,
+  isBinaryUpdateCli,
+} from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
@@ -32,9 +38,18 @@ export const CLI_OVERRIDE_LABELS: Readonly<Record<UpdatableCli, string>> = {
 const SEMVER =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
+/** Verified upstream release artifact metadata stored beside a binary CLI override (ADR-0054 #385). */
+export interface BinaryCliArtifact {
+  readonly url: string;
+  readonly algorithm: "sha256" | "sha512";
+  readonly digest: string;
+  readonly build?: string;
+}
+
 export interface SimpleCliOverride {
   readonly version: string;
   readonly updatedAt: number;
+  readonly artifact?: BinaryCliArtifact;
 }
 
 export interface ClaudeCliOverride {
@@ -88,6 +103,7 @@ export type SetCliOverrideInput<C extends UpdatableCli> = C extends "claude"
   : {
       readonly version: string;
       readonly updatedAt?: number;
+      readonly artifact?: BinaryCliArtifact;
     };
 
 export type SetCliOverrideResult =
@@ -112,6 +128,8 @@ export interface CliOverridesStore {
   effectiveVersion(cli: UpdatableCli): string;
   effectiveClaude(): { readonly version: string; readonly packageVersion: string; readonly sdkVersion: string };
   effectivePinVersion(cli: UpdatableCli): string;
+  /** Active overrides with verified Builder install specs, sorted canonically for `BaseBuild` and `baseKey`. */
+  builderOverrides(): ReadonlyArray<BuilderCliOverride>;
   view(): CliOverridesView;
   set<C extends UpdatableCli>(cli: C, input: SetCliOverrideInput<C>): SetCliOverrideResult;
   reset(cli?: UpdatableCli): ResetCliOverridesResult;
@@ -125,9 +143,43 @@ const isValidVersion = (value: unknown): value is string => typeof value === "st
 const isValidTimestamp = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-const parseSimpleOverride = (raw: unknown): SimpleCliOverride | undefined => {
+const parseBinaryArtifact = (
+  cli: UpdatableCli,
+  version: string,
+  raw: unknown,
+): { readonly ok: true; readonly artifact: BinaryCliArtifact | undefined } | { readonly ok: false } => {
+  if (raw === undefined) return { ok: true, artifact: undefined };
+  if (!isBinaryUpdateCli(cli) || !isRecord(raw)) return { ok: false };
+  const validated = builderCliOverride({
+    kind: "binary",
+    cli,
+    version,
+    url: raw.url,
+    algorithm: raw.algorithm,
+    digest: raw.digest,
+    ...(raw.build === undefined ? {} : { build: raw.build }),
+  });
+  if (validated === undefined || validated.kind !== "binary") return { ok: false };
+  return {
+    ok: true,
+    artifact: {
+      url: validated.url,
+      algorithm: validated.algorithm,
+      digest: validated.digest,
+      ...(validated.build === undefined ? {} : { build: validated.build }),
+    },
+  };
+};
+
+const parseSimpleOverride = (cli: UpdatableCli, raw: unknown): SimpleCliOverride | undefined => {
   if (!isRecord(raw) || !isValidVersion(raw.version) || !isValidTimestamp(raw.updatedAt)) return undefined;
-  return { version: raw.version, updatedAt: raw.updatedAt };
+  const parsedArtifact = parseBinaryArtifact(cli, raw.version, raw.artifact);
+  if (!parsedArtifact.ok) return undefined;
+  return {
+    version: raw.version,
+    updatedAt: raw.updatedAt,
+    ...(parsedArtifact.artifact === undefined ? {} : { artifact: parsedArtifact.artifact }),
+  };
 };
 
 const parseClaudeOverride = (raw: unknown): ClaudeCliOverride | undefined => {
@@ -175,7 +227,15 @@ const sameEntry = (
     const cb = b as ClaudeCliOverride;
     return ca.version === cb.version && ca.packageVersion === cb.packageVersion && ca.sdkVersion === cb.sdkVersion;
   }
-  return a.version === b.version;
+  const sa = a as SimpleCliOverride;
+  const sb = b as SimpleCliOverride;
+  return (
+    sa.version === sb.version &&
+    sa.artifact?.url === sb.artifact?.url &&
+    sa.artifact?.algorithm === sb.artifact?.algorithm &&
+    sa.artifact?.digest === sb.artifact?.digest &&
+    sa.artifact?.build === sb.artifact?.build
+  );
 };
 
 export const cliOverridesStore = (
@@ -223,7 +283,7 @@ export const cliOverridesStore = (
         }
         clean.claude = parsed;
       } else {
-        const parsed = parseSimpleOverride(value);
+        const parsed = parseSimpleOverride(cli, value);
         if (parsed === undefined || !isOverrideAboveFloor(cli, parsed, floors)) {
           dirty = true;
           continue;
@@ -254,6 +314,27 @@ export const cliOverridesStore = (
 
   const effectivePinVersion = (cli: UpdatableCli): string =>
     cli === "claude" ? effectiveClaude().packageVersion : effectiveVersion(cli);
+
+  const builderOverrides = (): ReadonlyArray<BuilderCliOverride> => {
+    const active = load();
+    const list: Array<BuilderCliOverride> = [];
+    for (const cli of CLI_OVERRIDE_ORDER) {
+      if (!isBinaryUpdateCli(cli)) continue;
+      const entry = active[cli];
+      if (entry?.artifact === undefined) continue;
+      const validated = builderCliOverride({
+        kind: "binary",
+        cli,
+        version: entry.version,
+        url: entry.artifact.url,
+        algorithm: entry.artifact.algorithm,
+        digest: entry.artifact.digest,
+        ...(entry.artifact.build === undefined ? {} : { build: entry.artifact.build }),
+      });
+      if (validated !== undefined) list.push(validated);
+    }
+    return builderCliOverrides(list);
+  };
 
   const view = (): CliOverridesView => {
     const active = load();
@@ -314,10 +395,19 @@ export const cliOverridesStore = (
         updatedAt,
       };
     } else {
-      if (!isValidVersion(input.version)) {
+      const simpleInput = input as SetCliOverrideInput<"codex">;
+      if (!isValidVersion(simpleInput.version)) {
         return { ok: false, error: `${CLI_OVERRIDE_LABELS[cli]} CLI override requires a valid semver version.` };
       }
-      entry = { version: input.version, updatedAt };
+      const parsedArtifact = parseBinaryArtifact(cli, simpleInput.version, simpleInput.artifact);
+      if (!parsedArtifact.ok) {
+        return { ok: false, error: `${CLI_OVERRIDE_LABELS[cli]} CLI override has an invalid verified artifact.` };
+      }
+      entry = {
+        version: simpleInput.version,
+        updatedAt,
+        ...(parsedArtifact.artifact === undefined ? {} : { artifact: parsedArtifact.artifact }),
+      };
     }
 
     const before = load();
@@ -354,7 +444,7 @@ export const cliOverridesStore = (
     return { changed: true, removed: [cli], before, after };
   };
 
-  return { load, effectiveVersion, effectiveClaude, effectivePinVersion, view, set, reset };
+  return { load, effectiveVersion, effectiveClaude, effectivePinVersion, builderOverrides, view, set, reset };
 };
 
 /** One-line summary for Status (`harnessStatus` / `get_status`). */

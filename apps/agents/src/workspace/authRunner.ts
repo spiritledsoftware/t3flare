@@ -8,6 +8,7 @@ import {
   AUTH_RUNNER,
   AUTH_RUNNER_ALARM_MS,
   AUTH_TIMEOUT_MS,
+  type BaseBuildRecord,
   type ContainerInstance,
   DEFAULT_CALLBACK_TIMEOUT_MS,
   EMPTY_ENVIRONMENT,
@@ -18,6 +19,7 @@ import {
   normalizeCliSignInPath,
   normalizeCliSignInRoot,
   resolveEnvironment,
+  SETTINGS_READ_MS,
   validateCliSignInBundle,
   validateLoopbackCallbackUrl,
 } from "@t3flare/harness-registry";
@@ -38,12 +40,14 @@ import type {
   ProcessReadInput,
 } from "@t3flare/workspace-client";
 
+import { readWithin } from "../readWithin.ts";
 import {
   authRunnerProcessCommand,
   callbackForwardArgv,
   captureAuthArgv,
   materializeAuthArgv,
 } from "./authRunnerScripts.ts";
+import { isSnapshotRefusal } from "./baseStart.ts";
 import { launchOf } from "./containerLaunch.ts";
 import {
   BACKPRESSURE_BYTES,
@@ -90,7 +94,7 @@ interface ActiveRecord {
 export interface AuthRunnerContainer {
   running(): boolean;
   start(options: {
-    readonly image: string;
+    readonly from: { readonly image: string } | { readonly snapshot: string };
     readonly entrypoint: ReadonlyArray<string>;
     readonly instance: ContainerInstance;
   }): void;
@@ -99,6 +103,8 @@ export interface AuthRunnerContainer {
     options: { readonly stdin?: string; readonly env?: Readonly<Record<string, string>>; readonly timeoutMs: number },
   ): Promise<{ readonly exitCode: number | null; readonly stdout: string; readonly stderr: string }>;
   spawn(argv: ReadonlyArray<string>, env: Readonly<Record<string, string>>): Promise<CliProcess>;
+  /** Settles when the running Container stops; rejects immediately when a start from a snapshot is refused. */
+  monitor(): Promise<void>;
   destroy(): Promise<void>;
 }
 
@@ -112,14 +118,15 @@ export const platformAuthRunnerContainer = (ctx: DurableObjectState): AuthRunner
   };
   return {
     running: () => ctx.container?.running === true,
-    start: ({ image, entrypoint, instance }) => {
-      container().start({
+    start: ({ from, entrypoint, instance }) => {
+      const base = {
         enableInternet: true,
-        image,
         entrypoint: [...entrypoint],
         // Never omitted: an omitted `instance` starts `lite`, whose disk is too small for the Workspace image.
         instance: instance as Exclude<ContainerInstance, "lite">,
-      });
+      };
+      if ("image" in from) container().start({ ...base, image: from.image });
+      else container().start({ ...base, containerSnapshot: { id: from.snapshot } });
     },
     exec: async (argv, { stdin, env, timeoutMs }) => {
       const proc = await container().exec([...argv], {
@@ -163,9 +170,19 @@ export const platformAuthRunnerContainer = (ctx: DurableObjectState): AuthRunner
         stderr: "pipe",
         env: { ...env },
       }),
+    monitor: () => container().monitor(),
     destroy: () => container().destroy(),
   };
 };
+
+/** Optional Builder link so Auth runner boots from a valid Base snapshot without blocking on builds (ADR-0054 #385). */
+export interface AuthRunnerBuilder {
+  readonly record: () => Promise<BaseBuildRecord>;
+  readonly refused: (id: string) => Promise<unknown>;
+  readonly restored: (id: string) => Promise<unknown>;
+  /** Bound for reading `record()` (ms; defaults to `SETTINGS_READ_MS`). */
+  readonly boundMs?: number;
+}
 
 export interface AuthRunnerDeps {
   readonly container: AuthRunnerContainer;
@@ -175,6 +192,8 @@ export interface AuthRunnerDeps {
     delete(key: string): unknown;
   };
   readonly image: () => string | undefined;
+  readonly builder?: AuthRunnerBuilder;
+  readonly waitUntil?: (promise: Promise<unknown>) => void;
   readonly setAlarm: (at: number) => Promise<void>;
   readonly deleteAlarm?: () => Promise<void>;
   readonly epoch: number;
@@ -333,13 +352,18 @@ export class AuthRunner {
       this.#deps.storage.put<ActiveRecord>(ACTIVE_KEY, active);
       await this.#deps.setAlarm(alarmAt);
 
-      this.#deps.container.start({
-        image,
-        entrypoint: ["sleep", "infinity"],
-        instance: DEFAULT_INSTANCE,
-      });
-
-      await this.#waitForContainerReady();
+      // Query Builder non-blocking for a proved Base snapshot on the current Workspace image (ADR-0054 #385).
+      const snapshotId = await this.#pickBaseSnapshot(image);
+      if (snapshotId !== undefined) {
+        await this.#startFromSnapshotOrFallback(snapshotId, image);
+      } else {
+        this.#deps.container.start({
+          from: { image },
+          entrypoint: ["sleep", "infinity"],
+          instance: DEFAULT_INSTANCE,
+        });
+        await this.#waitForContainerReady();
+      }
 
       const home = cliHomeOf(input.key);
       if (validatedAuth !== undefined && Object.keys(validatedAuth).length > 0) {
@@ -412,15 +436,113 @@ export class AuthRunner {
     }
   }
 
-  async #waitForContainerReady(): Promise<void> {
+  #reportBuilder(run: () => Promise<unknown>): void {
+    const promise = run().then(
+      () => undefined,
+      () => undefined,
+    );
+    if (this.#deps.waitUntil !== undefined) this.#deps.waitUntil(promise);
+    else void promise;
+  }
+
+  /**
+   * Returns a valid proved Base snapshot id on `image` without waiting on any in-flight build; undefined when none is
+   * available, when `nothingToBuild` is true (e.g. overrides reset to floor), or when the Builder does not answer.
+   */
+  async #pickBaseSnapshot(image: string): Promise<string | undefined> {
+    const builder = this.#deps.builder;
+    if (builder === undefined) return undefined;
+    const boundMs = builder.boundMs ?? SETTINGS_READ_MS;
+    const record = await readWithin(builder.record(), boundMs).catch(() => undefined);
+    if (record === undefined || record.nothingToBuild === true) return undefined;
+    const good = record.good;
+    return good !== null && good.imageDigest === image ? good.id : undefined;
+  }
+
+  async #startFromSnapshotOrFallback(snapshotId: string, image: string): Promise<void> {
+    const fallbackToImage = async (message: string) => {
+      if (this.#deps.container.running()) {
+        await this.#deps.container.destroy().catch(() => undefined);
+      }
+      if (this.#deps.builder !== undefined) {
+        this.#reportBuilder(() => this.#deps.builder!.refused(snapshotId));
+      }
+      this.#log({ event: "base-snapshot-refused", snapshotId, message });
+      this.#deps.container.start({
+        from: { image },
+        entrypoint: ["sleep", "infinity"],
+        instance: DEFAULT_INSTANCE,
+      });
+      await this.#waitForContainerReady();
+    };
+
+    try {
+      this.#deps.container.start({
+        from: { snapshot: snapshotId },
+        entrypoint: ["sleep", "infinity"],
+        instance: DEFAULT_INSTANCE,
+      });
+    } catch (error) {
+      if (isSnapshotRefusal(error)) {
+        await fallbackToImage(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      throw error;
+    }
+
+    let waiting = true;
+    let refusedMessage: string | undefined;
+    let notifyRefusal!: () => void;
+    const refusalPromise = new Promise<"refused">((resolve) => {
+      notifyRefusal = () => resolve("refused");
+    });
+
+    void this.#deps.container.monitor().then(
+      () => undefined,
+      (error: unknown) => {
+        if (!isSnapshotRefusal(error)) return;
+        const message = error instanceof Error ? error.message : String(error);
+        if (waiting) {
+          refusedMessage = message;
+          notifyRefusal();
+        } else if (this.#deps.builder !== undefined) {
+          this.#reportBuilder(() => this.#deps.builder!.refused(snapshotId));
+        }
+      },
+    );
+
+    const outcome = await this.#waitForContainerReady(refusalPromise, () => refusedMessage !== undefined);
+    waiting = false;
+    if (outcome === "refused") {
+      await fallbackToImage(refusedMessage ?? "snapshot not found");
+      return;
+    }
+    if (this.#deps.builder !== undefined) {
+      this.#reportBuilder(() => this.#deps.builder!.restored(snapshotId));
+    }
+    this.#log({ event: "base-snapshot-restored", snapshotId });
+  }
+
+  async #waitForContainerReady(
+    refusalPromise?: Promise<"refused">,
+    isRefused: () => boolean = () => false,
+  ): Promise<"ready" | "refused"> {
     const deadline = this.#deps.now() + START_READY_TIMEOUT_MS;
     let lastError: unknown;
     for (;;) {
+      if (isRefused()) return "refused";
       try {
-        const res = await this.#deps.container.exec(["/usr/bin/true"], { timeoutMs: START_PROBE_TIMEOUT_MS });
-        if (res.exitCode === 0) return;
+        const execPromise = this.#deps.container.exec(["/usr/bin/true"], { timeoutMs: START_PROBE_TIMEOUT_MS });
+        const res =
+          refusalPromise === undefined ? await execPromise : await Promise.race([execPromise, refusalPromise]);
+        if (res === "refused") {
+          void execPromise.catch(() => undefined);
+          return "refused";
+        }
+        if (res.exitCode === 0) return "ready";
         lastError = new Error(`readiness probe exited ${String(res.exitCode)}`);
       } catch (error) {
+        if (isRefused()) return "refused";
         lastError = error;
       }
       if (this.#deps.now() >= deadline) {
@@ -428,7 +550,11 @@ export class AuthRunner {
           `t3flare: the Auth runner Container did not become ready within START_READY_TIMEOUT_MS (${START_READY_TIMEOUT_MS} ms): ${String(lastError)}`,
         );
       }
-      await this.#sleep(START_READY_POLL_MS);
+      const slept =
+        refusalPromise === undefined
+          ? await this.#sleep(START_READY_POLL_MS).then(() => "slept" as const)
+          : await Promise.race([this.#sleep(START_READY_POLL_MS).then(() => "slept" as const), refusalPromise]);
+      if (slept === "refused") return "refused";
     }
   }
 

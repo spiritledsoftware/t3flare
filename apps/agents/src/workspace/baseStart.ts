@@ -18,6 +18,7 @@ import type { BackendHandle, WorkspaceBackend } from "@cloudflare/computer";
 import {
   type BaseBuildRecord,
   type BaseSnapshot,
+  cliOverridesSignature,
   type ResolvedEnvironment,
   limitHit,
   limitValue,
@@ -32,6 +33,7 @@ export type BaseSettings = Pick<
   | "revision"
   | "imageSetup"
   | "globalMiseConfig"
+  | "cliOverrides"
   | "whileBuilding"
   | "whileBuildingNewImage"
   | "imageSetupMinutes"
@@ -59,8 +61,9 @@ const image = (why: string, missing = false): BasePick =>
 
 /** The image without asking the Builder: nothing to build, or no image digest to match a Base snapshot against. */
 const withoutBuilder = (settings: BaseSettings, imageDigest: string | undefined): BasePick | undefined => {
-  if (settings.imageSetup === "" && settings.globalMiseConfig === "")
-    return image("no Image setup and no Global mise config");
+  const hasCliOverrides = (settings.cliOverrides?.length ?? 0) > 0;
+  if (settings.imageSetup === "" && settings.globalMiseConfig === "" && !hasCliOverrides)
+    return image("no Image setup, no Global mise config, and no active CLI overrides");
   if (imageDigest === undefined) return image("no Workspace image digest here");
   return undefined;
 };
@@ -81,9 +84,16 @@ export const pickBase = (
   if (record === undefined) return image("the Builder did not answer");
   // The Builder last read another image than this start's (a deploy's rollout reaches each object in its own time).
   const otherImage = record.imageDigest !== undefined && record.imageDigest !== imageDigest;
-  // The Builder has not read this start's settings: its key and its ready one are an older revision's.
-  const behind = record.revision === undefined || record.revision < settings.revision;
-  if (!asked && behind) return { kind: "ask", why: "the Builder has not read these settings yet" };
+  // The Builder has not read this start's settings or active CLI overrides: its key and its ready one are older.
+  const overridesBehind = (record.cliOverridesKey ?? "") !== cliOverridesSignature(settings.cliOverrides);
+  const behind = record.revision === undefined || record.revision < settings.revision || overridesBehind;
+  if (!asked && behind)
+    return {
+      kind: "ask",
+      why: overridesBehind
+        ? "the Builder has not read these CLI overrides yet"
+        : "the Builder has not read these settings yet",
+    };
   if (!asked && otherImage) return { kind: "ask", why: "the Builder has not read this Workspace image yet" };
   const onImage = (snapshot: BaseSnapshot | null): snapshot is BaseSnapshot =>
     snapshot !== null && snapshot.imageDigest === imageDigest;

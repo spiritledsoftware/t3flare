@@ -13,6 +13,7 @@
 // (OpenCode 2.x's npm package, whose versions are the `v*` GitHub releases), and Google's official Antigravity CLI
 // `manifests/linux_amd64.json` validated with t3's `parseAntigravityCliRelease`. Pi Durable is ours and has no update.
 import type { ProviderDriverKind, ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts";
+import { isBinaryUpdateCli } from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -36,6 +37,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/src/provider/antigravityCliRelease.ts";
 
 import { effectiveCliPinVersionNow, effectiveCliVersionNow, environmentServices } from "../agents/bindings.ts";
+import type { InPlaceCliUpdater } from "./inPlaceCliUpdate.ts";
 import { isUpdatableCli, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 import { NO_UPDATE_TARGET, type Updates } from "./records.ts";
 
@@ -123,16 +125,28 @@ const configuredUpdates = (): Updates | undefined => {
   return updates?.configured === true ? updates : undefined;
 };
 
+/** The stage's in-place Builder CLI updater, or undefined in local/test environments with no Container Builder. */
+const configuredInPlaceCliUpdates = (): InPlaceCliUpdater | undefined => {
+  try {
+    return environmentServices().inPlaceCliUpdates;
+  } catch {
+    return undefined;
+  }
+};
+
 /**
- * `cli`'s maintenance capabilities: with an update target, a real `update` (`t3flare-cli-update <cli>`, its own lock key)
- * and the latest-version advisory; without one, manual-only as before (ADR-0024).
+ * `cli`'s maintenance capabilities:
+ * - Binary CLIs (`codex`, `opencode`, `antigravity`, ADR-0054 #385): enabled on every Stage that has a Container
+ *   Builder (NOT gated on `T3FLARE_UPDATE_REPO`); only local/test environments without a Builder stay manual-only.
+ * - npm CLIs (`pi`, `claude`): keep their existing `T3FLARE_UPDATE_REPO` gate until `#386`.
  */
 export const cliMaintenance = (
   provider: ProviderDriverKind,
   cli: UpdatableCli,
   options: { readonly configured?: boolean; readonly fetch?: Fetch } = {},
 ): ProviderMaintenanceCapabilities =>
-  (options.configured ?? configuredUpdates() !== undefined)
+  (options.configured ??
+  (isBinaryUpdateCli(cli) ? configuredInPlaceCliUpdates() !== undefined : configuredUpdates() !== undefined))
     ? makeProviderMaintenanceCapabilities({
         provider,
         packageName: null,
@@ -373,13 +387,16 @@ export interface CommandAnswer {
 }
 
 /**
- * `t3flare-cli-update <cli>`: press the CLI's Update (a re-press joins the run in flight), then follow its run until it
- * ends. Exit 0 once it landed (the prod deploy usually restarts the Environment first), 1 with the reason otherwise.
+ * `t3flare-cli-update <cli>`:
+ * - For binary CLIs (`codex`, `opencode`, `antigravity`, ADR-0054 #385): runs in place via the Base snapshot Builder
+ *   with fail-closed digest verification, compatibility gating, and staged atomic commit (zero DO restart).
+ * - For npm CLIs (`pi`, `claude`, until `#386`): dispatches `cli-bump.yml` and follows the run.
  */
 export const runCliUpdate = async (
   argv: ReadonlyArray<string>,
   options: {
     readonly updates?: Updates | undefined;
+    readonly inPlace?: InPlaceCliUpdater | undefined;
     readonly now?: () => number;
     readonly sleep?: (ms: number) => Promise<void>;
   } = {},
@@ -387,6 +404,17 @@ export const runCliUpdate = async (
   const cli = argv[0];
   if (!isUpdatableCli(cli) || argv.length !== 1)
     return { exitCode: 2, stdout: "", stderr: `usage: ${CLI_UPDATE_COMMAND} ${UPDATABLE_CLIS.join("|")}\n` };
+  if (isBinaryUpdateCli(cli)) {
+    const inPlace = "inPlace" in options ? options.inPlace : configuredInPlaceCliUpdates();
+    if (inPlace === undefined) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: "This Environment has no Container Builder configured for in-place CLI updates.\n",
+      };
+    }
+    return inPlace.run(cli);
+  }
   const updates = "updates" in options ? options.updates : configuredUpdates();
   if (updates === undefined) return { exitCode: 1, stdout: "", stderr: `${NO_UPDATE_TARGET}\n` };
   const now = options.now ?? (() => Date.now());
