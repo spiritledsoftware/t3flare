@@ -31,7 +31,7 @@ const env = {
 
 const posixShell = spawnSync("dash", ["-c", "exit 0"], { encoding: "utf8" }).status === 0 ? "dash" : "/bin/sh";
 const sh = (cwd: string, script: string) => {
-  const result = spawnSync(posixShell, ["-c", script], { cwd, encoding: "utf8", env });
+  const result = spawnSync(posixShell, [], { cwd, input: script, encoding: "utf8", env });
   return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
 };
 const git = (cwd: string, args: string) => {
