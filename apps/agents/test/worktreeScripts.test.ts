@@ -30,7 +30,7 @@ const env = {
 };
 
 const sh = (cwd: string, script: string) => {
-  const result = spawnSync("bash", ["-c", script], { cwd, encoding: "utf8", env });
+  const result = spawnSync("/bin/sh", ["-c", script], { cwd, encoding: "utf8", env });
   return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
 };
 const git = (cwd: string, args: string) => {
@@ -213,5 +213,93 @@ describe("worktree provisioning & carry-home scripts", { timeout: 30_000 }, () =
     expect(git(worktree, "rev-parse refs/heads/t3code/moved/1-sub")).toBe(subCommit);
     expect(fs.existsSync(path.join(worktree, "a"))).toBe(false);
     expect(git(worktree, "for-each-ref refs/t3flare")).toBe("");
+  });
+
+  it("emits valid POSIX sh for every script and handles branch config, have=1 skip, and fallback bundles under /bin/sh", () => {
+    const sha = "a".repeat(40);
+    const scripts = [
+      worktreeCloneScript({ repo: "/tmp/repo", url: "https://example.com/r.git", helper: "", name: "t", email: "t@t" }),
+      worktreeCloneScript({ repo: "/tmp/repo", url: null, helper: "", name: "t", email: "t@t" }),
+      worktreeBundleScript({
+        ref: "feature/test",
+        tips: [sha],
+        bundle: "/tmp/wt.bundle",
+        extraRefs: ["refs/t3code/handoff/h1/snapshot", "refs/heads/other"],
+      }),
+      worktreeFinishScript({
+        bundle: "/tmp/wt.bundle",
+        ref: "feature/test",
+        commit: sha,
+        config: ["branch.feature/test.remote origin"],
+        carryBranches: [{ branch: "other", commit: sha }],
+      }),
+      carryOutScript({ projectTips: [sha], bundle: "/tmp/carry.bundle" }),
+      carryInScript({
+        bundle: "/tmp/carry.bundle",
+        dir: "feat-1",
+        carried: [
+          { ref: "refs/heads/feature", sha },
+          { ref: "refs/stash", sha },
+        ],
+      }),
+    ];
+    const shells = ["/bin/sh"];
+    const dashProbe = spawnSync("dash", ["-c", "exit 0"], { encoding: "utf8" });
+    if (dashProbe.status === 0) shells.push("dash");
+
+    for (const shell of shells) {
+      for (const script of scripts) {
+        const check = spawnSync(shell, ["-n"], { input: script, encoding: "utf8" });
+        expect(check.status, `${shell} -n failed: ${check.stderr}`).toBe(0);
+      }
+    }
+
+    const { project } = remoteAndProject();
+    const baseTip = git(project, "rev-parse origin/main");
+    git(project, "checkout -q -b tracked origin/main");
+    git(project, "config branch.tracked.remote origin");
+    git(project, "config branch.tracked.merge refs/heads/tracked");
+    const trackedHead = commit(project, "t", "tracked");
+
+    // Branch with config + tips exclusion: prints COMMIT, BUNDLE, CONFIG.
+    const branchBundle = path.join(dir, "branch.bundle");
+    const branchOut = sh(project, worktreeBundleScript({ ref: "tracked", tips: [baseTip], bundle: branchBundle }));
+    expect(branchOut.code, branchOut.stderr).toBe(0);
+    const branchAnswer = parseBundleAnswer(branchOut.stdout);
+    expect(branchAnswer.commit).toBe(trackedHead);
+    expect(branchAnswer.bundled).toBe(true);
+    expect(branchAnswer.config).toEqual(
+      expect.arrayContaining(["branch.tracked.remote origin", "branch.tracked.merge refs/heads/tracked"]),
+    );
+    const branchVerify = git(project, `bundle verify ${branchBundle}`);
+    expect(branchVerify).toContain(`${trackedHead} refs/heads/tracked`);
+    expect(branchVerify).toContain(baseTip);
+
+    // have=1 with empty extraRefs: skips bundle creation.
+    const skippedBundle = path.join(dir, "skipped.bundle");
+    const skippedOut = sh(project, worktreeBundleScript({ ref: "main", tips: [baseTip], bundle: skippedBundle }));
+    expect(skippedOut.code, skippedOut.stderr).toBe(0);
+    const skippedAnswer = parseBundleAnswer(skippedOut.stdout);
+    expect(skippedAnswer.commit).toBe(baseTip);
+    expect(skippedAnswer.bundled).toBe(false);
+    expect(fs.existsSync(skippedBundle)).toBe(false);
+
+    // have=1 with extraRefs already reachable from tips: falls back to unexcluded bundle.
+    git(project, `update-ref refs/t3code/handoff/h1/base ${baseTip}`);
+    const fallbackBundle = path.join(dir, "fallback.bundle");
+    const fallbackOut = sh(
+      project,
+      worktreeBundleScript({
+        ref: "main",
+        tips: [baseTip],
+        bundle: fallbackBundle,
+        extraRefs: ["refs/t3code/handoff/h1/base"],
+      }),
+    );
+    expect(fallbackOut.code, fallbackOut.stderr).toBe(0);
+    const fallbackAnswer = parseBundleAnswer(fallbackOut.stdout);
+    expect(fallbackAnswer.commit).toBe(baseTip);
+    expect(fallbackAnswer.bundled).toBe(true);
+    expect(git(project, `bundle verify ${fallbackBundle}`)).toContain(`${baseTip} refs/t3code/handoff/h1/base`);
   });
 });
