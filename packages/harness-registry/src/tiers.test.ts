@@ -250,6 +250,15 @@ describe("tierOf fail-closed authorization boundaries", () => {
     // The Container size: a smaller one free, a larger one asked, custom judged against the resolved resources.
     expect(environment({}, { containerSize: "standard-1" })).toBe("free");
     expect(environment({ containerSize: "standard-1" }, { containerSize: "standard-3" })).toBe("asked");
+    // Equal-RAM/disk presets (`cpu-2` vs `standard-2`): lowering vCPU shrinks (free), raising vCPU widens (asked).
+    expect(environment({ containerSize: "cpu-2" }, { containerSize: "standard-2" })).toBe("free");
+    expect(environment({ containerSize: "standard-2" }, { containerSize: "cpu-2" })).toBe("asked");
+    // Sideways presets (`cpu-1.5` 1.5 vCPU / 4.5 GiB vs `standard-2` 1 vCPU / 6 GiB): asked in both directions.
+    expect(environment({ containerSize: "cpu-1.5" }, { containerSize: "standard-2" })).toBe("asked");
+    expect(environment({ containerSize: "standard-2" }, { containerSize: "cpu-1.5" })).toBe("asked");
+    // High-tier presets (`cpu-8` -> `cpu-6` shrinks, `standard-4` -> `cpu-6` widens).
+    expect(environment({ containerSize: "cpu-8" }, { containerSize: "cpu-6" })).toBe("free");
+    expect(environment({ containerSize: "standard-4" }, { containerSize: "cpu-6" })).toBe("asked");
     expect(environment({ containerSize: "standard-4" }, { containerSize: "custom", customMemoryMib: 4096 })).toBe(
       "free",
     );

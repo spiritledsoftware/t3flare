@@ -46,7 +46,9 @@ Container Docker's processes are not input, so the Container stops on its usual 
 To avoid re-pulling common base images on every Container start, pull them in **Image setup** (for example
 `docker pull postgres:16-alpine` or `docker pull alpine:3.20`). The **Builder** starts `dockerd` on demand via the
 `docker` shim and runs `container-docker stop` after **Image setup** finishes so `/var/lib/docker` flushes cleanly into
-your **Base snapshot**.
+your **Base snapshot**. Keep pre-warmed image layers within Cloudflare's **20 GB** Container snapshot limit (delta over
+the Workspace image), which applies even on Container sizes with more than 20 GB of disk (`cpu-6` at 32 GB, `cpu-8` at
+40 GB).
 
 ## Aborted commands
 
@@ -58,6 +60,6 @@ you stop them or the Container stops on **Idle time**.
 
 `dockerd` + `containerd` take about 133 MiB of RSS once started; image layers and BuildKit caches live on the
 Container's ephemeral disk under `/var/lib/docker`. `standard-1` (½ vCPU, 4 GiB RAM, 8 GB disk) is tight for multi-GB
-images and builds. Use `standard-3` (the default: 2 vCPU, 8 GiB RAM, 16 GB disk) or `standard-4` (4 vCPU, 12 GiB RAM,
-20 GB disk) under **Container size** in the Settings page's Environment section for heavier Docker builds and
-Testcontainers suites.
+images and builds. Use `standard-3` (the default: 2 vCPU, 8 GiB RAM, 16 GB disk), `standard-4` (4 vCPU, 12 GiB RAM,
+20 GB disk), `cpu-6` (6 vCPU, 18 GiB RAM, 32 GB disk), or `cpu-8` (8 vCPU, 24 GiB RAM, 40 GB disk) under
+**Container size** in the Settings page's Environment section for heavier Docker builds and Testcontainers suites.

@@ -45,7 +45,18 @@ const accessHeaders = {
 };
 const scriptHeaders = { ...accessHeaders, authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}` };
 const WORKSPACE = "penv-sizes";
-const SIZES = ["cpu-1", "standard-1", "standard-2", "standard-3", "standard-4"] as const;
+const SIZES = [
+  "cpu-1",
+  "standard-1",
+  "cpu-1.5",
+  "standard-2",
+  "cpu-2",
+  "standard-3",
+  "cpu-3",
+  "standard-4",
+  "cpu-6",
+  "cpu-8",
+] as const;
 
 interface Case {
   readonly name: string;
@@ -186,13 +197,18 @@ const untilStopped = async (limitMs: number) => {
   return { stoppedSeenAt: null, state: await state() };
 };
 
-/** Cloudflare's limits page: a named type's resources; cpu-1 is t3flare's custom size. */
+/** Cloudflare's limits page: a named type's resources; cpu-* are t3flare's custom size presets. */
 const EXPECTED = {
   "cpu-1": { vcpu: 1, memoryMib: 3072, diskMb: 12_000 },
   "standard-1": { vcpu: 0.5, memoryMib: 4096, diskMb: 8_000 },
+  "cpu-1.5": { vcpu: 1.5, memoryMib: 4608, diskMb: 12_000 },
   "standard-2": { vcpu: 1, memoryMib: 6144, diskMb: 12_000 },
+  "cpu-2": { vcpu: 2, memoryMib: 6144, diskMb: 12_000 },
   "standard-3": { vcpu: 2, memoryMib: 8192, diskMb: 16_000 },
+  "cpu-3": { vcpu: 3, memoryMib: 9216, diskMb: 16_000 },
   "standard-4": { vcpu: 4, memoryMib: 12_288, diskMb: 20_000 },
+  "cpu-6": { vcpu: 6, memoryMib: 18_432, diskMb: 32_000 },
+  "cpu-8": { vcpu: 8, memoryMib: 24_576, diskMb: 40_000 },
 } as const;
 
 /**
