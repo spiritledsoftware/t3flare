@@ -181,7 +181,9 @@ const markRedirectUrisAppliedPostDeploy = async (): Promise<void> => {
     clientId: access.clientId,
     clientSecret: access.clientSecret,
   });
-  const result = await markAppliedRedirectUris(admin, applied, { waitMs: 60_000 });
+  /** How long post-deploy confirmation waits for a newly deployed Worker or rotated Access service token to admit calls. */
+  const MARK_APPLIED_WAIT_MS = 2 * 60_000;
+  const result = await markAppliedRedirectUris(admin, applied, { waitMs: MARK_APPLIED_WAIT_MS });
   if (result.ok) {
     console.log(
       `t3flare: marked Owner-client redirect URIs revision ${applied.revision} applied (${applied.uris.length} URIs)`,
@@ -368,6 +370,7 @@ switch (command) {
       fs.rmSync(secretsFile, { force: true });
       fs.rmSync(credentialsFile(stage), { force: true });
       fs.rmSync(standinFile(stage), { force: true });
+      fs.rmSync(redirectUrisHandoffFile(stage), { force: true });
     }
     process.exit(status);
   }

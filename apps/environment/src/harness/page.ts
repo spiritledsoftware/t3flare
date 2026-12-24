@@ -66,7 +66,7 @@ import { SKILL_AGENTS, type SkillAgentScope } from "@t3flare/skills";
 import { CONTAINER_PRICES, type ContainerCostTable, containerCostTable } from "./containerCost.ts";
 import { OWNER_MODES, type OwnerMode } from "../settings/changes.ts";
 import type { OwnerClientEntry } from "../settings/clients.ts";
-import type { RedirectUrisView } from "../settings/redirectUris.ts";
+import { REDIRECT_URIS_EMPTY_COPY, type RedirectUrisView } from "../settings/redirectUris.ts";
 import { sizeText } from "../settings/render.ts";
 import type { AuditEntry } from "./store.ts";
 
@@ -1107,7 +1107,7 @@ const redirectUrisCard = (view: RedirectUrisView): string => {
         : `<span class="pill pill-ok" data-redirect-uris-pill>Applied</span>`;
   const rows =
     view.uris.length === 0
-      ? `<p class="empty-tools">No non-loopback redirect URIs configured (localhost, 127.0.0.1, and [::1] remain allowed).</p>`
+      ? `<p class="empty-tools">${escapeHtml(REDIRECT_URIS_EMPTY_COPY)}</p>`
       : view.uris.map((uri, i) => redirectUriRow(uri, i + 1)).join("");
   const stateJson = escapeHtml(JSON.stringify(view));
   const defaultsJson = escapeHtml(JSON.stringify(view.defaults));
@@ -1115,7 +1115,7 @@ const redirectUrisCard = (view: RedirectUrisView): string => {
   const deployLabel = failedPending ? "Retry deploy" : "Deploy pending changes";
   const saveLabel = view.canDispatch ? "Save & Deploy" : "Save";
   return `<article class="group" aria-labelledby="redirect-uris-title" data-redirect-uris data-redirect-uri-can-dispatch="${view.canDispatch ? "true" : "false"}" data-redirect-uri-state="${stateJson}" data-redirect-uri-defaults="${defaultsJson}">
-<div class="server-head"><div><div class="server-name"><h3 id="redirect-uris-title">Owner-client redirect URIs</h3>${pill}</div><p class="desc">Non-loopback OAuth 2.1 Dynamic Client Registration callbacks allowed by Cloudflare Access on <code>/_t3flare/mcp</code>. Loopback URIs (<code>localhost</code>, <code>127.0.0.1</code>, <code>[::1]</code>) are always allowed automatically.</p></div></div>
+<div class="server-head"><div><div class="server-name"><h3 id="redirect-uris-title">Owner-client redirect URIs</h3>${pill}</div><p class="desc">Non-loopback OAuth 2.1 Dynamic Client Registration callbacks allowed by Cloudflare Access on <code>/_t3flare/mcp</code>. Loopback URIs (<code>localhost</code> and <code>127.0.0.1</code>) are always allowed automatically.</p></div></div>
 <form data-redirect-uris-form novalidate>
 <div class="row redirect-uris-body">
 <div class="callout redirect-uris-callout" data-redirect-uris-callout hidden></div>

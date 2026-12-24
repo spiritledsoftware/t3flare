@@ -18,19 +18,36 @@ export const REDIRECT_URIS_UNLISTED_MS = 15 * 60_000;
  * `timeout-minutes` plus a 15-minute runner startup/teardown margin (ADR-0048 §1).
  */
 export const REDIRECT_URIS_DEPLOY_EXPIRY_MS = 60 * 60_000;
+/** Clock-skew lookback when matching a newly dispatched workflow run on GitHub Actions (matches `updates/records.ts`). */
+const FIND_RUN_LOOKBACK_MS = 60_000;
+
+export const REDIRECT_URIS_EMPTY_COPY =
+  "No non-loopback redirect URIs configured (localhost and 127.0.0.1 remain allowed).";
+
+export const NO_REDIRECT_URI_DISPATCH =
+  "This Environment has no update target (T3FLARE_UPDATE_REPO) to dispatch a prod deploy.";
 
 export const redirectUrisRunName = (id: string) => `Deploy prod settings ${id}`;
 
 const RFC3986_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const FORBIDDEN_SCHEMES = new Set(["javascript:", "data:", "vbscript:", "file:", "blob:", "about:"]);
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "localhost.", "127.0.0.1"]);
+const FORMAT_CHARS = /\p{Cf}/u;
 
-const hasWhitespaceOrControl = (value: string): boolean => {
+const hasDisallowedChars = (value: string): boolean => {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code <= 0x20 || code === 0x7f) return true;
   }
-  return false;
+  return FORMAT_CHARS.test(value);
+};
+
+const authorityOf = (raw: string, scheme: string): string | undefined => {
+  const prefix = `${scheme}//`;
+  if (!raw.toLowerCase().startsWith(prefix)) return undefined;
+  const rest = raw.slice(prefix.length);
+  const end = rest.search(/[/?#]/);
+  return end === -1 ? rest : rest.slice(0, end);
 };
 
 /** Validates one redirect URI against Cloudflare Access's DCR `allowed_uris` contract and OAuth 2.1 rules. */
@@ -39,8 +56,14 @@ export const validateRedirectUri = (
 ): { readonly ok: true; readonly uri: string } | { readonly ok: false; readonly error: string } => {
   if (typeof raw !== "string") return { ok: false, error: "Each redirect URI must be a string." };
   if (raw.length === 0) return { ok: false, error: "Redirect URI cannot be empty." };
-  if (hasWhitespaceOrControl(raw)) {
-    return { ok: false, error: `Redirect URI ${JSON.stringify(raw)} cannot contain whitespace or control characters.` };
+  if (hasDisallowedChars(raw)) {
+    return {
+      ok: false,
+      error: `Redirect URI ${JSON.stringify(raw)} cannot contain whitespace, control, or hidden formatting characters.`,
+    };
+  }
+  if (raw.includes("\\")) {
+    return { ok: false, error: `Redirect URI ${JSON.stringify(raw)} cannot contain backslashes (\\).` };
   }
   if (!RFC3986_SCHEME.test(raw)) {
     return {
@@ -63,8 +86,12 @@ export const validateRedirectUri = (
   if (FORBIDDEN_SCHEMES.has(scheme)) {
     return { ok: false, error: `Redirect URI scheme ${scheme} is not allowed.` };
   }
-  if (parsed.username !== "" || parsed.password !== "") {
-    return { ok: false, error: `Redirect URI ${JSON.stringify(raw)} cannot contain embedded credentials.` };
+  const authority = authorityOf(raw, scheme);
+  if (parsed.username !== "" || parsed.password !== "" || (authority !== undefined && authority.includes("@"))) {
+    return {
+      ok: false,
+      error: `Redirect URI ${JSON.stringify(raw)} cannot contain embedded credentials or userinfo (@).`,
+    };
   }
 
   if (scheme === "http:") {
@@ -73,7 +100,7 @@ export const validateRedirectUri = (
       return {
         ok: false,
         error:
-          "Loopback redirect URIs (localhost, 127.0.0.1, [::1]) are already allowed automatically and do not need to be added.",
+          "Loopback redirect URIs (localhost and 127.0.0.1) are already allowed automatically and do not need to be added.",
       };
     }
     return {
@@ -133,6 +160,9 @@ export const validateRedirectUris = (
   return { ok: true, uris };
 };
 
+export const sameRedirectUriList = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean =>
+  a.length === b.length && a.every((value, index) => value === b[index]);
+
 export interface StoredRedirectUris {
   readonly uris: ReadonlyArray<string>;
   readonly revision: number;
@@ -145,10 +175,14 @@ export type SaveRedirectUrisResult =
   | { readonly ok: false; readonly kind: "conflict"; readonly current: StoredRedirectUris }
   | { readonly ok: false; readonly kind: "too_large"; readonly error: string };
 
+export type MarkAppliedRedirectUrisResult =
+  | { readonly ok: true; readonly state: StoredRedirectUris; readonly changed: boolean }
+  | { readonly ok: false; readonly kind: "invalid_revision" | "too_large"; readonly error: string };
+
 export interface RedirectUrisStore {
   load(): StoredRedirectUris;
   save(uris: ReadonlyArray<string>, expectedRevision: number): SaveRedirectUrisResult;
-  markApplied(revision: number, uris: ReadonlyArray<string>): StoredRedirectUris;
+  markApplied(revision: number, uris: ReadonlyArray<string>): MarkAppliedRedirectUrisResult;
 }
 
 const seededState = (): StoredRedirectUris => ({
@@ -181,22 +215,45 @@ export const redirectUrisStore = (kv: KvStorage): RedirectUrisStore => {
         appliedUris: [...current.appliedUris],
         appliedRevision: current.appliedRevision,
       };
-      const problem = storedValueProblem("the Owner-client redirect URIs", next);
+      // Check both the pending write and the post-deploy state (when `appliedUris` mirrors `uris`) against `DO_VALUE_BYTES`
+      // so a saved allowlist can never fail later when `markApplied` writes the applied copy.
+      const problem =
+        storedValueProblem("the Owner-client redirect URIs", next) ??
+        storedValueProblem("the Owner-client redirect URIs", {
+          ...next,
+          appliedUris: next.uris,
+          appliedRevision: next.revision,
+        });
       if (problem !== undefined) return { ok: false, kind: "too_large", error: problem };
       kv.put(REDIRECT_URIS_KEY, next);
       return { ok: true, state: next, previous: current };
     },
     markApplied: (revision, uris) => {
-      const current = load();
-      if (revision < current.appliedRevision) return current;
+      const stored = kv.get<StoredRedirectUris>(REDIRECT_URIS_KEY);
+      const current = stored === undefined ? seededState() : load();
+      if (revision > current.revision) {
+        return {
+          ok: false,
+          kind: "invalid_revision",
+          error: `Applied revision ${revision} is ahead of saved revision ${current.revision}.`,
+        };
+      }
+      if (revision < current.appliedRevision) return { ok: true, state: current, changed: false };
+      // Keep unedited stages unmaterialized so future default seeds still apply until the Owner explicitly saves.
+      if (stored === undefined && revision === 0) return { ok: true, state: current, changed: false };
+      if (revision === current.appliedRevision && sameRedirectUriList(uris, current.appliedUris)) {
+        return { ok: true, state: current, changed: false };
+      }
       const next: StoredRedirectUris = {
         uris: [...current.uris],
         revision: current.revision,
         appliedUris: [...uris],
         appliedRevision: revision,
       };
+      const problem = storedValueProblem("the Owner-client redirect URIs", next);
+      if (problem !== undefined) return { ok: false, kind: "too_large", error: problem };
       kv.put(REDIRECT_URIS_KEY, next);
-      return next;
+      return { ok: true, state: next, changed: true };
     },
   };
 };
@@ -210,7 +267,6 @@ export interface RedirectUrisDeployOutcome {
 export interface RedirectUrisDeployRecord {
   readonly id: string;
   readonly targetRevision: number;
-  readonly targetUris: ReadonlyArray<string>;
   readonly runName: string;
   readonly dispatchedAt: number;
   readonly run: { readonly id: number; readonly url: string } | null;
@@ -220,18 +276,19 @@ export interface RedirectUrisDeployRecord {
 
 export const isRedirectUrisDeployInFlight = (
   record: RedirectUrisDeployRecord | undefined,
-): record is RedirectUrisDeployRecord => record !== undefined && record.outcome === null;
+): record is RedirectUrisDeployRecord & { readonly outcome: null } => record !== undefined && record.outcome === null;
 
 export interface RedirectUrisDeployer {
   readonly configured: boolean;
   record(): RedirectUrisDeployRecord | undefined;
   settle(): Promise<RedirectUrisDeployRecord | undefined>;
-  dispatch(targetRevision: number, targetUris: ReadonlyArray<string>): Promise<RedirectUrisDeployRecord>;
+  dispatch(targetRevision: number): Promise<RedirectUrisDeployRecord>;
 }
 
 export const redirectUrisDeployer = (deps: {
   readonly kv: KvStorage;
   readonly actions: ActionsClient | undefined;
+  readonly appliedRevision: () => number;
   readonly now: () => number;
   readonly newId: () => string;
 }): RedirectUrisDeployer => {
@@ -240,23 +297,57 @@ export const redirectUrisDeployer = (deps: {
     deps.kv.put(REDIRECT_URIS_DEPLOY_KEY, next);
     return next;
   };
-  const settleWith = (current: RedirectUrisDeployRecord, status: RedirectUrisDeployOutcome["status"], reason: string) =>
-    save({ ...current, outcome: { status, reason, at: deps.now() } });
+  /** Guard post-await updates so a slow poll can never overwrite a newer dispatch record. */
+  const saveIfStillCurrent = (
+    expectedId: string,
+    next: RedirectUrisDeployRecord,
+  ): RedirectUrisDeployRecord | undefined => {
+    const latest = record();
+    if (latest?.id !== expectedId || !isRedirectUrisDeployInFlight(latest)) return latest;
+    return save(next);
+  };
+  const settleWith = (
+    current: RedirectUrisDeployRecord,
+    status: RedirectUrisDeployOutcome["status"],
+    reason: string,
+  ): RedirectUrisDeployRecord | undefined =>
+    saveIfStillCurrent(current.id, { ...current, outcome: { status, reason, at: deps.now() } });
 
   const settle = async (): Promise<RedirectUrisDeployRecord | undefined> => {
     let current = record();
     if (!isRedirectUrisDeployInFlight(current) || deps.actions === undefined) return current;
     const actions = deps.actions;
+    const deployId = current.id;
     if (current.run === null) {
-      const run = await actions.findRun(REDIRECT_URIS_DEPLOY_WORKFLOW, current.runName, current.dispatchedAt - 60_000);
-      if (run !== undefined) current = save({ ...current, run: { id: run.id, url: run.url } });
+      const run = await actions.findRun(
+        REDIRECT_URIS_DEPLOY_WORKFLOW,
+        current.runName,
+        current.dispatchedAt - FIND_RUN_LOOKBACK_MS,
+      );
+      if (run !== undefined) {
+        const updated = saveIfStillCurrent(deployId, { ...current, run: { id: run.id, url: run.url } });
+        if (updated?.id !== deployId || !isRedirectUrisDeployInFlight(updated)) return updated;
+        current = updated;
+      }
     }
     if (current.run !== null) {
       const run = await actions.getRun(current.run.id);
-      if (current.startedAt === null && run.started) current = save({ ...current, startedAt: deps.now() });
+      if (current.startedAt === null && run.started) {
+        const updated = saveIfStillCurrent(deployId, { ...current, startedAt: deps.now() });
+        if (updated?.id !== deployId || !isRedirectUrisDeployInFlight(updated)) return updated;
+        current = updated;
+      }
       if (run.status === "completed") {
         if (run.conclusion === "success") {
-          return settleWith(current, "succeeded", `Applied redirect URIs (revision ${current.targetRevision}).`);
+          const applied = deps.appliedRevision();
+          if (applied >= current.targetRevision) {
+            return settleWith(current, "succeeded", `Applied redirect URIs (revision ${current.targetRevision}).`);
+          }
+          return settleWith(
+            current,
+            "failed",
+            `The prod deploy finished without confirming revision ${current.targetRevision} on Cloudflare Access (applied revision is still ${applied}).`,
+          );
         }
         const step = await actions.failedStep(run.id).catch(() => undefined);
         const conclusion = run.conclusion !== null && run.conclusion !== "failure" ? ` (${run.conclusion})` : "";
@@ -279,7 +370,7 @@ export const redirectUrisDeployer = (deps: {
       return settleWith(
         current,
         "failed",
-        `The prod deploy did not finish within ${REDIRECT_URIS_DEPLOY_EXPIRY_MS / 60_000} minutes of its start: ${current.run?.url ?? ""}`,
+        `The prod deploy did not finish within ${REDIRECT_URIS_DEPLOY_EXPIRY_MS / 60_000} minutes of its start.`,
       );
     }
     return current;
@@ -289,15 +380,12 @@ export const redirectUrisDeployer = (deps: {
     configured: deps.actions !== undefined,
     record,
     settle,
-    dispatch: async (targetRevision, targetUris) => {
-      if (deps.actions === undefined) {
-        throw new Error("This Environment has no update target (T3FLARE_UPDATE_REPO) to dispatch a prod deploy.");
-      }
+    dispatch: async (targetRevision) => {
+      if (deps.actions === undefined) throw new Error(NO_REDIRECT_URI_DISPATCH);
       const id = deps.newId();
       const created = save({
         id,
         targetRevision,
-        targetUris: [...targetUris],
         runName: redirectUrisRunName(id),
         dispatchedAt: deps.now(),
         run: null,
@@ -307,10 +395,12 @@ export const redirectUrisDeployer = (deps: {
       try {
         await deps.actions.dispatch(REDIRECT_URIS_DEPLOY_WORKFLOW, { stage: "prod", deploy_id: id });
       } catch (error: unknown) {
-        return settleWith(
-          created,
-          "failed",
-          `Could not dispatch prod deploy: ${error instanceof Error ? error.message : String(error)}`,
+        return (
+          settleWith(
+            created,
+            "failed",
+            `Could not dispatch prod deploy: ${error instanceof Error ? error.message : String(error)}`,
+          ) ?? created
         );
       }
       return created;
@@ -335,11 +425,15 @@ export interface RedirectUrisApi {
   readonly deployer: RedirectUrisDeployer;
 }
 
-/** Settles any in-flight deploy lazily (degrading gracefully on GitHub read errors) and builds the panel/API view. */
-export const redirectUrisViewOf = async (api: RedirectUrisApi): Promise<RedirectUrisView> => {
-  let deploy: RedirectUrisDeployRecord | undefined = api.deployer.record();
+/** Settles any in-flight deploy lazily (unless `settle: false`, e.g. for service-token reads) and builds the view. */
+export const redirectUrisViewOf = async (
+  api: RedirectUrisApi,
+  options?: { readonly settle?: boolean; readonly deploy?: RedirectUrisDeployRecord | undefined },
+): Promise<RedirectUrisView> => {
+  let deploy: RedirectUrisDeployRecord | undefined =
+    options?.deploy !== undefined ? options.deploy : api.deployer.record();
   let deployError: string | undefined;
-  if (isRedirectUrisDeployInFlight(deploy)) {
+  if (options?.settle !== false && isRedirectUrisDeployInFlight(deploy)) {
     try {
       deploy = await api.deployer.settle();
     } catch (error: unknown) {

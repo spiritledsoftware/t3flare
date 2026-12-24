@@ -1,11 +1,14 @@
 // Client script for the Owner-client redirect URIs card on `/_t3flare/settings/settings-server` (ADR-0053).
-// Concatenated into `PAGE_SCRIPT` (shares `request`, `getJson`, `el`, `busy`, and `dirtyForms` in the enclosing IIFE).
+// Concatenated into `PAGE_SCRIPT` (shares `csrf`, `freshToken`, `getJson`, `el`, `busy`, and `dirtyForms` in the enclosing IIFE).
 // Writes server answers via `textContent` only.
+import { REDIRECT_URIS_EMPTY_COPY } from "../settings/redirectUris.ts";
 
+/** How often the card polls deploy status while a prod deploy is in flight. */
 const POLL_MS = 5_000;
+/** Backoff interval after a transient poll failure before retrying. */
 const POLL_RETRY_MS = 15_000;
+/** Consecutive poll failures before pausing polling and offering "Follow again". */
 const POLL_FAILURES = 3;
-const EMPTY_COPY = "No non-loopback redirect URIs configured (localhost, 127.0.0.1, and [::1] remain allowed).";
 
 export const REDIRECT_URIS_SCRIPT = `
 for (const card of document.querySelectorAll("[data-redirect-uris]")) {
@@ -24,6 +27,7 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
   const canDispatch = card.dataset.redirectUriCanDispatch === "true";
   let state = JSON.parse(card.dataset.redirectUriState ?? "{}");
   let actionError = null;
+  let submitting = false;
   let pollTimer = null;
   let pollFailures = 0;
   let pollGen = 0;
@@ -73,7 +77,7 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
   const renderRows = (uris) => {
     rowsEl.replaceChildren();
     for (const uri of uris) rowsEl.append(makeRow(uri));
-    if (uris.length === 0) rowsEl.append(el("p", ${JSON.stringify(EMPTY_COPY)}, "empty-tools"));
+    if (uris.length === 0) rowsEl.append(el("p", ${JSON.stringify(REDIRECT_URIS_EMPTY_COPY)}, "empty-tools"));
     syncRowLabels();
   };
 
@@ -86,6 +90,44 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
     use.setAttribute("href", "#i-alert");
     svg.append(use);
     return svg;
+  };
+
+  const postRedirectUris = async (body) => {
+    try {
+      const send = () =>
+        fetch("/_t3flare/settings/api/mcp/redirect-uris", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-t3flare-csrf": csrf },
+          body: JSON.stringify(body),
+          credentials: "same-origin",
+        });
+      let response = await send();
+      if (response.status === 403 && (await response.clone().text()).includes("bad CSRF token") && (await freshToken()))
+        response = await send();
+      const text = await response.text();
+      let parsed = null;
+      try {
+        parsed = text === "" ? null : JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+      if (response.ok) {
+        if (parsed !== null && typeof parsed === "object") return { ok: true, status: response.status, json: parsed };
+        return { ok: false, status: response.status, json: null, error: "Unexpected response from panel." };
+      }
+      const message =
+        parsed !== null && typeof parsed === "object" && typeof parsed.error === "string"
+          ? parsed.error
+          : text.trim() || "Refused (" + response.status + ")";
+      return { ok: false, status: response.status, json: parsed, error: message };
+    } catch (error) {
+      return {
+        ok: false,
+        status: 0,
+        json: null,
+        error: "Could not reach the panel: " + (error && error.message ? error.message : String(error)),
+      };
+    }
   };
 
   const setCallout = (kind, title, text, opts) => {
@@ -177,29 +219,30 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
 
   const syncButtons = () => {
     const deploying = isInFlight(state.deploy);
+    const locked = deploying || submitting;
     const failedPending = state.deploy?.outcome?.status === "failed" && state.pendingDeploy;
     const current = readInputs();
     const dirty = !sameList(current, state.uris ?? []);
     if (dirty) dirtyForms.add(form);
     else dirtyForms.delete(form);
 
-    for (const field of rowsEl.querySelectorAll("[data-redirect-uri-input]")) field.disabled = deploying;
-    for (const btn of rowsEl.querySelectorAll("button[data-redirect-uri-remove]")) btn.disabled = deploying;
-    if (addBtn) addBtn.disabled = deploying;
-    if (resetBtn) resetBtn.disabled = deploying || sameList(current, defaults);
-    if (discardBtn) discardBtn.disabled = deploying || !dirty;
+    for (const field of rowsEl.querySelectorAll("[data-redirect-uri-input]")) field.disabled = locked;
+    for (const btn of rowsEl.querySelectorAll("button[data-redirect-uri-remove]")) btn.disabled = locked;
+    if (addBtn) addBtn.disabled = locked;
+    if (resetBtn) resetBtn.disabled = locked || sameList(current, defaults);
+    if (discardBtn) discardBtn.disabled = locked || !dirty;
     if (saveBtn) {
-      saveBtn.disabled = deploying || !dirty;
+      saveBtn.disabled = locked || !dirty;
       saveBtn.textContent = canDispatch ? "Save & Deploy" : "Save";
     }
     if (deployBtn) {
       const showDeploy = canDispatch && !deploying && state.pendingDeploy;
       deployBtn.hidden = !showDeploy;
-      deployBtn.disabled = !showDeploy || dirty;
+      deployBtn.disabled = !showDeploy || submitting || dirty;
       deployBtn.textContent = failedPending ? "Retry deploy" : "Deploy pending changes";
-      deployBtn.classList.toggle("btn-primary", showDeploy && !dirty);
+      deployBtn.classList.toggle("btn-primary", showDeploy && !submitting && !dirty);
     }
-    if (note && !deploying) {
+    if (note && !locked) {
       if (dirty) note.textContent = "Unsaved changes";
       else if (note.textContent === "Unsaved changes") note.textContent = "";
     }
@@ -267,6 +310,36 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
     }, delay);
   };
 
+  const handleConflict = (answer, fallbackTitle) => {
+    const fresh = answer.json && typeof answer.json === "object" ? answer.json.state : undefined;
+    if (fresh && isInFlight(fresh.deploy)) {
+      actionError = null;
+      applyView(fresh, false);
+      if (note) note.textContent = "A prod deploy is already in progress.";
+      return;
+    }
+    if (fresh && typeof fresh.revision === "number") {
+      actionError = {
+        title: "Redirect URIs changed elsewhere",
+        text: answer.error + " Your draft edits were kept below.",
+        opts: {
+          actionLabel: "Load latest revision (" + fresh.revision + ")",
+          onAction: () => {
+            actionError = null;
+            applyView(fresh, true);
+            if (note) note.textContent = "Loaded revision " + fresh.revision + ".";
+          },
+        },
+      };
+      renderStatusCallout();
+      if (note) note.textContent = "";
+      return;
+    }
+    actionError = { title: fallbackTitle, text: answer.error };
+    renderStatusCallout();
+    if (note) note.textContent = "";
+  };
+
   rowsEl.addEventListener("input", (event) => {
     if (event.target instanceof HTMLTextAreaElement) autoSize(event.target);
     syncRowLabels();
@@ -290,7 +363,7 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
     row?.remove();
     const remaining = rowsEl.querySelectorAll("[data-redirect-uri-row]");
     if (remaining.length === 0) {
-      rowsEl.append(el("p", ${JSON.stringify(EMPTY_COPY)}, "empty-tools"));
+      rowsEl.append(el("p", ${JSON.stringify(REDIRECT_URIS_EMPTY_COPY)}, "empty-tools"));
       addBtn?.focus();
     } else {
       sibling?.querySelector("[data-redirect-uri-input]")?.focus();
@@ -333,25 +406,31 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
   if (deployBtn) {
     deployBtn.addEventListener("click", async () => {
       actionError = null;
+      submitting = true;
       pollGen++;
       stopPoll();
       busy(deployBtn, true);
+      syncButtons();
       if (note) note.textContent = "Dispatching prod deploy…";
-      const answer = await request("/_t3flare/settings/api/mcp/redirect-uris", {
+      const answer = await postRedirectUris({
         action: "deploy",
         expectedRevision: state.revision,
       });
+      submitting = false;
       busy(deployBtn, false);
-      if (answer.response !== undefined) {
-        const next = await answer.response.json().catch(() => undefined);
-        if (next) {
-          applyView(next, false);
-          if (note) note.textContent = next.dispatched ? "Prod deploy dispatched." : "Deploy dispatch failed.";
-        }
+      if (answer.ok) {
+        applyView(answer.json, false);
+        if (note) note.textContent = answer.json.dispatched ? "Prod deploy dispatched." : "Deploy dispatch failed.";
+        return;
+      }
+      if (answer.status === 409) {
+        handleConflict(answer, "Could not dispatch deploy");
+        syncButtons();
         return;
       }
       actionError = { title: "Could not dispatch deploy", text: answer.error };
       renderStatusCallout();
+      syncButtons();
       if (note) note.textContent = "";
     });
   }
@@ -360,50 +439,40 @@ for (const card of document.querySelectorAll("[data-redirect-uris]")) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       actionError = null;
+      submitting = true;
       pollGen++;
       stopPoll();
       const uris = readInputs();
       busy(saveBtn, true);
+      syncButtons();
       if (note) note.textContent = canDispatch ? "Saving and dispatching prod deploy…" : "Saving…";
-      const answer = await request("/_t3flare/settings/api/mcp/redirect-uris", {
+      const answer = await postRedirectUris({
         uris,
         expectedRevision: state.revision,
       });
+      submitting = false;
       busy(saveBtn, false);
-      if (answer.response !== undefined) {
-        const next = await answer.response.json().catch(() => undefined);
-        if (next) {
-          applyView(next, true);
-          if (note) {
-            note.textContent = !canDispatch
-              ? "Saved (revision " + next.revision + "). Deploy this stage to apply."
-              : next.dispatched
-                ? "Saved (revision " + next.revision + ") and dispatched prod deploy."
-                : "Saved (revision " + next.revision + "), but deploy dispatch failed.";
-          }
+      if (answer.ok) {
+        applyView(answer.json, true);
+        if (note) {
+          note.textContent = !canDispatch
+            ? "Saved (revision " + answer.json.revision + "). Deploy this stage to apply."
+            : answer.json.dispatched
+              ? "Saved (revision " + answer.json.revision + ") and dispatched prod deploy."
+              : answer.json.pendingDeploy
+                ? "Saved (revision " + answer.json.revision + "), but deploy dispatch failed."
+                : "No changes to deploy (revision " + answer.json.revision + ").";
         }
         return;
       }
-      if (typeof answer.error === "string" && answer.error.startsWith("Refused (409):")) {
-        const fresh = await getJson("/_t3flare/settings/api/mcp/redirect-uris").catch(() => undefined);
-        actionError = {
-          title: "Redirect URIs changed elsewhere",
-          text: answer.error + " Your draft edits were kept below.",
-          opts: fresh
-            ? {
-                actionLabel: "Load latest revision (" + fresh.revision + ")",
-                onAction: () => {
-                  actionError = null;
-                  applyView(fresh, true);
-                  if (note) note.textContent = "Loaded revision " + fresh.revision + ".";
-                },
-              }
-            : undefined,
-        };
-      } else {
-        actionError = { title: "Could not save redirect URIs", text: answer.error };
+      if (answer.status === 409) {
+        handleConflict(answer, "Could not save redirect URIs");
+        syncButtons();
+        return;
       }
+      actionError = { title: "Could not save redirect URIs", text: answer.error };
       renderStatusCallout();
+      syncButtons();
       if (note) note.textContent = "";
     });
   }

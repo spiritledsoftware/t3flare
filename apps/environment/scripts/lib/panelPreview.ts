@@ -152,7 +152,10 @@ const seededWorkspaces = (now: number, sweep: () => SweepSettings): WorkspacesAp
   };
 };
 
-export type PreviewRedirectUrisState = "editable" | "laptop" | "pending" | "deploying" | "failed";
+export const PREVIEW_REDIRECT_URIS_STATES = ["editable", "laptop", "pending", "deploying", "failed"] as const;
+export type PreviewRedirectUrisState = (typeof PREVIEW_REDIRECT_URIS_STATES)[number];
+export const isPreviewRedirectUrisState = (value: string | undefined): value is PreviewRedirectUrisState =>
+  value !== undefined && (PREVIEW_REDIRECT_URIS_STATES as ReadonlyArray<string>).includes(value);
 
 export interface PreviewOptions {
   /** The port the preview listens on: its own origins are `http://127.0.0.1:<port>` and `http://localhost:<port>`. */
@@ -407,7 +410,6 @@ export const panelPreview = async (options: PreviewOptions) => {
         readonly revision: number;
         readonly uris: ReadonlyArray<string>;
         readonly at: number;
-        readonly fail?: boolean;
       }
     | undefined;
   let redirectCanDispatch = options.redirectUrisState !== "laptop";
@@ -425,7 +427,6 @@ export const panelPreview = async (options: PreviewOptions) => {
         fixture.kv.put(REDIRECT_URIS_DEPLOY_KEY, {
           id: "preview-run",
           targetRevision: saved.state.revision,
-          targetUris: saved.state.uris,
           runName: redirectUrisRunName("preview-run"),
           dispatchedAt: now() - 2_000,
           run: { id: 4201, url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4201" },
@@ -439,7 +440,6 @@ export const panelPreview = async (options: PreviewOptions) => {
         fixture.kv.put(REDIRECT_URIS_DEPLOY_KEY, {
           id: "preview-failed",
           targetRevision: saved.state.revision,
-          targetUris: saved.state.uris,
           runName: redirectUrisRunName("preview-failed"),
           dispatchedAt: now() - 60_000,
           run: { id: 4200, url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4200" },
@@ -458,12 +458,12 @@ export const panelPreview = async (options: PreviewOptions) => {
     const active = redirectDeploySince;
     const elapsed = active === undefined ? TEST_TAKES_MS : now() - active.at;
     if (elapsed >= TEST_TAKES_MS) {
-      if (active !== undefined && active.fail !== true) redirectStore.markApplied(active.revision, active.uris);
+      if (active !== undefined) redirectStore.markApplied(active.revision, active.uris);
       return {
         id: 4201,
         url: "https://github.com/spiritledsoftware/t3flare/actions/runs/4201",
         status: "completed",
-        conclusion: active?.fail === true ? "failure" : "success",
+        conclusion: "success",
         started: true,
       };
     }
@@ -498,6 +498,7 @@ export const panelPreview = async (options: PreviewOptions) => {
             failedStep: async () => "deploy / Run pnpm run check",
           }
         : undefined,
+      appliedRevision: () => redirectStore.load().appliedRevision,
       now,
       newId: () => `preview-${now()}`,
     }),
@@ -550,15 +551,8 @@ export const panelPreview = async (options: PreviewOptions) => {
   const handle = async (request: Request): Promise<Response> => {
     tick();
     const url = new URL(request.url);
-    const previewState = url.searchParams.get("preview_redirect_uris");
-    if (
-      request.method === "GET" &&
-      (previewState === "editable" ||
-        previewState === "laptop" ||
-        previewState === "pending" ||
-        previewState === "deploying" ||
-        previewState === "failed")
-    ) {
+    const previewState = url.searchParams.get("preview_redirect_uris") ?? undefined;
+    if (request.method === "GET" && isPreviewRedirectUrisState(previewState)) {
       seedRedirectUrisState(previewState);
     }
     // DNS rebinding: a page on another name that resolves here must not read the page (and its CSRF token).

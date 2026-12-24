@@ -211,7 +211,12 @@ export default Alchemy.Stack(
     // On an existing stage, read the live Environment's redirect URIs via the stage service token + admin token; on a
     // pre-feature Worker (404) or recovery deploy (5xx/timeout), omit `allowedUris` so Alchemy preserves Cloudflare's
     // live `observed.allowedUris` untouched.
-    const adminTokenRedacted = yield* Config.Redacted("T3FLARE_ADMIN_TOKEN");
+    type SettingsRedirectUrisPlan = {
+      readonly allowedUris: ReadonlyArray<string> | undefined;
+      readonly applied: { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined;
+    };
+    const PRESERVE_OBSERVED: SettingsRedirectUrisPlan = { allowedUris: undefined, applied: undefined };
+    const adminTokenRedacted = ownerEndpoint ? yield* Config.Redacted("T3FLARE_ADMIN_TOKEN") : undefined;
     const liveRedirectUris = ownerEndpoint
       ? Output.all(serviceToken.clientId, serviceToken.clientSecret).pipe(
           Output.mapEffect(([clientId, clientSecret]) =>
@@ -220,20 +225,18 @@ export default Alchemy.Stack(
               const existingSettingsAccess = yield* stateStore
                 .get({ stack: "t3flare", stage, fqn: "SettingsAccess" })
                 .pipe(Effect.orDie);
-              if (existingSettingsAccess === undefined) {
-                return {
-                  allowedUris: [...SETTINGS_OAUTH_REDIRECT_URIS] as ReadonlyArray<string> | undefined,
-                  applied: undefined as { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined,
+              if (existingSettingsAccess === undefined || existingSettingsAccess.status === "creating") {
+                const seeded: SettingsRedirectUrisPlan = {
+                  allowedUris: [...SETTINGS_OAUTH_REDIRECT_URIS],
+                  applied: undefined,
                 };
+                return seeded;
               }
-              if (clientSecret === undefined) {
+              if (clientSecret === undefined || adminTokenRedacted === undefined) {
                 console.warn(
                   "t3flare: SettingsAccess service token secret unavailable; preserving observed allowedUris",
                 );
-                return {
-                  allowedUris: undefined as ReadonlyArray<string> | undefined,
-                  applied: undefined as { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined,
-                };
+                return PRESERVE_OBSERVED;
               }
               const live = yield* Effect.promise(() =>
                 fetchLiveRedirectUris({
@@ -244,12 +247,11 @@ export default Alchemy.Stack(
                 }),
               );
               if (live.kind === "ok") {
-                return {
-                  allowedUris: [...live.uris] as ReadonlyArray<string> | undefined,
-                  applied: { revision: live.revision, uris: [...live.uris] } as
-                    | { readonly revision: number; readonly uris: ReadonlyArray<string> }
-                    | undefined,
+                const synced: SettingsRedirectUrisPlan = {
+                  allowedUris: [...live.uris],
+                  applied: { revision: live.revision, uris: [...live.uris] },
                 };
+                return synced;
               }
               if (live.kind === "upgrade") {
                 console.log(
@@ -260,10 +262,7 @@ export default Alchemy.Stack(
                   `t3flare: could not read live redirect URIs from https://${host} (${live.reason}); preserving observed allowedUris`,
                 );
               }
-              return {
-                allowedUris: undefined as ReadonlyArray<string> | undefined,
-                applied: undefined as { readonly revision: number; readonly uris: ReadonlyArray<string> } | undefined,
-              };
+              return PRESERVE_OBSERVED;
             }),
           ),
         )

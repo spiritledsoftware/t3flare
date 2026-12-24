@@ -9,7 +9,9 @@ export const REDIRECT_URIS_APPLIED_PANEL_PATH = `${REDIRECT_URIS_PANEL_PATH}/app
 
 /** How long one live fetch waits before timing out (10s, with 1 retry = 20s max so recovery deploys never stall). */
 const FETCH_TIMEOUT_MS = 10_000;
+/** Pause between the initial live fetch and its single retry on 5xx/network errors. */
 const RETRY_DELAY_MS = 1_500;
+/** Pause between post-deploy `/applied` attempts while a fresh Worker or rotated Access service token warms up. */
 const MARK_APPLIED_RETRY_MS = 3_000;
 
 export type LiveRedirectUrisResult =
@@ -20,12 +22,13 @@ export type LiveRedirectUrisResult =
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const isValidRevision = (value: unknown): value is number =>
-  typeof value === "number" && Number.isInteger(value) && value >= 0;
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /**
  * Reads the live Environment's stored Owner-client redirect URIs via the stage's Access service token and admin token.
- * Distinguishes steady-state (`ok`), pre-feature Worker (`upgrade`, 404), and recovery/auth/malformed failures
- * (`unavailable`, where Alchemy omits `allowedUris` so Cloudflare's live `observed.allowedUris` stays untouched).
+ * Distinguishes steady-state (`ok`), pre-feature Worker (`upgrade`, panel 404 with `x-content-type-options: nosniff`),
+ * and recovery/auth/malformed failures (`unavailable`, where Alchemy omits `allowedUris` so Cloudflare's live
+ * `observed.allowedUris` stays untouched).
  */
 export const fetchLiveRedirectUris = async (input: {
   readonly host: string;
@@ -58,7 +61,12 @@ export const fetchLiveRedirectUris = async (input: {
         signal: AbortSignal.timeout(timeoutMs),
       });
 
-      if (response.status === 404) return { kind: "upgrade" };
+      if (response.status === 404) {
+        // `panel.ts` sets `x-content-type-options: nosniff` on every response (including 404 for routes a pre-feature
+        // Worker does not have yet), whereas `worker.ts` returns bare `404 Not found\n` when Access/admin auth fails.
+        if (response.headers.get("x-content-type-options") === "nosniff") return { kind: "upgrade" };
+        return { kind: "unavailable", reason: "HTTP 404 (panel auth refused or endpoint unreachable)" };
+      }
       if (response.status === 200) {
         let body: unknown;
         try {
@@ -94,7 +102,8 @@ export const fetchLiveRedirectUris = async (input: {
 
 /**
  * Notifies the deployed Environment that `{ revision, uris }` were reconciled onto `SettingsAccess`, retrying transient
- * post-deploy warmup errors up to `waitMs`.
+ * post-deploy warmup and Access service-token propagation errors (including `worker.ts` 404 refusals and 429) up to
+ * `waitMs`.
  */
 export const markAppliedRedirectUris = async (
   admin: AdminCall,
@@ -116,9 +125,11 @@ export const markAppliedRedirectUris = async (
         uris: applied.uris,
       });
       if (response.status === 200) return { ok: true };
-      lastError = `HTTP ${response.status}: ${response.text.trim().slice(0, 200)}`;
-      // Non-transient client errors (400/403/404) do not improve on retry.
-      if (response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 408) {
+      const body = response.text.trim();
+      lastError = body === "" ? `HTTP ${response.status}` : `HTTP ${response.status}: ${body}`;
+      // Genuine validation (400) or non-service-token caller (403) errors do not improve on retry; 404/401/408/429/5xx
+      // can occur transiently while Access propagates a newly created or rotated service token (`worker.ts` returns 404).
+      if (response.status === 400 || response.status === 403) {
         return { ok: false, error: lastError };
       }
     } catch (error: unknown) {

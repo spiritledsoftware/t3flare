@@ -15,9 +15,9 @@ import { settingsFixture } from "./settingsFixture.ts";
 import {
   REDIRECT_URIS_DEPLOY_EXPIRY_MS,
   REDIRECT_URIS_DEPLOY_WORKFLOW,
+  REDIRECT_URIS_KEY,
   REDIRECT_URIS_UNLISTED_MS,
   redirectUrisDeployer,
-  redirectUrisRunName,
   redirectUrisStore,
   validateRedirectUris,
 } from "../src/settings/redirectUris.ts";
@@ -58,24 +58,20 @@ describe("validateRedirectUris", () => {
   });
 
   it("rejects http:// URIs with tailored loopback vs TLS errors", () => {
-    const loopback = validateRedirectUris(["http://localhost:3000/callback"]);
-    expect(loopback.ok).toBe(false);
-    if (!loopback.ok) expect(loopback.error).toMatch(/loopback/i);
+    for (const uri of ["http://localhost:3000/callback", "http://localhost./cb", "http://127.0.0.1:8080/cb"]) {
+      const result = validateRedirectUris([uri]);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toMatch(/loopback/i);
+    }
 
-    const ipv4 = validateRedirectUris(["http://127.0.0.1:8080/cb"]);
-    expect(ipv4.ok).toBe(false);
-    if (!ipv4.ok) expect(ipv4.error).toMatch(/loopback/i);
-
-    const ipv6 = validateRedirectUris(["http://[::1]:8080/cb"]);
-    expect(ipv6.ok).toBe(false);
-    if (!ipv6.ok) expect(ipv6.error).toMatch(/loopback/i);
-
-    const remote = validateRedirectUris(["http://example.com/callback"]);
-    expect(remote.ok).toBe(false);
-    if (!remote.ok) expect(remote.error).toMatch(/https:\/\//i);
+    for (const uri of ["http://example.com/callback", "http://[::1]:8080/cb"]) {
+      const result = validateRedirectUris([uri]);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toMatch(/https:\/\//i);
+    }
   });
 
-  it("rejects invalid wildcards, fragments, userinfo, whitespace/control chars, and dangerous schemes", () => {
+  it("rejects invalid wildcards, fragments, userinfo, backslashes, whitespace/bidi chars, and dangerous schemes", () => {
     const bad = [
       "https://*.example.com/callback",
       "https://example.com/*/callback",
@@ -84,8 +80,12 @@ describe("validateRedirectUris", () => {
       "cursor://anysphere.cursor-mcp/*",
       "https://example.com/callback#frag",
       "https://user:pass@example.com/callback",
+      "https://@example.com/callback",
+      "https://:@example.com/callback",
+      "https://example.com\\@evil.com/callback",
       "https://example.com/callback with space",
       "https://example.com/callback\n",
+      "https://example.com/\u202ecallback",
       "javascript:alert(1)",
       "data:text/html,hi",
       "vbscript:foo",
@@ -101,8 +101,9 @@ describe("validateRedirectUris", () => {
 });
 
 describe("redirectUrisStore", () => {
-  it("seeds defaults when absent, preserves explicit empty array, enforces expectedRevision, and tracks applied monotonically", () => {
-    const store = redirectUrisStore(memoryKv());
+  it("seeds defaults without materializing, preserves explicit empty array, enforces CAS, bounds size, and validates applied revision", () => {
+    const kv = memoryKv();
+    const store = redirectUrisStore(kv);
 
     expect(store.load()).toEqual({
       uris: [...SETTINGS_OAUTH_REDIRECT_URIS],
@@ -110,6 +111,16 @@ describe("redirectUrisStore", () => {
       appliedUris: [...SETTINGS_OAUTH_REDIRECT_URIS],
       appliedRevision: 0,
     });
+
+    // Marking revision 0 applied on an unedited stage leaves KV unmaterialized.
+    const untouched = store.markApplied(0, [...SETTINGS_OAUTH_REDIRECT_URIS]);
+    expect(untouched).toEqual({ ok: true, state: store.load(), changed: false });
+    expect(kv.get(REDIRECT_URIS_KEY)).toBeUndefined();
+
+    // Rejects applied revisions ahead of the saved revision.
+    const ahead = store.markApplied(1, []);
+    expect(ahead.ok).toBe(false);
+    if (!ahead.ok) expect(ahead.kind).toBe("invalid_revision");
 
     const stale = store.save([], 1);
     expect(stale.ok).toBe(false);
@@ -134,15 +145,33 @@ describe("redirectUrisStore", () => {
 
     // Mark revision 1 applied: does not touch revision 2 or uris, advances appliedRevision to 1.
     const applied1 = store.markApplied(1, []);
-    expect(applied1.appliedRevision).toBe(1);
-    expect(applied1.appliedUris).toEqual([]);
-    expect(applied1.revision).toBe(2);
-    expect(applied1.uris).toEqual(["https://example.com/cb"]);
+    expect(applied1.ok).toBe(true);
+    if (applied1.ok) {
+      expect(applied1.changed).toBe(true);
+      expect(applied1.state.appliedRevision).toBe(1);
+      expect(applied1.state.appliedUris).toEqual([]);
+      expect(applied1.state.revision).toBe(2);
+      expect(applied1.state.uris).toEqual(["https://example.com/cb"]);
+    }
 
     // Older revision 0 is ignored (monotonic).
     const older = store.markApplied(0, [...SETTINGS_OAUTH_REDIRECT_URIS]);
-    expect(older.appliedRevision).toBe(1);
-    expect(older.appliedUris).toEqual([]);
+    expect(older.ok).toBe(true);
+    if (older.ok) {
+      expect(older.changed).toBe(false);
+      expect(older.state.appliedRevision).toBe(1);
+      expect(older.state.appliedUris).toEqual([]);
+    }
+
+    // Payloads exceeding DO_VALUE_BYTES (including post-deploy mirrored appliedUris) are refused cleanly.
+    const hugeUri = `https://example.com/${"a".repeat(4_500_000)}`;
+    const tooLargeSave = store.save([hugeUri], 2);
+    expect(tooLargeSave.ok).toBe(false);
+    if (!tooLargeSave.ok) expect(tooLargeSave.kind).toBe("too_large");
+
+    const tooLargeApplied = store.markApplied(2, [`https://example.com/${"b".repeat(8_500_000)}`]);
+    expect(tooLargeApplied.ok).toBe(false);
+    if (!tooLargeApplied.ok) expect(tooLargeApplied.kind).toBe("too_large");
   });
 });
 
@@ -161,9 +190,10 @@ describe("redirectUrisDeployer", () => {
     ...overrides,
   });
 
-  it("writes record before dispatch, settles failed on dispatch error, and settles on run completion", async () => {
+  it("writes record before dispatch, settles failed on failure or unconfirmed success, and ignores stale polls", async () => {
     const kv = memoryKv();
     let now = 1_000_000;
+    let appliedRev = 0;
     const dispatched: Array<{ workflow: string; inputs: Record<string, string> }> = [];
     let currentRun: WorkflowRun = {
       id: 42,
@@ -185,15 +215,15 @@ describe("redirectUrisDeployer", () => {
         getRun: async () => currentRun,
         failedStep: async () => "deploy / Run pnpm run check",
       }),
+      appliedRevision: () => appliedRev,
       now: () => now,
-      newId: () => "dep-1",
+      newId: () => `dep-${dispatched.length + 1}`,
     });
 
-    const started = await deployer.dispatch(2, ["https://example.com/cb"]);
+    const started = await deployer.dispatch(2);
     expect(dispatched).toEqual([
       { workflow: REDIRECT_URIS_DEPLOY_WORKFLOW, inputs: { stage: "prod", deploy_id: "dep-1" } },
     ]);
-    expect(started.runName).toBe(redirectUrisRunName("dep-1"));
     expect(started.outcome).toBeNull();
 
     // Unbounded queue wait: 3 hours queued stays in flight.
@@ -202,17 +232,70 @@ describe("redirectUrisDeployer", () => {
     expect(queued?.outcome).toBeNull();
     expect(queued?.startedAt).toBeNull();
 
-    // Starts running, then fails.
+    // Starts running, then succeeds in GitHub without confirming revision 2 via /applied -> settles failed.
     currentRun = { ...currentRun, status: "in_progress", started: true };
     const running = await deployer.settle();
     expect(running?.startedAt).toBe(now);
     expect(running?.outcome).toBeNull();
 
+    currentRun = { ...currentRun, status: "completed", conclusion: "success" };
+    const unconfirmed = await deployer.settle();
+    expect(unconfirmed?.outcome?.status).toBe("failed");
+    expect(unconfirmed?.outcome?.reason).toMatch(/without confirming revision 2/);
+
+    // Next dispatch succeeds when appliedRevision reaches targetRevision.
+    appliedRev = 2;
+    await deployer.dispatch(2);
+    const confirmed = await deployer.settle();
+    expect(confirmed?.outcome?.status).toBe("succeeded");
+
+    // Failed GitHub run names the failed step.
     currentRun = { ...currentRun, status: "completed", conclusion: "failure" };
+    await deployer.dispatch(3);
     const failed = await deployer.settle();
     expect(failed?.outcome?.status).toBe("failed");
     expect(failed?.outcome?.reason).toContain("deploy / Run pnpm run check");
     expect(failed?.run?.url).toBe(currentRun.url);
+  });
+
+  it("does not overwrite a newer dispatch record when an earlier settle resolves late", async () => {
+    const kv = memoryKv();
+    let releaseFind!: (run: WorkflowRun) => void;
+    let nextId = 0;
+    const deployer = redirectUrisDeployer({
+      kv,
+      actions: fakeActions({
+        findRun: () =>
+          new Promise<WorkflowRun>((resolve) => {
+            releaseFind = resolve;
+          }),
+        getRun: async () => ({
+          id: 1,
+          url: "https://github.com/o/r/actions/runs/1",
+          status: "completed",
+          conclusion: "failure",
+          started: true,
+        }),
+      }),
+      appliedRevision: () => 0,
+      now: () => 1_000_000,
+      newId: () => `dep-${++nextId}`,
+    });
+
+    await deployer.dispatch(1);
+    const slowSettle = deployer.settle();
+    // Newer deploy supersedes dep-1 while slowSettle is awaiting GitHub.
+    const newer = await deployer.dispatch(2);
+    releaseFind({
+      id: 1,
+      url: "https://github.com/o/r/actions/runs/1",
+      status: "completed",
+      conclusion: "failure",
+      started: true,
+    });
+    await slowSettle;
+    expect(deployer.record()?.id).toBe(newer.id);
+    expect(deployer.record()?.outcome).toBeNull();
   });
 
   it("expires unlisted runs after 15m and running runs after 60m", async () => {
@@ -221,10 +304,11 @@ describe("redirectUrisDeployer", () => {
     const deployer = redirectUrisDeployer({
       kv,
       actions: fakeActions({ findRun: async () => undefined }),
+      appliedRevision: () => 0,
       now: () => now,
       newId: () => "dep-unlisted",
     });
-    await deployer.dispatch(1, []);
+    await deployer.dispatch(1);
     now += REDIRECT_URIS_UNLISTED_MS + 1;
     const unlisted = await deployer.settle();
     expect(unlisted?.outcome?.status).toBe("failed");
@@ -242,10 +326,11 @@ describe("redirectUrisDeployer", () => {
     const deployer2 = redirectUrisDeployer({
       kv: kv2,
       actions: fakeActions({ findRun: async () => runningRun, getRun: async () => runningRun }),
+      appliedRevision: () => 0,
       now: () => now2,
       newId: () => "dep-timeout",
     });
-    await deployer2.dispatch(1, []);
+    await deployer2.dispatch(1);
     await deployer2.settle(); // records startedAt
     now2 += REDIRECT_URIS_DEPLOY_EXPIRY_MS + 1;
     const timedOut = await deployer2.settle();
@@ -255,7 +340,7 @@ describe("redirectUrisDeployer", () => {
 });
 
 describe("redirectUrisSync", () => {
-  it("distinguishes steady-state 200, upgrade 404, and recovery 5xx/invalid payloads", async () => {
+  it("distinguishes steady-state 200, panel upgrade 404, auth-refusal 404, and recovery 5xx/invalid payloads", async () => {
     const ok = await fetchLiveRedirectUris({
       host: "t3.example.dev",
       clientId: "cid",
@@ -274,10 +359,21 @@ describe("redirectUrisSync", () => {
       clientId: "cid",
       clientSecret: "csec",
       adminToken: "tok",
-      fetch: async () => new Response("Not Found", { status: 404 }),
+      fetch: async () => new Response("Not Found", { status: 404, headers: { "x-content-type-options": "nosniff" } }),
       sleep: async () => undefined,
     });
     expect(upgrade).toEqual({ kind: "upgrade" });
+
+    // Bare 404 from worker.ts auth refusal is unavailable, not a pre-feature upgrade.
+    const authRefused = await fetchLiveRedirectUris({
+      host: "t3.example.dev",
+      clientId: "cid",
+      clientSecret: "csec",
+      adminToken: "tok",
+      fetch: async () => new Response("Not found\n", { status: 404 }),
+      sleep: async () => undefined,
+    });
+    expect(authRefused.kind).toBe("unavailable");
 
     let attempts = 0;
     const failed = await fetchLiveRedirectUris({
@@ -306,12 +402,14 @@ describe("redirectUrisSync", () => {
     expect(badUri.kind).toBe("unavailable");
   });
 
-  it("retries transient errors when marking redirect URIs applied", async () => {
+  it("retries transient 404/429/5xx errors when marking redirect URIs applied and keeps full error text on 400", async () => {
     let calls = 0;
     const res = await markAppliedRedirectUris(
       async (_method, _path, body) => {
         calls++;
-        if (calls === 1) return { status: 502, text: "warming" };
+        if (calls === 1) return { status: 404, text: "Not found\n" };
+        if (calls === 2) return { status: 429, text: "rate limited" };
+        if (calls === 3) return { status: 502, text: "warming" };
         expect(body).toEqual({ revision: 4, uris: [] });
         return { status: 200, text: JSON.stringify({ appliedRevision: 4, appliedUris: [] }) };
       },
@@ -319,16 +417,25 @@ describe("redirectUrisSync", () => {
       { waitMs: 5_000, sleep: async () => undefined },
     );
     expect(res).toEqual({ ok: true });
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
+
+    const longReason = `bad payload ${"x".repeat(300)}`;
+    const bad = await markAppliedRedirectUris(
+      async () => ({ status: 400, text: longReason }),
+      { revision: 1, uris: [] },
+      { waitMs: 5_000, sleep: async () => undefined },
+    );
+    expect(bad).toEqual({ ok: false, error: `HTTP 400: ${longReason}` });
   });
 });
 
 describe("panel redirect-uris routes", () => {
-  it("enforces write guard, revision CAS, in-flight deploy lock, service-token-only /applied, and audits saves", async () => {
+  it("enforces write guard, revision CAS, in-flight deploy lock, skips GitHub settle for service-token GET, and audits saves and applied", async () => {
     const fixture = settingsFixture();
     const host = "t3.example.dev";
     const store = redirectUrisStore(fixture.kv);
     let dispatched = 0;
+    let githubReads = 0;
     let runCompleted = false;
     const deployer = redirectUrisDeployer({
       kv: fixture.kv,
@@ -336,22 +443,29 @@ describe("panel redirect-uris routes", () => {
         dispatch: async () => {
           dispatched++;
         },
-        findRun: async () => ({
-          id: 7,
-          url: "https://github.com/o/r/actions/runs/7",
-          status: runCompleted ? "completed" : "in_progress",
-          conclusion: runCompleted ? "success" : null,
-          started: true,
-        }),
-        getRun: async () => ({
-          id: 7,
-          url: "https://github.com/o/r/actions/runs/7",
-          status: runCompleted ? "completed" : "in_progress",
-          conclusion: runCompleted ? "success" : null,
-          started: true,
-        }),
+        findRun: async () => {
+          githubReads++;
+          return {
+            id: 7,
+            url: "https://github.com/o/r/actions/runs/7",
+            status: runCompleted ? "completed" : "in_progress",
+            conclusion: runCompleted ? "success" : null,
+            started: true,
+          };
+        },
+        getRun: async () => {
+          githubReads++;
+          return {
+            id: 7,
+            url: "https://github.com/o/r/actions/runs/7",
+            status: runCompleted ? "completed" : "in_progress",
+            conclusion: runCompleted ? "success" : null,
+            started: true,
+          };
+        },
         failedStep: async () => undefined,
       },
+      appliedRevision: () => store.load().appliedRevision,
       now: fixture.now,
       newId: () => "dep-panel",
     });
@@ -395,6 +509,22 @@ describe("panel redirect-uris routes", () => {
     );
     expect(ownerApplied.status).toBe(403);
 
+    // Unchanged save when already applied short-circuits without bumping revision or dispatching.
+    const noopRes = await handleHarness(
+      new Request(`https://${host}${REDIRECT_URIS_API_PATH}`, {
+        method: "POST",
+        headers: ownerHeaders,
+        body: JSON.stringify({ uris: [...SETTINGS_OAUTH_REDIRECT_URIS], expectedRevision: 0 }),
+      }),
+      depsFor({ kind: "owner", subject: "owner-1" }),
+    );
+    expect(noopRes.status).toBe(200);
+    expect(dispatched).toBe(0);
+    expect((await noopRes.json()) as { revision: number; dispatched: boolean }).toMatchObject({
+      revision: 0,
+      dispatched: false,
+    });
+
     // Valid owner save dispatches prod deploy and writes an audit entry under owner-clients.
     const saveRes = await handleHarness(
       new Request(`https://${host}${REDIRECT_URIS_API_PATH}`, {
@@ -406,12 +536,24 @@ describe("panel redirect-uris routes", () => {
     );
     expect(saveRes.status).toBe(200);
     expect(dispatched).toBe(1);
+    expect(githubReads).toBe(0); // Save response must not issue immediate redundant GitHub API calls.
     const saveBody = (await saveRes.json()) as { revision: number; pendingDeploy: boolean; dispatched: boolean };
     expect(saveBody.revision).toBe(1);
     expect(saveBody.pendingDeploy).toBe(true);
     expect(saveBody.dispatched).toBe(true);
-    const audit = fixture.store.auditLog(5);
-    expect(audit[0]).toMatchObject({ entity: "owner-clients", action: "redirect-uris-save", target: "redirect-uris" });
+    expect(fixture.store.auditLog(5)[0]).toMatchObject({
+      entity: "owner-clients",
+      action: "redirect-uris-save",
+      target: "redirect-uris",
+    });
+
+    // Service-token GET (used by alchemy.run.ts during deploy) never blocks on GitHub settle.
+    const stGet = await handleHarness(
+      new Request(`https://${host}${REDIRECT_URIS_API_PATH}`),
+      depsFor({ kind: "service-token" }),
+    );
+    expect(stGet.status).toBe(200);
+    expect(githubReads).toBe(0);
 
     // Second save while deploy is in flight is refused with 409.
     const locked = await handleHarness(
@@ -424,7 +566,7 @@ describe("panel redirect-uris routes", () => {
     );
     expect(locked.status).toBe(409);
 
-    // Service token marks revision 1 applied; pendingDeploy clears.
+    // Service token marks revision 1 applied; pendingDeploy clears and audit logs it.
     runCompleted = true;
     const appliedRes = await handleHarness(
       new Request(`https://${host}${REDIRECT_URIS_APPLIED_API_PATH}`, {
@@ -435,6 +577,11 @@ describe("panel redirect-uris routes", () => {
       depsFor({ kind: "service-token" }),
     );
     expect(appliedRes.status).toBe(200);
+    expect(fixture.store.auditLog(5)[0]).toMatchObject({
+      entity: "owner-clients",
+      action: "redirect-uris-applied",
+      target: "redirect-uris",
+    });
 
     const getRes = await handleHarness(
       new Request(`https://${host}${REDIRECT_URIS_API_PATH}`),

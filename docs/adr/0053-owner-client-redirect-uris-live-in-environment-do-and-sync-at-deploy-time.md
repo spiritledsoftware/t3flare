@@ -11,8 +11,8 @@ Editing Owner-client redirect URIs from `/_t3flare/settings/settings-server` wit
 Access API token inside the Worker runtime works by storing the list in `EnvironmentDO` and pulling it at deploy time:
 
 1. **Seeded DO KV storage, no env var.** `EnvironmentDO` stores the full non-loopback redirect allowlist in DO KV
-   (`HarnessStore`, `t3flare:settings:redirect-uris`) with `{ uris, revision, appliedUris, appliedRevision }` and
-   optimistic concurrency (`expectedRevision`, `409 Conflict`). Absence of the key resolves to the seeded defaults
+   (`redirectUrisStore` on `this.ctx.storage.kv`, key `t3flare:settings:redirect-uris`) with
+   `{ uris, revision, appliedUris, appliedRevision }` and optimistic concurrency (`expectedRevision`, `409 Conflict`). Absence of the key resolves to the seeded defaults
    (`SETTINGS_OAUTH_REDIRECT_URIS`, `revision: 0`, `appliedRevision: 0`); any save writes explicitly so `uris: []`
    ("loopback only") is preserved and never re-seeded. Loopback (`allowAnyOnLocalhost` and `allowAnyOnLoopback`) stays
    always on.

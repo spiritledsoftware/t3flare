@@ -84,8 +84,11 @@ import { isChangeId } from "../settings/changes.ts";
 import { clientNameOf, isOwnerMode, type OwnerClients } from "../settings/clients.ts";
 import {
   isRedirectUrisDeployInFlight,
+  NO_REDIRECT_URI_DISPATCH,
   type RedirectUrisApi,
+  type RedirectUrisDeployRecord,
   redirectUrisViewOf,
+  sameRedirectUriList,
   validateRedirectUris,
 } from "../settings/redirectUris.ts";
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
@@ -570,7 +573,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     }
     if (path === CLIENTS_API_PATH && deps.clients !== undefined) return json({ clients: deps.clients.list() });
     if (path === REDIRECT_URIS_API_PATH && deps.redirectUris !== undefined)
-      return json(await redirectUrisViewOf(deps.redirectUris));
+      return json(await redirectUrisViewOf(deps.redirectUris, { settle: deps.caller.kind !== "service-token" }));
     if (path.startsWith(WORKSPACES_API_PATH) && deps.workspaces !== undefined) {
       const workspaces = deps.workspaces;
       try {
@@ -925,16 +928,18 @@ const changeRedirectUris = async (
   body: Record<string, unknown> | undefined,
 ): Promise<Response> => {
   const expectedRevision = body?.expectedRevision;
-  if (typeof expectedRevision !== "number" || !Number.isInteger(expectedRevision) || expectedRevision < 0) {
+  if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
     return refused(400, "expectedRevision must be a non-negative integer");
   }
   // Settle any in-flight deploy first so a finished run does not block the next save or retry.
-  const existingDeploy = await api.deployer.settle().catch(() => api.deployer.record());
+  await api.deployer.settle().catch(() => undefined);
+  // Re-read synchronously after the await so concurrent POSTs cannot slip past the single-deploy lock.
+  const existingDeploy = api.deployer.record();
   if (isRedirectUrisDeployInFlight(existingDeploy)) {
     return json(
       {
         error: `A redirect URI deploy is already in progress${existingDeploy.run === null ? "" : `: ${existingDeploy.run.url}`}.`,
-        state: await redirectUrisViewOf(api),
+        state: await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy }),
       },
       409,
     );
@@ -956,15 +961,13 @@ const changeRedirectUris = async (
       return json(
         {
           error: `Redirect URIs moved to revision ${current.revision}; reload and try again.`,
-          state: await redirectUrisViewOf(api),
+          state: await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy }),
         },
         409,
       );
     }
-    if (!api.deployer.configured) {
-      return refused(400, "This Environment has no update target (T3FLARE_UPDATE_REPO) to dispatch a prod deploy.");
-    }
-    const deploy = await api.deployer.dispatch(current.revision, current.uris);
+    if (!api.deployer.configured) return refused(400, NO_REDIRECT_URI_DISPATCH);
+    const deploy = await api.deployer.dispatch(current.revision);
     const dispatched = deploy.outcome === null;
     audit("redirect-uris-deploy", undefined, {
       revision: current.revision,
@@ -972,28 +975,38 @@ const changeRedirectUris = async (
       deployId: deploy.id,
       dispatched,
     });
-    return json({ ...(await redirectUrisViewOf(api)), dispatched });
+    return json({ ...(await redirectUrisViewOf(api, { settle: false, deploy })), dispatched });
   }
 
   const validated = validateRedirectUris(body?.uris);
   if (!validated.ok) return refused(400, validated.error);
+  const current = api.store.load();
+  if (
+    expectedRevision === current.revision &&
+    current.revision === current.appliedRevision &&
+    sameRedirectUriList(validated.uris, current.uris)
+  ) {
+    return json({ ...(await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy })), dispatched: false });
+  }
   const saved = api.store.save(validated.uris, expectedRevision);
   if (!saved.ok) {
     if (saved.kind === "too_large") return refused(400, saved.error);
     return json(
       {
         error: `Redirect URIs moved to revision ${saved.current.revision}; reload and try again.`,
-        state: await redirectUrisViewOf(api),
+        state: await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy }),
       },
       409,
     );
   }
+  let deploy: RedirectUrisDeployRecord | undefined = existingDeploy;
   let deployId: string | null = null;
   let dispatched = false;
   if (api.deployer.configured) {
-    const deploy = await api.deployer.dispatch(saved.state.revision, saved.state.uris);
-    deployId = deploy.id;
-    dispatched = deploy.outcome === null;
+    const started = await api.deployer.dispatch(saved.state.revision);
+    deploy = started;
+    deployId = started.id;
+    dispatched = started.outcome === null;
   }
   audit(
     "redirect-uris-save",
@@ -1004,7 +1017,7 @@ const changeRedirectUris = async (
       ...(deployId === null ? {} : { deployId, dispatched }),
     },
   );
-  return json({ ...(await redirectUrisViewOf(api)), dispatched });
+  return json({ ...(await redirectUrisViewOf(api, { settle: false, deploy })), dispatched });
 };
 
 /**
@@ -1020,13 +1033,26 @@ const markRedirectUrisApplied = (
     return refused(403, "only the stage deploy service token may mark redirect URIs applied");
   }
   const revision = body?.revision;
-  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) {
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
     return refused(400, "revision must be a non-negative integer");
   }
   const validated = validateRedirectUris(body?.uris);
   if (!validated.ok) return refused(400, validated.error);
-  const next = api.store.markApplied(revision, validated.uris);
-  return json({ appliedRevision: next.appliedRevision, appliedUris: next.appliedUris });
+  const previous = api.store.load();
+  const result = api.store.markApplied(revision, validated.uris);
+  if (!result.ok) return refused(400, result.error);
+  if (result.changed) {
+    deps.store.audit({
+      at: deps.now?.() ?? Date.now(),
+      entity: "owner-clients",
+      ...actorOf(deps),
+      action: "redirect-uris-applied",
+      target: "redirect-uris",
+      before: { appliedRevision: previous.appliedRevision, appliedUris: previous.appliedUris },
+      after: { appliedRevision: result.state.appliedRevision, appliedUris: result.state.appliedUris },
+    });
+  }
+  return json({ appliedRevision: result.state.appliedRevision, appliedUris: result.state.appliedUris });
 };
 
 /**

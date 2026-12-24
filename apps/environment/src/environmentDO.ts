@@ -732,22 +732,26 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       clients,
       ...(this.env.T3FLARE_ACCESS_SETTINGS_AUD === undefined
         ? {}
-        : {
-            ownerEndpoint: settingsMcpUrl(this.#configuredHost()),
-            redirectUris: {
-              store: redirectUrisStore(this.ctx.storage.kv),
-              deployer: redirectUrisDeployer({
-                kv: this.ctx.storage.kv,
-                actions: updateActionsClient({
-                  target: this.env.T3FLARE_UPDATE_REPO,
-                  github: () => this.github,
-                  timeoutMs: () => this.#outsideRequestMs(),
+        : (() => {
+            const store = redirectUrisStore(this.ctx.storage.kv);
+            return {
+              ownerEndpoint: settingsMcpUrl(this.#configuredHost()),
+              redirectUris: {
+                store,
+                deployer: redirectUrisDeployer({
+                  kv: this.ctx.storage.kv,
+                  actions: updateActionsClient({
+                    target: this.env.T3FLARE_UPDATE_REPO,
+                    github: () => this.github,
+                    timeoutMs: () => this.#outsideRequestMs(),
+                  }),
+                  appliedRevision: () => store.load().appliedRevision,
+                  now: () => Date.now(),
+                  newId: () => crypto.randomUUID(),
                 }),
-                now: () => Date.now(),
-                newId: () => crypto.randomUUID(),
-              }),
-            },
-          }),
+              },
+            };
+          })()),
     });
   }
 
