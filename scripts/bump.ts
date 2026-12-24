@@ -124,8 +124,10 @@ const base = sh("git", ["rev-parse", "HEAD"], root, { quiet: true }).output.trim
 
 let to: string | undefined;
 step(`find the newest ${track} tag`, () => {
-  const fetched = sh("git", ["fetch", "--tags", "--force", "--quiet", "origin"], t3, { quiet: true });
-  if (!fetched.ok) return { ok: false, detail: fetched.output };
+  if (process.env.T3FLARE_BUMP_TAGS_FRESH !== "1") {
+    const fetched = sh("git", ["fetch", "--tags", "--force", "--quiet", "origin"], t3, { quiet: true });
+    if (!fetched.ok) return { ok: false, detail: fetched.output };
+  }
   to =
     option("tag") ??
     newestOnTrack(

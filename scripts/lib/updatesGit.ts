@@ -17,7 +17,12 @@ import {
   provenStatus,
   T3_TAG,
 } from "../../apps/environment/src/updates/pins.ts";
-import type { WorkflowJobSummary, WorkflowRunSummary } from "../../apps/environment/scripts/lib/deployFastPath.ts";
+import type {
+  GitCommitSummary,
+  PullRequestSummary,
+  WorkflowJobSummary,
+  WorkflowRunSummary,
+} from "../../apps/environment/scripts/lib/deployFastPath.ts";
 
 /** `--name value` from `args` (every update script's one parser). */
 export const optionOf =
@@ -195,6 +200,31 @@ export const deployProdRunsOf = async (sha: string): Promise<ReadonlyArray<Workf
       `/actions/workflows/deploy-prod.yml/runs?head_sha=${sha}&branch=main&status=completed&per_page=20`,
     )) as { workflow_runs?: Array<WorkflowRunSummary> }
   ).workflow_runs ?? [];
+
+/** Pull requests associated with commit `sha` (read-only). */
+export const commitPullsOf = async (sha: string): Promise<ReadonlyArray<PullRequestSummary>> => {
+  if (!COMMIT.test(sha)) throw new Error(`not a commit: ${sha}`);
+  return (await api("GET", `/commits/${sha}/pulls?per_page=20`)) as ReadonlyArray<PullRequestSummary>;
+};
+
+/** Git commit object for `sha`, including its cryptographic `tree.sha` (read-only). */
+export const gitCommitOf = async (sha: string): Promise<GitCommitSummary> => {
+  if (!COMMIT.test(sha)) throw new Error(`not a commit: ${sha}`);
+  return (await api("GET", `/git/commits/${sha}`)) as GitCommitSummary;
+};
+
+/** Completed `pull_request` runs of `ci.yml` for `headSha` (read-only). */
+export const ciRunsOf = async (headSha: string): Promise<ReadonlyArray<WorkflowRunSummary>> => {
+  if (!COMMIT.test(headSha)) throw new Error(`not a commit: ${headSha}`);
+  return (
+    (
+      (await api(
+        "GET",
+        `/actions/workflows/ci.yml/runs?head_sha=${headSha}&event=pull_request&status=completed&per_page=20`,
+      )) as { workflow_runs?: Array<WorkflowRunSummary> }
+    ).workflow_runs ?? []
+  );
+};
 
 /** Records that `sha` passed `gate` (the trusted publish job only). */
 export const setProven = async (sha: string, gate: Gate): Promise<void> => {

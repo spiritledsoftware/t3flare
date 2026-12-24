@@ -50,9 +50,12 @@ import {
 import {
   branchTipOf,
   bumpBranches,
+  ciRunsOf,
+  commitPullsOf,
   commitStatusesOf,
   deployProdRunsOf,
   git,
+  gitCommitOf,
   optionOf,
   provenGateOf,
   recentBumpReports,
@@ -285,13 +288,22 @@ switch (command) {
     const repository = process.env.GITHUB_REPOSITORY ?? "";
     const mainTip = git(["rev-parse", "origin/main"], root);
     const headIsMainTip = mainTip.ok && COMMIT.test(sha) && mainTip.out === sha;
+    const tree = COMMIT.test(sha) ? git(["rev-parse", "--verify", `${sha}^{tree}`], root) : undefined;
+    const headTreeSha = tree !== undefined && tree.ok && COMMIT.test(tree.out) ? tree.out : undefined;
+    const diff = COMMIT.test(sha)
+      ? git(["-c", "core.quotePath=false", "diff", "--name-only", `${sha}~1`, sha], root)
+      : undefined;
+    const changedFiles = diff !== undefined && diff.ok ? diff.raw.split("\n").filter((file) => file !== "") : undefined;
     const decision = await resolveDeployFastPath(
-      { stage, ref, sha, headIsMainTip, repository },
+      { stage, ref, sha, headIsMainTip, repository, headTreeSha, changedFiles },
       {
         statuses: commitStatusesOf,
         run: workflowRunOf,
         runJobs: workflowRunJobsOf,
         deployProdRuns: deployProdRunsOf,
+        commitPulls: commitPullsOf,
+        gitCommit: gitCommitOf,
+        ciRuns: ciRunsOf,
       },
     );
     console.error(`deploy-fast-path: skip_check=${decision.skipCheck} (${decision.reason})`);

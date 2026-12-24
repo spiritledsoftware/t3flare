@@ -1,11 +1,12 @@
 name: Deploy prod
 
 # Every push to main deploys the `prod` stage (the owner's Environment): `pnpm run check` (skipped fail-closed on `prod`
-# when `HEAD` on `main` is proven by `bump.yml` or already has a passing `deploy-prod.yml` run, ADR-0037 #389), then
-# `apps/environment/scripts/stage.ts deploy prod` (with a `prod`-only `dist/web` cache), then a smoke check that leaves
-# nothing behind (scripts/smoke.ts: the web client; the read-only admin health route, which must report this commit; and
-# the host's root OAuth documents, which must still be t3's, ADR-0036. The two documents boot t3 in the Environment DO;
-# no Container).
+# when `HEAD` on `main` is proven by `bump.yml`, already has a passing `deploy-prod.yml` run, or comes from an up-to-date
+# same-repo merged PR whose exact git tree SHA passed `ci.yml`'s `check` job without modifying the CI check definition;
+# ADR-0037), then `apps/environment/scripts/stage.ts deploy prod` (with a `prod`-only `dist/web` cache), then a smoke
+# check that leaves nothing behind (scripts/smoke.ts: the web client; the read-only admin health route, which must
+# report this commit; and the host's root OAuth documents, which must still be t3's, ADR-0036. The two documents boot t3
+# in the Environment DO; no Container).
 # Docs-only pushes are skipped. A manual run may deploy the `bump` stage instead, to try the job without touching prod.
 # The smoke check also asserts that t3's descriptor reports the pin's tag as its `serverVersion` (in-app updates D16).
 #
@@ -68,6 +69,7 @@ permissions:
   contents: read
   statuses: read
   actions: read
+  pull-requests: read
 
 concurrency:
   group: ${{ inputs.stage || 'prod' }}
@@ -134,9 +136,10 @@ jobs:
         env:
           T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
 
-      # Fail-closed check-skip verifier (ADR-0037 #389): zero prod secrets, read-only token only.
-      # Skips `pnpm run check` only on `prod` + `refs/heads/main` when HEAD is proven by `bump.yml` (never `cli-bump.yml`)
-      # or already has a completed, successful `deploy-prod.yml` run on `main`.
+      # Fail-closed check-skip verifier (ADR-0037 #389 + Proof 3): zero prod secrets, read-only token only.
+      # Skips `pnpm run check` only on `prod` + `refs/heads/main` when HEAD is proven by `bump.yml` (never `cli-bump.yml`),
+      # already has a completed, successful `deploy-prod.yml` run on `main`, or comes from a same-repo merged PR whose
+      # exact git tree SHA passed `ci.yml`'s `check` job without changing the CI check definition.
       - name: Check fast-path eligibility
         id: fast_path
         run: node scripts/updates-ci.ts deploy-fast-path --stage "$STAGE" --sha "$SHA" --ref "$GITHUB_REF"

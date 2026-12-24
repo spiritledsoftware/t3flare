@@ -318,3 +318,23 @@ Refines §2 and §10 per [ADR-0054](0054-cli-updates-run-in-place-via-the-base-s
   Update path for `t3code` server Updates (`UpdateKey = "t3"` in `records.ts`), and `.github/workflows/cli-bump.yml` +
   `scripts/cli-bump.ts` remain available for manual periodic **CLI bumps** that advance the Workspace image floor in
   git.
+
+## Refinement (2026-12-24): fail-closed Proof 3 in `deploy-prod.yml` for up-to-date merged PRs
+
+Extends the #389 `deploy-prod.yml` check-skip verifier (`apps/environment/scripts/lib/deployFastPath.ts`,
+`scripts/updates-ci.ts`) with a third fail-closed proof so up-to-date merged pull requests (including human-merged
+`stable` **t3 bumps** and ordinary feature PRs) do not re-run `pnpm run check` on `main` when `ci.yml` already checked
+the exact same tree:
+
+- **Read-only permission:** `deploy-prod.yml` adds read-only `pull-requests: read`; the `Check fast-path eligibility`
+  step still receives zero `prod` secrets.
+- **Check-definition guard (`CI_CHECK_DEFINITION_PATHS` / `CI_CHECK_DEFINITION_PREFIXES`):** if `HEAD~1..HEAD`'s
+  changed files cannot be read or touch `.github/workflows/ci.yml`, `.github/actions/**`, `scripts/check.ts`,
+  `vite.config.ts`, `scripts/worktree-setup.ts`, `scripts/workspace-guard.ts`, `scripts/gen-workspace.ts`, or
+  `scripts/verify-lock.ts`, Proof 3 fails closed so `pnpm run check` always runs on `main`.
+- **Cryptographic tree SHA match & passing `ci.yml` `check` job:** Proof 3 requires a closed, merged, same-repo pull
+  request targeting `main` with `merge_commit_sha === HEAD` (refusing forks and cross-repo PRs), verifies via GitHub's
+  git commit API that `pr.head.sha`'s git tree SHA equals `HEAD^{tree}` (committing to every file and the `t3code`
+  submodule gitlink, so any intervening commit on `main` fails closed), and verifies a completed, successful same-repo
+  `.github/workflows/ci.yml` `pull_request` run for `pr.head.sha` whose `check` job completed with `success`. Any
+  missing field, tree mismatch, or GitHub API error fails closed (`skip_check=false`).

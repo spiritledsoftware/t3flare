@@ -156,10 +156,10 @@ jobs:
         run: |
           run=""
           if [ "$MODE" = land ]; then
-            for _ in $(seq 1 36); do
+            for _ in $(seq 1 90); do
               run=$(gh run list --workflow deploy-prod.yml --event push --branch main --commit "$SHA" --json databaseId --jq '.[0].databaseId // empty' || true)
               if [ -n "$run" ]; then break; fi
-              sleep 5
+              sleep 2
             done
           fi
           # A push run listed late would deploy alongside a dispatch: look once more first.
@@ -171,16 +171,16 @@ jobs:
             since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             gh workflow run deploy-prod.yml --ref main -f stage="$stage" -f checked_sha="$SHA"
             name="Deploy $stage $SHA"
-            for _ in $(seq 1 30); do
+            for _ in $(seq 1 75); do
               run=$(gh run list --workflow deploy-prod.yml --event workflow_dispatch --created ">=$since" --json databaseId,displayTitle \
                 --jq "[.[] | select(.displayTitle == \"$name\")][0].databaseId // empty" || true)
               if [ -n "$run" ]; then break; fi
-              sleep 5
+              sleep 2
             done
           fi
           if [ -z "$run" ]; then echo "The deploy run never appeared."; exit 1; fi
           echo "Following $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-          gh run watch "$run" --interval 15 --exit-status
+          gh run watch "$run" --interval 5 --exit-status
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.check.outputs.mode }}
