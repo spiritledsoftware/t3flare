@@ -206,7 +206,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
     name: "list_workspaces",
     class: "read",
     description:
-      "Lists every Workspace (a project's, with its Worktree Workspaces under it): its status, what in t3 references it, when the Sweep would purge it and what it would do, and the Grace (purging on or off, its days). Each id is what purge_workspace takes.",
+      "Lists every Workspace (a project's, with its Worktree Workspaces under it): its status, what in t3 references it, when the Sweep would purge it and what it would do, and the Grace (purging on or off, its days). Settled threads do not hold a Workspace reference (an open run or Terminal still does). Each id is what purge_workspace takes.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -388,7 +388,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
     name: "purge_workspace",
     class: "write",
     description:
-      "Asks the owner to purge one Workspace now: its files, its Container, and its deleted threads' Sessions, for good; a project's Workspace takes its Worktree Workspaces with it. Refused when anything in t3 references it or one of its worktrees (a live or archived project or thread, an open run or Terminal): delete the project or thread in t3 first. It never deletes the t3 project. Always asked, in every mode, with no expectedRevision; the references are read again when the owner answers.",
+      "Asks the owner to purge one Workspace now: its files, its Container, and its deleted threads' Sessions, for good; a project's Workspace takes its Worktree Workspaces with it. Refused when anything in t3 references it or one of its worktrees (a live or archived project, an unsettled thread, an open run, or an open Terminal): delete the project, or settle or delete the thread, in t3 first. It never deletes the t3 project. Always asked, in every mode, with no expectedRevision; the references are read again when the owner answers.",
     inputSchema: {
       type: "object",
       required: ["workspace"],

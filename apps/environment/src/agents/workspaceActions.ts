@@ -102,7 +102,7 @@ const readPurgeSet = async (deps: WorkspacesDeps, id: string, force = false) => 
       : ({
           ok: false,
           status: 409,
-          error: `${id} is referenced, so nothing was purged: ${held.map((row) => `${row.id} by ${read.named(row.id).join(", ")}`).join("; ")}. Delete the project or thread in t3 first.`,
+          error: `${id} is referenced, so nothing was purged: ${held.map((row) => `${row.id} by ${read.named(row.id).join(", ")}`).join("; ")}. Delete the project, or settle or delete the thread, in t3 first.`,
           references: Object.fromEntries(held.map((row) => [row.id, read.named(row.id)])),
         } as const);
   return { target, worktrees, set, refusal, unread, ...read };

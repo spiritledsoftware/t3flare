@@ -141,7 +141,7 @@ export const workspacesSection = (escape: Escape, time: Time, input: WorkspacesS
       ? ""
       : `<div class="section-actions"><button type="button" class="btn btn-sm" data-sweep-preview>Preview the Sweep</button><button type="button" class="btn btn-sm" data-sweep-run>${icon("play")}Run the Sweep</button></div>`
   }</div>
-<p class="section-desc">Every Workspace's files, kept while something in t3 references them: a live or archived project or thread, an open run, an open Terminal. When nothing does, the Sweep purges them once the Grace has passed; a Tombstone is a removed worktree kept for its Grace. Purge now purges a Workspace nothing references at once, with its Worktree Workspaces.</p>`;
+<p class="section-desc">Every Workspace's files, kept while something in t3 references them: a live or archived project, an unsettled thread, an open run, or an open Terminal. Settled threads do not hold a Worktree Workspace: once every thread on it is settled or deleted (with no open run or Terminal), the Sweep purges it once the Grace has passed and Purge now can purge it at once. A Tombstone is a removed worktree kept for its Grace; Purge now on a project takes its Worktree Workspaces with it.</p>`;
   if ("error" in input) {
     return `<section id="workspaces" aria-labelledby="workspaces-title">
 ${head}

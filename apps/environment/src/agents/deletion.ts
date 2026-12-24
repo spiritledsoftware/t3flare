@@ -63,8 +63,9 @@ export const purgeDue = (subject: PurgeSubject, grace: GraceClock): number | nul
 
 /**
  * What of a registry row waits out the Grace: a marked `ready` row, or a Tombstone. Nothing for any other row. It waits
- * from its mark (or removal), or from `released`, the last deletion in t3 of a project or thread that referenced it, when
- * that is later: a mark no Sweep cleared, while a thread held the Workspace and was deleted, is stale (ADR-0043 §2).
+ * from its mark (or removal), or from `released`, the last deletion or settlement in t3 of a project or thread that
+ * referenced it, when that is later: a mark no Sweep cleared, while a thread held the Workspace and was then deleted or
+ * settled, is stale (ADR-0043 §2).
  */
 export const purgeSubjectOf = (row: WorkspaceRecord, released?: number): PurgeSubject | undefined => {
   const after = (at: number) => Math.max(at, released ?? at);
@@ -107,7 +108,7 @@ export interface References {
     string,
     ReadonlyArray<{ readonly threadId: string; readonly deletedAt: string }>
   >;
-  /** The latest t3 `deleted_at` of a deleted project or thread that referenced each Workspace (`purgeSubjectOf`). */
+  /** The latest t3 `deleted_at` or `settledAt` of a project or thread that released each Workspace (`purgeSubjectOf`). */
   readonly released: ReadonlyMap<string, number>;
   /** Every thread t3's projection holds, deleted ones included: a swept Session of any other is forgotten. */
   readonly threadIds: ReadonlySet<string>;
@@ -119,8 +120,20 @@ const OPEN_RUN_STATUSES = ["preparing", "queued", "starting", "running", "waitin
 const idOf = (path: string | null | undefined): string | null => (path ? (toWorkspace(path)?.id ?? null) : null);
 
 /**
- * What references each Workspace in t3's projection: live projects (archived included), live threads' worktrees and
- * projects, and open runs. Any read error throws: the sweep then does nothing (unlike the idle check's empty answer).
+ * Whether a non-deleted thread is settled in t3 (matches ProjectionStore / Orchestrator: `settledOverride === "settled"`,
+ * or `settledAt` is set without an explicit `"active"` override).
+ */
+const isSettledThread = (thread: {
+  readonly settled_override: string | null;
+  readonly settled_at: string | null;
+}): boolean =>
+  thread.settled_override === "settled" || (thread.settled_override !== "active" && thread.settled_at !== null);
+
+/**
+ * What references each Workspace in t3's projection: live projects (archived included), unsettled live threads' worktrees
+ * and projects, and open runs. Settled threads do not hold a Workspace reference (an open run or open Terminal still
+ * does, and a live project still holds its own Workspace); their Sessions are not deleted. Any read error throws: the
+ * sweep then does nothing (unlike the idle check's empty answer).
  */
 export const referencesFrom = (sql: SqlStorage): References => {
   const holders = new Map<string, Array<Holder>>();
@@ -135,8 +148,8 @@ export const referencesFrom = (sql: SqlStorage): References => {
     .toArray();
   const rootOf = new Map(projects.map((project) => [project.project_id, project.workspace_root]));
   const released = new Map<string, number>();
-  const release = (ids: ReadonlyArray<string>, deletedAt: string) => {
-    const at = Date.parse(deletedAt);
+  const release = (ids: ReadonlyArray<string>, atIso: string) => {
+    const at = Date.parse(atIso);
     if (Number.isFinite(at)) for (const id of ids) released.set(id, Math.max(at, released.get(id) ?? at));
   };
   for (const project of projects) {
@@ -152,8 +165,10 @@ export const referencesFrom = (sql: SqlStorage): References => {
       deleted_at: string | null;
       archived_at: string | null;
       worktree: string | null;
+      settled_override: string | null;
+      settled_at: string | null;
     }>(
-      "SELECT thread_id, project_id, deleted_at, archived_at, json_extract(payload_json, '$.worktreePath') AS worktree FROM orchestration_v2_projection_threads",
+      "SELECT thread_id, project_id, deleted_at, archived_at, json_extract(payload_json, '$.worktreePath') AS worktree, json_extract(payload_json, '$.settledOverride') AS settled_override, json_extract(payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads",
     )
     .toArray();
   const deletedThreads = new Map<string, Array<{ threadId: string; deletedAt: string }>>();
@@ -163,15 +178,17 @@ export const referencesFrom = (sql: SqlStorage): References => {
         [idOf(thread.worktree), idOf(rootOf.get(thread.project_id))].filter((id): id is string => id !== null),
       ),
     ];
-    if (thread.deleted_at === null) {
-      for (const id of ids) add(id, { kind: "thread", id: thread.thread_id, archived: thread.archived_at !== null });
-    } else {
+    if (thread.deleted_at !== null) {
       for (const id of ids)
         deletedThreads.set(id, [
           ...(deletedThreads.get(id) ?? []),
           { threadId: thread.thread_id, deletedAt: thread.deleted_at },
         ]);
       release(ids, thread.deleted_at);
+    } else if (isSettledThread(thread)) {
+      if (thread.settled_at !== null) release(ids, thread.settled_at);
+    } else {
+      for (const id of ids) add(id, { kind: "thread", id: thread.thread_id, archived: thread.archived_at !== null });
     }
   }
   const runs = sql

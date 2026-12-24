@@ -55,3 +55,24 @@ behind the admin token. The Owner wanted them on the Settings page, and wanted a
 - A restored Tombstone is referenced by nothing until a thread in t3 takes its worktree again, so its Grace starts over
   at the restore.
 - "Open change" and "Settings server" each cover one thing that is not a setting; the glossary says so.
+
+## Refinement (2026-12-24): settled threads do not hold a Workspace
+
+Refines §2. In t3, a finished thread is normally **settled** (`settledOverride === "settled"`, or `settledAt` set
+without `settledOverride === "active"`) rather than deleted. Treating settled threads as live references left every
+settled worktree Workspace permanently `in use` (`can.purge: false`), blocking both the automatic Workspace Sweep and
+manual Purge.
+
+- **Settled threads do not hold a Workspace reference.** A live or archived project still holds its project Workspace;
+  an unsettled thread (archived included), an open run, or an open Terminal still holds its Workspace. A Worktree
+  Workspace referenced only by settled or deleted threads—with no open run or open Terminal—is `unreferenced` and
+  eligible for both the Sweep (after the Grace) and Purge now / `purge_workspace`.
+- **Grace starts from Sweep observation, with `settledAt` guarding stale marks.** As with deletions
+  ([ADR-0043](0043-the-grace-is-an-environment-setting-and-a-deletion-wakes-the-sweep.md) §2, §5), `unreferencedSince`
+  is stamped when the Sweep first observes nothing referencing the Workspace (never backdated to `settledAt`, so
+  existing settled worktrees receive a full Grace rather than an immediate purge on rollout), `thread.settled` wakes
+  the Sweep so newly settled worktrees are marked within seconds, and `settledAt` feeds `released` so a stale mark
+  left across an unsettle/re-settle cycle resets the Grace to the later settlement.
+- **Sessions are preserved; reopening recreates the worktree.** A settled thread is not deleted, so purging its
+  Worktree Workspace does not destroy its Session. If the Owner later sends a message to the settled thread, t3
+  unsettles it and `restoreMissingWorktree` recreates the worktree Workspace from the project repo.
