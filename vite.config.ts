@@ -63,9 +63,9 @@ export default defineConfig({
           "typecheck:scripts",
           "lint:scripts",
           "test:scripts",
-          ...each("@t3flare/environment", "typecheck", "lint", "test"),
+          ...each("@t3flare/environment", "typecheck", "lint", "test:node", "test:workerd"),
           ...each("@t3flare/infra", "typecheck", "lint", "test"),
-          ...each("@t3flare/agents", "typecheck", "lint", "test"),
+          ...each("@t3flare/agents", "typecheck", "lint", "test:node", "test:workerd"),
           ...each("@t3flare/mcp-worker", "typecheck", "lint", "test"),
           ...each("@t3flare/codemode-sandbox", "typecheck", "lint"),
           // check.ts never typechecked these two (plan D8), nor linted them; they have no tests.

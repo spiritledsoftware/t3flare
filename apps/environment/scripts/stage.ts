@@ -196,6 +196,33 @@ const markRedirectUrisAppliedPostDeploy = async (): Promise<void> => {
   }
 };
 
+/** Runs `pnpm run prepare:web` asynchronously, forwarding stdout and stderr directly. */
+const prepareWeb = (serverVersion: string): Promise<number> =>
+  new Promise((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("pnpm", ["run", "prepare:web"], {
+        cwd: here,
+        stdio: "inherit",
+        env: { ...process.env, APP_VERSION: serverVersion },
+      });
+    } catch (error) {
+      console.error("t3flare: could not run prepare:web:", error);
+      resolve(1);
+      return;
+    }
+    child.on("error", (error) => {
+      console.error(`t3flare: could not run prepare:web: ${error.message}`);
+      resolve(1);
+    });
+    child.on("close", (code, signal) => {
+      if (code === null && signal !== null) {
+        console.error(`t3flare: prepare:web was stopped by ${signal}`);
+      }
+      resolve(code ?? 1);
+    });
+  });
+
 /** Runs alchemy, streaming its output live (it prints no secrets) while keeping a copy for the retry decision. */
 const alchemy = (args: Array<string>, env: Record<string, string>) =>
   new Promise<{ status: number; output: string }>((resolve) => {
@@ -279,16 +306,25 @@ switch (command) {
       );
       process.exit(2);
     }
-    if (rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"))) {
-      const web = spawnSync("pnpm", ["run", "prepare:web"], {
-        cwd: here,
-        stdio: "inherit",
-        env: { ...process.env, APP_VERSION: serverVersion.version },
-      });
-      if (web.status !== 0) process.exit(web.status ?? 1);
+    const needsWeb = rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"));
+    const [webSettled, workerSettled, agentsSettled] = await Promise.allSettled([
+      needsWeb ? prepareWeb(serverVersion.version) : Promise.resolve(0),
+      buildWorker({ track }),
+      buildAgentsWorker(),
+    ]);
+    const webStatus = webSettled.status === "fulfilled" ? webSettled.value : 1;
+    if (webStatus !== 0) {
+      console.error(`t3flare: prepare:web failed (exit ${webStatus})`);
     }
-    await buildWorker({ track });
-    await buildAgentsWorker();
+    if (workerSettled.status === "rejected") {
+      console.error("t3flare: environment Worker build failed:", workerSettled.reason);
+    }
+    if (agentsSettled.status === "rejected") {
+      console.error("t3flare: agents Worker build failed:", agentsSettled.reason);
+    }
+    if (webStatus !== 0 || workerSettled.status === "rejected" || agentsSettled.status === "rejected") {
+      process.exit(webStatus !== 0 ? webStatus : 1);
+    }
     fs.rmSync(redirectUrisHandoffFile(stage), { force: true });
     const env = { ...stageSecrets(), ...plan.alchemyEnv };
     const attempt = await alchemy(["deploy"], env);
