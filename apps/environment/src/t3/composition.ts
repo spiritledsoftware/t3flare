@@ -1017,7 +1017,7 @@ export const make = (options: CompositionOptions) => {
     // As t3's `server.ts` (since v0.1.14): runs moves that waited for a turn to end, and settles any a restart cut short.
     Layer.effectDiscard(ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_()))),
     // t3flare: no `ProviderAutoUpdate.layer` — it polls every 30 minutes and holds a host work-lease directory to
-    // self-install CLIs locally; cloud CLI updates go through CI (`cliUpdate.ts`, ADR-0037).
+    // self-install CLIs locally; cloud CLI updates run in place via the Base snapshot Builder (`cliUpdate.ts`, ADR-0054).
   ).pipe(
     Layer.provide(PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer))),
     Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),

@@ -1,12 +1,12 @@
 // @effect-diagnostics extendsNativeError:off
-// In-app Updates' state (ADR-0037; in-app updates plan D7, D9, D19): one record per target in the Environment DO's
-// storage (`t3`, and one per CLI), so a press survives the DO's resets. A press dispatches the target's workflow, and
-// the record follows the run that dispatch made until it ends, or for 110 minutes from its start (UPDATE_EXPIRY_MS), after which it reads as failed. The
-// same target pressed again re-attaches to the record in flight; a different one is refused while it runs.
+// In-app server Updates' state (ADR-0037, refined by ADR-0054 #387): tracks the server Update (`t3`) in the
+// Environment DO's storage, so a press survives DO resets. CLI updates run in place via the Base snapshot Builder
+// (`inPlaceCliUpdate.ts`) and no longer dispatch CI. A press dispatches `bump.yml`, and the record follows the run
+// until it ends, or for 110 minutes from its start (UPDATE_EXPIRY_MS), after which it reads as failed. The same target
+// pressed again re-attaches to the record in flight; a different one is refused while it runs.
 //
-// Promise-based and free of t3: the Effect layers (`selfUpdate.ts`) and the process router (`cliUpdate.ts`) drive it.
+// Promise-based and free of t3: the Effect layer (`selfUpdate.ts`) drives it.
 import type { ActionsClient } from "./actions.ts";
-import type { UpdatableCli } from "./pins.ts";
 
 /**
  * How long a record may stay in flight (review A2). Measured from when the DO first sees its run out of the queue, not
@@ -25,7 +25,7 @@ export const NO_UPDATE_TARGET =
 /** A dispatch whose run GitHub never lists within this has failed. */
 export const UNLISTED_MS = 15 * 60_000;
 
-export type UpdateKey = "t3" | `cli:${UpdatableCli}`;
+export type UpdateKey = "t3";
 
 export interface UpdateOutcome {
   readonly status: "succeeded" | "failed";
@@ -36,11 +36,11 @@ export interface UpdateOutcome {
 export interface UpdateRecord {
   readonly id: string;
   readonly key: UpdateKey;
-  /** t3: the target version; a CLI: `latest` (CI resolves the version). */
+  /** The target t3 version. */
   readonly target: string;
   /** The version the press found running. */
   readonly from: string;
-  /** What the record is called in a reason: `t3@<version>`, `the pi CLI`. */
+  /** What the record is called in a reason: `t3@<version>`. */
   readonly label: string;
   readonly workflow: string;
   /** The run's `run-name` (plan D9), which finds it. */

@@ -32,14 +32,14 @@ The public repository t3flare is developed in, `spiritledsoftware/t3flare`, whic
 _Avoid_: upstream (informally t3code), source (that is a Skill source), origin, the repo
 
 **Deployment repository**:
-The GitHub repository whose CI deploys one Deployment: its `main` is what `prod` runs, and its workflows are what an
-Update dispatches. For the Maintainer's Deployment it is the Canonical repository; for another Owner's, their fork or
-clone. A Deployment deployed only from a laptop has none.
+The GitHub repository whose CI deploys one Deployment: its `main` is what `prod` runs, and its workflows are what a
+server Update dispatches. For the Maintainer's Deployment it is the Canonical repository; for another Owner's, their
+fork or clone. A Deployment deployed only from a laptop has none.
 _Avoid_: the repo, update target (the setting that names it)
 
 **Update target**:
-The Deployment repository `prod` dispatches CI on (`T3FLARE_UPDATE_REPO`) for in-app Updates and Settings-page Access
-deploys; only `prod` takes one. A Stage without one applies changes by being deployed again.
+The Deployment repository `prod` dispatches CI on (`T3FLARE_UPDATE_REPO`) for in-app server Updates and Settings-page
+Access deploys; only `prod` takes one. A Stage without one applies server changes by being deployed again.
 _Avoid_: update repo, release channel
 
 ## Environments

@@ -1,6 +1,6 @@
 # CLI updates run in place via the Base snapshot Builder
 
-Status: accepted (owner, 2026-12-24; initial record for Track 1, #382 / #384). Refines
+Status: accepted (2026-12-24; Track 1, #384–#387). Refines
 [ADR-0037](0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md)
 (CLI updates move off GitHub Actions `cli-bump.yml` onto the in-place Builder path; server Updates for `t3code` stay on
 CI) and
@@ -88,3 +88,53 @@ updates onto the Builder eliminates the git commit, GitHub Actions run, Docker r
   prunes the override, keeping the Workspace image as the long-term floor.
 - ADR-0040's no-redistribution invariant is preserved: all CLI overrides live strictly in the Owner's private DO KV and
   private Base snapshots inside their own Cloudflare account.
+
+## Refinement (#387, 2026-12-24): incremental chained Base snapshots and retirement of automatic `cli-bump.yml` dispatch
+
+Live verification on a throwaway Stage (2026-12-24) confirmed that Cloudflare Containers supports chaining **Base
+snapshots** across repeated CLI-only updates (`Workspace image -> A -> B -> C`) with `entrypoint: ["sleep", "infinity"]`
+overridden on restore:
+
+- **`entrypoint` override on restore:** starting from `containerSnapshot: { id }` with `entrypoint: ["sleep", "infinity"]`
+  ran PID 1 as `sleep infinity` with `computerd` absent on both hop `A -> B` and hop `B -> C`, while restoring snapshot
+  `C` with no `entrypoint` override ran the Workspace image's default `/usr/local/bin/t3flare-supervise` with
+  `computerd` running (`readyMs: 581 ms`, `totalMs: 804 ms`).
+- **Chaining `A -> B -> C` & delta size:** writing a base marker and an 8 MiB payload in `A` (`size: 8,394,776` B,
+  `readyMs: 24,615 ms`, `snapshotMs: 2,929 ms`), then overwriting the 8 MiB payload and swapping `/opt/t3flare/bin/codex`
+  across `A -> B` (`size: 8,393,384` B, `readyMs: 22,128 ms`, `snapshotMs: 3,406 ms`) and `B -> C` (`size: 8,393,337` B,
+  `readyMs: 1,674 ms`, `snapshotMs: 3,625 ms`) succeeded with zero chain-depth errors. Snapshot `size` stayed flat (~8.39
+  MB) across overwrites rather than accumulating linearly toward Cloudflare's 20 GB snapshot limit, showing that
+  platform snapshots flatten/deduplicate replaced files over the underlying Workspace image while preserving earlier
+  Image setup files across the chain.
+- **Metadata & TTL:** `snapshotContainer({ name })` returns `{ id, size, name }` with no separate expiry field;
+  Cloudflare's 30-day TTL from creation or last restore remains tracked via t3flare's 29-day `GOOD_FOR_MS` window
+  (ADR-0047), with each newly created chained snapshot starting a fresh 30-day window.
+
+Based on this evidence, `#387` completes Track 1 with three rules:
+
+1. **Fail-closed incremental fast-path (`baseKey.ts`, `baseBuild.ts`, `builderScripts.ts`).**
+   - `BaseSnapshot` records the non-CLI environment fingerprint (`envKey`: `BUILDER_FORMAT`, `imageDigest`,
+     `imageSetup`, `globalMiseConfig`, and HMAC'd `variables` — everything except `cliOverrides`) and the canonical
+     `cliOverrides` baked into that snapshot.
+   - A Base build runs incrementally ONLY when `lastGood` is valid (not gone or expired) on the current `imageDigest`,
+     `lastGood.envKey === inputs.envKey`, it is NOT an explicit **Rebuild** (`forced`), NOT a scheduled rebuild, NOT a
+     **Test base build**, NO CLI override was removed or downgraded relative to `lastGood` (including any coupled
+     `version`/`packageVersion`/`sdkVersion` field of Claude Code), and at least one CLI override was added or advanced
+     (`deltaOverrides`).
+   - Incremental execution boots the Builder Container from `containerSnapshot: { id: lastGood.id }` with
+     `entrypoint: ["sleep", "infinity"]`, runs ONLY `cli-install.sh` for `deltaOverrides` (skipping Global mise lay-down
+     and Image setup), takes the new snapshot, and runs `proofScript` verifying `computerd` AND **all** active target
+     `cliOverrides` (both newly installed and inherited from `lastGood`).
+2. **Reset & explicit Rebuild full-rebuild escape hatch, plus automatic once-only fallback.**
+   - Removing or downgrading any CLI override (**Reset to image floor**), changing `envKey`/`imageDigest`, or triggering
+     an explicit **Rebuild** (`rebuild_base` / Settings **Rebuild**) always runs a clean **Full rebuild** from the
+     Workspace image (re-applying all active CLI overrides, Global mise config, and Image setup).
+   - If an incremental build fails at ANY step (snapshot start throw or `monitor()` refusal, `cli-install.sh` non-zero
+     exit, `snapshotContainer()` failure/timeout, or `proofScript` failure/timeout), the Builder destroys the Container
+     and automatically falls back ONCE (`incrementalFallback: true`) to a clean **Full rebuild** from the Workspace
+     image before failing the build.
+3. **Retirement of automatic `cli-bump.yml` dispatch (`cliUpdate.ts`).**
+   - Automatic `cli-bump.yml` workflow dispatch is removed from `EnvironmentDO`'s CLI update path: all five CLI agents
+     require a Container Builder for in-place CLI updates and refuse cleanly without dispatching CI when no Builder is
+     configured. `.github/workflows/cli-bump.yml` and `scripts/cli-bump.ts` remain intact for manual periodic **CLI
+     bumps** that advance the Workspace image floor in git.

@@ -425,12 +425,13 @@ describe("BaseBuild npm staged atomic commit and failure rollback", () => {
 
     const ready = await h.builder.stagedCliStatus("upd-claude-ok");
     expect(ready.state).toBe("ready");
-    expect(ready.snapshot?.id).toBe("snap-3");
+    // snap-1 = initial, snap-2 = upd-claude-proof-fail incremental, snap-3 = automatic full-rebuild fallback, snap-4 = upd-claude-ok
+    expect(ready.snapshot?.id).toBe("snap-4");
     expect(h.proofCommands.at(-1)).toContain("verify_npm_claude");
     expect(h.builder.record().good?.id).toBe("snap-1");
 
     const committed = await h.builder.commitCliUpdate("upd-claude-ok");
-    expect(committed.good?.id).toBe("snap-3");
+    expect(committed.good?.id).toBe("snap-4");
     expect(committed.cliOverridesKey).toBe(cliOverridesSignature([CLAUDE_OVERRIDE]));
   });
 });

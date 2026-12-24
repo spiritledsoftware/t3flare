@@ -1,19 +1,19 @@
 // @effect-diagnostics globalFetch:off globalDate:off globalTimers:off effectFnOpportunity:off cryptoRandomUUID:off
-// CLI updates from t3's stock provider-update button (ADR-0037; in-app updates plan D21, D22; SPI-1465; #278): the pi
-// CLI, Codex, Claude Code, OpenCode and Antigravity each get a real `update` capability on a stage with an update
-// target (D14; docs/deploy.md), whose command is `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it
-// through the `ChildProcessSpawner`, which is our process router: it dispatches `cli-bump.yml` and blocks while it
-// follows the run (t3's 30-minute timeout). CI resolves the CLI's newest version, edits the image's pin, proves it on
-// the `bump` stage and lands it; the prod deploy restarts the Environment, and the card then shows the new version. A
-// failed run exits 1 with its failed step and URL.
+// CLI updates from t3's stock provider-update button (ADR-0054 #384–#387): Codex, Claude Code, OpenCode, Pi, and
+// Antigravity each get a real `update` capability on every Stage that has a Container Builder, whose command is
+// `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it through the `ChildProcessSpawner`, which is our
+// process router: it stages and proves the updated Base snapshot in place in the Builder and commits the CLI override
+// in `EnvironmentDO` with zero GitHub Actions runs and zero `EnvironmentDO` restarts. Automatic `cli-bump.yml`
+// dispatch from `EnvironmentDO` is retired (#387); manual `cli-bump.yml` remains available for periodic Workspace
+// image floor bumps.
 //
-// `lookupLatestVersion` is the advisory the card compares the pin with (latest only; t3's `ProviderLatestVersions`
-// caches it): npm's `@openai/codex` (its versions are the `rust-v*` releases), `@earendil-works/pi-coding-agent`, the
-// `claudeCodeVersion` of the Claude Agent SDK the newest `@agentclientprotocol/claude-agent-acp` pins, `@opencode/cli`
-// (OpenCode 2.x's npm package, whose versions are the `v*` GitHub releases), and Google's official Antigravity CLI
-// `manifests/linux_amd64.json` validated with t3's `parseAntigravityCliRelease`. Pi Durable is ours and has no update.
+// `lookupLatestVersion` is the advisory the card compares the effective runtime version with (latest only; t3's
+// `ProviderLatestVersions` caches it): npm's `@openai/codex` (its versions are the `rust-v*` releases),
+// `@earendil-works/pi-coding-agent`, the `claudeCodeVersion` of the Claude Agent SDK the newest
+// `@agentclientprotocol/claude-agent-acp` pins, `@opencode/cli` (OpenCode 2.x's npm package, whose versions are the
+// `v*` GitHub releases), and Google's official Antigravity CLI `manifests/linux_amd64.json` validated with t3's
+// `parseAntigravityCliRelease`. Pi Durable is ours and has no update.
 import type { ProviderDriverKind, ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts";
-import { isBinaryUpdateCli } from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -36,11 +36,10 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/src/provider/antigravityCliRelease.ts";
 
-import { effectiveCliPinVersionNow, effectiveCliVersionNow, environmentServices } from "../agents/bindings.ts";
+import { environmentServices } from "../agents/bindings.ts";
 import type { InPlaceCliUpdater } from "./inPlaceCliUpdate.ts";
 import { parseClaudeAcpReleaseDocument } from "./npmRelease.ts";
 import { isUpdatableCli, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
-import { NO_UPDATE_TARGET, type Updates } from "./records.ts";
 
 /** The command t3's runner spawns; the process router answers it (`agents/processRouter.ts`). */
 export const CLI_UPDATE_COMMAND = "t3flare-cli-update";
@@ -56,23 +55,9 @@ let token: string | undefined;
  * first use: workerd forbids randomness at module load.
  */
 export const cliUpdateToken = (): string => (token ??= crypto.randomUUID());
-export const CLI_UPDATE_WORKFLOW = "cli-bump.yml";
-export const cliUpdateRunName = (id: string) => `CLI update ${id}`;
-
-const CLI_LABELS: Record<UpdatableCli, string> = {
-  pi: "the pi CLI",
-  codex: "Codex",
-  claude: "Claude Code",
-  opencode: "OpenCode",
-  antigravity: "Antigravity",
-};
 
 /** How long one release-metadata request may take (t3's own lookup allows 4 s). */
 const LOOKUP_TIMEOUT_MS = 4_000;
-/** How often the command reads its run. */
-const POLL_MS = 20_000;
-/** The command gives up a little after t3's runner (30 minutes) would kill it. */
-const COMMAND_DEADLINE_MS = 31 * 60_000;
 
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -122,12 +107,6 @@ export const lookupLatestCliVersion = async (
   }
 };
 
-/** The stage's Updates, or undefined where it has no update target. */
-const configuredUpdates = (): Updates | undefined => {
-  const updates = environmentServices().updates;
-  return updates?.configured === true ? updates : undefined;
-};
-
 /** The stage's in-place Builder CLI updater, or undefined in local/test environments with no Container Builder. */
 const configuredInPlaceCliUpdates = (): InPlaceCliUpdater | undefined => {
   try {
@@ -138,17 +117,16 @@ const configuredInPlaceCliUpdates = (): InPlaceCliUpdater | undefined => {
 };
 
 /**
- * `cli`'s maintenance capabilities (ADR-0054 #385, #386):
- * Enabled for all five CLI agents on every Stage that has a Container Builder (NOT gated on `T3FLARE_UPDATE_REPO`);
- * local/test environments without a Builder stay manual-only unless a legacy Update target is configured.
+ * `cli`'s maintenance capabilities (ADR-0054 #385–#387):
+ * Enabled for all five CLI agents on every Stage that has a Container Builder (independent of `T3FLARE_UPDATE_REPO`);
+ * environments without a Container Builder stay manual-only (automatic `cli-bump.yml` dispatch is retired).
  */
 export const cliMaintenance = (
   provider: ProviderDriverKind,
   cli: UpdatableCli,
   options: { readonly configured?: boolean; readonly fetch?: Fetch } = {},
 ): ProviderMaintenanceCapabilities =>
-  (options.configured ??
-  (configuredInPlaceCliUpdates() !== undefined || (!isBinaryUpdateCli(cli) && configuredUpdates() !== undefined)))
+  (options.configured ?? configuredInPlaceCliUpdates() !== undefined)
     ? makeProviderMaintenanceCapabilities({
         provider,
         packageName: null,
@@ -391,76 +369,27 @@ export interface CommandAnswer {
 /**
  * `t3flare-cli-update <cli>`:
  * Runs in place via the Base snapshot Builder for all five CLI agents (`codex`, `opencode`, `antigravity`, `pi`,
- * `claude`, ADR-0054 #385/#386) whenever a Builder is configured (zero GitHub Actions runs, zero Environment DO
- * restarts). Falls back gracefully when no Builder is configured (legacy `cli-bump.yml` dispatch retirement is `#387`).
+ * `claude`, ADR-0054 #385–#387) with zero GitHub Actions runs and zero `EnvironmentDO` restarts. When a Stage has no
+ * Container Builder configured, refuses cleanly without dispatching `cli-bump.yml`.
  */
 export const runCliUpdate = async (
   argv: ReadonlyArray<string>,
   options: {
-    readonly updates?: Updates | undefined;
     readonly inPlace?: InPlaceCliUpdater | undefined;
-    readonly now?: () => number;
-    readonly sleep?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<CommandAnswer> => {
   const cli = argv[0];
   if (!isUpdatableCli(cli) || argv.length !== 1)
     return { exitCode: 2, stdout: "", stderr: `usage: ${CLI_UPDATE_COMMAND} ${UPDATABLE_CLIS.join("|")}\n` };
   const inPlace = "inPlace" in options ? options.inPlace : configuredInPlaceCliUpdates();
-  if (inPlace !== undefined) return inPlace.run(cli);
-  if (isBinaryUpdateCli(cli)) {
+  if (inPlace === undefined) {
     return {
       exitCode: 1,
       stdout: "",
       stderr: "This Environment has no Container Builder configured for in-place CLI updates.\n",
     };
   }
-  const updates = "updates" in options ? options.updates : configuredUpdates();
-  if (updates === undefined) return { exitCode: 1, stdout: "", stderr: `${NO_UPDATE_TARGET}\n` };
-  const now = options.now ?? (() => Date.now());
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const started = now();
-  let pressed;
-  try {
-    const runningVersion = effectiveCliVersionNow(cli);
-    const runningPinVersion = effectiveCliPinVersionNow(cli);
-    pressed = await updates.press({
-      key: `cli:${cli}`,
-      target: "latest",
-      from: runningVersion,
-      label: CLI_LABELS[cli],
-      workflow: CLI_UPDATE_WORKFLOW,
-      runName: cliUpdateRunName,
-      // `running`: the effective pin this Environment runs, so CI only deploys when main already holds the newest (review F2).
-      inputs: (id) => ({ cli, update_id: id, dry_run: "false", running: runningPinVersion }),
-    });
-  } catch (error) {
-    return { exitCode: 1, stdout: "", stderr: `${error instanceof Error ? error.message : String(error)}\n` };
-  }
-  const id = pressed.record.id;
-  for (;;) {
-    const record = await updates.settle(`cli:${cli}`).catch(() => updates.record(`cli:${cli}`));
-    if (record === undefined || record.id !== id)
-      return { exitCode: 1, stdout: "", stderr: `The update of ${CLI_LABELS[cli]} lost its record.\n` };
-    if (record.outcome !== null) {
-      return record.outcome.status === "succeeded"
-        ? {
-            exitCode: 0,
-            stdout: `Landed ${CLI_LABELS[cli]}'s update; prod restarts on it. ${record.outcome.reason}\n`,
-            stderr: "",
-            detail: record.run?.url ?? id,
-          }
-        : { exitCode: 1, stdout: "", stderr: `${record.outcome.reason}\n`, detail: record.run?.url ?? id };
-    }
-    if (now() - started > COMMAND_DEADLINE_MS) {
-      return {
-        exitCode: 1,
-        stdout: "",
-        stderr: `The update of ${CLI_LABELS[cli]} is still running${record.run === null ? "" : `: ${record.run.url}`}. Press Update again to follow it.\n`,
-      };
-    }
-    await sleep(POLL_MS);
-  }
+  return inPlace.run(cli);
 };
 
 /**

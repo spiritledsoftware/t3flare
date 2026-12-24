@@ -214,3 +214,21 @@ Supersedes §9's Builder size and the SPI-1359 refinement's retry setting. The B
 size (custom included): the Builder size, which defaulted to it, is removed, and a stored one is ignored. The Base build
 retry is `BASE_RETRY_MINUTES` (60), doubling to a day, and a retry still comes at every start that finds no Base
 snapshot. The output a report keeps is `SETUP_OUTPUT_KIB` (32 KiB); a report kept larger before reads as it was.
+
+## Refinement (#387, 2026-12-24): active CLI overrides and incremental chained Base builds
+
+Refines §1–§3 and the SPI-1332 refinement per
+[ADR-0054](0054-cli-updates-run-in-place-via-the-base-snapshot-builder.md):
+
+- **CLI overrides in the Base snapshot and Base key:** the Base key (`baseKey`) includes active **CLI overrides**
+  alongside the Workspace image digest, Image setup, Global mise config, and Variables; a Base build runs even with no
+  Image setup or Global mise config when any CLI override is active, and `proofScript` proves `computerd` plus every
+  active CLI override's binary/package version.
+- **Incremental CLI-only chaining with automatic full-rebuild fallback:** each proved `BaseSnapshot` also records its
+  non-CLI environment fingerprint (`envKey`) and baked `cliOverrides`. When `lastGood` is valid on the current
+  `imageDigest` with unchanged `envKey` and CLI overrides only added or advanced, the Builder boots from
+  `containerSnapshot: { id: lastGood.id }` with `entrypoint: ["sleep", "infinity"]` and installs only the delta CLI
+  overrides (skipping Global mise lay-down and Image setup) before snapshotting and proving all active overrides. Any
+  failure during an incremental build automatically falls back once to a clean full rebuild from the Workspace image;
+  explicit **Rebuild** (`rebuild_base`), scheduled rebuilds, and any CLI override removal/downgrade always run a full
+  rebuild from the Workspace image.

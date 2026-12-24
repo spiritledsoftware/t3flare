@@ -3,6 +3,7 @@
 // DO on every change, and what the Settings page's Status and the Settings server's `get_status` show. Imported by both
 // Workers: the Builder writes it, the Environment DO keeps the last one it was sent and reads it back through
 // `baseBuildRecord`, which drops a malformed one (another Worker's version).
+import { type BuilderCliOverride, builderCliOverride } from "./cliOverrides.ts";
 import { MAX_SETUP_OUTPUT_KIB } from "./environment.ts";
 import { DO_VALUE_BYTES } from "./storedValue.ts";
 import { MAX_VARIABLES_BYTES } from "./variables.ts";
@@ -43,6 +44,16 @@ export interface BaseSnapshot {
   readonly key: string;
   /** The Workspace image it was made on: a start from it on another image runs the old one. */
   readonly imageDigest: string;
+  /**
+   * Non-CLI environment fingerprint (`baseEnvKey`: `BUILDER_FORMAT`, Workspace image digest, Image setup, Global mise
+   * config, Variables). Used by incremental CLI-only builds (ADR-0054 #387); absent on snapshots built before #387.
+   */
+  readonly envKey?: string;
+  /**
+   * Canonical active CLI overrides baked into this Base snapshot (ADR-0054 #387); absent or empty when all CLIs are at
+   * the Workspace image floor.
+   */
+  readonly cliOverrides?: ReadonlyArray<BuilderCliOverride>;
   readonly builtAt: number;
   /** From the build's start to its proof. */
   readonly tookMs: number;
@@ -123,12 +134,17 @@ const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
 const isTime = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const isText = (value: unknown, max: number) => typeof value === "string" && value.length <= max;
 
+const isBuilderCliOverrideList = (value: unknown): value is ReadonlyArray<BuilderCliOverride> =>
+  Array.isArray(value) && value.length <= 16 && value.every((entry) => builderCliOverride(entry) !== undefined);
+
 const isSnapshot = (value: unknown): value is BaseSnapshot =>
   isObject(value) &&
   isText(value.id, 512) &&
   isTime(value.size) &&
   isText(value.key, 128) &&
   isText(value.imageDigest, 512) &&
+  (value.envKey === undefined || isText(value.envKey, 128)) &&
+  (value.cliOverrides === undefined || isBuilderCliOverrideList(value.cliOverrides)) &&
   isTime(value.builtAt) &&
   isTime(value.tookMs);
 

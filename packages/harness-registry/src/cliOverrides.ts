@@ -49,6 +49,36 @@ const SEMVER_TEXT =
 /** Whether `value` is a strict SemVer 2.0.0 version string (exact version, no ranges or leading zeros). */
 export const isSemverVersion = (value: unknown): value is string =>
   typeof value === "string" && SEMVER_TEXT.test(value);
+
+const semverIdentifiers = (part: string) =>
+  part.split(".").map((identifier) => (/^\d+$/.test(identifier) ? Number(identifier) : identifier));
+
+const compareSemverIdentifiers = (
+  left: ReadonlyArray<number | string>,
+  right: ReadonlyArray<number | string>,
+): number => {
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const [x, y] = [left[index], right[index]];
+    if (x === y) continue;
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (typeof x === "number" && typeof y === "number") return x - y;
+    if (typeof x === "number") return -1;
+    if (typeof y === "number") return 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+};
+
+/** Orders two SemVer 2.0.0 version strings: by `x.y.z`, then release above prerelease (`1.0.0` > `1.0.0-alpha.1`). */
+export const compareSemverVersions = (a: string, b: string): number => {
+  const [coreA, ...preA] = a.split("-");
+  const [coreB, ...preB] = b.split("-");
+  const core = compareSemverIdentifiers(semverIdentifiers(coreA ?? ""), semverIdentifiers(coreB ?? ""));
+  if (core !== 0) return core;
+  if (preA.length === 0 || preB.length === 0) return preB.length - preA.length;
+  return compareSemverIdentifiers(semverIdentifiers(preA.join("-")), semverIdentifiers(preB.join("-")));
+};
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const SHA512_HEX = /^[0-9a-f]{128}$/;
 const BUILD_ID_TEXT = /^\d+$/;

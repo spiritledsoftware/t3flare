@@ -39,6 +39,7 @@ import {
   builderCliOverrides,
   builderInstance,
   cliOverridesSignature,
+  compareSemverVersions,
   type ContainerInstance,
   BASE_RETRY_MINUTES,
   MAX_REBUILD_DAYS,
@@ -53,13 +54,14 @@ import { SECRET_MARGIN_BYTES } from "@t3flare/sandbox-image/containerSetup";
 import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import { globalMiseArgs } from "@t3flare/sandbox-image/globalMise";
 
-import { baseKey, hex, sha256Hex, unhex } from "./baseKey.ts";
+import { baseKeys, hex, sha256Hex, unhex } from "./baseKey.ts";
 import { waitLimitMs } from "./baseStart.ts";
 import { blankSecrets } from "./containerSetup.ts";
 import {
   BUILDER_FILES,
   cliInstallScript,
   EXIT_SCRIPT,
+  INCREMENTAL_RUN_SCRIPT,
   LAUNCH_SCRIPT,
   LAYDOWN_SCRIPT,
   proofScript,
@@ -156,9 +158,21 @@ export interface Build {
   /** The Container from the image was started, and when. */
   readonly started?: boolean;
   readonly containerAt?: number;
+  /** Which object instance attached the `monitor()` refusal watcher during an incremental `#starting`. */
+  readonly startingEpoch?: string;
   /** The Container from the candidate was started (`proving`), by which object instance (its `monitor()` handler's). */
   readonly provingStarted?: boolean;
   readonly provingEpoch?: string;
+  /** Non-CLI environment fingerprint (`baseKeys().envKey`), copied onto `BaseSnapshot.envKey` on proof. */
+  readonly envKey?: string;
+  /** `"incremental"` layers `deltaOverrides` onto `incrementalFromSnapshotId`; `"full"` builds from the Workspace image. */
+  readonly mode?: "full" | "incremental";
+  /** Parent Base snapshot id for an incremental build (`containerSnapshot: { id }`). */
+  readonly incrementalFromSnapshotId?: string;
+  /** Added/advanced CLI overrides installed during an incremental build. */
+  readonly deltaOverrides?: ReadonlyArray<BuilderCliOverride>;
+  /** True once an incremental attempt failed and fell back to a clean full rebuild (prevents retry loops). */
+  readonly incrementalFallback?: boolean;
   /** The last error a step threw: a failure past the time limit names it. */
   readonly lastError?: string;
   /**
@@ -187,6 +201,8 @@ export interface Build {
 /** The settings the Builder last read, by their key. */
 interface Current {
   readonly key: string;
+  /** Non-CLI environment fingerprint (`baseKeys().envKey`, ADR-0054 #387). */
+  readonly envKey?: string;
   /** The settings' revision (SPI-1333): a Workspace's start compares its own with it. Absent in one kept before. */
   readonly revision?: number;
   /** The Workspace image read with them (SPI-1333): a start on another one asks the Builder to read it again. */
@@ -350,9 +366,106 @@ const goodOf = (build: Build, snapshot: NonNullable<Build["snapshot"]>, builtAt:
   size: snapshot.size,
   key: build.key,
   imageDigest: build.image,
+  ...(build.envKey === undefined ? {} : { envKey: build.envKey }),
+  ...(build.cliOverrides !== undefined && build.cliOverrides.length > 0 ? { cliOverrides: build.cliOverrides } : {}),
   builtAt,
   tookMs: builtAt - build.startedAt,
 });
+
+/** Mode decision for a Base build (ADR-0054 #387): incremental CLI-only delta over `lastGood`, or clean Full rebuild. */
+export type IncrementalBasePlan =
+  | { readonly mode: "full"; readonly why: string }
+  | {
+      readonly mode: "incremental";
+      readonly fromSnapshotId: string;
+      readonly deltaOverrides: ReadonlyArray<BuilderCliOverride>;
+    };
+
+const sameOverride = (a: BuilderCliOverride, b: BuilderCliOverride): boolean => {
+  if (a.kind !== b.kind || a.cli !== b.cli || a.version !== b.version) return false;
+  if (a.kind === "binary" && b.kind === "binary") {
+    return a.url === b.url && a.algorithm === b.algorithm && a.digest === b.digest && a.build === b.build;
+  }
+  if (a.kind === "npm" && b.kind === "npm" && a.cli === "claude" && b.cli === "claude") {
+    return a.packageVersion === b.packageVersion && a.sdkVersion === b.sdkVersion;
+  }
+  return true;
+};
+
+/**
+ * Decides fail-closed whether a Base build may run incrementally on top of `lastGood` (ADR-0054 #387) or must run a
+ * clean Full rebuild from the Workspace image.
+ */
+export const planIncrementalBase = (input: {
+  readonly lastGood: BaseSnapshot | null;
+  readonly image: string;
+  readonly envKey: string;
+  readonly targetOverrides: ReadonlyArray<BuilderCliOverride>;
+  readonly forced?: boolean | undefined;
+  readonly scheduled?: boolean | undefined;
+  readonly test?: boolean | undefined;
+  readonly incrementalFallback?: boolean | undefined;
+}): IncrementalBasePlan => {
+  if (input.test === true) return { mode: "full", why: "Test base build always builds from the Workspace image" };
+  if (input.forced === true) return { mode: "full", why: "explicit Rebuild always builds from the Workspace image" };
+  if (input.scheduled === true)
+    return { mode: "full", why: "scheduled rebuild always builds from the Workspace image" };
+  if (input.incrementalFallback === true)
+    return { mode: "full", why: "falling back to full rebuild after incremental failure" };
+  const { lastGood } = input;
+  if (lastGood === null) return { mode: "full", why: "no valid last good Base snapshot" };
+  if (lastGood.imageDigest !== input.image)
+    return { mode: "full", why: "last good Base snapshot was built on another Workspace image" };
+  if (lastGood.envKey === undefined || lastGood.envKey !== input.envKey)
+    return { mode: "full", why: "non-CLI environment fingerprint changed or missing on last good Base snapshot" };
+  const rawPrev = lastGood.cliOverrides ?? [];
+  if (rawPrev.some((entry) => builderCliOverride(entry) === undefined))
+    return { mode: "full", why: "last good Base snapshot carries invalid CLI override metadata" };
+  if (input.targetOverrides.some((entry) => builderCliOverride(entry) === undefined))
+    return { mode: "full", why: "target CLI overrides contain an invalid entry" };
+  const prevMap = new Map(builderCliOverrides(rawPrev).map((entry) => [entry.cli, entry] as const));
+  const nextMap = new Map(builderCliOverrides(input.targetOverrides).map((entry) => [entry.cli, entry] as const));
+  const delta: Array<BuilderCliOverride> = [];
+  for (const [cli, prev] of prevMap) {
+    const next = nextMap.get(cli);
+    if (next === undefined) {
+      return { mode: "full", why: `${cli} CLI override was removed (reset to Workspace image floor)` };
+    }
+    if (sameOverride(prev, next)) continue;
+    if (prev.kind !== next.kind) return { mode: "full", why: `${cli} CLI override kind changed` };
+    if (prev.kind === "binary" && next.kind === "binary") {
+      const cmp = compareSemverVersions(next.version, prev.version);
+      if (cmp < 0) return { mode: "full", why: `${cli} CLI override downgraded` };
+      if (cmp === 0) {
+        if (prev.cli === "antigravity" && prev.build !== undefined && next.build !== undefined) {
+          if (BigInt(next.build) <= BigInt(prev.build))
+            return { mode: "full", why: "antigravity CLI override build did not advance" };
+        } else {
+          return { mode: "full", why: `${cli} CLI override changed without advancing version` };
+        }
+      }
+      delta.push(next);
+    } else if (prev.kind === "npm" && next.kind === "npm" && prev.cli === "pi" && next.cli === "pi") {
+      const cmp = compareSemverVersions(next.version, prev.version);
+      if (cmp <= 0) return { mode: "full", why: "pi CLI override downgraded or unchanged" };
+      delta.push(next);
+    } else if (prev.kind === "npm" && next.kind === "npm" && prev.cli === "claude" && next.cli === "claude") {
+      const cmpVer = compareSemverVersions(next.version, prev.version);
+      const cmpPkg = compareSemverVersions(next.packageVersion, prev.packageVersion);
+      const cmpSdk = compareSemverVersions(next.sdkVersion, prev.sdkVersion);
+      if (cmpVer < 0 || cmpPkg < 0 || cmpSdk < 0) return { mode: "full", why: "claude CLI override downgraded" };
+      if (cmpVer === 0 && cmpPkg === 0 && cmpSdk === 0) return { mode: "full", why: "claude CLI override unchanged" };
+      delta.push(next);
+    } else {
+      return { mode: "full", why: `${cli} CLI override shape mismatch` };
+    }
+  }
+  for (const [cli, next] of nextMap) {
+    if (!prevMap.has(cli)) delta.push(next);
+  }
+  if (delta.length === 0) return { mode: "full", why: "no CLI override was added or advanced" };
+  return { mode: "incremental", fromSnapshotId: lastGood.id, deltaOverrides: builderCliOverrides(delta) };
+};
 
 const NOT_BASE = "t3flare: the test Builder runs only a Test base build";
 
@@ -570,7 +683,7 @@ export class BaseBuild {
         this.#report();
         return this.record();
       }
-      this.#begin(inputs, current.key, reason, false);
+      this.#begin(inputs, current, reason, false);
       await this.#tick();
       return this.record();
     });
@@ -740,7 +853,7 @@ export class BaseBuild {
     const { settings, image } = inputs;
     const overrides = builderCliOverrides(settings.cliOverrides);
     const cliOverridesKey = cliOverridesSignature(overrides);
-    const key = await baseKey(
+    const { key, envKey } = await baseKeys(
       {
         imageDigest: image,
         imageSetup: settings.imageSetup,
@@ -758,6 +871,7 @@ export class BaseBuild {
     // A test has no schedule.
     return {
       key,
+      envKey,
       revision: settings.revision,
       image,
       ...(cliOverridesKey === "" ? {} : { cliOverridesKey }),
@@ -834,8 +948,12 @@ export class BaseBuild {
     }
     const build = storage.get<Build>(BUILDER_KEYS.build);
     if (isRunning(build)) {
-      // The same key under way: it goes on (a Rebuild of it included).
-      if (build.key === current.key && !current.nothingToBuild) return this.#report();
+      // The same key under way goes on, unless an explicit Rebuild interrupts an incremental build (ADR-0054 #387).
+      const keepRunning =
+        build.key === current.key &&
+        !current.nothingToBuild &&
+        !(trigger === "rebuild" && build.mode === "incremental");
+      if (keepRunning) return this.#report();
       await this.#end(build, "canceled");
     }
     if (current.nothingToBuild) return this.#report();
@@ -859,21 +977,35 @@ export class BaseBuild {
     ) {
       return this.#report();
     }
-    this.#begin(inputs, current.key, reason, trigger === "scheduled", trigger === "rebuild");
+    this.#begin(inputs, current, reason, trigger === "scheduled", trigger === "rebuild");
   }
 
-  #begin(inputs: BuilderInputs, key: string, reason: string, scheduled: boolean, forced = false): void {
+  #begin(inputs: BuilderInputs, current: Current, reason: string, scheduled: boolean, forced = false): void {
     const { storage, now, random } = this.#deps;
     const { settings, image } = inputs;
     const overrides = builderCliOverrides(settings.cliOverrides);
+    const plan = planIncrementalBase({
+      lastGood: this.#good(),
+      image,
+      envKey: current.envKey ?? "",
+      targetOverrides: overrides,
+      forced,
+      scheduled,
+      test: this.#test,
+    });
     const at = now();
     const build: Build = {
       id: hex(random(8)),
-      key,
+      key: current.key,
+      ...(current.envKey === undefined ? {} : { envKey: current.envKey }),
       image,
       reason,
       ...(scheduled ? { scheduled: true } : {}),
       ...(forced ? { forced: true } : {}),
+      mode: plan.mode,
+      ...(plan.mode === "incremental"
+        ? { incrementalFromSnapshotId: plan.fromSnapshotId, deltaOverrides: plan.deltaOverrides }
+        : {}),
       phase: "starting",
       startedAt: at,
       phaseAt: at,
@@ -887,7 +1019,14 @@ export class BaseBuild {
       ...(overrides.length === 0 ? {} : { cliOverrides: overrides }),
     };
     storage.put(BUILDER_KEYS.build, build);
-    this.#deps.log?.({ t3flare: "base-build", build: build.id, phase: "starting", reason, key: key.slice(0, 12) });
+    this.#deps.log?.({
+      t3flare: "base-build",
+      build: build.id,
+      phase: "starting",
+      mode: plan.mode,
+      reason,
+      key: current.key.slice(0, 12),
+    });
     this.#report();
   }
 
@@ -901,12 +1040,24 @@ export class BaseBuild {
   ): void {
     const { storage, now, random } = this.#deps;
     const { settings, image } = inputs;
+    const plan = planIncrementalBase({
+      lastGood: this.#good(),
+      image,
+      envKey: stagedCurrent.envKey ?? "",
+      targetOverrides: effectiveOverrides,
+      test: this.#test,
+    });
     const at = now();
     const build: Build = {
       id: hex(random(8)),
       key: stagedCurrent.key,
+      ...(stagedCurrent.envKey === undefined ? {} : { envKey: stagedCurrent.envKey }),
       image,
       reason,
+      mode: plan.mode,
+      ...(plan.mode === "incremental"
+        ? { incrementalFromSnapshotId: plan.fromSnapshotId, deltaOverrides: plan.deltaOverrides }
+        : {}),
       phase: "starting",
       startedAt: at,
       phaseAt: at,
@@ -931,6 +1082,7 @@ export class BaseBuild {
       t3flare: "base-build",
       build: build.id,
       phase: "starting",
+      mode: plan.mode,
       reason,
       key: stagedCurrent.key.slice(0, 12),
       stagedUpdateId: updateId,
@@ -1130,8 +1282,72 @@ export class BaseBuild {
     return this.#save(build, { leaseAt: this.#deps.now() });
   }
 
+  /** Records a refused incremental start from `lastGood` when `monitor()` rejects (within ~0.3 s of start). */
+  #watchStart(build: Build): void {
+    const { storage, container, now, setAlarm } = this.#deps;
+    const key = build.stagedUpdateId !== undefined ? BUILDER_KEYS.stagedBuild : BUILDER_KEYS.build;
+    container.monitor().catch((error: unknown) => {
+      const kept = storage.get<Build>(key);
+      if (kept?.id === build.id && kept.phase === "starting" && kept.mode === "incremental") {
+        storage.put(BUILDER_KEYS.refused, { build: build.id, message: errorText(error) });
+        void setAlarm(now()).catch(() => undefined);
+      }
+    });
+  }
+
+  /**
+   * Automatic once-only fallback from a failed incremental Base build to a clean Full rebuild from the Workspace image
+   * (ADR-0054 #387): destroys the incremental Container (unless a snapshot is still in flight on it) and resets the
+   * build to `mode: "full"` with `incrementalFallback: true` so it never loops infinitely.
+   */
+  async #fallbackToFull(build: Build, reason: string): Promise<void> {
+    const { container, storage, now, random, setAlarm } = this.#deps;
+    const snapshotting = this.#snapshotInFlight()?.build === build.id;
+    this.#deps.log?.({
+      t3flare: "base-build-incremental-fallback",
+      build: build.id,
+      phase: build.phase,
+      reason,
+      ...(build.stagedUpdateId === undefined ? {} : { stagedUpdateId: build.stagedUpdateId }),
+    });
+    storage.delete(BUILDER_KEYS.refused);
+    if (!snapshotting) {
+      storage.delete(BUILDER_KEYS.snapshot);
+      if (container.running()) await container.destroy().catch(() => undefined);
+    }
+    const at = now();
+    const {
+      incrementalFromSnapshotId: _from,
+      deltaOverrides: _delta,
+      setupDeadline: _deadline,
+      containerAt: _containerAt,
+      startingEpoch: _startingEpoch,
+      provingEpoch: _provingEpoch,
+      snapshot: _snapshot,
+      failure: _failure,
+      lastError: _lastError,
+      endedAt: _endedAt,
+      ...base
+    } = build;
+    const next: Build = {
+      ...base,
+      id: hex(random(8)),
+      mode: "full",
+      incrementalFallback: true,
+      phase: "starting",
+      phaseAt: at,
+      started: false,
+      provingStarted: false,
+      awaitingSnapshot: false,
+    };
+    const key = next.stagedUpdateId !== undefined ? BUILDER_KEYS.stagedBuild : BUILDER_KEYS.build;
+    storage.put(key, next);
+    if (next.stagedUpdateId === undefined) this.#report();
+    await setAlarm(snapshotting ? at + POLL_MS.snapshotting : at);
+  }
+
   async #starting(build: Build): Promise<void> {
-    const { container, now, setAlarm } = this.#deps;
+    const { container, storage, now, setAlarm } = this.#deps;
     // A canceled build's snapshot is still being taken on this Container: the new build waits for it.
     if (this.#snapshotInFlight() !== undefined) return setAlarm(now() + POLL_MS.snapshotting);
     if (build.inBudget && build.leased !== true) {
@@ -1149,24 +1365,64 @@ export class BaseBuild {
       if (build.stagedUpdateId === undefined) this.#report();
     }
     build = await this.#renewLease(build);
+    if (build.mode === "incremental") {
+      const refused = storage.get<{ readonly build: string; readonly message: string }>(BUILDER_KEYS.refused);
+      if (refused?.build === build.id) {
+        storage.delete(BUILDER_KEYS.refused);
+        return this.#fallbackToFull(build, `incremental start from Base snapshot refused: ${refused.message}`);
+      }
+      if (build.started === true && build.startingEpoch !== this.#epoch) {
+        if (!container.running())
+          return this.#fallbackToFull(build, "incremental Container was not running after Builder reset");
+        build = this.#save(build, { startingEpoch: this.#epoch });
+        this.#watchStart(build);
+      }
+    }
     // A Container a reset (or the platform) lost after its start, past a probe's time to come up: started again.
-    if (build.started === true && !container.running() && now() - (build.containerAt ?? 0) > PROBE_MS)
+    if (build.started === true && !container.running() && now() - (build.containerAt ?? 0) > PROBE_MS) {
+      if (build.mode === "incremental")
+        return this.#fallbackToFull(build, "incremental Container stopped before becoming ready");
       build = this.#save(build, { started: false });
+    }
     if (build.started !== true) {
       // The Image setup's clock starts at the Container's first start, and is kept before the start, which may throw.
       build = this.#save(build, { setupDeadline: build.setupDeadline ?? now() + build.setupMs });
       if (now() > build.setupDeadline!) return this.#fail(build, null, this.#startLimit(build));
       // A Container left from a canceled build, or from before a reset.
       if (container.running()) await container.destroy().catch(() => undefined);
-      container.start({ from: { image: build.image }, entrypoint: ["sleep", "infinity"], instance: build.instance });
-      build = this.#save(build, { started: true, containerAt: now() });
+      if (build.mode === "incremental" && build.incrementalFromSnapshotId !== undefined) {
+        storage.delete(BUILDER_KEYS.refused);
+        try {
+          container.start({
+            from: { snapshot: build.incrementalFromSnapshotId },
+            entrypoint: ["sleep", "infinity"],
+            instance: build.instance,
+          });
+        } catch (error) {
+          return this.#fallbackToFull(build, `incremental start from Base snapshot threw: ${errorText(error)}`);
+        }
+        build = this.#save(build, { started: true, containerAt: now(), startingEpoch: this.#epoch });
+        this.#watchStart(build);
+      } else {
+        container.start({ from: { image: build.image }, entrypoint: ["sleep", "infinity"], instance: build.instance });
+        build = this.#save(build, { started: true, containerAt: now() });
+      }
     }
     if (now() > build.setupDeadline!) return this.#fail(build, null, this.#startLimit(build));
     const ready = await container.exec(["true"], { timeoutMs: PROBE_MS }).then(
       (answer) => answer.exitCode === 0,
       () => false,
     );
-    if (!ready) return setAlarm(now() + POLL_MS.starting);
+    if (!ready) {
+      if (build.mode === "incremental") {
+        const refused = storage.get<{ readonly build: string; readonly message: string }>(BUILDER_KEYS.refused);
+        if (refused?.build === build.id) {
+          storage.delete(BUILDER_KEYS.refused);
+          return this.#fallbackToFull(build, `incremental start from Base snapshot refused: ${refused.message}`);
+        }
+      }
+      return setAlarm(now() + POLL_MS.starting);
+    }
     // The settings again, now that the Container is up: one that moved since the build began is a new key.
     const inputs = await this.#inputs();
     const freshSecrets = inputs.settings.variables
@@ -1177,6 +1433,12 @@ export class BaseBuild {
       // If the Workspace image moved while booting the staged Container, destroy and restart on the new image instead of
       // stamping the new image's key onto a Container booted from the old image.
       if (inputs.image !== build.image) {
+        if (build.mode === "incremental") {
+          return this.#fallbackToFull(
+            this.#save(build, { image: inputs.image, secrets: freshSecrets }),
+            "Workspace image changed while booting incremental Container",
+          );
+        }
         if (container.running()) await container.destroy().catch(() => undefined);
         const { containerAt: _oldAt, ...rest } = build;
         this.#save(rest as Build, {
@@ -1193,6 +1455,7 @@ export class BaseBuild {
       });
       build = this.#save(build, {
         key: stagedCurrent.key,
+        ...(stagedCurrent.envKey === undefined ? {} : { envKey: stagedCurrent.envKey }),
         secrets: freshSecrets,
         cliOverrides: effectiveOverrides,
         stagedRevision: inputs.settings.revision,
@@ -1201,19 +1464,55 @@ export class BaseBuild {
         ...(stagedCurrent.expiryMarginMs === undefined ? {} : { stagedExpiryMarginMs: stagedCurrent.expiryMarginMs }),
         ...(stagedCurrent.retryMs === undefined ? {} : { stagedRetryMs: stagedCurrent.retryMs }),
       });
+      if (build.mode === "incremental") {
+        const replan = planIncrementalBase({
+          lastGood: this.#good(),
+          image: inputs.image,
+          envKey: stagedCurrent.envKey ?? "",
+          targetOverrides: effectiveOverrides,
+          incrementalFallback: build.incrementalFallback,
+        });
+        if (replan.mode !== "incremental" || replan.fromSnapshotId !== build.incrementalFromSnapshotId) {
+          return this.#fallbackToFull(
+            build,
+            replan.mode === "full" ? replan.why : "lastGood changed while booting incremental Container",
+          );
+        }
+        build = this.#save(build, { deltaOverrides: replan.deltaOverrides });
+      }
     } else {
       const current = await this.#currentOf(inputs);
       if (current.key !== build.key) {
         this.#deps.storage.put(BUILDER_KEYS.current, current);
         await this.#end(build, "canceled");
-        if (!current.nothingToBuild) this.#begin(inputs, current.key, build.reason, false);
+        if (!current.nothingToBuild) this.#begin(inputs, current, build.reason, false);
         return setAlarm(now() + POLL_MS.starting);
       }
       effectiveOverrides = builderCliOverrides(inputs.settings.cliOverrides);
       build = this.#save(build, {
+        ...(current.envKey === undefined ? {} : { envKey: current.envKey }),
         secrets: freshSecrets,
         ...(effectiveOverrides.length === 0 ? {} : { cliOverrides: effectiveOverrides }),
       });
+      if (build.mode === "incremental") {
+        const replan = planIncrementalBase({
+          lastGood: this.#good(),
+          image: inputs.image,
+          envKey: current.envKey ?? "",
+          targetOverrides: effectiveOverrides,
+          forced: build.forced,
+          scheduled: build.scheduled,
+          test: this.#test,
+          incrementalFallback: build.incrementalFallback,
+        });
+        if (replan.mode !== "incremental" || replan.fromSnapshotId !== build.incrementalFromSnapshotId) {
+          return this.#fallbackToFull(
+            build,
+            replan.mode === "full" ? replan.why : "lastGood changed while booting incremental Container",
+          );
+        }
+        build = this.#save(build, { deltaOverrides: replan.deltaOverrides });
+      }
     }
     const { settings } = inputs;
     const write = async (path: string, text: string) => {
@@ -1223,28 +1522,41 @@ export class BaseBuild {
       });
       if (answer.exitCode !== 0) throw new Error(`writing ${path} exited ${String(answer.exitCode)}`);
     };
-    await write(BUILDER_FILES.cliInstall, cliInstallScript(effectiveOverrides));
-    await write(BUILDER_FILES.setup, settings.imageSetup);
-    await write(BUILDER_FILES.mise, settings.globalMiseConfig);
-    await write(BUILDER_FILES.laydown, LAYDOWN_SCRIPT);
-    await write(BUILDER_FILES.run, RUN_SCRIPT);
-    const mise = await sha256Hex(settings.globalMiseConfig);
-    // Every Variable, then COMMAND_ENV, then HOME=/root (ADR-0047's preamble): what a Container's commands get.
-    const env = { ...variableEnv(settings.variables), ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
-    // The lay-down's install has the Container start's time limit (`globalMiseInstallMinutes`), which is not part of the
-    // Base key: a changed limit builds nothing again.
-    const args = globalMiseArgs({
-      revision: settings.revision,
-      sha256: mise,
-      source: "environment",
-      mode: "lay-down",
-      minutes: settings.globalMiseInstallMinutes,
-    });
-    const launched = await container.exec(["bash", "-c", LAUNCH_SCRIPT, "t3flare-builder", ...args], {
-      env,
-      timeoutMs: PROBE_MS,
-    });
-    if (launched.exitCode !== 0) throw new Error(`the run's launch exited ${String(launched.exitCode)}`);
+    if (build.mode === "incremental") {
+      const delta = build.deltaOverrides ?? [];
+      if (delta.length === 0) return this.#fallbackToFull(build, "incremental build has empty CLI delta");
+      await write(BUILDER_FILES.cliInstall, cliInstallScript(delta));
+      await write(BUILDER_FILES.run, INCREMENTAL_RUN_SCRIPT);
+      const env = { ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
+      const launched = await container.exec(["bash", "-c", LAUNCH_SCRIPT, "t3flare-builder"], {
+        env,
+        timeoutMs: PROBE_MS,
+      });
+      if (launched.exitCode !== 0) throw new Error(`the run's launch exited ${String(launched.exitCode)}`);
+    } else {
+      await write(BUILDER_FILES.cliInstall, cliInstallScript(effectiveOverrides));
+      await write(BUILDER_FILES.setup, settings.imageSetup);
+      await write(BUILDER_FILES.mise, settings.globalMiseConfig);
+      await write(BUILDER_FILES.laydown, LAYDOWN_SCRIPT);
+      await write(BUILDER_FILES.run, RUN_SCRIPT);
+      const mise = await sha256Hex(settings.globalMiseConfig);
+      // Every Variable, then COMMAND_ENV, then HOME=/root (ADR-0047's preamble): what a Container's commands get.
+      const env = { ...variableEnv(settings.variables), ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
+      // The lay-down's install has the Container start's time limit (`globalMiseInstallMinutes`), which is not part of the
+      // Base key: a changed limit builds nothing again.
+      const args = globalMiseArgs({
+        revision: settings.revision,
+        sha256: mise,
+        source: "environment",
+        mode: "lay-down",
+        minutes: settings.globalMiseInstallMinutes,
+      });
+      const launched = await container.exec(["bash", "-c", LAUNCH_SCRIPT, "t3flare-builder", ...args], {
+        env,
+        timeoutMs: PROBE_MS,
+      });
+      if (launched.exitCode !== 0) throw new Error(`the run's launch exited ${String(launched.exitCode)}`);
+    }
     this.#phase(build, "running");
     await setAlarm(now() + POLL_MS.running);
   }
@@ -1444,6 +1756,11 @@ export class BaseBuild {
   }
 
   async #fail(build: Build, exitCode: number | null, message: string, change: Partial<Build> = {}): Promise<void> {
+    // Automatic once-only fallback: any failure during an incremental build destroys the Container and retries once as
+    // a clean Full rebuild from the Workspace image before failing the build (ADR-0054 #387).
+    if (build.mode === "incremental" && build.incrementalFallback !== true) {
+      return this.#fallbackToFull(build, `${build.phase}: ${message}`);
+    }
     const { container, storage, now } = this.#deps;
     let output = "";
     // The secrets are cleared only once a build is over; a build that has none of them kept shows no output at all.

@@ -36,12 +36,16 @@ const utf8 = new TextEncoder();
 export const sha256Hex = async (text: string): Promise<string> =>
   hex(await crypto.subtle.digest("SHA-256", utf8.encode(text)));
 
-/** The key of `inputs`: a SHA-256 in hex. `secretKey` is the Builder's own random HMAC key. */
-export const baseKey = async (
+/**
+ * Computes both the full Base snapshot key (`key`) and the non-CLI environment fingerprint (`envKey`: format,
+ * Workspace image digest, Image setup, Global mise config, and Variables — everything except `cliOverrides`).
+ * `secretKey` is the Builder's own random HMAC key.
+ */
+export const baseKeys = async (
   inputs: BaseKeyInputs,
   secretKey: Uint8Array,
   format: number = BUILDER_FORMAT,
-): Promise<string> => {
+): Promise<{ readonly key: string; readonly envKey: string }> => {
   const hmac = await crypto.subtle.importKey("raw", secretKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   // Sorted by name: their order reaches no command (each is one variable of the environment).
   const variables = await Promise.all(
@@ -56,10 +60,29 @@ export const baseKey = async (
           ] as const,
       ),
   );
+  const envKey = await sha256Hex(
+    JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables]),
+  );
   const overrides = builderCliOverrides(inputs.cliOverrides);
-  const canonical =
+  const key =
     overrides.length === 0
-      ? JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables])
-      : JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables, overrides]);
-  return sha256Hex(canonical);
+      ? envKey
+      : await sha256Hex(
+          JSON.stringify([
+            format,
+            inputs.imageDigest,
+            inputs.imageSetup,
+            inputs.globalMiseConfig,
+            variables,
+            overrides,
+          ]),
+        );
+  return { key, envKey };
 };
+
+/** The key of `inputs`: a SHA-256 in hex. `secretKey` is the Builder's own random HMAC key. */
+export const baseKey = async (
+  inputs: BaseKeyInputs,
+  secretKey: Uint8Array,
+  format: number = BUILDER_FORMAT,
+): Promise<string> => (await baseKeys(inputs, secretKey, format)).key;

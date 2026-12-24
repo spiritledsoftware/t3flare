@@ -518,6 +518,27 @@ echo "$code" > "$dir/exit.tmp" && mv "$dir/exit.tmp" ${JSON.stringify(files.exit
 /** The production run script (`BUILDER_FILES.run`). */
 export const RUN_SCRIPT = runScript();
 
+/**
+ * Incremental run script for CLI-only updates layered onto `lastGood` (ADR-0054 #387): runs ONLY
+ * `BUILDER_FILES.cliInstall` for the delta CLI overrides, skipping Global mise lay-down and Image setup completely,
+ * and writes its exit code atomically.
+ */
+export const incrementalRunScript = (dir = BUILDER_DIR): string => {
+  const files = builderFiles(dir);
+  return `set -u
+dir=${JSON.stringify(dir)}
+echo "cli-install" > ${JSON.stringify(files.stage)}
+echo "t3flare: installing CLI override delta (incremental Base build)"
+bash ${JSON.stringify(files.cliInstall)}
+code=$?
+echo "t3flare: CLI override delta install exited $code"
+echo "$code" > "$dir/exit.tmp" && mv "$dir/exit.tmp" ${JSON.stringify(files.exit)}
+`;
+};
+
+/** The production incremental run script (`BUILDER_FILES.run` in incremental mode). */
+export const INCREMENTAL_RUN_SCRIPT = incrementalRunScript();
+
 /** Writes stdin to the file `$1` under the work directory (made first). */
 export const WRITE_SCRIPT = `mkdir -p ${BUILDER_DIR} && cat > "$1"`;
 
