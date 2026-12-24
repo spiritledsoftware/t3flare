@@ -196,6 +196,26 @@ const markRedirectUrisAppliedPostDeploy = async (): Promise<void> => {
   }
 };
 
+/** Runs `pnpm run prepare:web` asynchronously, forwarding stdout and stderr directly. */
+const prepareWeb = (appVersion: string): Promise<number> =>
+  new Promise((resolve) => {
+    const child = spawn("pnpm", ["run", "prepare:web"], {
+      cwd: here,
+      stdio: "inherit",
+      env: { ...process.env, APP_VERSION: appVersion },
+    });
+    child.on("error", (error) => {
+      console.error(`t3flare: could not run prepare:web: ${error.message}`);
+      resolve(1);
+    });
+    child.on("close", (code, signal) => {
+      if (code === null && signal !== null) {
+        console.error(`t3flare: prepare:web was stopped by ${signal}`);
+      }
+      resolve(code ?? 1);
+    });
+  });
+
 /** Runs alchemy, streaming its output live (it prints no secrets) while keeping a copy for the retry decision. */
 const alchemy = (args: Array<string>, env: Record<string, string>) =>
   new Promise<{ status: number; output: string }>((resolve) => {
@@ -279,16 +299,31 @@ switch (command) {
       );
       process.exit(2);
     }
-    if (rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"))) {
-      const web = spawnSync("pnpm", ["run", "prepare:web"], {
-        cwd: here,
-        stdio: "inherit",
-        env: { ...process.env, APP_VERSION: serverVersion.version },
-      });
-      if (web.status !== 0) process.exit(web.status ?? 1);
+    const needsWeb = rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"));
+    const [webStatus, workerResult, agentsResult] = await Promise.all([
+      needsWeb ? prepareWeb(serverVersion.version) : Promise.resolve(0),
+      buildWorker({ track }).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+      buildAgentsWorker().then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
+    if (!workerResult.ok) {
+      console.error(
+        `t3flare: environment Worker build failed: ${workerResult.error instanceof Error ? workerResult.error.message : String(workerResult.error)}`,
+      );
     }
-    await buildWorker({ track });
-    await buildAgentsWorker();
+    if (!agentsResult.ok) {
+      console.error(
+        `t3flare: agents Worker build failed: ${agentsResult.error instanceof Error ? agentsResult.error.message : String(agentsResult.error)}`,
+      );
+    }
+    if (webStatus !== 0 || !workerResult.ok || !agentsResult.ok) {
+      process.exit(webStatus !== 0 ? webStatus : 1);
+    }
     fs.rmSync(redirectUrisHandoffFile(stage), { force: true });
     const env = { ...stageSecrets(), ...plan.alchemyEnv };
     const attempt = await alchemy(["deploy"], env);
