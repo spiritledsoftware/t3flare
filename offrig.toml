@@ -1,0 +1,33 @@
+# offrig's Environment for this repository, for heavy Runs offloaded from a shared workstation (`pnpm run check` above
+# all). Personal Rig selection and local overrides belong in gitignored `offrig.local.toml`.
+# The toolchain is mise.toml's (node, pnpm, vp), which offrig installs in the base snapshot; the curated image's git and
+# build tools cover the rest, so `[env]` needs nothing.
+
+[deps]
+# The workspace file is here too: it carries the catalog, overrides and dependency patches, so an install can change
+# without the lock moving.
+lockfiles = ["pnpm-lock.yaml", "pnpm-workspace.yaml"]
+# AGENTS.md's install, with CI set as a GitHub runner has it: the root `prepare` then skips `effect-tsgo patch`, as it
+# does before CI's required `check`.
+command = "CI=1 pnpm install --frozen-lockfile"
+
+[sync]
+# Build outputs stay in the Sandbox. `node_modules` and `.wrangler` are built in, and what git ignores (`.alchemy/`,
+# `.evidence/`) is never synced either way.
+remote_only = ["dist"]
+
+[resources]
+# `pnpm run check` starts up to sixteen tasks at once (scripts/check.ts), twelve of them Vitest runs at two workers each.
+cpu = 8
+memory_mib = 16384
+# `node_modules` alone is about 3 GB, beside the pnpm store and the typecheck and test caches.
+disk_mib = 20480
+
+[run]
+# Docker stays off: the Docker-backed tests skip when their images are not local (ci.yml pulls them), as they do on a
+# workstation without them.
+docker = "off"
+
+[run.env]
+# As on GitHub Actions, so an offloaded `pnpm run check` runs as CI's required `check` does.
+CI = "1"

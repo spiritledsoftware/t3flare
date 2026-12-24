@@ -12,3 +12,5 @@ apps/environment/test/docker/.work-*
 # mise (lockfile on by default) writes these per machine; mise.toml is generated from t3's pins, so a lock would go stale on each bump.
 /mise.lock
 /.mise/
+# offrig's per-machine overrides (Rig selection, local secret resolvers); offrig.toml is shared.
+offrig.local.toml
