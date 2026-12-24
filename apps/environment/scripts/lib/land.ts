@@ -415,6 +415,8 @@ export interface ProposedBranch {
 
 export interface T3PlanInput {
   readonly event: "schedule" | "workflow_dispatch";
+  /** Pre-proving poll dispatched by the Environment Worker's Cron Trigger (`poll: true` on `workflow_dispatch`, #388). */
+  readonly poll?: boolean | undefined;
   /** The dispatch's `tag` and `land` inputs. */
   readonly tag?: string | undefined;
   readonly land: boolean;
@@ -425,7 +427,7 @@ export interface T3PlanInput {
   readonly mainTag?: string | undefined;
   /** `bump/<tag>` of the tag the run is about, when it exists. */
   readonly branch?: ProposedBranch | undefined;
-  /** Hourly: the commit of main this run would test, and the newest earlier hourly attempts, newest first. */
+  /** Pre-proving poll: the commit of main this run would test, and the newest earlier poll attempts, newest first. */
   readonly mainSha?: string | undefined;
   readonly attempts?: ReadonlyArray<BumpAttempt | undefined> | undefined;
 }
@@ -513,15 +515,17 @@ const atOrAbove = (tag: string | undefined, target: string) =>
 
 /**
  * What a `bump.yml` run does, decided by a trusted job before any upstream code runs (review F1, F2, A1):
- * - hourly: skip when main's pin is at or above the newest tag on the Deployment's t3 track (a Deployment that switched
- *   to stable waits for the first stable past its nightly pin), or that tag is already proposed (`gate === "full"`);
- *   else bump it (an in-app Update with `gate === "update"` does not open a PR, so hourly still proposes it if held).
+ * - poll (`poll: true` on `workflow_dispatch`, or legacy `schedule`): skip when main's pin is at or above the newest
+ *   tag on the Deployment's t3 track (a Deployment that switched to stable waits for the first stable past its nightly
+ *   pin), that tag is already proposed (`gate === "full"`), or its two newest attempts failed deterministically on this
+ *   main; else bump it (an in-app Update with `gate === "update"` does not open a PR, so poll still proposes it if held).
  * - an Update (`land`): land when main already pins it (land.yml then only deploys) or a branch the trusted publish job
  *   proved (either gate) sits one commit on main; else bump it first.
  * - anything else (by hand): bump.
  */
 export const planT3 = (input: T3PlanInput): T3Plan | string => {
-  if (input.event === "schedule") {
+  if (input.poll === true && input.land) return "a poll run may not land";
+  if (input.event === "schedule" || input.poll === true) {
     const newest = input.newest;
     if (newest === undefined) return { mode: "skip", tag: "", reason: `no tag on the ${input.track} track` };
     if (atOrAbove(input.mainTag, newest))

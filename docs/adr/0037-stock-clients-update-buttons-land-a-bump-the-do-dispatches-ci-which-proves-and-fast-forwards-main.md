@@ -258,3 +258,26 @@ Refines §5's `t3LockRefusal` rules for `pnpm@12.26.0` (which `t3code` `v0.1.15`
   `t3LockRefusal` allows `optional: true` (when reached only via optional edges) and declared `peerDependencies`
   resolved to an already-known version of the same package (e.g. t3flare's `typescript@5.9.3` instead of t3's
   `6.0.3`). Existing `base` snapshots keep their original `optional` flag and cannot switch unmoved peers.
+
+## Refinement (#388, 2026-12-24): Worker Cron Trigger + Git Protocol v2 `ls-refs` replaces `bump.yml`'s hourly schedule
+
+Refines §8 (Pre-proving): instead of waking a GitHub Actions runner every hour via `bump.yml`'s `on: schedule`, the
+deployed `Environment` Worker runs an hourly Cloudflare Cron Trigger (`17 * * * *`, attached in `alchemy.run.ts` only
+when `T3FLARE_UPDATE_REPO` is set, so throwaway and laptop stages run no cron):
+
+- **Tag polling (`apps/environment/src/updates/tagPoll.ts`):** `worker.ts`'s `scheduled()` handler reads the stamped
+  `__T3FLARE_BUILD__` (`serverVersion`, `t3Track`, `commit`) and `T3FLARE_UPDATE_REPO`, then queries
+  `https://github.com/pingdotgg/t3code.git/git-upload-pack` with Git Protocol v2 `ls-refs` (`peel`,
+  `ref-prefix refs/tags/v` — ~119 KB vs 3.85 MB for `/info/refs`, zero GitHub API rate limit). Whenever
+  `T3FLARE_UPDATE_REPO` is unset or `newestOnTrack <= serverVersion`, the Worker short-circuits with zero
+  `EnvironmentDO` wakeups.
+- **DO dedup and `poll` dispatch:** only when `newestOnTrack > serverVersion` does the Worker invoke
+  `EnvironmentDO.pollBump(tag, buildCommit)`, which checks and updates a DO KV dedup record keyed by
+  `(tag, buildCommit)` (capped at 2 attempts, matching `DETERMINISTIC_FAILURES_TO_STOP`) and dispatches `bump.yml` via
+  `workflow_dispatch` with `{ poll: "true", land: "false", gate: "full" }` using existing
+  `UPDATE_DISPATCH_GITHUB_PERMISSIONS` (no new GitHub App permissions, and without booting t3's runtime).
+- **`bump.yml` `poll` mode:** `bump.yml` drops `on: schedule` and adds a `poll` boolean `workflow_dispatch` input
+  (default `false`), keeping `run-name` as `"t3 bump"` when `update_id` is empty. `planT3` enforces the pre-proving
+  guards (`atOrAbove`, `branch.gate === "full"`, `DETERMINISTIC_FAILURES_TO_STOP`) on `poll: true` runs while keeping
+  manual `workflow_dispatch` (`poll: false`) unchanged, and `recentBumpReports` queries `event=workflow_dispatch`
+  filtered to runs titled `"t3 bump"` (excluding `"Update <id>"`).

@@ -99,6 +99,7 @@ import { previewStore } from "./preview/store.ts";
 import { limitStore, limitWiring } from "./usage/limits.ts";
 import { acceptUsage, usageStore } from "./usage/records.ts";
 import { environmentUpdates, updateActionsClient } from "./updates/environment.ts";
+import { dispatchPollBump, type PollBumpResult } from "./updates/tagPoll.ts";
 
 /** SPI-1163: the model the text-generation setting was last pointed at as its default. */
 const SEEDED_TEXT_MODEL_KEY = "t3flare:text-generation-default";
@@ -943,6 +944,25 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    */
   async settingsMcp(request: Request, caller: AccessCaller): Promise<Response> {
     return this.#handleSettingsMcp(request, caller);
+  }
+
+  /**
+   * Hourly tag-poller RPC from the Worker's `scheduled()` handler (ADR-0037 §8, #388). Called only when a newer t3 tag
+   * exists on the Deployment's track; deduplicates dispatches per `(tag, buildCommit)` in DO KV and dispatches
+   * `bump.yml` with `poll: "true"`. Never boots t3.
+   */
+  async pollBump(tag: string, buildCommit: string): Promise<PollBumpResult> {
+    return dispatchPollBump({
+      tag,
+      buildCommit,
+      store: this.ctx.storage.kv,
+      actions: updateActionsClient({
+        target: this.env.T3FLARE_UPDATE_REPO,
+        github: () => this.github,
+        timeoutMs: () => this.#outsideRequestMs(),
+      }),
+      now: () => Date.now(),
+    });
   }
 
   /**

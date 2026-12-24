@@ -6,7 +6,7 @@
 // or a workflow input is validated against `apps/environment/src/updates/pins.ts`'s patterns before it is used. Outputs
 // go to $GITHUB_OUTPUT as `name=value` lines. A pin travels as one string (`t3:<tag>`, `cli:<cli>:<version>`).
 //
-//   plan-t3 --event <e> [--tag <t>] [--land true]                     bump.yml: skip, bump or land (mode, tag, pin, sha)
+//   plan-t3 --event <e> [--poll true] [--tag <t>] [--land true]        bump.yml: skip, bump or land (mode, tag, pin, sha)
 //   check-proposal --kind t3|cli --dir <artifact dir> (--gate <g> [--tag <t>] | --cli <c> [--running <v>])
 //                       no token: the report read and the bundled commit checked (changed, pin, sha, gate, call_land;
 //                       and for the PR's body: unclassified, t3_type_errors, fingerprint)
@@ -110,13 +110,15 @@ switch (command) {
   case "plan-t3": {
     const event = option("event");
     if (event !== "schedule" && event !== "workflow_dispatch") fail(`not an event this plans: ${String(event)}`);
+    const poll = option("poll") === "true";
+    const isPoll = event === "schedule" || poll;
     const track = trackSetting();
     const tags = t3TagsOf(submoduleUrl());
     const newest = newestOnTrack([...tags.keys()], track);
     const mainTag = tagOfGitlink("HEAD", tags, track);
     const tagInput = option("tag") || undefined;
     if (tagInput !== undefined && !T3_TAG.test(tagInput)) fail(`not a t3 release tag: ${JSON.stringify(tagInput)}`);
-    const target = event === "schedule" ? newest : tagInput;
+    const target = isPoll ? newest : tagInput;
     let branch;
     const tip = target === undefined ? undefined : branchTipOf(`bump/${target}`);
     if (target !== undefined && tip !== undefined && COMMIT.test(tip)) {
@@ -129,10 +131,10 @@ switch (command) {
         commits: Number(git(["rev-list", "--count", `HEAD..${tip}`], root).out || "0"),
       };
     }
-    // Hourly: the newest earlier attempts, so a failure nothing has changed since is not run again every hour. A read
+    // Pre-proving poll: the newest earlier attempts, so a failure nothing has changed since is not run again. A read
     // that fails only means the run goes ahead.
     let attempts;
-    if (event === "schedule") {
+    if (isPoll) {
       try {
         attempts = (await recentBumpReports(DETERMINISTIC_FAILURES_TO_STOP)).map((text) =>
           text === undefined ? undefined : bumpAttemptOf(text),
@@ -145,6 +147,7 @@ switch (command) {
     const plan = planT3({
       track,
       event: event as "schedule" | "workflow_dispatch",
+      poll,
       tag: tagInput,
       land: option("land") === "true",
       newest,

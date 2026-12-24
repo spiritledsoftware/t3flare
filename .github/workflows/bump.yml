@@ -7,14 +7,15 @@ name: t3 bump
 # runs here; `deploy-prod.yml` runs `pnpm run check` and its read-only smoke check after `land.yml` fast-forwards `main`.
 #
 # Three kinds of run, each named by `run-name` (the Environment DO finds an Update's run by it, ADR-0037):
-#   t3 bump           hourly: the newest tag on the track, unless main pins it (or a newer release: a Deployment that
-#                     switched to stable waits for a stable past its nightly pin) or it is already proposed, as a pull
-#                     request (PR-only; a newer proposal closes the older ones). Also skipped when its two newest hourly
-#                     attempts failed the move, the lock check or the check on this same commit of main.
+#   t3 bump           poll (`poll: true`, dispatched by the Environment Worker's hourly Cron Trigger when a newer tag is
+#                     on the track, #388): the newest tag on the track, unless main pins it (or a newer release: a
+#                     Deployment that switched to stable waits for a stable past its nightly pin) or it is already
+#                     proposed, as a pull request (PR-only; a newer proposal closes the older ones). Also skipped when
+#                     its two newest attempts failed the move, the lock check or the check on this same commit of main.
 #   Update <id>       a stock client's server Update (the Environment DO dispatches it with `tag`, `land: true`,
 #                     `gate: update` and `update_id`): relock + check, then land.yml. A tag main already pins only
 #                     deploys (a retry of a land whose deploy failed); a proven `bump/<tag>` on top of main lands as is.
-#   (by hand)         `tag`, `force`, `dry_run` as before.
+#   (by hand)         `tag`, `force`, `dry_run` as before (`poll: false`).
 #
 # Trust (review F1, B1, B4): only the `bump` job runs upstream and dependency code; its token reads contents and nothing
 # else, it holds no secrets, and it saves no dependency cache. It hands the commit to the trusted jobs as an artifact (a
@@ -32,11 +33,12 @@ name: t3 bump
 run-name: ${{ inputs.update_id && format('Update {0}', inputs.update_id) || 't3 bump' }}
 
 on:
-  schedule:
-    # Hourly (ADR-0037, pre-proving): a new tag on the track is checked and proposed within the hour, so an Update to it only lands.
-    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
+      poll:
+        description: "Pre-proving poll dispatched by the Environment Worker Cron Trigger (skips when pinned, proposed, or deterministically failing)"
+        type: boolean
+        default: false
       tag:
         description: "A t3code tag to pin instead of the newest on the t3 track"
         required: false
@@ -93,10 +95,11 @@ jobs:
           node-version-file: package.json
       - name: Plan
         id: plan
-        run: node scripts/updates-ci.ts plan-t3 --event "$EVENT" --tag "$TAG" --land "$LAND"
+        run: node scripts/updates-ci.ts plan-t3 --event "$EVENT" --poll "$POLL" --tag "$TAG" --land "$LAND"
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          POLL: ${{ inputs.poll }}
           TAG: ${{ inputs.tag }}
           LAND: ${{ inputs.land }}
           T3FLARE_T3_TRACK: ${{ vars.T3FLARE_T3_TRACK }}

@@ -410,6 +410,9 @@ export default Alchemy.Stack(
       // old build. The Environment adopts new code at once, as a restart does (ADR-0004): clients reconnect, and running
       // turns continue from their Sessions. The agents Worker keeps the default: its Sessions finish in-flight work first.
       codeUpdateStrategy: { mode: "immediate" },
+      // Hourly t3code tag poller (ADR-0037 §8, #388): enabled only when an update target is configured (prod);
+      // throwaway and laptop stages without T3FLARE_UPDATE_REPO run no Cron Trigger.
+      crons: updateRepo !== undefined ? ["17 * * * *"] : [],
       // A stage with a domain is served there only (no workers.dev URL, no version preview URLs).
       ...(domain === "" ? {} : { domain, workersDev: false }),
       env: {

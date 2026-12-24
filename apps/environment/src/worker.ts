@@ -12,6 +12,18 @@ import {
   SETTINGS_PROTECTED_RESOURCE_PATH,
   settingsProtectedResourceMetadata,
 } from "./settings/endpointLayout.ts";
+import { type PollBumpResult, runScheduledTagPoll } from "./updates/tagPoll.ts";
+
+/** Declared by the build (build.ts `define`): stamped Server version, t3 track, and commit for the hourly tag poller. */
+declare const __T3FLARE_BUILD__:
+  | {
+      readonly t3?: string;
+      readonly serverVersion?: string;
+      readonly t3Track?: string;
+      readonly commit?: string;
+      readonly builtAt?: string;
+    }
+  | undefined;
 
 export { EnvironmentDO } from "./environmentDO.ts";
 // G11 (ADR-0031): Browser Run's `outboundByHost` target for the Container preview hosts; no public route reaches it.
@@ -23,6 +35,7 @@ export interface Env extends EnvironmentEnv {
       fetch(request: Request): Promise<Response>;
       harness(request: Request, caller: AccessCaller): Promise<Response>;
       settingsMcp(request: Request, caller: AccessCaller): Promise<Response>;
+      pollBump(tag: string, buildCommit: string): Promise<PollBumpResult>;
     };
   };
   readonly ASSETS: { fetch(request: Request): Promise<Response> };
@@ -160,5 +173,21 @@ export default {
     }
     if (isServerPath(url.pathname)) return env.ENVIRONMENT.getByName(ENVIRONMENT_NAME).fetch(request);
     return env.ASSETS.fetch(request);
+  },
+
+  async scheduled(_controller: { readonly cron?: string; readonly scheduledTime?: number }, env: Env): Promise<void> {
+    try {
+      const outcome = await runScheduledTagPoll(env, {
+        build: typeof __T3FLARE_BUILD__ === "undefined" ? undefined : __T3FLARE_BUILD__,
+        environmentName: ENVIRONMENT_NAME,
+      });
+      if (outcome.outcome === "do-invoked") {
+        console.log(JSON.stringify({ t3flare: "tag-poll", ...outcome.result }));
+      }
+    } catch (error) {
+      console.error(
+        JSON.stringify({ t3flare: "tag-poll-failed", error: error instanceof Error ? error.message : String(error) }),
+      );
+    }
   },
 };

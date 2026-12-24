@@ -3,9 +3,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  DETERMINISTIC_FAILURES_TO_STOP,
   landBindingRefusal,
   landRefusal,
   lockProvenance,
+  planT3,
   t3LockRefusal,
   t3ManifestRefusal,
   type LandFacts,
@@ -302,5 +304,101 @@ describe("land.yml proven-commit binding (B1)", () => {
     );
     expect(landBindingRefusal({ branch, sha, tip: undefined, proof: { gate: "full" } })).toMatch(/is at nothing/);
     expect(landBindingRefusal({ branch, sha, tip: sha, proof: undefined })).toMatch(/proof was not read/);
+  });
+});
+
+describe("planT3 poll vs manual workflow_dispatch guards (#388)", () => {
+  const mainSha = "a".repeat(40);
+  const newest = "v0.1.16";
+
+  it("enforces pre-proving guards on poll: true runs and refuses poll + land", () => {
+    expect(
+      planT3({ event: "workflow_dispatch", poll: true, land: true, track: "stable", newest, mainTag: "v0.1.15" }),
+    ).toMatch(/may not land/);
+
+    // Already at or above newest -> skip.
+    expect(
+      planT3({ event: "workflow_dispatch", poll: true, land: false, track: "stable", newest, mainTag: "v0.1.16" }),
+    ).toMatchObject({ mode: "skip", tag: newest });
+    expect(
+      planT3({
+        event: "workflow_dispatch",
+        poll: true,
+        land: false,
+        track: "stable",
+        newest: "v0.1.15",
+        mainTag: "v0.1.16-nightly.20261224.1",
+      }),
+    ).toMatchObject({ mode: "skip", tag: "v0.1.15" });
+
+    // Already proposed via full gate -> skip; update gate alone still proposes a PR.
+    expect(
+      planT3({
+        event: "workflow_dispatch",
+        poll: true,
+        land: false,
+        track: "stable",
+        newest,
+        mainTag: "v0.1.15",
+        branch: { gate: "full", mainIsAncestor: true, commits: 1 },
+      }),
+    ).toMatchObject({ mode: "skip", tag: newest });
+    expect(
+      planT3({
+        event: "workflow_dispatch",
+        poll: true,
+        land: false,
+        track: "stable",
+        newest,
+        mainTag: "v0.1.15",
+        branch: { gate: "update", mainIsAncestor: true, commits: 1 },
+      }),
+    ).toMatchObject({ mode: "bump", tag: newest });
+
+    // 2 deterministic failures on the same mainSha -> skip; a new mainSha retries.
+    const deterministicFailures = Array.from({ length: DETERMINISTIC_FAILURES_TO_STOP }, () => ({
+      base: mainSha,
+      to: newest,
+      failed: "check" as const,
+    }));
+    expect(
+      planT3({
+        event: "workflow_dispatch",
+        poll: true,
+        land: false,
+        track: "stable",
+        newest,
+        mainTag: "v0.1.15",
+        mainSha,
+        attempts: deterministicFailures,
+      }),
+    ).toMatchObject({ mode: "skip", tag: newest });
+    expect(
+      planT3({
+        event: "workflow_dispatch",
+        poll: true,
+        land: false,
+        track: "stable",
+        newest,
+        mainTag: "v0.1.15",
+        mainSha: "b".repeat(40),
+        attempts: deterministicFailures,
+      }),
+    ).toMatchObject({ mode: "bump", tag: newest });
+  });
+
+  it("keeps manual workflow_dispatch (poll: false) bypassing pre-proving guards", () => {
+    expect(
+      planT3({
+        event: "workflow_dispatch",
+        poll: false,
+        land: false,
+        track: "stable",
+        tag: "v0.1.16",
+        newest: "v0.1.16",
+        mainTag: "v0.1.16",
+        branch: { gate: "full", mainIsAncestor: true, commits: 1 },
+      }),
+    ).toEqual({ mode: "bump", tag: "v0.1.16", reason: "a bump by hand" });
   });
 });
