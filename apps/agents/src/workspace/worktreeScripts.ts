@@ -51,6 +51,7 @@ export const worktreeBundleScript = (input: {
 }): string => {
   const bundle = shellWord(input.bundle);
   const extras = (input.extraRefs ?? []).filter(isFullRefName);
+  const configPattern = shellWord(`^branch\\.${input.ref.replace(/[.[\\*^$+?(){}|]/g, "\\$&")}\\.`);
   return [
     "set -u",
     'tmp_ref=""',
@@ -59,26 +60,30 @@ export const worktreeBundleScript = (input: {
     "trap 'cleanup; exit 130' INT",
     "trap 'cleanup; exit 143' TERM",
     `ref=${shellWord(input.ref)}`,
-    `commit=$(git rev-parse --verify --quiet "$ref^{commit}") || { echo "fatal: invalid reference: $ref" >&2; exit 128; }`,
+    `commit=$(git rev-parse --verify --quiet "$ref^{commit}") || { printf 'fatal: invalid reference: %s\\n' "$ref" >&2; exit 128; }`,
     `mkdir -p "$(dirname ${bundle})" && rm -f ${bundle}`,
     `tips=${shellWord(input.tips.filter(isObjectId).join(" "))}`,
-    "exclude=()",
-    `for tip in $tips; do git cat-file -e "$tip^{commit}" 2>/dev/null && exclude+=("^$tip"); done`,
+    'exclude=""',
+    `for tip in $tips; do git cat-file -e "$tip^{commit}" 2>/dev/null && exclude="$exclude ^$tip"; done`,
     `is_branch=0; git show-ref --verify --quiet "refs/heads/$ref" && is_branch=1`,
     `have=0; for tip in $tips; do git merge-base --is-ancestor "$commit" "$tip" 2>/dev/null && have=1 && break; done`,
-    "refs=()",
-    `if [ $have = 0 ]; then`,
-    `  if [ $is_branch = 1 ]; then refs+=("refs/heads/$ref");`,
-    `  else tmp_ref="refs/t3flare/wt-seed-$$"; git update-ref "$tmp_ref" "$commit" || exit 128; refs+=("$tmp_ref"); fi`,
+    "set --",
+    `if [ "$have" = 0 ]; then`,
+    `  if [ "$is_branch" = 1 ]; then set -- "refs/heads/$ref";`,
+    `  else tmp_ref="refs/t3flare/wt-seed-$$"; git update-ref "$tmp_ref" "$commit" || exit 128; set -- "$tmp_ref"; fi`,
     `fi`,
     ...extras.map(
       (extra) =>
-        `git rev-parse --verify --quiet ${shellWord(`${extra}^{commit}`)} >/dev/null && refs+=(${shellWord(extra)})`,
+        `git rev-parse --verify --quiet ${shellWord(`${extra}^{commit}`)} >/dev/null && set -- "$@" ${shellWord(extra)}`,
     ),
-    `if [ \${#refs[@]} -gt 0 ]; then git bundle create --quiet ${bundle} "\${refs[@]}" \${exclude[@]+"\${exclude[@]}"} 2>/dev/null || git bundle create --quiet ${bundle} "\${refs[@]}" >&2 || exit 128; fi`,
+    `if [ $# -gt 0 ]; then`,
+    `  if [ -z "$exclude" ] || ! git bundle create --quiet ${bundle} "$@" $exclude 2>/dev/null; then`,
+    `    git bundle create --quiet ${bundle} "$@" >&2 || exit 128`,
+    `  fi`,
+    `fi`,
     `echo "COMMIT $commit"`,
     `[ -f ${bundle} ] && echo "BUNDLE"`,
-    `if [ $is_branch = 1 ]; then git config --get-regexp "^branch\\.$(printf '%s' "$ref" | sed 's/[.[\\*^$]/\\\\&/g')\\." | sed 's/^/CONFIG /'; fi`,
+    `if [ "$is_branch" = 1 ]; then git config --get-regexp ${configPattern} | sed 's/^/CONFIG /'; fi`,
     "exit 0",
   ].join("\n");
 };
@@ -213,8 +218,7 @@ export const carryInScript = (input: {
   readonly dir: string;
   readonly carried: ReadonlyArray<{ readonly ref: string; readonly sha: string }>;
 }): string => {
-  const keep = (rest: string) =>
-    shellWord(`refs/t3flare/worktrees/${input.dir.replace(/[^A-Za-z0-9._-]/g, "_")}/${rest}`);
+  const keepDir = input.dir.replace(/[^A-Za-z0-9._-]/g, "_");
   return [
     "set -eu",
     `git fetch --quiet ${shellWord(input.bundle)} '+refs/*:refs/t3flare/carry/*'`,
@@ -222,13 +226,15 @@ export const carryInScript = (input: {
     ...input.carried
       .filter((carry) => isObjectId(carry.sha))
       .map((carry) => {
-        if (!carry.ref.startsWith("refs/heads/"))
-          return `git update-ref ${keep(carry.ref.replace(/^refs\//, ""))} ${carry.sha} && echo "KEPT ${carry.ref} ${keep(carry.ref.replace(/^refs\//, "")).slice(1, -1)}"`;
+        const keptRef = `refs/t3flare/worktrees/${keepDir}/${carry.ref.replace(/^refs\//, "")}`;
+        const keptWord = shellWord(keptRef);
+        const keptLine = `printf '%s\\n' ${shellWord(`KEPT ${carry.ref} ${keptRef}`)}`;
+        if (!carry.ref.startsWith("refs/heads/")) return `git update-ref ${keptWord} ${carry.sha} && ${keptLine}`;
         const ref = shellWord(carry.ref);
         return [
-          `if ! git show-ref --verify --quiet ${ref}; then git update-ref ${ref} ${carry.sha} && echo "CREATED ${carry.ref}";`,
-          `elif [ ${ref} != "$cur" ] && git merge-base --is-ancestor ${ref} ${carry.sha}; then git update-ref ${ref} ${carry.sha} && echo "FASTFORWARD ${carry.ref}";`,
-          `else git update-ref ${keep(carry.ref.replace(/^refs\//, ""))} ${carry.sha} && echo "KEPT ${carry.ref} ${keep(carry.ref.replace(/^refs\//, "")).slice(1, -1)}"; fi`,
+          `if ! git show-ref --verify --quiet ${ref}; then git update-ref ${ref} ${carry.sha} && printf '%s\\n' ${shellWord(`CREATED ${carry.ref}`)};`,
+          `elif [ ${ref} != "$cur" ] && git merge-base --is-ancestor ${ref} ${carry.sha}; then git update-ref ${ref} ${carry.sha} && printf '%s\\n' ${shellWord(`FASTFORWARD ${carry.ref}`)};`,
+          `else git update-ref ${keptWord} ${carry.sha} && ${keptLine}; fi`,
         ].join(" ");
       }),
     `git for-each-ref --format='%(refname)' refs/t3flare/carry | while read -r r; do git update-ref -d "$r"; done`,
