@@ -55,8 +55,8 @@ updates onto the Builder eliminates the git commit, GitHub Actions run, Docker r
    - Because CLI updates run inside the Stage's own Builder with no git commit or GitHub Actions dispatch, they work on
      **every Stage** (CI-deployed `prod`, laptop-deployed `prod`, and throwaway Stages alike), with zero `EnvironmentDO`
      restart.
-   - The Owner-only Settings page (`/_t3flare/settings/status`, behind `/_t3flare` Access + `Origin` + `Sec-Fetch-Site`
-     + CSRF) displays each CLI's Workspace image floor vs. active **CLI override** beside Base snapshot status and
+   - The Owner-only Settings page (`/_t3flare/settings/status`, behind `/_t3flare` Access, `Origin`, `Sec-Fetch-Site`,
+     and CSRF) displays each CLI's Workspace image floor vs. active **CLI override** beside Base snapshot status and
      provides **Reset to image floor** (per-CLI and all).
    - `get_status` on the Settings MCP server exposes read-only visibility (`cliOverrides` and status summary). **No
      Settings MCP write tool** is added for CLI overrides: mutating or resetting CLI overrides remains strictly an Owner
