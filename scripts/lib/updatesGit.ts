@@ -11,11 +11,13 @@ import {
   COMMIT,
   type Gate,
   PROVEN_CONTEXT,
+  type ProofStatus,
   proofRunRefusal,
   provenDescription,
   provenStatus,
   T3_TAG,
 } from "../../apps/environment/src/updates/pins.ts";
+import type { WorkflowJobSummary, WorkflowRunSummary } from "../../apps/environment/scripts/lib/deployFastPath.ts";
 
 /** `--name value` from `args` (every update script's one parser). */
 export const optionOf =
@@ -172,6 +174,27 @@ export const recentBumpReports = async (count: number): Promise<Array<string | u
   }
   return reports;
 };
+
+/** Commit statuses for `sha`, newest first (read-only). */
+export const commitStatusesOf = async (sha: string): Promise<ReadonlyArray<ProofStatus>> =>
+  (await api("GET", `/commits/${sha}/statuses?per_page=100`)) as ReadonlyArray<ProofStatus>;
+
+/** Metadata for a single GitHub Actions workflow run (read-only). */
+export const workflowRunOf = async (runId: number): Promise<WorkflowRunSummary> =>
+  (await api("GET", `/actions/runs/${runId}`)) as WorkflowRunSummary;
+
+/** Jobs belonging to a GitHub Actions workflow run (read-only). */
+export const workflowRunJobsOf = async (runId: number): Promise<ReadonlyArray<WorkflowJobSummary>> =>
+  ((await api("GET", `/actions/runs/${runId}/jobs?per_page=100`)) as { jobs?: Array<WorkflowJobSummary> }).jobs ?? [];
+
+/** Completed runs of `deploy-prod.yml` on `main` for `sha` (read-only). */
+export const deployProdRunsOf = async (sha: string): Promise<ReadonlyArray<WorkflowRunSummary>> =>
+  (
+    (await api(
+      "GET",
+      `/actions/workflows/deploy-prod.yml/runs?head_sha=${sha}&branch=main&status=completed&per_page=20`,
+    )) as { workflow_runs?: Array<WorkflowRunSummary> }
+  ).workflow_runs ?? [];
 
 /** Records that `sha` passed `gate` (the trusted publish job only). */
 export const setProven = async (sha: string, gate: Gate): Promise<void> => {

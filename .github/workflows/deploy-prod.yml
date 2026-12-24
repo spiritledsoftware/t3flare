@@ -64,6 +64,8 @@ on:
 
 permissions:
   contents: read
+  statuses: read
+  actions: read
 
 concurrency:
   group: ${{ inputs.stage || 'prod' }}
@@ -115,10 +117,13 @@ jobs:
           cache: ${{ (inputs.stage || 'prod') == 'prod' && 'true' || 'false' }}
 
       # The Server version the smoke check expects: the pin's tag on the t3 track without its `v` (ADR-0041; stage.ts
-      # refuses prod off a tag). Node on our own script, which imports nothing installed.
+      # refuses prod off a tag). Also records the pinned t3code commit SHA for the prod-only `dist/web` cache key.
+      # Node on our own script, which imports nothing installed.
       - name: Server version
         id: version
-        run: echo "server=$(node apps/environment/serverVersion.ts version)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "server=$(node apps/environment/serverVersion.ts version)" >> "$GITHUB_OUTPUT"
+          echo "t3code_sha=$(git -C t3code rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # SPI-1175: GitHub masks only the whole secret, so its key and header values are masked each on its own, before any
       # step that could print one. The commands go to the runner's log only, never a file.
@@ -127,15 +132,44 @@ jobs:
         env:
           T3FLARE_MODEL_ENDPOINT: ${{ secrets.T3FLARE_MODEL_ENDPOINT }}
 
-      - run: pnpm run check
+      # Fail-closed check-skip verifier (ADR-0037 #389): zero prod secrets, read-only token only.
+      # Skips `pnpm run check` only on `prod` + `refs/heads/main` when HEAD is proven by `bump.yml` (never `cli-bump.yml`)
+      # or already has a completed, successful `deploy-prod.yml` run on `main`.
+      - name: Check fast-path eligibility
+        id: fast_path
+        run: node scripts/updates-ci.ts deploy-fast-path --stage "$STAGE" --sha "$SHA" --ref "$GITHUB_REF"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STAGE: ${{ inputs.stage || 'prod' }}
+          SHA: ${{ inputs.checked_sha || github.sha }}
+
+      - name: Check
+        if: steps.fast_path.outputs.skip_check != 'true'
+        run: pnpm run check
+
+      # Trusted `prod`-only `dist/web` cache (ADR-0037 §4, #389): never restored or saved on `bump`. Exact key only
+      # (no `restore-keys`), covering OS/arch, pinned `t3code` commit, stamped `SERVER_VERSION`, and every `prepare:web` input.
+      - name: Restore built web client
+        id: web_cache
+        if: (inputs.stage || 'prod') == 'prod'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: apps/environment/dist/web
+          key: web-dist-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.t3code_sha }}-${{ steps.version.outputs.server }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json', 'apps/environment/package.json', 'patches/deps/**') }}
 
       - name: Deploy
         working-directory: apps/environment
         run: |
           # The update target is the one Deployment setting that fails open, so the log says which way it went.
           if [ -n "$T3FLARE_UPDATE_REPO" ]; then echo "update target: set"; else echo "update target: unset"; fi
-          node scripts/stage.ts deploy "$STAGE" --web
+          web_args=(--web)
+          if [ "$WEB_CACHE_HIT" = "true" ] && [ -f dist/web/index.html ]; then
+            echo "dist/web restored from cache; skipping prepare:web"
+            web_args=()
+          fi
+          node scripts/stage.ts deploy "$STAGE" "${web_args[@]}"
         env:
+          WEB_CACHE_HIT: ${{ steps.web_cache.outputs.cache-hit }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           T3FLARE_OWNER_EMAIL: ${{ secrets.T3FLARE_OWNER_EMAIL }}
           # prod's update target; never on `bump`, whose Update would land on main, even if the variable were the repository's.

@@ -281,3 +281,27 @@ when `T3FLARE_UPDATE_REPO` is set, so throwaway and laptop stages run no cron):
   guards (`atOrAbove`, `branch.gate === "full"`, `DETERMINISTIC_FAILURES_TO_STOP`) on `poll: true` runs while keeping
   manual `workflow_dispatch` (`poll: false`) unchanged, and `recentBumpReports` queries `event=workflow_dispatch`
   filtered to runs titled `"t3 bump"` (excluding `"Update <id>"`).
+
+## Refinement (#389, 2026-12-24): fail-closed `deploy-prod.yml` fast-path for proven t3 bumps and unchanged assets
+
+Refines §4 and the #324 refinement to avoid redundant `pnpm run check` and `prepare:web` runs on `prod` deploys without
+weakening the trust boundary:
+
+- **Fail-closed `pnpm run check` skip (`scripts/updates-ci.ts deploy-fast-path`, `apps/environment/scripts/lib/deployFastPath.ts`):**
+  `deploy-prod.yml` adds read-only `statuses: read` and `actions: read` permissions and runs the verifier before
+  `pnpm run check` with zero `prod` secrets in its environment. It skips `pnpm run check` only when `STAGE == 'prod'` on
+  `refs/heads/main` at `origin/main` and `HEAD` satisfies one of two API-verified proofs:
+  1. `HEAD` carries a verified `t3flare/proven` commit status set by GitHub Actions pointing to a
+     `.github/workflows/bump.yml` run on `main` (completed with `success`, or `in_progress` while `land.yml` watches
+     `deploy-prod.yml` with both `bump` and `publish` jobs completed with `success`). **`.github/workflows/cli-bump.yml`
+     is explicitly refused** because #324's CLI bump runs only `cliManifest.test.ts`, not full `pnpm run check`.
+  2. `HEAD` already has a completed, successful `.github/workflows/deploy-prod.yml` run on `main` (covering ADR-0053
+     Settings-page `deploy_id` deploys and retries on an unchanged commit).
+     Any API error, missing proof, `cli-bump.yml` proof, squash-merged PR without a prior passing `deploy-prod.yml`,
+     non-`main` ref, or `bump` stage fails closed (`skip_check=false`, running full `pnpm run check`).
+- **`prod`-only `dist/web` Actions cache (§4):** `deploy-prod.yml` restores and saves `apps/environment/dist/web` only
+  when `(inputs.stage || 'prod') == 'prod'` (never on `bump` or untrusted workflows), with an exact key (no
+  `restore-keys`) over runner OS/arch, the pinned `t3code` commit SHA, stamped `SERVER_VERSION`, and hashes of all
+  `prepare:web` inputs (`pnpm-lock.yaml`, `pnpm-workspace.yaml`, `package.json`, `apps/environment/package.json`,
+  `patches/deps/**`). On a cache hit with `dist/web/index.html` present, `deploy-prod.yml` omits `--web` so `stage.ts`
+  skips `prepare:web` and Alchemy uploads zero static assets.

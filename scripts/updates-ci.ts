@@ -14,6 +14,8 @@
 //   land-plan --pin <pin> [--sha <sha>]   land.yml: land (the branch's tip is `sha`, proven) or deploy-only
 //                                         (mode, branch, sha)
 //   landed-branches --pin <pin>           the `bump/*` branches a land deletes, one a line
+//   deploy-fast-path --stage <s> --sha <sha> [--ref <ref>]
+//                                         deploy-prod.yml: fail-closed `skip_check=true|false` (#389)
 //   install-yaml                          `yaml` at main's locked version, checked against the lock's integrity
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -21,6 +23,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { clisField } from "../apps/environment/scripts/lib/cliPins.ts";
+import { resolveDeployFastPath } from "../apps/environment/scripts/lib/deployFastPath.ts";
 import {
   bumpAttemptOf,
   bumpReportNotes,
@@ -47,12 +50,16 @@ import {
 import {
   branchTipOf,
   bumpBranches,
+  commitStatusesOf,
+  deployProdRunsOf,
   git,
   optionOf,
   provenGateOf,
   recentBumpReports,
   setProven,
   t3TagsOf,
+  workflowRunJobsOf,
+  workflowRunOf,
 } from "./lib/updatesGit.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -269,6 +276,26 @@ switch (command) {
   }
   case "landed-branches": {
     for (const branch of landedBranches(pinArg(), bumpBranches())) console.log(branch);
+    break;
+  }
+  case "deploy-fast-path": {
+    const stage = option("stage") ?? "";
+    const sha = option("sha") ?? "";
+    const ref = option("ref") ?? process.env.GITHUB_REF;
+    const repository = process.env.GITHUB_REPOSITORY ?? "";
+    const mainTip = git(["rev-parse", "origin/main"], root);
+    const headIsMainTip = mainTip.ok && COMMIT.test(sha) && mainTip.out === sha;
+    const decision = await resolveDeployFastPath(
+      { stage, ref, sha, headIsMainTip, repository },
+      {
+        statuses: commitStatusesOf,
+        run: workflowRunOf,
+        runJobs: workflowRunJobsOf,
+        deployProdRuns: deployProdRunsOf,
+      },
+    );
+    console.error(`deploy-fast-path: skip_check=${decision.skipCheck} (${decision.reason})`);
+    output({ skip_check: String(decision.skipCheck) });
     break;
   }
   case "install-yaml": {
