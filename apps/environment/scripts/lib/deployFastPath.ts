@@ -24,6 +24,14 @@ export interface WorkflowJobSummary {
   readonly conclusion?: unknown;
 }
 
+export interface DeployFastPathContext {
+  readonly stage: string;
+  readonly ref: string | undefined;
+  readonly sha: string;
+  readonly headIsMainTip: boolean;
+  readonly repository: string;
+}
+
 export interface DeployFastPathDecision {
   readonly skipCheck: boolean;
   readonly reason: string;
@@ -104,13 +112,7 @@ const verifyPriorDeployProd = (input: {
     : { ok: false, reason: `no completed successful ${DEPLOY_PROD_WORKFLOW} run on main for ${input.sha}` };
 };
 
-const preconditionRefusal = (input: {
-  readonly stage: string;
-  readonly ref: string | undefined;
-  readonly sha: string;
-  readonly headIsMainTip: boolean;
-  readonly repository: string;
-}): string | undefined => {
+const preconditionRefusal = (input: DeployFastPathContext): string | undefined => {
   if (input.stage !== "prod") return `stage is ${JSON.stringify(input.stage)}; only prod may skip check`;
   if (input.ref !== "refs/heads/main")
     return `ref is ${JSON.stringify(input.ref ?? "")}; only refs/heads/main may skip check`;
@@ -127,17 +129,14 @@ const preconditionRefusal = (input: {
  *      (explicitly refusing `.github/workflows/cli-bump.yml`), or
  *   2. a prior completed, successful `.github/workflows/deploy-prod.yml` run on `main` for the exact same `HEAD`.
  */
-export const decideDeployFastPath = (input: {
-  readonly stage: string;
-  readonly ref: string | undefined;
-  readonly sha: string;
-  readonly headIsMainTip: boolean;
-  readonly repository: string;
-  readonly statuses: ReadonlyArray<ProofStatus>;
-  readonly provenRun?: WorkflowRunSummary | undefined;
-  readonly provenRunJobs?: ReadonlyArray<WorkflowJobSummary> | undefined;
-  readonly deployProdRuns: ReadonlyArray<WorkflowRunSummary>;
-}): DeployFastPathDecision => {
+export const decideDeployFastPath = (
+  input: DeployFastPathContext & {
+    readonly statuses: ReadonlyArray<ProofStatus>;
+    readonly provenRun?: WorkflowRunSummary | undefined;
+    readonly provenRunJobs?: ReadonlyArray<WorkflowJobSummary> | undefined;
+    readonly deployProdRuns: ReadonlyArray<WorkflowRunSummary>;
+  },
+): DeployFastPathDecision => {
   const refusal = preconditionRefusal(input);
   if (refusal !== undefined) return { skipCheck: false, reason: refusal };
 
@@ -178,23 +177,21 @@ export interface DeployFastPathApi {
   readonly deployProdRuns: (sha: string) => Promise<ReadonlyArray<WorkflowRunSummary>>;
 }
 
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
 /**
  * Fetches proofs from GitHub Actions API and decides whether `deploy-prod.yml` may skip `pnpm run check`.
- * Short-circuits before any API call when preconditions fail; catches any API error and fails closed.
+ * Short-circuits before any API call when preconditions fail; isolates Proof 1 lookup errors (such as a >90-day
+ * expired `t3flare/proven` run returning 404) so Proof 2 still runs, and fails closed on any unrecovered API error.
  */
 export const resolveDeployFastPath = async (
-  input: {
-    readonly stage: string;
-    readonly ref: string | undefined;
-    readonly sha: string;
-    readonly headIsMainTip: boolean;
-    readonly repository: string;
-  },
+  input: DeployFastPathContext,
   api: DeployFastPathApi,
 ): Promise<DeployFastPathDecision> => {
   const refusal = preconditionRefusal(input);
   if (refusal !== undefined) return { skipCheck: false, reason: refusal };
 
+  let proof1Reason: string;
   try {
     const statuses = await api.statuses(input.sha);
     const status = provenStatus(statuses);
@@ -206,27 +203,43 @@ export const resolveDeployFastPath = async (
         provenRunJobs = await api.runJobs(status.runId);
       }
     }
-    const afterProof1 = decideDeployFastPath({
-      ...input,
+    const proof1 = verifyProvenT3Bump({
       statuses,
       provenRun,
       provenRunJobs,
-      deployProdRuns: [],
+      repository: input.repository,
     });
-    if (afterProof1.skipCheck) return afterProof1;
+    if (proof1.ok) {
+      return {
+        skipCheck: true,
+        proof: "t3-bump",
+        reason: `verified t3flare/proven from ${T3_BUMP_WORKFLOW} run ${proof1.runId} on main`,
+      };
+    }
+    proof1Reason = proof1.reason;
+  } catch (error) {
+    proof1Reason = `GitHub API error checking t3flare/proven: ${errorMessage(error)}`;
+  }
 
+  try {
     const deployProdRuns = await api.deployProdRuns(input.sha);
-    return decideDeployFastPath({
-      ...input,
-      statuses,
-      provenRun,
-      provenRunJobs,
-      deployProdRuns,
+    const proof2 = verifyPriorDeployProd({
+      runs: deployProdRuns,
+      sha: input.sha,
+      repository: input.repository,
     });
+    if (proof2.ok) {
+      return {
+        skipCheck: true,
+        proof: "prior-deploy-prod",
+        reason: `verified prior passing ${DEPLOY_PROD_WORKFLOW} run ${proof2.runId} on main for ${input.sha}`,
+      };
+    }
+    return { skipCheck: false, reason: `${proof1Reason}; ${proof2.reason}` };
   } catch (error) {
     return {
       skipCheck: false,
-      reason: `GitHub API error (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+      reason: `${proof1Reason}; GitHub API error checking ${DEPLOY_PROD_WORKFLOW}: ${errorMessage(error)}`,
     };
   }
 };

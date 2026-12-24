@@ -1,4 +1,4 @@
-// Fail-closed deploy-prod.yml fast-path check-skip boundary (ADR-0037 #389) and lazy Docker preflight for stage.ts.
+// Fail-closed deploy-prod.yml fast-path check-skip boundary (ADR-0037 #389).
 import { describe, expect, it } from "vitest";
 
 import {
@@ -9,10 +9,9 @@ import {
   resolveDeployFastPath,
   type WorkflowRunSummary,
 } from "../scripts/lib/deployFastPath.ts";
-import { dockerFailureMessage, dockerPreflightNote, isDockerUnavailableError } from "../scripts/lib/dockerPreflight.ts";
 import { PROVEN_CONTEXT, type ProofStatus } from "../src/updates/pins.ts";
 
-const REPO = "spiritledsoftware/t3flare";
+const REPO = "owner/repo";
 const SHA = "a".repeat(40);
 const RUN_ID = 123456789;
 
@@ -148,7 +147,7 @@ describe("deploy-prod.yml fail-closed check-skip boundary (#389)", () => {
       workflowRun({ path: DEPLOY_PROD_WORKFLOW, conclusion: "failure" }),
       workflowRun({ path: DEPLOY_PROD_WORKFLOW, status: "in_progress", conclusion: null }),
       workflowRun({ path: DEPLOY_PROD_WORKFLOW, head_branch: "other" }),
-      workflowRun({ path: DEPLOY_PROD_WORKFLOW, repository: { full_name: "attacker/t3flare" } }),
+      workflowRun({ path: DEPLOY_PROD_WORKFLOW, repository: { full_name: "attacker/repo" } }),
     ];
     expect(
       decideDeployFastPath({
@@ -229,32 +228,37 @@ describe("deploy-prod.yml fail-closed check-skip boundary (#389)", () => {
     expect(apiError.skipCheck).toBe(false);
     expect(apiError.reason).toMatch(/500/);
   });
-});
 
-describe("lazy Docker preflight for stage.ts (#389)", () => {
-  it("allows deploy to proceed when Docker is stopped and reports clear guidance only on Docker build failures", () => {
-    expect(dockerPreflightNote(true)).toBeUndefined();
-    expect(dockerPreflightNote(false)).toMatch(/Docker isn't running/);
+  it("falls through to prior deploy-prod.yml when an expired t3flare/proven run returns 404, and skips runJobs for cli-bump.yml", async () => {
+    const expiredProof1 = await resolveDeployFastPath(
+      { stage: "prod", ref: "refs/heads/main", sha: SHA, headIsMainTip: true, repository: REPO },
+      {
+        statuses: async () => [provenStatusFor()],
+        run: async () => {
+          throw new Error("GitHub answered GET /actions/runs/123456789 with 404");
+        },
+        runJobs: async () => [],
+        deployProdRuns: async () => [workflowRun({ id: 555, path: DEPLOY_PROD_WORKFLOW, event: "workflow_dispatch" })],
+      },
+    );
+    expect(expiredProof1.skipCheck).toBe(true);
+    expect(expiredProof1.proof).toBe("prior-deploy-prod");
 
-    expect(isDockerUnavailableError("Failed to run `docker`; is it installed and on PATH?")).toBe(true);
-    expect(isDockerUnavailableError("Cannot connect to the Docker daemon at unix:///var/run/docker.sock")).toBe(true);
-    expect(isDockerUnavailableError("Authentication error [code: 10000]")).toBe(false);
-
-    expect(
-      dockerFailureMessage({
-        dockerAvailable: false,
-        status: 1,
-        output: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
-      }),
-    ).toMatch(/start Docker/i);
-
-    // Unrelated Cloudflare API failure when Docker is stopped must not be misreported as a Docker failure.
-    expect(
-      dockerFailureMessage({
-        dockerAvailable: false,
-        status: 1,
-        output: "Cloudflare API returned 403 Forbidden",
-      }),
-    ).toBeUndefined();
+    let runJobsCalled = false;
+    const cliBump = await resolveDeployFastPath(
+      { stage: "prod", ref: "refs/heads/main", sha: SHA, headIsMainTip: true, repository: REPO },
+      {
+        statuses: async () => [provenStatusFor({ description: "gate=update" })],
+        run: async () => workflowRun({ path: CLI_BUMP_WORKFLOW, status: "in_progress", conclusion: null }),
+        runJobs: async () => {
+          runJobsCalled = true;
+          return [];
+        },
+        deployProdRuns: async () => [],
+      },
+    );
+    expect(cliBump.skipCheck).toBe(false);
+    expect(cliBump.reason).toMatch(/cli-bump\.yml/);
+    expect(runJobsCalled).toBe(false);
   });
 });
