@@ -74,7 +74,7 @@ describe("fail-closed binary CLI digest resolution", () => {
 
     const ok = await resolveBinaryCliRelease("opencode", {
       fetch: async (url) => {
-        if (url.includes("registry.npmjs.org")) return Response.json({ version: "2.8.0" });
+        if (new URL(url).hostname === "registry.npmjs.org") return Response.json({ version: "2.8.0" });
         if (url === "https://github.com/anomalyco/opencode/releases/download/v2.8.0/SHA256SUMS")
           return new Response(sums, { status: 200 });
         return new Response("not found", { status: 404 });
@@ -106,7 +106,7 @@ describe("fail-closed binary CLI digest resolution", () => {
     const bodyTimedOut = await resolveBinaryCliRelease("opencode", {
       timeoutMs: () => 5_000,
       fetch: async (url) => {
-        if (url.includes("registry.npmjs.org")) return Response.json({ version: "2.8.0" });
+        if (new URL(url).hostname === "registry.npmjs.org") return Response.json({ version: "2.8.0" });
         return {
           ok: true,
           status: 200,
@@ -133,7 +133,7 @@ describe("fail-closed binary CLI digest resolution", () => {
     const fallbackOk = await resolveBinaryCliRelease("codex", {
       githubToken: async () => "ghs_repo_scoped_token",
       fetch: async (url, init) => {
-        if (url.includes("registry.npmjs.org")) return Response.json({ version: "0.180.0" });
+        if (new URL(url).hostname === "registry.npmjs.org") return Response.json({ version: "0.180.0" });
         const auth = new Headers(init?.headers).get("authorization");
         authHeadersSeen.push(auth);
         if (auth !== null) return new Response("forbidden", { status: 403 });
@@ -159,7 +159,7 @@ describe("fail-closed binary CLI digest resolution", () => {
     // Missing digest fails closed.
     const missingDigest = await resolveBinaryCliRelease("codex", {
       fetch: async (url) => {
-        if (url.includes("registry.npmjs.org")) return Response.json({ version: "0.180.0" });
+        if (new URL(url).hostname === "registry.npmjs.org") return Response.json({ version: "0.180.0" });
         return Response.json({ assets: [{ name: "codex-x86_64-unknown-linux-musl.tar.gz", digest: null }] });
       },
     });
