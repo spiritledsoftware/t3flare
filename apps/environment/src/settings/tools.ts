@@ -28,7 +28,7 @@ export interface SettingsTool {
 
 /** What the server covers, said the same to both doors (plan D17). */
 const SETTINGS_SCOPE =
-  "t3flare's own settings: the Harness settings (Pi Durable's extensions and tools), the Environment settings (Container size, idle time, budget, how long open Terminals hold the Container and how many may run, the CLI agents' processes per Workspace, the Turn limit, Park after, the settings read wait, how long a clone or a checkpoint may run, Variables, Global mise config, whether Terminals and CLI agents read the Owner's dotfiles, how long usage records and pi sessions are kept, the Grace) and the Environment skills; and the Workspaces, which list_workspaces reads and purge_workspace asks to purge (their files only: a Workspace something in t3 references is refused, and deleting a project or thread stays t3's). These are not t3's preferences (t3_environment_preferences_update) or third-party MCP servers (t3_mcp_server_update). Read tools run.";
+  "t3flare's own settings: the Harness settings (Pi Durable's extensions and tools), the Environment settings (Container size, idle time, budget, how long open Terminals hold the Container and how many may run, the CLI agents' processes per Workspace, the Turn limit, Park after, the settings read wait, how long a clone or a checkpoint may run, Variables, Global mise config, whether Terminals and CLI agents read the Owner's dotfiles, how long usage records and pi sessions are kept, the Grace) and the Environment skills; and the Workspaces, which list_workspaces reads and purge_workspace asks to purge (their files only: a Workspace held by a live or archived project, an unsettled thread, an open run, or an open Terminal is refused — settled threads do not hold a Workspace — and deleting a project or thread stays t3's). These are not t3's preferences (t3_environment_preferences_update) or third-party MCP servers (t3_mcp_server_update). Read tools run.";
 
 /** What both doors say of a Purge (ADR-0044 §5). */
 const PURGE_NOTE =
@@ -388,7 +388,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
     name: "purge_workspace",
     class: "write",
     description:
-      "Asks the owner to purge one Workspace now: its files, its Container, and its deleted threads' Sessions, for good; a project's Workspace takes its Worktree Workspaces with it. Refused when anything in t3 references it or one of its worktrees (a live or archived project, an unsettled thread, an open run, or an open Terminal): delete the project, or settle or delete the thread, in t3 first. It never deletes the t3 project. Always asked, in every mode, with no expectedRevision; the references are read again when the owner answers.",
+      "Asks the owner to purge one Workspace now: its files (including any unpushed commits), its Container, and its deleted threads' Sessions, for good; a project's Workspace takes its Worktree Workspaces with it. Refused when anything in t3 references it or one of its worktrees (a live or archived project, an unsettled thread, an open run, or an open Terminal): delete the project, or settle or delete the thread, in t3 first. It never deletes the t3 project. Always asked, in every mode, with no expectedRevision; the references are read again when the owner answers.",
     inputSchema: {
       type: "object",
       required: ["workspace"],

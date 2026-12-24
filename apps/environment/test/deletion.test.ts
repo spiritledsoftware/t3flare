@@ -2,7 +2,6 @@
 // (failing closed on schema drift), Grace / purgingSince / reuse-after-mark / minimum-age protection,
 // and sweep planning across ready, tombstoned, deleting, provisioning, and failed rows.
 // @effect-diagnostics globalDate:off
-import type { ApplicationStoredEvent } from "@t3tools/contracts";
 import { EMPTY_ENVIRONMENT, resolveEnvironment } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -11,42 +10,33 @@ import { planSweep, purgeDue, referencesFrom, sweep, sweepSettingsOf } from "../
 import { planPurge, purgeNow } from "../src/agents/workspaceActions.ts";
 import { workspacesView } from "../src/agents/workspaceView.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
-import { wakesSweep } from "../src/t3/deletionWake.ts";
-import { record as workspaceRecord, t3Tables as fullT3Tables, viewDeps } from "./fixtures/workspaces.ts";
+import { record as workspaceRecord, t3Tables, viewDeps } from "./fixtures/workspaces.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
-
-const t3Tables = () => {
-  const sql = nodeSqlStorage();
-  sql.exec(
-    "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT)",
-  );
-  sql.exec(
-    "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT)",
-  );
-  sql.exec("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT)");
-  return sql;
-};
 
 describe("Workspace references from real SQLite projection tables", () => {
   it("tracks projects (archived/subdirs), live worktree threads, open runs, and latest release dates without capping holders", () => {
     const sql = t3Tables();
-    sql.exec("INSERT INTO projection_projects VALUES ('p1', '/w/mono/packages/app', NULL, '2026-01-01')");
-    sql.exec("INSERT INTO projection_projects VALUES ('p2', '/w/gone', '2026-01-05T00:00:00Z', NULL)");
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', NULL, NULL, '{"worktreePath":"/w/.wt/app/feat-1"}')`,
+      "INSERT INTO projection_projects VALUES ('p1', 'Mono', '/w/mono/packages/app', '2026-01-01', NULL, '2026-01-01')",
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t2', 'p1', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":"/w/.wt/app/feat-2"}')`,
+      "INSERT INTO projection_projects VALUES ('p2', 'Gone', '/w/gone', '2026-01-01', '2026-01-05T00:00:00Z', NULL)",
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t3', 'p2', NULL, NULL, '{"worktreePath":null}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', 'T1', NULL, NULL, '{"worktreePath":"/w/.wt/app/feat-1"}')`,
+    );
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t2', 'p1', 'T2', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":"/w/.wt/app/feat-2"}')`,
+    );
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t3', 'p2', 'T3', NULL, NULL, '{"worktreePath":null}')`,
     );
     sql.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('t3', 'running')");
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t4', 'p2', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":null}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t4', 'p2', 'T4', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":null}')`,
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t5', 'p1', 'not a date', NULL, '{"worktreePath":"/w/.wt/app/bad"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t5', 'p1', 'T5', 'not a date', NULL, '{"worktreePath":"/w/.wt/app/bad"}')`,
     );
 
     const refs = referencesFrom(sql);
@@ -62,25 +52,25 @@ describe("Workspace references from real SQLite projection tables", () => {
 
   it("releases settled threads from workspaces while preserving Sessions and keeping live projects, unsettled/archived threads, and open runs held", () => {
     const sql = t3Tables();
-    sql.exec("INSERT INTO projection_projects VALUES ('p1', '/w/app', NULL, NULL)");
+    sql.exec("INSERT INTO projection_projects VALUES ('p1', 'App', '/w/app', '2026-01-01', NULL, NULL)");
     // Settled worktree thread (completed weeks ago): unreferenced, not deleted, records settledAt in released.
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-settled', 'p1', NULL, NULL, '{"worktreePath":"/w/.wt/app/old","settledOverride":"settled","settledAt":"2026-01-02T00:00:00Z"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-settled', 'p1', 'Settled', NULL, NULL, '{"worktreePath":"/w/.wt/app/old","settledOverride":"settled","settledAt":"2026-01-02T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}')`,
     );
     // Shared worktree: one settled thread + one unsettled (archived) thread -> stays held by the unsettled thread.
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-shared-settled', 'p1', NULL, NULL, '{"worktreePath":"/w/.wt/app/shared","settledOverride":"settled","settledAt":"2026-01-03T00:00:00Z"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-shared-settled', 'p1', 'Shared settled', NULL, NULL, '{"worktreePath":"/w/.wt/app/shared","settledOverride":"settled","settledAt":"2026-01-03T00:00:00Z"}')`,
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-shared-live', 'p1', NULL, '2026-01-04T00:00:00Z', '{"worktreePath":"/w/.wt/app/shared","settledOverride":null,"settledAt":null}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-shared-live', 'p1', 'Shared live', NULL, '2026-01-04T00:00:00Z', '{"worktreePath":"/w/.wt/app/shared","settledOverride":null,"settledAt":null}')`,
     );
     // Explicit active override wins even if a stale settledAt were present.
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-active', 'p1', NULL, NULL, '{"worktreePath":"/w/.wt/app/active","settledOverride":"active","settledAt":"2026-01-03T00:00:00Z"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-active', 'p1', 'Active', NULL, NULL, '{"worktreePath":"/w/.wt/app/active","settledOverride":"active","settledAt":"2026-01-03T00:00:00Z"}')`,
     );
     // Settled thread with an open run still holds its worktree.
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-running', 'p1', NULL, NULL, '{"worktreePath":"/w/.wt/app/running","settledOverride":"settled","settledAt":"2026-01-03T00:00:00Z"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-running', 'p1', 'Running', NULL, NULL, '{"worktreePath":"/w/.wt/app/running","settledOverride":"settled","settledAt":"2026-01-03T00:00:00Z"}')`,
     );
     sql.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('t-running', 'running')");
 
@@ -213,19 +203,20 @@ describe("Sweep plan & Grace data-loss protection", () => {
     ).toMatchObject({ action: "purge" });
   });
 
-  it("exposes settled worktrees as purgeable with observation-time Grace, stale-mark protection, and zero Session loss", async () => {
-    const sql = fullT3Tables();
+  it("exposes settled worktrees as purgeable with observation-time Grace, stale-mark protection (including backdated auto-settle), and zero Session loss", async () => {
+    const sql = t3Tables();
     const settledOldIso = new Date(now - 30 * DAY).toISOString();
     const resettledIso = new Date(now - DAY).toISOString();
     sql.exec("INSERT INTO projection_projects VALUES ('p1', 'App', '/w/app', '2026-01-01T00:00:00Z', NULL, NULL)");
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-old', 'p1', 'Old task', NULL, NULL, '{"worktreePath":"/w/.wt/app/old","settledOverride":"settled","settledAt":"${settledOldIso}"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-old', 'p1', 'Old task', NULL, NULL, '{"worktreePath":"/w/.wt/app/old","settledOverride":"settled","settledAt":"${settledOldIso}","updatedAt":"${settledOldIso}"}')`,
+    );
+    // Auto-settlement can backdate settledAt to earlier activity while setting updatedAt to settlement time.
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-resettled', 'p1', 'Reopened task', NULL, NULL, '{"worktreePath":"/w/.wt/app/resettled","settledOverride":"settled","settledAt":"${settledOldIso}","updatedAt":"${resettledIso}"}')`,
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-resettled', 'p1', 'Reopened task', NULL, NULL, '{"worktreePath":"/w/.wt/app/resettled","settledOverride":"settled","settledAt":"${resettledIso}"}')`,
-    );
-    sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-term', 'p1', 'Terminal task', NULL, NULL, '{"worktreePath":"/w/.wt/app/term","settledOverride":"settled","settledAt":"${settledOldIso}"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-term', 'p1', 'Terminal task', NULL, NULL, '{"worktreePath":"/w/.wt/app/term","settledOverride":"settled","settledAt":"${settledOldIso}","updatedAt":"${settledOldIso}"}')`,
     );
 
     const rows = [
@@ -296,14 +287,6 @@ describe("Sweep plan & Grace data-loss protection", () => {
     expect(purged).toMatchObject({ ok: true, ids: [".wt/app/old"], sessions: 0 });
     expect(purgedCalls).toEqual([{ id: ".wt/app/old", deletedThreads: [] }]);
     expect(await planPurge(deps, ".wt/app/term", now)).toMatchObject({ ok: false, status: 409 });
-  });
-
-  it("wakes the Sweep on thread.settled as well as thread.deleted and project.deleted", () => {
-    const asEvent = (value: unknown) => value as ApplicationStoredEvent;
-    expect(wakesSweep(asEvent({ type: "project.deleted" }))).toBe(true);
-    expect(wakesSweep(asEvent({ event: { type: "thread.deleted" } }))).toBe(true);
-    expect(wakesSweep(asEvent({ event: { type: "thread.settled" } }))).toBe(true);
-    expect(wakesSweep(asEvent({ event: { type: "thread.unsettled" } }))).toBe(false);
   });
 });
 

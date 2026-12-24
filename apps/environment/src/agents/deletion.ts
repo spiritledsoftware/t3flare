@@ -120,8 +120,9 @@ const OPEN_RUN_STATUSES = ["preparing", "queued", "starting", "running", "waitin
 const idOf = (path: string | null | undefined): string | null => (path ? (toWorkspace(path)?.id ?? null) : null);
 
 /**
- * Whether a non-deleted thread is settled in t3 (matches ProjectionStore / Orchestrator: `settledOverride === "settled"`,
- * or `settledAt` is set without an explicit `"active"` override).
+ * Whether a non-deleted thread is settled in t3. T3's `ProjectionStore` / `Orchestrator` check
+ * `settledOverride === "settled" || settledAt !== null`; we additionally guard `settled_override !== "active"` so an
+ * explicit active override always fails closed.
  */
 const isSettledThread = (thread: {
   readonly settled_override: string | null;
@@ -167,8 +168,9 @@ export const referencesFrom = (sql: SqlStorage): References => {
       worktree: string | null;
       settled_override: string | null;
       settled_at: string | null;
+      updated_at: string | null;
     }>(
-      "SELECT thread_id, project_id, deleted_at, archived_at, json_extract(payload_json, '$.worktreePath') AS worktree, json_extract(payload_json, '$.settledOverride') AS settled_override, json_extract(payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads",
+      "SELECT thread_id, project_id, deleted_at, archived_at, json_extract(payload_json, '$.worktreePath') AS worktree, json_extract(payload_json, '$.settledOverride') AS settled_override, json_extract(payload_json, '$.settledAt') AS settled_at, json_extract(payload_json, '$.updatedAt') AS updated_at FROM orchestration_v2_projection_threads",
     )
     .toArray();
   const deletedThreads = new Map<string, Array<{ threadId: string; deletedAt: string }>>();
@@ -186,7 +188,10 @@ export const referencesFrom = (sql: SqlStorage): References => {
         ]);
       release(ids, thread.deleted_at);
     } else if (isSettledThread(thread)) {
+      // Auto-settlement in t3 can backdate `settledAt` to earlier activity, while setting `updatedAt` to now;
+      // feeding both keeps a stale `unreferencedSince` mark from purging early after reopen and re-settlement.
       if (thread.settled_at !== null) release(ids, thread.settled_at);
+      if (thread.updated_at !== null) release(ids, thread.updated_at);
     } else {
       for (const id of ids) add(id, { kind: "thread", id: thread.thread_id, archived: thread.archived_at !== null });
     }

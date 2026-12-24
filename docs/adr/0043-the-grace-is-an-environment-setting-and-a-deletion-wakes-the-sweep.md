@@ -76,3 +76,10 @@ references and purges nothing, as purging off did. §4 holds with 0 as off: from
 after the next number of days is set. §6 holds with 0 ranked above every number (SPI-1386's `off`, its `offLabel` "never"): setting 0 is free,
 leaving it for a number of days is asked. A stored `sweepPurges: false` reads as a Grace of 0 until the Grace is next
 set; the Settings page's two choices, "Purge after [n] days" and "Never purge", save that one setting.
+
+## Refinement (2026-12-24): thread settlement also releases Workspaces and wakes the Sweep
+
+Extends §2 and §5 alongside
+[ADR-0044's 2026-12-24 refinement](0044-a-workspace-is-purged-by-the-owner-or-at-an-agents-asking-through-the-settings-server.md#refinement-2026-12-24-settled-threads-do-not-hold-a-workspace):
+`thread.settled` wakes the Sweep so newly settled worktrees are marked promptly, and settled threads' `settledAt` and
+`updatedAt` feed `released` beside `deleted_at` to guard against stale `unreferencedSince` marks.
