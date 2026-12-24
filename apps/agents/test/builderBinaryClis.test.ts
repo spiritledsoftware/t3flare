@@ -128,7 +128,7 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     const agyTar = makeFakeTarball(root, "antigravity", targets.antigravity.extractedName, {
       algorithm: "sha512",
       script:
-        '#!/bin/sh\nif [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != "true" ]; then exit 9; fi\necho "antigravity 1.7.0 (build 9001)"\n',
+        '#!/bin/sh\nif [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != "true" ]; then exit 9; fi\necho "agy_acp_server_1.7.0"\n',
     });
 
     const overrides: ReadonlyArray<Extract<BuilderCliOverride, { readonly kind: "binary" }>> = [
@@ -187,6 +187,18 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     const proof = proofScript(overrides, targets).replace("grep -qx computerd /proc/[0-9]*/comm 2>/dev/null", "true");
     expect(spawnSync("bash", ["-c", proof], { env, encoding: "utf8" }).status).toBe(0);
 
+    // Proof script fails closed on invalid override and on a binary that prints the right version yet exits non-zero.
+    expect(() => proofScript([{ ...overrides[0]!, url: "https://evil.example/codex.tar.gz" }], targets)).toThrow(
+      /invalid CLI override/,
+    );
+    const nonZeroBin = path.join(root, "nonzero-codex");
+    fs.writeFileSync(nonZeroBin, "#!/bin/sh\necho 'codex-cli 0.180.0'\nexit 1\n", { mode: 0o755 });
+    const nonZeroProof = proofScript([overrides[0]!], {
+      ...targets,
+      codex: { target: nonZeroBin },
+    }).replace("grep -qx computerd /proc/[0-9]*/comm 2>/dev/null", "true");
+    expect(spawnSync("bash", ["-c", nonZeroProof], { env, encoding: "utf8" }).status).not.toBe(0);
+
     // 2. Fail-closed checksum mismatch: leaves existing binary untouched, sets stage=cli-install, skips Image setup.
     const beforeContent = fs.readFileSync(targets.codex.target, "utf8");
     const setupMarker = path.join(workDir, "should-not-run");
@@ -201,7 +213,7 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     expect(fs.readFileSync(targets.codex.target, "utf8")).toBe(beforeContent);
     expect(fs.existsSync(setupMarker)).toBe(false);
 
-    // 3. Fail-closed version mismatch (binary reports 0.180.0-rc.1 when 0.180.0 expected).
+    // 3. Fail-closed version mismatch on staged binary leaves existing target binary completely untouched!
     const wrongVerTar = makeFakeTarball(root, "codex-wrong-ver", targets.codex.extractedName, {
       algorithm: "sha256",
       script: "#!/bin/sh\necho 'codex-cli 0.180.0-rc.1'\n",
@@ -214,8 +226,9 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     );
     expect(badVer.status).not.toBe(0);
     expect(badVer.stderr).toContain("mismatch");
+    expect(fs.readFileSync(targets.codex.target, "utf8")).toBe(beforeContent);
 
-    // 4. Fail-closed symlink member inside tarball.
+    // 4. Pre-extraction archive validation rejects symlink members and path-traversal members BEFORE extraction.
     const symlinkTar = makeFakeTarball(root, "codex-symlink", targets.codex.extractedName, {
       algorithm: "sha256",
       symlinkTo: "/bin/sh",
@@ -228,6 +241,34 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     );
     expect(badSym.status).not.toBe(0);
     expect(badSym.stderr).toContain("symlink");
+
+    // Path-traversal archive (`../pwned`, created with `-P` so tar preserves `../`) rejected before extracting anything.
+    const travBase = path.join(root, "trav-base");
+    const travSub = path.join(travBase, "sub");
+    fs.mkdirSync(travSub, { recursive: true });
+    fs.writeFileSync(path.join(travBase, "pwned"), "boom\n");
+    fs.writeFileSync(path.join(travSub, targets.codex.extractedName), "#!/bin/sh\necho 0.180.0\n", { mode: 0o755 });
+    const travArchive = path.join(root, "codex-trav.tar.gz");
+    const travTar = spawnSync(
+      "tar",
+      ["-P", "-czf", travArchive, "-C", travSub, "../pwned", targets.codex.extractedName],
+      {
+        encoding: "utf8",
+      },
+    );
+    expect(travTar.status).toBe(0);
+    expect(spawnSync("tar", ["-tzf", travArchive], { encoding: "utf8" }).stdout).toContain("../pwned");
+    const travDigest = sha("sha256", travArchive);
+    makeToolShims(binDir, { [overrides[0]!.url]: travArchive });
+    const badTrav = spawnSync(
+      "bash",
+      ["-c", cliInstallScript([{ ...overrides[0]!, digest: travDigest }], { dir: builderDir, targets })],
+      { env, encoding: "utf8" },
+    );
+    expect(badTrav.status).not.toBe(0);
+    expect(badTrav.stderr).toContain("unsafe path");
+    expect(fs.existsSync(path.join(builderDir, "cli-stage/codex/pwned"))).toBe(false);
+    expect(fs.readFileSync(targets.codex.target, "utf8")).toBe(beforeContent);
   });
 });
 
@@ -252,7 +293,7 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
     let nowMs = 1_000_000;
     let running = false;
     let nextSnap = 1;
-    let runExitCode = 0;
+    let runExitCode: number | null = 0;
     let runStage = "image-setup";
     let logTail = "";
     let proofPasses = true;
@@ -281,7 +322,7 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
           return { exitCode: 0, stdout: "" };
         }
         if (script.includes("setsid")) return { exitCode: 0, stdout: "launched\n" };
-        if (script.includes("/exit")) return { exitCode: 0, stdout: `${runExitCode}\n` };
+        if (script.includes("/exit")) return { exitCode: 0, stdout: runExitCode === null ? "" : `${runExitCode}\n` };
         if (script.includes("/stage")) return { exitCode: 0, stdout: `${runStage}\n` };
         if (script.includes("tail -c")) return { exitCode: 0, stdout: logTail };
         if (script.includes("computerd")) {
@@ -331,8 +372,8 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
       proofCommands,
       reports,
       setSettings: (next: typeof settings) => void (settings = next),
-      setOutcome: (opts: { exitCode?: number; stage?: string; logTail?: string; proofPasses?: boolean }) => {
-        if (opts.exitCode !== undefined) runExitCode = opts.exitCode;
+      setOutcome: (opts: { exitCode?: number | null; stage?: string; logTail?: string; proofPasses?: boolean }) => {
+        if ("exitCode" in opts && opts.exitCode !== undefined) runExitCode = opts.exitCode;
         if (opts.stage !== undefined) runStage = opts.stage;
         if (opts.logTail !== undefined) logTail = opts.logTail;
         if (opts.proofPasses !== undefined) proofPasses = opts.proofPasses;
@@ -432,5 +473,101 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
     await h.builder.poke("CLI overrides reset to Workspace image floor");
     expect(h.builder.record()).toMatchObject({ state: "none", nothingToBuild: true });
     expect(pickBase(h.builder.record(), floorSettings, IMAGE).kind).toBe("image");
+  });
+
+  it("preserves committed failure state across staged failures, replays deferred forced Rebuild, and restarts staged builds when image moves mid-boot", async () => {
+    const h = makeBuilderHarness({ imageSetup: "exit 2\n" });
+
+    // 1. Committed build fails with exit 2 (recorded in BUILDER_KEYS.build).
+    h.setOutcome({ exitCode: 2, stage: "image-setup", logTail: "setup failed" });
+    await h.builder.poke("initial broken setup");
+    await h.driveToEnd();
+    expect(h.builder.record().state).toBe("failed");
+    expect(h.builder.record().failure?.exitCode).toBe(2);
+
+    // 2. Start a staged CLI update (keep it running with exitCode: null while Owner's forced Rebuild arrives).
+    h.setOutcome({ exitCode: null, stage: "cli-install", logTail: "cli install failed" });
+    await h.builder.stageCliUpdate({ updateId: "upd-fail-2", override: CODEX_OVERRIDE, reason: "staged fail" });
+    await h.builder.poke("the Owner's Rebuild", { force: true });
+    // Committed record STILL holds the original exit-2 failure while staged build is running!
+    expect(h.builder.record().state).toBe("failed");
+    expect(h.builder.record().failure?.exitCode).toBe(2);
+
+    // Staged build fails; deferred forced Rebuild MUST replay (preserving force=true even after script exit failure).
+    h.setOutcome({ exitCode: 1, stage: "cli-install", logTail: "cli install failed" });
+    await h.builder.alarm();
+    expect(h.builder.record().state).toBe("building");
+    expect(h.builder.record().reason).toBe("the Owner's Rebuild");
+
+    h.setOutcome({ exitCode: 0, stage: "image-setup", logTail: "", proofPasses: true });
+    await h.driveToEnd();
+    expect(h.builder.record().state).toBe("ready");
+
+    // 3. Staged build restarts on new image if image moves mid-boot and refreshes newly added secret Variables before launch.
+    const IMAGE_V2 = "registry/workspace@sha256:2222";
+    const kvMove = new Map<string, unknown>();
+    let runningMove = false;
+    let probeCalls = 0;
+    const startedMove: Array<string> = [];
+    let currentImage = IMAGE;
+    let currentSettings = resolveEnvironment({ revision: 1, settings: { imageSetup: "echo ok\n" } });
+    const rotatedSettings = resolveEnvironment({
+      revision: 2,
+      settings: {
+        imageSetup: "echo ok\n",
+        variables: [{ name: "ROTATED_SECRET", value: "rotated-secret-xyz", secret: true }],
+      },
+    });
+    const moveContainer: BuilderContainer = {
+      running: () => runningMove,
+      start: ({ from }) => {
+        if ("image" in from) startedMove.push(from.image);
+        runningMove = true;
+      },
+      exec: async (argv) => {
+        if (argv[0] === "true") {
+          probeCalls++;
+          if (probeCalls === 1) {
+            currentImage = IMAGE_V2;
+            currentSettings = rotatedSettings;
+          }
+          return { exitCode: 0, stdout: "" };
+        }
+        const script = argv[2] ?? "";
+        if (script.includes("/exit")) return { exitCode: 0, stdout: "1\n" };
+        if (script.includes("/stage")) return { exitCode: 0, stdout: "cli-install\n" };
+        if (script.includes("tail -c")) return { exitCode: 0, stdout: "leaked rotated-secret-xyz\n" };
+        return { exitCode: 0, stdout: "" };
+      },
+      snapshot: async () => ({ id: "snap-moved", size: 100 }),
+      monitor: () => new Promise(() => {}),
+      destroy: async () => void (runningMove = false),
+    };
+    const moveBuilder = new BaseBuild(
+      {
+        container: moveContainer,
+        storage: {
+          get: <T>(key: string) => kvMove.get(key) as T | undefined,
+          put: <T>(key: string, value: T) => void kvMove.set(key, structuredClone(value)),
+          delete: (key: string) => void kvMove.delete(key),
+        },
+        inputs: async () => ({ settings: currentSettings, image: currentImage }),
+        image: () => currentImage,
+        setAlarm: async () => undefined,
+        waitUntil: () => undefined,
+        report: () => undefined,
+        lease: { acquire: async () => ({ ok: true }), release: async () => undefined },
+        now: () => 1_000_000,
+        random: (n) => new Uint8Array(n).fill(5),
+      },
+      { commandEnv: {} },
+    );
+    await moveBuilder.stageCliUpdate({ updateId: "upd-move", override: CODEX_OVERRIDE, reason: "image move test" });
+    await moveBuilder.alarm(); // restarts on IMAGE_V2 and launches
+    await moveBuilder.alarm(); // polls exit -> fails and blanks refreshed secret
+    expect(startedMove).toEqual([IMAGE, IMAGE_V2]);
+    const movedFail = await moveBuilder.stagedCliStatus("upd-move");
+    expect(movedFail.state).toBe("failed");
+    expect(movedFail.failure?.output).not.toContain("rotated-secret-xyz");
   });
 });

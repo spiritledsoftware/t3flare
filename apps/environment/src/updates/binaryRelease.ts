@@ -122,6 +122,35 @@ const fetchBounded = async (
   }
 };
 
+const readJsonBounded = async (
+  response: Response,
+  label: string,
+  timeoutMs: number,
+): Promise<{ readonly ok: true; readonly json: unknown } | { readonly ok: false; readonly error: string }> => {
+  try {
+    return { ok: true, json: await response.json() };
+  } catch (error) {
+    if (isTimeout(error)) return { ok: false, error: `${label} ${outsideRequestTimedOut(timeoutMs)}` };
+    return { ok: false, error: `${label} returned invalid JSON (fail-closed)` };
+  }
+};
+
+const readTextBounded = async (
+  response: Response,
+  label: string,
+  timeoutMs: number,
+): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string }> => {
+  try {
+    return { ok: true, text: await response.text() };
+  } catch (error) {
+    if (isTimeout(error)) return { ok: false, error: `${label} ${outsideRequestTimedOut(timeoutMs)}` };
+    return {
+      ok: false,
+      error: `${label} failed while reading body: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+};
+
 const resolveNpmLatestExactVersion = async (
   fetchFn: ReleaseFetch,
   pkgEncoded: string,
@@ -137,14 +166,12 @@ const resolveNpmLatestExactVersion = async (
   );
   if (!fetched.ok) return fetched;
   if (!fetched.response.ok) {
+    await fetched.response.body?.cancel().catch(() => undefined);
     return { ok: false, error: `${label} version lookup answered HTTP ${fetched.response.status}` };
   }
-  let json: unknown;
-  try {
-    json = await fetched.response.json();
-  } catch {
-    return { ok: false, error: `${label} version lookup returned invalid JSON` };
-  }
+  const body = await readJsonBounded(fetched.response, `${label} version lookup`, timeoutMs);
+  if (!body.ok) return body;
+  const json = body.json;
   const version =
     typeof json === "object" && json !== null && typeof (json as { version?: unknown }).version === "string"
       ? (json as { version: string }).version.trim()
@@ -168,13 +195,15 @@ const resolveOpenCodeRelease = async (fetchFn: ReleaseFetch, timeoutMs: number):
   );
   if (!fetched.ok) return fetched;
   if (!fetched.response.ok) {
+    await fetched.response.body?.cancel().catch(() => undefined);
     return {
       ok: false,
       error: `OpenCode v${latest.version} SHA256SUMS answered HTTP ${fetched.response.status} (fail-closed: refusing update without verified digest)`,
     };
   }
-  const text = await fetched.response.text();
-  const digest = parseOpencodeSha256Sums(text);
+  const body = await readTextBounded(fetched.response, `OpenCode v${latest.version} SHA256SUMS`, timeoutMs);
+  if (!body.ok) return body;
+  const digest = parseOpencodeSha256Sums(body.text);
   if (digest === null) {
     return {
       ok: false,
@@ -206,18 +235,15 @@ const resolveAntigravityRelease = async (fetchFn: ReleaseFetch, timeoutMs: numbe
   );
   if (!fetched.ok) return fetched;
   if (!fetched.response.ok) {
+    await fetched.response.body?.cancel().catch(() => undefined);
     return {
       ok: false,
       error: `Antigravity linux_amd64 manifest answered HTTP ${fetched.response.status} (fail-closed)`,
     };
   }
-  let json: unknown;
-  try {
-    json = await fetched.response.json();
-  } catch {
-    return { ok: false, error: "Antigravity linux_amd64 manifest returned invalid JSON (fail-closed)" };
-  }
-  const parsed = parseAntigravityReleaseManifest(json);
+  const body = await readJsonBounded(fetched.response, "Antigravity linux_amd64 manifest", timeoutMs);
+  if (!body.ok) return body;
+  const parsed = parseAntigravityReleaseManifest(body.json);
   if (parsed === null) {
     return {
       ok: false,
@@ -254,11 +280,12 @@ const resolveCodexRelease = async (
     timeoutMs,
   );
   if (!fetched.ok) return fetched;
-  // A repo-scoped installation token can receive 401/403/404 on a third-party public repo: fall back cleanly to unauthenticated GET.
+  // A repo-scoped installation token can receive 401/403/404 on a third-party public repo: cancel and fall back cleanly.
   if (
     token !== undefined &&
     (fetched.response.status === 401 || fetched.response.status === 403 || fetched.response.status === 404)
   ) {
+    await fetched.response.body?.cancel().catch(() => undefined);
     fetched = await fetchBounded(
       fetchFn,
       `Codex ${tag} GitHub release`,
@@ -269,18 +296,15 @@ const resolveCodexRelease = async (
     if (!fetched.ok) return fetched;
   }
   if (!fetched.response.ok) {
+    await fetched.response.body?.cancel().catch(() => undefined);
     return {
       ok: false,
       error: `Codex ${tag} GitHub release answered HTTP ${fetched.response.status} (fail-closed: refusing update without verified digest)`,
     };
   }
-  let json: unknown;
-  try {
-    json = await fetched.response.json();
-  } catch {
-    return { ok: false, error: `Codex ${tag} GitHub release returned invalid JSON (fail-closed)` };
-  }
-  const digest = parseCodexReleaseDigest(json);
+  const body = await readJsonBounded(fetched.response, `Codex ${tag} GitHub release`, timeoutMs);
+  if (!body.ok) return body;
+  const digest = parseCodexReleaseDigest(body.json);
   if (digest === null) {
     return {
       ok: false,

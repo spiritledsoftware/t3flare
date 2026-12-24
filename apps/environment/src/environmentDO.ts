@@ -833,6 +833,15 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       cliOverrides: this.#cliOverridesStore(),
       builder: () => this.#builder("base"),
       noteBaseBuild: (record) => void harnessStore(this.ctx.storage.kv).noteBaseBuild(record),
+      holdIdle: () => {
+        Idle.activity.adminInFlight++;
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          Idle.activity.adminInFlight = Math.max(0, Idle.activity.adminInFlight - 1);
+        };
+      },
       resolveRelease: (cli) =>
         resolveBinaryCliRelease(cli, {
           fetch: (url, init) => fetch(url, init),

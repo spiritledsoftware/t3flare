@@ -511,8 +511,12 @@ export class AuthRunner {
       },
     );
 
-    const outcome = await this.#waitForContainerReady(refusalPromise, () => refusedMessage !== undefined);
-    waiting = false;
+    let outcome: "ready" | "refused";
+    try {
+      outcome = await this.#waitForContainerReady(refusalPromise, () => refusedMessage !== undefined);
+    } finally {
+      waiting = false;
+    }
     if (outcome === "refused") {
       await fallbackToImage(refusedMessage ?? "snapshot not found");
       return;

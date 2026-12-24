@@ -27,8 +27,12 @@ import {
   cliOverridesStore,
   onCliOverridesChanged,
 } from "../src/updates/cliOverrides.ts";
-import { cliMaintenance, runCliUpdate } from "../src/updates/cliUpdate.ts";
-import { IN_FLIGHT_CLI_UPDATE_KEY, inPlaceCliUpdater } from "../src/updates/inPlaceCliUpdate.ts";
+import { runCliUpdate } from "../src/updates/cliUpdate.ts";
+import {
+  FAILURE_OUTPUT_TAIL_CHARS,
+  IN_FLIGHT_CLI_UPDATE_KEY,
+  inPlaceCliUpdater,
+} from "../src/updates/inPlaceCliUpdate.ts";
 import { settingsFixture } from "./settingsFixture.ts";
 
 const FLOORS: CliFloors = {
@@ -97,6 +101,23 @@ describe("fail-closed binary CLI digest resolution", () => {
     });
     expect(timedOut.ok).toBe(false);
     if (!timedOut.ok) expect(timedOut.error).toContain(outsideRequestTimedOut(5_000));
+
+    // Body-read timeout on response.text() reports outsideRequestTimedOut cleanly instead of throwing uncaught.
+    const bodyTimedOut = await resolveBinaryCliRelease("opencode", {
+      timeoutMs: () => 5_000,
+      fetch: async (url) => {
+        if (url.includes("registry.npmjs.org")) return Response.json({ version: "2.8.0" });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => {
+            throw new DOMException("body timed out", "TimeoutError");
+          },
+        } as unknown as Response;
+      },
+    });
+    expect(bodyTimedOut.ok).toBe(false);
+    if (!bodyTimedOut.ok) expect(bodyTimedOut.error).toContain(outsideRequestTimedOut(5_000));
   });
 
   it("resolves Codex sha256 digest with read-only GitHub token, falls back cleanly on 401/403/404, and fails closed when missing", async () => {
@@ -171,28 +192,8 @@ describe("fail-closed binary CLI digest resolution", () => {
   });
 });
 
-describe("cliMaintenance stage availability, compatibility gate, staged commit, concurrency, and reset poke", () => {
-  it("enables binary CLIs on every Stage with an in-place Builder (without T3FLARE_UPDATE_REPO) while keeping pi/claude on their existing path", () => {
-    const dummyUpdater = { run: async () => ({ exitCode: 0, stdout: "", stderr: "" }) };
-    bindEnvironmentServices({
-      updates: { configured: false } as unknown as EnvironmentServices["updates"],
-      inPlaceCliUpdates: dummyUpdater,
-    } as unknown as EnvironmentServices);
-
-    expect(cliMaintenance(ProviderDriverKind.make("codex"), "codex").update).not.toBeNull();
-    expect(cliMaintenance(ProviderDriverKind.make("opencode"), "opencode").update).not.toBeNull();
-    expect(cliMaintenance(ProviderDriverKind.make("antigravity"), "antigravity").update).not.toBeNull();
-    expect(cliMaintenance(ProviderDriverKind.make("pi"), "pi").update).toBeNull();
-    expect(cliMaintenance(ProviderDriverKind.make("claudeAgent"), "claude").update).toBeNull();
-
-    // Without inPlaceCliUpdates (local/test), binary CLIs stay manual-only too.
-    bindEnvironmentServices({
-      updates: { configured: false } as unknown as EnvironmentServices["updates"],
-    } as unknown as EnvironmentServices);
-    expect(cliMaintenance(ProviderDriverKind.make("codex"), "codex").update).toBeNull();
-  });
-
-  it("gates on compatibility manifest before Builder, keeps overrides untouched until proof succeeds, handles concurrency, and pokes Builder on reset", async () => {
+describe("compatibility gate, staged commit, concurrency, idle hold, transient RPC fail-closed, and reset poke", () => {
+  it("gates on compatibility manifest before Builder, holds idle protection, keeps overrides untouched until proof, handles concurrency, and pokes Builder on reset", async () => {
     const kv = memoryKv();
     let changeNotifications = 0;
     const stopListening = onCliOverridesChanged(() => {
@@ -206,6 +207,8 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
 
     let stageCalls = 0;
     let commitCalls = 0;
+    let activeIdleHolds = 0;
+    let maxIdleHolds = 0;
     let releaseBuilderGate!: () => void;
     let builderGate = new Promise<void>((resolve) => void (releaseBuilderGate = resolve));
     let builderOutcome: StagedCliBuildStatus["state"] = "ready";
@@ -213,6 +216,13 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
     const updater = inPlaceCliUpdater({
       kv,
       cliOverrides: store,
+      holdIdle: () => {
+        activeIdleHolds++;
+        maxIdleHolds = Math.max(maxIdleHolds, activeIdleHolds);
+        return () => {
+          activeIdleHolds--;
+        };
+      },
       builder: () => ({
         builderStageCliUpdate: async ({ updateId }) => {
           stageCalls++;
@@ -220,7 +230,6 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
         },
         builderStagedCliStatus: async ({ updateId }) => {
           await builderGate;
-          // While awaiting Builder proof, committed `cliOverrides` MUST still be untouched!
           return builderOutcome === "ready"
             ? {
                 updateId,
@@ -242,7 +251,7 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
                   phase: "running",
                   exitCode: 1,
                   message: "CLI override install exited 1",
-                  output: "sha256 checksum mismatch",
+                  output: "x".repeat(FAILURE_OUTPUT_TAIL_CHARS + 200) + "sha256 checksum mismatch",
                 },
               };
         },
@@ -306,12 +315,14 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
       expect(compatRes.exitCode).toBe(1);
       expect(compatRes.stderr).toContain("compatibility manifest");
 
-      // 2. Staged atomic commit + concurrency: same-CLI re-attaches, different-CLI refuses cleanly.
+      // 2. Staged atomic commit + concurrency: same-CLI re-attaches (1 idle hold), different-CLI refuses cleanly.
       const run1 = runCliUpdate(["codex"], { inPlace: updater });
       const run2Same = runCliUpdate(["codex"], { inPlace: updater });
       const run3Diff = await runCliUpdate(["opencode"], { inPlace: updater });
       expect(run3Diff.exitCode).toBe(1);
       expect(run3Diff.stderr).toContain("already in progress");
+      expect(activeIdleHolds).toBe(1);
+      expect(maxIdleHolds).toBe(1);
 
       // While Builder is running, committed overrides and notifications are completely untouched.
       expect(store.load()).toEqual({});
@@ -321,6 +332,7 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
       const [ans1, ans2] = await Promise.all([run1, run2Same]);
       expect(ans1.exitCode).toBe(0);
       expect(ans2).toEqual(ans1);
+      expect(activeIdleHolds).toBe(0);
       expect(stageCalls).toBe(1);
       expect(commitCalls).toBe(1);
       expect(store.effectiveVersion("codex")).toBe("0.180.0");
@@ -328,13 +340,15 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
       expect(changeNotifications).toBe(1);
       expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
 
-      // 3. Builder failure leaves committed overrides & notifications untouched.
+      // 3. Builder failure leaves committed overrides & notifications untouched and names truncation limit.
       builderOutcome = "failed";
       builderGate = Promise.resolve();
       const failAns = await runCliUpdate(["opencode"], { inPlace: updater });
       expect(failAns.exitCode).toBe(1);
       expect(failAns.stderr).toContain("CLI override install exited 1");
+      expect(failAns.stderr).toContain(`truncated to last ${FAILURE_OUTPUT_TAIL_CHARS} characters`);
       expect(failAns.stderr).toContain("sha256 checksum mismatch");
+      expect(activeIdleHolds).toBe(0);
       expect(store.effectiveVersion("opencode")).toBe("2.6.7");
       expect(store.effectiveVersion("codex")).toBe("0.180.0");
       expect(changeNotifications).toBe(1);
@@ -368,5 +382,83 @@ describe("cliMaintenance stage availability, compatibility gate, staged commit, 
     } finally {
       stopListening();
     }
+  });
+
+  it("fails closed on transient Builder RPC errors during DO-reset reconciliation and skips builderCommitCliUpdate when floor supersedes target", async () => {
+    const kv = memoryKv();
+    const target = {
+      kind: "binary" as const,
+      cli: "codex" as const,
+      version: "0.180.0",
+      url: binaryCliArtifactUrl("codex", "0.180.0"),
+      algorithm: "sha256" as const,
+      digest: "a".repeat(64),
+    };
+    kv.put(IN_FLIGHT_CLI_UPDATE_KEY, {
+      id: "upd-persisted",
+      cli: "codex",
+      from: "0.167.2",
+      target,
+      startedAt: 1_700_000_000_000,
+    });
+
+    // 1. Transient Builder RPC failure MUST NOT delete IN_FLIGHT_CLI_UPDATE_KEY or start a second build.
+    let stageCalled = false;
+    const rpcErrUpdater = inPlaceCliUpdater({
+      kv,
+      cliOverrides: cliOverridesStore(kv, { floors: FLOORS }),
+      builder: () => ({
+        builderStageCliUpdate: async () => {
+          stageCalled = true;
+          throw new Error("should not stage while persisted status is unknown");
+        },
+        builderStagedCliStatus: async () => {
+          throw new Error("network timeout");
+        },
+        builderCommitCliUpdate: async () => {
+          throw new Error("should not commit");
+        },
+      }),
+    });
+    const transientRes = await rpcErrUpdater.run("opencode");
+    expect(transientRes.exitCode).toBe(1);
+    expect(transientRes.stderr).toContain("Could not check the in-progress update");
+    expect(stageCalled).toBe(false);
+    expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(true);
+
+    // 2. When a newer deploy raised the Workspace image floor >= target.version while staged build ran, `set` prunes it
+    //    and `commitProved` MUST NOT promote the superseded staged snapshot via `builderCommitCliUpdate`.
+    let commitCalled = false;
+    const raisedFloorStore = cliOverridesStore(kv, { floors: { ...FLOORS, codex: { version: "0.180.0" } } });
+    const prunedUpdater = inPlaceCliUpdater({
+      kv,
+      cliOverrides: raisedFloorStore,
+      builder: () => ({
+        builderStageCliUpdate: async () => {
+          throw new Error("unused");
+        },
+        builderStagedCliStatus: async ({ updateId }) => ({
+          updateId,
+          state: "ready",
+          snapshot: {
+            id: "snap-stale-floor",
+            size: 100,
+            key: "f".repeat(64),
+            imageDigest: "img@sha256:old",
+            builtAt: 1_700_000_000_000,
+            tookMs: 1_000,
+          },
+        }),
+        builderCommitCliUpdate: async () => {
+          commitCalled = true;
+          return { key: "f".repeat(64), state: "ready", good: null, at: 1_700_000_000_000 };
+        },
+      }),
+    });
+    const prunedRes = await prunedUpdater.run("codex");
+    expect(prunedRes.exitCode).toBe(0);
+    expect(prunedRes.stdout).toContain("Workspace image floor");
+    expect(commitCalled).toBe(false);
+    expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
   });
 });

@@ -42,8 +42,31 @@ export const CLI_BINARY_TARGETS: Readonly<
 
 const sq = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
-const versionMatchRegex = (version: string): string =>
-  `(^|[^0-9A-Za-z._-]|[[:space:]][vV]|^[vV])${version.replaceAll(".", "\\.")}([^0-9A-Za-z._-]|$)`;
+const versionMatchRegex = (cli: BinaryUpdateCli, version: string): string => {
+  const escaped = version.replaceAll(".", "\\.");
+  const prefix =
+    cli === "antigravity"
+      ? "(^|[^0-9A-Za-z._-]|[[:space:]][vV]|^[vV]|(^|[[:space:]])agy_acp_server_)"
+      : "(^|[^0-9A-Za-z._-]|[[:space:]][vV]|^[vV])";
+  return `${prefix}${escaped}([^0-9A-Za-z._-]|$)`;
+};
+
+const validateOverridesForBuilder = (
+  overrides: ReadonlyArray<BuilderCliOverride>,
+): ReadonlyArray<Extract<BuilderCliOverride, { readonly kind: "binary" }>> => {
+  const validated: Array<Extract<BuilderCliOverride, { readonly kind: "binary" }>> = [];
+  for (const raw of overrides) {
+    const parsed = builderCliOverride(raw);
+    if (parsed === undefined) {
+      throw new Error(`t3flare: invalid CLI override handed to Builder: ${JSON.stringify(raw)}`);
+    }
+    if (parsed.kind === "npm") {
+      throw new Error(`t3flare: npm CLI override (${parsed.cli}) is not yet supported in the Builder`);
+    }
+    validated.push(parsed);
+  }
+  return builderCliOverrides(validated) as ReadonlyArray<Extract<BuilderCliOverride, { readonly kind: "binary" }>>;
+};
 
 const builderFiles = (dir: string) =>
   ({
@@ -92,35 +115,24 @@ export const cliInstallScript = (
   if (overrides.length === 0) return "";
   const dir = options.dir ?? BUILDER_DIR;
   const targets = options.targets ?? CLI_BINARY_TARGETS;
-  const validated: Array<BuilderCliOverride> = [];
-  for (const raw of overrides) {
-    const parsed = builderCliOverride(raw);
-    if (parsed === undefined) {
-      throw new Error(`t3flare: invalid CLI override handed to Builder: ${JSON.stringify(raw)}`);
-    }
-    if (parsed.kind === "npm") {
-      throw new Error(`t3flare: npm CLI override (${parsed.cli}) is not yet supported in the Builder`);
-    }
-    validated.push(parsed);
-  }
-  const sorted = builderCliOverrides(validated);
+  const sorted = validateOverridesForBuilder(overrides);
   const lines: Array<string> = [
     "set -euo pipefail",
     `dir=${sq(dir)}`,
     `verify_cli_version() {
-  local cli="$1" target="$2" expected="$3" pattern="$4"
-  if [ ! -x "$target" ]; then
-    echo "t3flare: $cli binary is missing or not executable at $target" >&2
+  local cli="$1" binary="$2" expected="$3" pattern="$4"
+  if [ ! -x "$binary" ]; then
+    echo "t3flare: $cli binary is missing or not executable at $binary" >&2
     return 1
   fi
   local out=""
   if [ "$cli" = "antigravity" ]; then
-    out="$(AGY_CLI_DISABLE_AUTO_UPDATE=true "$target" --version 2>&1)" || {
+    out="$(AGY_CLI_DISABLE_AUTO_UPDATE=true "$binary" --version 2>&1)" || {
       echo "t3flare: $cli --version failed: $out" >&2
       return 1
     }
   else
-    out="$("$target" --version 2>&1)" || {
+    out="$("$binary" --version 2>&1)" || {
       echo "t3flare: $cli --version failed: $out" >&2
       return 1
     }
@@ -142,7 +154,7 @@ install_binary_cli() {
   cleanup_cli_stage
   mkdir -p "$extract_dir" "$target_dir"
   echo "t3flare: installing \${cli} \${version}"
-  if ! curl -fsSL --retry 2 --connect-timeout 30 --max-time 300 -o "$archive" "$url"; then
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' -o "$archive" "$url"; then
     cleanup_cli_stage
     echo "t3flare: failed to download \${cli} \${version} from \${url}" >&2
     return 1
@@ -164,7 +176,60 @@ install_binary_cli() {
     echo "t3flare: unsupported digest algorithm \${algo} for \${cli} \${version}" >&2
     return 1
   fi
-  if ! tar -xzf "$archive" -C "$extract_dir"; then
+  # Validate archive entries before extracting as root: reject symlinks, hardlinks, special files, absolute paths, and '..'.
+  local tar_types="" tar_paths="" member_path="" line="" entry="" line_no=0 member_line=0
+  if ! tar_types="$(tar -tvzf "$archive")" || ! tar_paths="$(tar -tzf "$archive")"; then
+    cleanup_cli_stage
+    echo "t3flare: failed to list \${cli} \${version} archive" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in
+      -*|d*) ;;
+      *)
+        cleanup_cli_stage
+        echo "t3flare: disallowed non-regular entry (symlink/hardlink/special) in \${cli} \${version} archive" >&2
+        return 1
+        ;;
+    esac
+  done <<< "$tar_types"
+  while IFS= read -r entry; do
+    [ -z "$entry" ] && continue
+    line_no=$((line_no + 1))
+    case "$entry" in
+      /*|..|../*|*/..|*/../*)
+        cleanup_cli_stage
+        echo "t3flare: disallowed unsafe path (\${entry}) in \${cli} \${version} archive" >&2
+        return 1
+        ;;
+    esac
+    if [ "$entry" = "$extracted_name" ] || [ "$entry" = "./$extracted_name" ]; then
+      if [ -n "$member_path" ]; then
+        cleanup_cli_stage
+        echo "t3flare: duplicate \${extracted_name} entries in \${cli} \${version} archive" >&2
+        return 1
+      fi
+      member_path="$entry"
+      member_line="$line_no"
+    fi
+  done <<< "$tar_paths"
+  if [ -z "$member_path" ]; then
+    cleanup_cli_stage
+    echo "t3flare: expected binary \${extracted_name} missing in \${cli} \${version} archive" >&2
+    return 1
+  fi
+  local member_type=""
+  member_type="$(printf '%s\\n' "$tar_types" | sed -n "\${member_line}p")"
+  case "$member_type" in
+    -*) ;;
+    *)
+      cleanup_cli_stage
+      echo "t3flare: expected binary \${extracted_name} is not a regular file in \${cli} \${version} archive" >&2
+      return 1
+      ;;
+  esac
+  if ! tar -xzf "$archive" -C "$extract_dir" --no-same-owner --no-same-permissions -- "$member_path"; then
     cleanup_cli_stage
     echo "t3flare: failed to extract \${cli} \${version} archive" >&2
     return 1
@@ -172,7 +237,7 @@ install_binary_cli() {
   local extracted="\${extract_dir}/\${extracted_name}"
   if [ ! -f "$extracted" ] || [ -L "$extracted" ]; then
     cleanup_cli_stage
-    echo "t3flare: expected binary \${extracted_name} missing or symlink in \${cli} \${version} archive" >&2
+    echo "t3flare: expected binary \${extracted_name} missing or symlink after extracting \${cli} \${version}" >&2
     return 1
   fi
   if ! install -m 0755 "$extracted" "$staged_bin"; then
@@ -182,21 +247,23 @@ install_binary_cli() {
   if [ "$(id -u)" = "0" ]; then
     chown 0:0 "$staged_bin"
   fi
+  # Verify version on the staged binary BEFORE swapping over $target so a mismatch never clobbers the existing binary.
+  if ! verify_cli_version "$cli" "$staged_bin" "$version" "$pattern"; then
+    cleanup_cli_stage
+    return 1
+  fi
   if ! mv -f "$staged_bin" "$target"; then
     cleanup_cli_stage
     return 1
   fi
   rm -rf "$stage_root"
-  verify_cli_version "$cli" "$target" "$version" "$pattern"
 }`,
   ];
   for (const entry of sorted) {
-    if (entry.kind === "binary") {
-      const targetSpec = targets[entry.cli];
-      lines.push(
-        `install_binary_cli ${sq(entry.cli)} ${sq(entry.version)} ${sq(entry.url)} ${sq(entry.algorithm)} ${sq(entry.digest)} ${sq(targetSpec.extractedName)} ${sq(targetSpec.target)} ${sq(versionMatchRegex(entry.version))}`,
-      );
-    }
+    const targetSpec = targets[entry.cli];
+    lines.push(
+      `install_binary_cli ${sq(entry.cli)} ${sq(entry.version)} ${sq(entry.url)} ${sq(entry.algorithm)} ${sq(entry.digest)} ${sq(targetSpec.extractedName)} ${sq(targetSpec.target)} ${sq(versionMatchRegex(entry.cli, entry.version))}`,
+    );
   }
   lines.push(`rm -rf "\${dir}/cli-stage"`);
   return `${lines.join("\n")}\n`;
@@ -271,20 +338,33 @@ export const PROOF_SCRIPT = `grep -qx computerd /proc/[0-9]*/comm 2>/dev/null`;
 
 /**
  * Proof script for a candidate Base snapshot (ADR-0047 §2, ADR-0054 #385): verifies `computerd` is running AND every
- * active binary CLI override is executable and reports its expected version.
+ * active binary CLI override is executable, exits 0 on `--version`, and reports its expected version. Fails closed on
+ * invalid override specifications.
  */
 export const proofScript = (
   overrides: ReadonlyArray<BuilderCliOverride> = [],
   targets: Readonly<Record<BinaryUpdateCli, { readonly target: string }>> = CLI_BINARY_TARGETS,
 ): string => {
-  const binary = builderCliOverrides(overrides).filter(
-    (entry): entry is Extract<BuilderCliOverride, { readonly kind: "binary" }> => entry.kind === "binary",
-  );
-  if (binary.length === 0) return PROOF_SCRIPT;
-  const checks = binary.map((entry) => {
-    const target = targets[entry.cli].target;
-    const envPrefix = entry.cli === "antigravity" ? "AGY_CLI_DISABLE_AUTO_UPDATE=true " : "";
-    return `test -x ${sq(target)} && ${envPrefix}${sq(target)} --version 2>&1 | grep -Eq ${sq(versionMatchRegex(entry.version))}`;
-  });
-  return `${PROOF_SCRIPT} && ${checks.join(" && ")}`;
+  if (overrides.length === 0) return PROOF_SCRIPT;
+  const binary = validateOverridesForBuilder(overrides);
+  const lines: Array<string> = [
+    "set -euo pipefail",
+    PROOF_SCRIPT,
+    `verify_proved_cli() {
+  local cli="$1" target="$2" pattern="$3" out=""
+  test -x "$target" || return 1
+  if [ "$cli" = "antigravity" ]; then
+    out="$(AGY_CLI_DISABLE_AUTO_UPDATE=true "$target" --version 2>&1)" || return 1
+  else
+    out="$("$target" --version 2>&1)" || return 1
+  fi
+  printf '%s\\n' "$out" | grep -Eq "$pattern"
+}`,
+  ];
+  for (const entry of binary) {
+    lines.push(
+      `verify_proved_cli ${sq(entry.cli)} ${sq(targets[entry.cli].target)} ${sq(versionMatchRegex(entry.cli, entry.version))}`,
+    );
+  }
+  return lines.join("\n");
 };

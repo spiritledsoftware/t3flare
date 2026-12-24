@@ -225,7 +225,7 @@ export const describeTestBaseBuild = (record: BaseBuildRecord): string => {
   switch (record.state) {
     case "none":
       return record.nothingToBuild === true
-        ? "nothing to build: the proposed Image setup is empty and there is no Global mise config"
+        ? "nothing to build: the proposed Image setup is empty, there is no Global mise config, and there are no active CLI overrides"
         : "no test yet";
     case "building": {
       const step =
