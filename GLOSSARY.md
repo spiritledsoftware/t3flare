@@ -582,12 +582,12 @@ _Avoid_: active CLI pin, runtime CLI pin, CLI overlay
 
 **CLI update**:
 Advancing a CLI agent in place via the Builder into the Base snapshot and recording a CLI override in the Environment
-DO, with no git commit, CI run, or Environment DO restart.
-_Avoid_: CLI bump (that moves a CLI pin in git), CLI upgrade
+DO.
+_Avoid_: CLI bump (that moves a CLI pin), CLI upgrade
 
 **CLI bump**:
-The git-side change that moves a CLI pin forward in the repository so future Workspace image builds carry the newer
-floor.
+Moving a CLI pin forward in the Canonical repository or Deployment repository so future Workspace image builds carry the
+newer floor.
 _Avoid_: CLI upgrade, CLI update (that runs in place via the Builder)
 
 **Proposed pin**:
@@ -607,8 +607,8 @@ Fast-forward the Deployment repository's `main` to a proposed pin, then deploy `
 _Avoid_: merge, release
 
 **Update**:
-An upgrade an Owner requests from a stock client's Update button, of either kind: the server's (a t3 bump and land in
-the Deployment repository) or a CLI's (a CLI update in place via the Builder).
+A version advance an Owner requests from a stock client's Update button, of either kind: the server's (a t3 bump and
+land in the Deployment repository) or a CLI's (a CLI update).
 _Avoid_: self-update, upgrade
 
 **Workspace image**:

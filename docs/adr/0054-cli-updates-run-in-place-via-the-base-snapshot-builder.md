@@ -10,8 +10,6 @@ mise config when any CLI override is active). Leaves
 [ADR-0040](0040-the-workspace-image-is-built-by-each-owner-and-never-published.md) unchanged: every Base snapshot stays
 private inside the Owner's own Cloudflare account and is never published.
 
-## Context
-
 Previously, updating any of the five CLI agents (Codex, Claude Code, OpenCode, Pi, Antigravity) from a stock client's
 Update button dispatched `cli-bump.yml` → `land.yml` → `deploy-prod.yml` (~14–18 minutes). That path rebuilt the
 Workspace image on GitHub Actions, ran full `pnpm run check`, redeployed all Workers, force-restarted `EnvironmentDO`
@@ -19,9 +17,8 @@ Workspace image on GitHub Actions, ran full `pnpm run check`, redeployed all Wor
 with `T3FLARE_UPDATE_REPO`.
 
 Meanwhile, ADR-0047 already runs a dedicated **Builder** Container in the Owner's Cloudflare account to layer per-Stage
-customizations onto the Workspace image and commit a **Base snapshot** that new Containers boot from.
-
-## Decision
+customizations onto the Workspace image and commit a **Base snapshot** that new Containers boot from. Moving routine CLI
+updates onto the Builder eliminates the git commit, GitHub Actions run, Docker rebuild, and `EnvironmentDO` restart:
 
 1. **Sparse `cliOverrides` in `EnvironmentDO` with monotonic floor resolution (#384).**
    - `EnvironmentDO` stores sparse per-CLI override records in DO KV (`t3flare:cli:overrides`) for `codex`, `opencode`,

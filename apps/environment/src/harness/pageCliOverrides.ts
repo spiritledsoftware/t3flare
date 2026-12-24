@@ -90,7 +90,17 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
       return;
     }
     busy(control, false);
-    const data = await response.json();
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    if (data === null || typeof data !== "object") {
+      if (result) result.textContent = "";
+      notify("err", "Unexpected response from panel.");
+      return;
+    }
     applyView(data);
     const msg =
       data.changed === true

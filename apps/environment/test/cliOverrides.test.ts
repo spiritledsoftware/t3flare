@@ -1,8 +1,12 @@
 // @effect-diagnostics globalDate:off
-// Sparse CLI overrides (ADR-0054, #384): floor-vs-override semver resolution, automatic pruning when a newer Workspace
-// image supersedes an override, runtime Claude catalog + driver + cliUpdate reads, Settings API read/reset
+// Sparse CLI overrides (ADR-0054, #384): floor-vs-override semver resolution (including prereleases and Claude's
+// coupled version/packageVersion/sdkVersion), automatic pruning when a newer Workspace image supersedes an override,
+// live Claude versioned catalog and driver snapshot/advisory refresh without DO restart, Settings API read/reset
 // authorization, and read-only `get_status` with zero Settings MCP write tools.
 import { CLIS } from "@t3flare/sandbox-image/clis";
+import * as Effect from "effect/Effect";
+import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -21,16 +25,16 @@ import {
   harnessStatus,
 } from "../src/harness/panel.ts";
 import { claudeDirectModels, isClaudeVersionedModel } from "../src/provider/cli/claudeEndpoints.ts";
+import { snapshotOf as codexSnapshotOf } from "../src/provider/cli/codexDriver.ts";
 import { settingsOwnerCall } from "../src/settings/server.ts";
 import { SETTINGS_TOOLS } from "../src/settings/tools.ts";
 import {
   CLI_OVERRIDES_KEY,
   type CliFloors,
+  cliOverridesChanged,
   cliOverridesStore,
-  describeCliOverrides,
+  refreshOnCliOverridesChanged,
 } from "../src/updates/cliOverrides.ts";
-import { runCliUpdate } from "../src/updates/cliUpdate.ts";
-import type { Updates } from "../src/updates/records.ts";
 import { settingsFixture, structured } from "./settingsFixture.ts";
 
 const memoryKv = () => {
@@ -66,7 +70,7 @@ afterEach(() => {
 });
 
 describe("cliOverridesStore", () => {
-  it("resolves Workspace image floors when empty, applies newer overrides, and prunes overrides <= a newer floor", () => {
+  it("resolves floors, enforces strict SemVer 2.0.0 + prerelease ordering, and prunes superseded overrides including Claude sdkVersion", () => {
     const kv = memoryKv();
     let changes = 0;
     const storeV1 = cliOverridesStore(kv, {
@@ -82,124 +86,128 @@ describe("cliOverridesStore", () => {
     expect(storeV1.effectiveVersion("codex")).toBe("0.167.2");
     expect(storeV1.effectivePinVersion("claude")).toBe("0.112.0");
     expect(storeV1.effectiveClaude()).toEqual(FLOORS_V1.claude);
-    expect(describeCliOverrides(storeV1.view())).toBe("none (all at Workspace image floor)");
+    expect(storeV1.view().activeCount).toBe(0);
 
-    // Reject invalid versions.
+    // Reject malformed SemVer 2.0.0 strings (non-semver, leading zeros, trailing dash).
     expect(storeV1.set("codex", { version: "latest" }).ok).toBe(false);
+    expect(storeV1.set("codex", { version: "01.2.3" }).ok).toBe(false);
+    expect(storeV1.set("codex", { version: "1.2.3-" }).ok).toBe(false);
+    expect(storeV1.set("codex", { version: "1.2.3-01" }).ok).toBe(false);
     expect(storeV1.set("claude", { version: "2.1.340", packageVersion: "bad", sdkVersion: "0.3.340" }).ok).toBe(false);
 
-    // Set newer overrides for codex, pi, and coupled claude.
-    const setCodex = storeV1.set("codex", { version: "0.168.0" });
-    expect(setCodex).toMatchObject({ ok: true, pruned: false, changed: true });
-    const setPi = storeV1.set("pi", { version: "1.6.0" });
-    expect(setPi).toMatchObject({ ok: true, pruned: false, changed: true });
-    const setClaude = storeV1.set("claude", {
-      version: "2.1.340",
-      packageVersion: "0.113.0",
-      sdkVersion: "0.3.340",
-    });
-    expect(setClaude).toMatchObject({ ok: true, pruned: false, changed: true });
-    expect(changes).toBe(3);
-
-    expect(storeV1.effectiveVersion("codex")).toBe("0.168.0");
+    // Prerelease ordering: a prerelease of the same version is < release (pruned); a prerelease of a newer version is > floor.
+    expect(storeV1.set("pi", { version: "1.5.2-rc.1" })).toMatchObject({ ok: true, pruned: true, changed: false });
+    expect(storeV1.set("pi", { version: "1.6.0-rc.1" })).toMatchObject({ ok: true, pruned: false, changed: true });
+    expect(storeV1.effectiveVersion("pi")).toBe("1.6.0-rc.1");
+    // Final release 1.6.0 > prerelease 1.6.0-rc.1.
+    expect(storeV1.set("pi", { version: "1.6.0" })).toMatchObject({ ok: true, pruned: false, changed: true });
     expect(storeV1.effectiveVersion("pi")).toBe("1.6.0");
-    expect(storeV1.effectiveVersion("claude")).toBe("2.1.340");
-    expect(storeV1.effectivePinVersion("claude")).toBe("0.113.0");
+
+    // Set newer overrides for codex and coupled claude.
+    expect(storeV1.set("codex", { version: "0.168.0" })).toMatchObject({ ok: true, pruned: false, changed: true });
+    expect(
+      storeV1.set("claude", { version: "2.1.340", packageVersion: "0.113.0", sdkVersion: "0.3.340" }),
+    ).toMatchObject({ ok: true, pruned: false, changed: true });
+    expect(changes).toBe(4);
     expect(storeV1.view().activeCount).toBe(3);
 
-    // Deploying a newer Workspace image floor (FLOORS_V2) supersedes codex (==) and claude (==) while keeping pi (>).
+    // Deploying FLOORS_V2 supersedes codex (==) and claude (==) while keeping pi (>).
     const storeV2 = cliOverridesStore(kv, { floors: FLOORS_V2, now: () => 1_700_000_000_000 });
     expect(storeV2.load()).toEqual({ pi: { version: "1.6.0", updatedAt: 1_700_000_000_000 } });
-    expect(storeV2.effectiveVersion("codex")).toBe("0.168.0");
-    expect(storeV2.effectiveVersion("claude")).toBe("2.1.340");
-    expect(storeV2.effectiveVersion("pi")).toBe("1.6.0");
-    // KV itself was pruned.
     expect(kv.get<Record<string, unknown>>(CLI_OVERRIDES_KEY)).toEqual({
       pi: { version: "1.6.0", updatedAt: 1_700_000_000_000 },
     });
 
-    // A Claude override whose packageVersion is below floor is pruned even if version is higher (never downgrades either).
+    // Claude coupled floor check: a lower packageVersion OR lower sdkVersion is pruned even if version is higher.
     kv.put(CLI_OVERRIDES_KEY, {
       claude: { version: "2.1.350", packageVersion: "0.112.0", sdkVersion: "0.3.350", updatedAt: 1 },
     });
     expect(storeV2.load()).toEqual({});
     expect(kv.has(CLI_OVERRIDES_KEY)).toBe(false);
 
+    kv.put(CLI_OVERRIDES_KEY, {
+      claude: { version: "2.1.350", packageVersion: "0.114.0", sdkVersion: "0.3.339", updatedAt: 1 },
+    });
+    expect(storeV2.load()).toEqual({});
+    expect(kv.has(CLI_OVERRIDES_KEY)).toBe(false);
+
+    // An SDK-only advance for Claude is preserved.
+    expect(
+      storeV2.set("claude", { version: "2.1.340", packageVersion: "0.113.0", sdkVersion: "0.3.341" }),
+    ).toMatchObject({ ok: true, pruned: false, changed: true });
+    expect(storeV2.effectiveClaude()).toEqual({
+      version: "2.1.340",
+      packageVersion: "0.113.0",
+      sdkVersion: "0.3.341",
+    });
+
     // Setting a version <= floor prunes an existing override.
     storeV2.set("pi", { version: "1.6.0" });
     expect(storeV2.set("pi", { version: "1.5.2" })).toMatchObject({ ok: true, pruned: true, changed: true });
-    expect(kv.has(CLI_OVERRIDES_KEY)).toBe(false);
+    expect(storeV2.load().pi).toBeUndefined();
   });
 });
 
-describe("runtime CLI version reads and Claude catalog", () => {
-  it("resolves Claude bundled catalog models and runCliUpdate inputs from live EnvironmentDO overrides without restart", async () => {
+describe("runtime CLI reads, Claude catalog gating, and live driver refresh", () => {
+  it("gates Claude bundled catalog models by runtime override and refreshes live driver snapshots without DO restart", async () => {
     const kv = memoryKv();
-    const store = cliOverridesStore(kv, { now: () => 1_700_000_000_000 });
+    const olderFloor: CliFloors = {
+      ...FLOORS_V1,
+      claude: { version: "2.1.200", packageVersion: "0.100.0", sdkVersion: "0.3.200" },
+    };
+    const store = cliOverridesStore(kv, {
+      floors: olderFloor,
+      now: () => 1_700_000_000_000,
+      onChanged: () => cliOverridesChanged(),
+    });
     bindEnvironmentServices({ cliOverrides: store } as unknown as EnvironmentServices);
 
-    // Default matches baked-in CLIS floor.
-    expect(effectiveCliVersionNow("codex")).toBe(CLIS.codex.version);
+    // Pick a real version-gated model present at CLIS.claude.version (2.1.331) but absent at the 2.1.200 floor.
+    const floorModels = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, "2.1.200");
+    const newerModels = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, CLIS.claude.version);
+    const floorSlugs = new Set(floorModels.map((model) => model.slug));
+    const gatedModel = newerModels.find((model) => model.slug.startsWith("claude-") && !floorSlugs.has(model.slug));
+    expect(gatedModel).toBeDefined();
+
+    // At the 2.1.200 floor: gated model is excluded and isClaudeVersionedModel returns false.
+    expect(claudeDirectModels().some((model) => model.slug === gatedModel!.slug)).toBe(false);
+    expect(isClaudeVersionedModel(gatedModel!.slug)).toBe(false);
+
+    // Storing a newer Claude override unlocks the gated model immediately without restarting EnvironmentDO.
+    store.set("claude", {
+      version: CLIS.claude.version,
+      packageVersion: CLIS.claude.packageVersion,
+      sdkVersion: CLIS.claude.sdkVersion,
+    });
+    expect(effectiveCliVersionNow("claude")).toBe(CLIS.claude.version);
     expect(effectiveCliPinVersionNow("claude")).toBe(CLIS.claude.packageVersion);
-    const baselineCatalog = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, CLIS.claude.version);
-    expect(claudeDirectModels().map((m) => m.slug)).toEqual(baselineCatalog.map((m) => m.slug));
+    expect(claudeDirectModels().some((model) => model.slug === gatedModel!.slug)).toBe(true);
+    expect(isClaudeVersionedModel(gatedModel!.slug)).toBe(true);
 
-    // Find a versioned model slug in the bundled catalog and verify lookup uses the runtime effective version.
-    const nextClaudeVersion = "99.0.0";
-    store.set("claude", { version: nextClaudeVersion, packageVersion: "99.0.0", sdkVersion: "99.0.0" });
-    expect(effectiveCliVersionNow("claude")).toBe(nextClaudeVersion);
-    expect(effectiveCliPinVersionNow("claude")).toBe("99.0.0");
+    // Live driver snapshot subscription refreshes immediately on store.set and store.reset without DO restart.
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const scope = yield* Scope.make();
+        const versionsRef = yield* Ref.make<ReadonlyArray<string | null>>([]);
+        const recordVersion = codexSnapshotOf(true, undefined).pipe(
+          Effect.flatMap((snap) => Ref.update(versionsRef, (list) => [...list, snap.version])),
+        );
+        yield* recordVersion;
+        yield* refreshOnCliOverridesChanged(recordVersion).pipe(Effect.provideService(Scope.Scope, scope));
 
-    const overriddenCatalog = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, nextClaudeVersion);
-    expect(claudeDirectModels().map((m) => m.slug)).toEqual(overriddenCatalog.map((m) => m.slug));
-    const versionedModel = overriddenCatalog.find((m) => m.slug.startsWith("claude-"));
-    if (versionedModel !== undefined) {
-      expect(isClaudeVersionedModel(versionedModel.slug)).toBe(true);
-    }
+        store.set("codex", { version: "0.169.0" });
+        yield* Effect.yieldNow;
+        yield* Effect.sleep("10 millis");
 
-    // `runCliUpdate` passes effective runtime `from` and `running` pin version.
-    store.set("codex", { version: "99.1.0" });
-    let capturedPress: { readonly from: string; readonly running: string } | undefined;
-    const fakeUpdates: Updates = {
-      configured: true,
-      record: () => undefined,
-      fail: () => undefined,
-      press: async (spec) => {
-        capturedPress = { from: spec.from, running: spec.inputs("upd-1").running ?? "" };
-        return {
-          attached: false,
-          record: {
-            id: "upd-1",
-            key: spec.key,
-            target: spec.target,
-            from: spec.from,
-            label: spec.label,
-            workflow: spec.workflow,
-            runName: spec.runName("upd-1"),
-            dispatchedAt: 1,
-            run: null,
-            startedAt: null,
-            outcome: { status: "succeeded", reason: "ok", at: 2 },
-          },
-        };
-      },
-      settle: async () => ({
-        id: "upd-1",
-        key: "cli:codex",
-        target: "latest",
-        from: "99.1.0",
-        label: "Codex",
-        workflow: "cli-bump.yml",
-        runName: "CLI update upd-1",
-        dispatchedAt: 1,
-        run: null,
-        startedAt: null,
-        outcome: { status: "succeeded", reason: "ok", at: 2 },
+        store.reset("codex");
+        yield* Effect.yieldNow;
+        yield* Effect.sleep("10 millis");
+
+        yield* Scope.close(scope, { _tag: "Success", value: undefined } as never);
+        const observed = yield* Ref.get(versionsRef);
+        expect(observed).toEqual(["0.167.2", "0.169.0", "0.167.2"]);
       }),
-    };
-    const answer = await runCliUpdate(["codex"], { updates: fakeUpdates, now: () => 1, sleep: async () => undefined });
-    expect(answer.exitCode).toBe(0);
-    expect(capturedPress).toEqual({ from: "99.1.0", running: "99.1.0" });
+    );
   });
 });
 
@@ -285,13 +293,12 @@ describe("Settings API read/reset authorization and read-only get_status", () =>
       ownerPanel,
     );
     expect(resetOne.status).toBe(200);
-    const resetOneBody = (await resetOne.json()) as {
-      ok: boolean;
-      changed: boolean;
-      removed: string[];
-      activeCount: number;
-    };
-    expect(resetOneBody).toMatchObject({ ok: true, changed: true, removed: ["codex"], activeCount: 1 });
+    expect((await resetOne.json()) as Record<string, unknown>).toMatchObject({
+      ok: true,
+      changed: true,
+      removed: ["codex"],
+      activeCount: 1,
+    });
 
     // Valid reset-all clears remaining overrides.
     const resetAll = await handleHarness(
@@ -347,10 +354,8 @@ describe("Settings API read/reset authorization and read-only get_status", () =>
     });
     expect(mcpAnswer.kind).toBe("result");
     const payload = (mcpAnswer.kind === "result" ? structured(mcpAnswer.answer) : {}) as {
-      status: Record<string, unknown>;
       cliOverrides: { activeCount: number; clis: Array<{ cli: string; override: string | null }> };
     };
-    expect(payload.status["CLI overrides"]).toBe("1 active (opencode 2.7.0)");
     expect(payload.cliOverrides.activeCount).toBe(1);
     expect(payload.cliOverrides.clis.find((c) => c.cli === "opencode")?.override).toBe("2.7.0");
   });

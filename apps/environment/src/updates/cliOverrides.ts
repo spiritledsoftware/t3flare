@@ -29,7 +29,8 @@ export const CLI_OVERRIDE_LABELS: Readonly<Record<UpdatableCli, string>> = {
   antigravity: "Antigravity",
 };
 
-const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 export interface SimpleCliOverride {
   readonly version: string;
@@ -157,7 +158,8 @@ export const isOverrideAboveFloor = (
     const claude = entry as ClaudeCliOverride;
     const versionCmp = compareVersions(claude.version, floors.claude.version);
     const packageCmp = compareVersions(claude.packageVersion, floors.claude.packageVersion);
-    return versionCmp >= 0 && packageCmp >= 0 && (versionCmp > 0 || packageCmp > 0);
+    const sdkCmp = compareVersions(claude.sdkVersion, floors.claude.sdkVersion);
+    return versionCmp >= 0 && packageCmp >= 0 && sdkCmp >= 0 && (versionCmp > 0 || packageCmp > 0 || sdkCmp > 0);
   }
   return compareVersions(entry.version, floors[cli].version) > 0;
 };

@@ -781,7 +781,6 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     this.#cliOverrides ??= cliOverridesStore(this.ctx.storage.kv, {
       onChanged: () => {
         cliOverridesChanged();
-        this.#pokeBuilder("CLI overrides changed");
       },
     });
     return this.#cliOverrides;
