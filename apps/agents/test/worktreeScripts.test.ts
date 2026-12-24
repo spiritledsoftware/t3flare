@@ -29,8 +29,9 @@ const env = {
   GIT_CONFIG_NOSYSTEM: "1",
 };
 
+const posixShell = spawnSync("dash", ["-c", "exit 0"], { encoding: "utf8" }).status === 0 ? "dash" : "/bin/sh";
 const sh = (cwd: string, script: string) => {
-  const result = spawnSync("/bin/sh", ["-c", script], { cwd, encoding: "utf8", env });
+  const result = spawnSync(posixShell, ["-c", script], { cwd, encoding: "utf8", env });
   return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
 };
 const git = (cwd: string, args: string) => {
@@ -215,7 +216,7 @@ describe("worktree provisioning & carry-home scripts", { timeout: 30_000 }, () =
     expect(git(worktree, "for-each-ref refs/t3flare")).toBe("");
   });
 
-  it("emits valid POSIX sh for every script and handles branch config, have=1 skip, and fallback bundles under /bin/sh", () => {
+  it("emits valid POSIX sh syntax for every generated script", () => {
     const sha = "a".repeat(40);
     const scripts = [
       worktreeCloneScript({ repo: "/tmp/repo", url: "https://example.com/r.git", helper: "", name: "t", email: "t@t" }),
@@ -243,37 +244,27 @@ describe("worktree provisioning & carry-home scripts", { timeout: 30_000 }, () =
         ],
       }),
     ];
-    const shells = ["/bin/sh"];
-    const dashProbe = spawnSync("dash", ["-c", "exit 0"], { encoding: "utf8" });
-    if (dashProbe.status === 0) shells.push("dash");
-
+    const shells = posixShell === "/bin/sh" ? ["/bin/sh"] : ["/bin/sh", posixShell];
     for (const shell of shells) {
       for (const script of scripts) {
         const check = spawnSync(shell, ["-n"], { input: script, encoding: "utf8" });
         expect(check.status, `${shell} -n failed: ${check.stderr}`).toBe(0);
       }
     }
+  });
 
+  it("handles empty tips, have=1 skip/fallback, and POSIX ERE branch config escaping in worktreeBundleScript", () => {
     const { project } = remoteAndProject();
     const baseTip = git(project, "rev-parse origin/main");
-    git(project, "checkout -q -b tracked origin/main");
-    git(project, "config branch.tracked.remote origin");
-    git(project, "config branch.tracked.merge refs/heads/tracked");
-    const trackedHead = commit(project, "t", "tracked");
 
-    // Branch with config + tips exclusion: prints COMMIT, BUNDLE, CONFIG.
-    const branchBundle = path.join(dir, "branch.bundle");
-    const branchOut = sh(project, worktreeBundleScript({ ref: "tracked", tips: [baseTip], bundle: branchBundle }));
-    expect(branchOut.code, branchOut.stderr).toBe(0);
-    const branchAnswer = parseBundleAnswer(branchOut.stdout);
-    expect(branchAnswer.commit).toBe(trackedHead);
-    expect(branchAnswer.bundled).toBe(true);
-    expect(branchAnswer.config).toEqual(
-      expect.arrayContaining(["branch.tracked.remote origin", "branch.tracked.merge refs/heads/tracked"]),
-    );
-    const branchVerify = git(project, `bundle verify ${branchBundle}`);
-    expect(branchVerify).toContain(`${trackedHead} refs/heads/tracked`);
-    expect(branchVerify).toContain(baseTip);
+    // Empty tips: bundles full branch history cleanly.
+    const emptyTipsBundle = path.join(dir, "empty-tips.bundle");
+    const emptyTipsOut = sh(project, worktreeBundleScript({ ref: "main", tips: [], bundle: emptyTipsBundle }));
+    expect(emptyTipsOut.code, emptyTipsOut.stderr).toBe(0);
+    const emptyTipsAnswer = parseBundleAnswer(emptyTipsOut.stdout);
+    expect(emptyTipsAnswer.commit).toBe(baseTip);
+    expect(emptyTipsAnswer.bundled).toBe(true);
+    expect(git(project, `bundle verify ${emptyTipsBundle}`)).toContain(`${baseTip} refs/heads/main`);
 
     // have=1 with empty extraRefs: skips bundle creation.
     const skippedBundle = path.join(dir, "skipped.bundle");
@@ -301,5 +292,78 @@ describe("worktree provisioning & carry-home scripts", { timeout: 30_000 }, () =
     expect(fallbackAnswer.commit).toBe(baseTip);
     expect(fallbackAnswer.bundled).toBe(true);
     expect(git(project, `bundle verify ${fallbackBundle}`)).toContain(`${baseTip} refs/t3code/handoff/h1/base`);
+
+    // ERE metacharacter branch names (`feat+1`, `a|b`) match only their own branch.<ref>.* config keys.
+    git(project, "config branch.featt1.remote decoy-plus");
+    git(project, "config branch.a.remote decoy-a");
+    git(project, "config branch.b.remote decoy-b");
+    for (const branch of ["feat+1", "a|b"]) {
+      expect(spawnSync("git", ["branch", branch, "origin/main"], { cwd: project, env }).status).toBe(0);
+      expect(spawnSync("git", ["config", `branch.${branch}.remote`, "origin"], { cwd: project, env }).status).toBe(0);
+      expect(
+        spawnSync("git", ["config", `branch.${branch}.merge`, `refs/heads/${branch}`], { cwd: project, env }).status,
+      ).toBe(0);
+      const out = sh(
+        project,
+        worktreeBundleScript({ ref: branch, tips: [baseTip], bundle: path.join(dir, "ere.bundle") }),
+      );
+      expect(out.code, out.stderr).toBe(0);
+      expect(parseBundleAnswer(out.stdout).config).toEqual([
+        `branch.${branch}.remote origin`,
+        `branch.${branch}.merge refs/heads/${branch}`,
+      ]);
+    }
+  });
+
+  it("carries hostile ref names in carryInScript without shell expansion or quoting errors", () => {
+    const { project } = remoteAndProject();
+    const baseTip = git(project, "rev-parse origin/main");
+    const worktree = path.join(dir, "hostile-wt");
+    git(dir, `clone -q ${project} ${worktree}`);
+
+    const createdRefs = [
+      "refs/heads/cmd$(echo_INJECTED)",
+      "refs/heads/dollar$UNSETVAR",
+      'refs/heads/quote"double',
+      "refs/heads/quote'single",
+    ];
+    const divergedRef = "refs/heads/kept$UNSETVAR'q\"d$(echo_INJECTED)";
+
+    // Advance worktree so carried commits differ from project.
+    const wtCommit = commit(worktree, "wt", "wt");
+    for (const ref of [...createdRefs, divergedRef]) {
+      expect(spawnSync("git", ["update-ref", ref, wtCommit], { cwd: worktree, env }).status).toBe(0);
+    }
+    // Create a diverged copy of `divergedRef` in project so carryInScript takes the KEPT branch.
+    const projCommit = commit(project, "proj", "proj");
+    expect(spawnSync("git", ["update-ref", divergedRef, projCommit], { cwd: project, env }).status).toBe(0);
+
+    const bundle = path.join(dir, "hostile.bundle");
+    const bundleRes = spawnSync(
+      "git",
+      ["bundle", "create", "--quiet", bundle, ...createdRefs, divergedRef, `^${baseTip}`],
+      { cwd: worktree, encoding: "utf8", env },
+    );
+    expect(bundleRes.status, bundleRes.stderr).toBe(0);
+
+    const carried = [...createdRefs, divergedRef].map((ref) => ({ ref, sha: wtCommit }));
+    const home = sh(project, carryInScript({ bundle, dir: "wt-hostile", carried }));
+    expect(home.code, home.stderr).toBe(0);
+    expect(home.stdout.trim().split("\n")).toEqual([
+      ...createdRefs.map((ref) => `CREATED ${ref}`),
+      `KEPT ${divergedRef} refs/t3flare/worktrees/wt-hostile/${divergedRef.replace(/^refs\//, "")}`,
+    ]);
+    for (const ref of createdRefs) {
+      expect(spawnSync("git", ["rev-parse", ref], { cwd: project, encoding: "utf8", env }).stdout.trim()).toBe(
+        wtCommit,
+      );
+    }
+    expect(
+      spawnSync("git", ["rev-parse", `refs/t3flare/worktrees/wt-hostile/${divergedRef.replace(/^refs\//, "")}`], {
+        cwd: project,
+        encoding: "utf8",
+        env,
+      }).stdout.trim(),
+    ).toBe(wtCommit);
   });
 });
