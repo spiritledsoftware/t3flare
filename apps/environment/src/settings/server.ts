@@ -64,6 +64,7 @@ import {
   SETTINGS_SERVER_LIMIT_KEYS,
   SETTINGS_SERVER_LIMITS,
 } from "@t3flare/harness-registry";
+import type { CliOverridesView } from "../updates/cliOverrides.ts";
 
 import { planPurge, purgeNow, type WorkspaceActionsDeps } from "../agents/workspaceActions.ts";
 import { workspacesView } from "../agents/workspaceView.ts";
@@ -163,6 +164,8 @@ export interface SettingsServerDeps {
   readonly status?: () => Readonly<Record<string, unknown>>;
   /** The Base snapshot's record as the Builder last reported it (SPI-1332): `get_status` shows it, a failure's output included. */
   readonly baseBuild?: () => BaseBuildRecord | undefined;
+  /** Read-only CLI floor vs. active override summary (ADR-0054, #384): `get_status` exposes it without any MCP write tool. */
+  readonly cliOverrides?: () => CliOverridesView;
   /** Asks the Builder to build the saved settings again (`rebuild_base`, ADR-0047 §5). Without it the tool is refused. */
   readonly rebuildBase?: (reason: string) => Promise<BaseBuildRecord>;
   /** The last Test base build's record as the test Builder reported it (SPI-1334): `get_status` shows it beside the Base snapshot's. */
@@ -1707,6 +1710,8 @@ const runRead = async (
         baseSnapshot: deps.baseBuild?.() ?? null,
         // The last Test base build (SPI-1334): its state, a pass's size and time, a failure's output with secret values blanked.
         testBaseBuild: (await deps.testBaseBuild?.()) ?? null,
+        // Read-only CLI floor vs. active CLI override visibility (ADR-0054, #384).
+        cliOverrides: deps.cliOverrides?.() ?? null,
         access: { enabled: access !== "off", writes: access === "on" },
         // This caller's Open changes (plan D8): its thread's, or its Access identity's.
         openChanges:

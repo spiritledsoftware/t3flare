@@ -12,10 +12,13 @@ import {
   type T3ToolListing,
 } from "@t3flare/harness-registry";
 
+import { CLIS } from "@t3flare/sandbox-image/clis";
+
 import type { WorkspaceRow, WorkspacesView } from "../../src/agents/workspaceView.ts";
 import type { McpRow, OwnerClientsView, PageInput } from "../../src/harness/page.ts";
 import type { AuditEntry } from "../../src/harness/store.ts";
 import { SETTINGS_TOOLS } from "../../src/settings/tools.ts";
+import { CLI_OVERRIDE_LABELS, CLI_OVERRIDE_ORDER, type CliOverridesView } from "../../src/updates/cliOverrides.ts";
 
 export const FIXTURE_NOW = Date.UTC(2026, 10, 13, 9, 41);
 const minutes = (count: number) => FIXTURE_NOW - count * 60_000;
@@ -180,6 +183,35 @@ export const FIXTURE_WORKSPACES: WorkspacesView = {
   ],
 };
 
+export const FIXTURE_CLI_OVERRIDES: CliOverridesView = {
+  clis: CLI_OVERRIDE_ORDER.map((cli) =>
+    cli === "claude"
+      ? {
+          cli,
+          label: CLI_OVERRIDE_LABELS[cli],
+          floor: CLIS.claude.version,
+          override: null,
+          effective: CLIS.claude.version,
+          updatedAt: null,
+          floorPackageVersion: CLIS.claude.packageVersion,
+          floorSdkVersion: CLIS.claude.sdkVersion,
+          overridePackageVersion: null,
+          overrideSdkVersion: null,
+          effectivePackageVersion: CLIS.claude.packageVersion,
+          effectiveSdkVersion: CLIS.claude.sdkVersion,
+        }
+      : {
+          cli,
+          label: CLI_OVERRIDE_LABELS[cli],
+          floor: CLIS[cli].version,
+          override: null,
+          effective: CLIS[cli].version,
+          updatedAt: null,
+        },
+  ),
+  activeCount: 0,
+};
+
 export const fixturePage = (overrides: Partial<PageInput> = {}): PageInput => ({
   resolved: resolveHarness(changed.harness),
   csrf: "fixture-csrf-token",
@@ -187,6 +219,7 @@ export const fixturePage = (overrides: Partial<PageInput> = {}): PageInput => ({
   ownerClients: FIXTURE_OWNER_CLIENTS,
   t3Tools: FIXTURE_T3_TOOLS,
   audit: FIXTURE_AUDIT,
+  cliOverrides: FIXTURE_CLI_OVERRIDES,
   status: {
     "settings revision": changed.harness.revision,
     "last taken by a Session (revision)": 5,

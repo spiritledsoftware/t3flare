@@ -15,6 +15,7 @@ import {
 import { defaultProviderContinuationIdentity, type ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { refreshOnCliOverridesChanged } from "../../updates/cliOverrides.ts";
 import { cliMaintenance, cliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -211,8 +212,11 @@ export interface AcpCliDriverSpec {
   readonly cli: AcpCli;
   readonly driver: ProviderDriverKind;
   readonly presentation: ServerProviderPresentation;
-  readonly version: string;
+  readonly version: string | (() => string);
 }
+
+const resolveSpecVersion = (version: string | (() => string) | undefined): string | undefined =>
+  typeof version === "function" ? version() : version;
 
 /** The snapshot's note on what of t3's settings form is ignored here (plan §3.1). */
 const IGNORED_SETTINGS: Readonly<Record<AcpCli, string>> = {
@@ -233,6 +237,7 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
   Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const services = environmentServices();
+    const version = resolveSpecVersion(spec.version)!;
     if (spec.cli !== "claude") {
       const models = opencodeModelsOf(services.modelEndpoints?.());
       return buildServerProvider({
@@ -241,7 +246,7 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
         checkedAt,
         models,
         slashCommands: CLI_BUILT_IN_COMMANDS[spec.cli],
-        probe: readinessOf(models, spec.version, NEEDS_SETUP[spec.cli], IGNORED_SETTINGS[spec.cli]),
+        probe: readinessOf(models, version, NEEDS_SETUP[spec.cli], IGNORED_SETTINGS[spec.cli]),
       });
     }
     const endpoints = services.modelEndpoints?.();
@@ -249,7 +254,7 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
     const signIn = cliSignIns?.status(CLAUDE_SIGN_IN_DRIVER, instanceId ?? spec.driver);
     const directSignedIn = signIn?.signedIn === true;
     const hasRelay = claudeEndpoints(endpoints).length > 0;
-    const models = claudeModelsOf(endpoints, { directSignedIn, version: spec.version });
+    const models = claudeModelsOf(endpoints, { directSignedIn, version });
     const readyNote =
       directSignedIn && hasRelay
         ? "Runs Claude Code in the Workspace's Container using your Claude CLI sign-in (direct to Anthropic) or Anthropic Messages Model endpoints; the binary, home, launch arguments and custom models settings are not used."
@@ -260,7 +265,7 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
       cliSignIns?.available === true
         ? "Sign in with your Claude account above (CLI sign-in), or add an Anthropic Messages Model endpoint on the Settings page (/_t3flare/settings), under Model endpoints."
         : NEEDS_SETUP.claude;
-    const baseProbe = readinessOf(models, spec.version, setupNote, readyNote);
+    const baseProbe = readinessOf(models, version, setupNote, readyNote);
     // Keep `auth.status: "unauthenticated"` whenever no Claude CLI sign-in is stored (even if Model endpoints keep the
     // provider `status: "ready"`), so stock t3's `ProviderAuthenticationSection` offers "Sign in" instead of "Signed in.".
     const auth =
@@ -294,8 +299,8 @@ export interface AcpFlavorOptions {
   readonly modelEndpoints?: () => ModelEndpoints | undefined;
   /** ADR-0051, SPI-1466: whether Claude Code has an active direct CLI sign-in. */
   readonly directSignedIn?: () => boolean;
-  /** Pinned CLI version (for Claude Code direct model catalog resolution). */
-  readonly version?: string;
+  /** Effective CLI version (for Claude Code direct model catalog resolution). */
+  readonly version?: string | (() => string);
   /** Override for recording direct CLI sign-in usage entries (tests); defaults to `environmentServices().usage.record`. */
   readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
 }
@@ -310,14 +315,14 @@ const applyClaudeModelSelection = (
   options: Pick<AcpFlavorOptions, "modelEndpoints" | "directSignedIn" | "version">,
 ): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
   Effect.fn("AcpCliDriver.applyClaudeModelSelection")(function* ({ runtime, startResult, modelSelection }) {
+    const version = resolveSpecVersion(options.version);
     const requestedModel = claudeModelId(modelSelection.model, options.modelEndpoints?.(), {
       directSignedIn: options.directSignedIn?.() === true,
-      ...(options.version === undefined ? {} : { version: options.version }),
+      ...(version === undefined ? {} : { version }),
     });
     if (requestedModel.length === 0) return undefined;
     const session = yield* CliSpawn;
-    const allowUnlistedValue =
-      session?.directCliSignIn === true && isClaudeVersionedModel(requestedModel, options.version);
+    const allowUnlistedValue = session?.directCliSignIn === true && isClaudeVersionedModel(requestedModel, version);
     const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
     if (modelOption !== undefined) {
       const isListed = collectSessionConfigOptionValues(modelOption).includes(requestedModel);
@@ -395,13 +400,15 @@ export const acpFlavor = (
   promptFailure: (cause) =>
     cliPromptFailure(cause, { directCliSignIn: cli === "claude" && options.directSignedIn?.() === true }),
   requiresSignIn: () => false,
-  resolveModelId: (selection) =>
-    cli === "claude"
+  resolveModelId: (selection) => {
+    const version = resolveSpecVersion(options.version);
+    return cli === "claude"
       ? claudeModelId(selection.model, options.modelEndpoints?.(), {
           directSignedIn: options.directSignedIn?.() === true,
-          ...(options.version === undefined ? {} : { version: options.version }),
+          ...(version === undefined ? {} : { version }),
         })
-      : opencodeModelId(selection.model, options.modelEndpoints?.()),
+      : opencodeModelId(selection.model, options.modelEndpoints?.());
+  },
   ...options.prompt,
   // Review F1: the plan is captured when Claude asks to leave plan mode (guardedRuntime), not after the turn settles.
   registerExtensions: ({ runtime, captureProposedPlan }) =>
@@ -478,7 +485,7 @@ export const acpPromptBuilder = (
  * mentions; Claude Code's are rewritten by the wrapper (`claudeMentionRewrite`) instead.
  */
 export const acpInstanceFlavor = (
-  spec: Pick<AcpCliDriverSpec, "cli" | "driver"> & { readonly version?: string },
+  spec: Pick<AcpCliDriverSpec, "cli" | "driver"> & { readonly version?: string | (() => string) },
   host: ProviderHost.ProviderHost["Service"],
   fileSystem: FileSystem.FileSystem,
   skills: SkillsAccess,
@@ -552,6 +559,7 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
   yield* Effect.forkScoped(snapshot.refresh);
   // SPI-1168, SPI-1169: the model list follows the Model endpoints at once, as Codex's does.
   yield* refreshOnEndpointsChanged(snapshot.refresh);
+  yield* refreshOnCliOverridesChanged(snapshot.refresh);
   const realMcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const sessions: CliSessions = new Map();
   // t3's own tools with t3's per-thread bearer, as stock t3 hands them, at t3's public `/mcp` (owner, 2026-11-12, back

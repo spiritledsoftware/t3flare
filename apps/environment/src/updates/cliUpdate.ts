@@ -35,8 +35,8 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/src/provider/antigravityCliRelease.ts";
 
-import { environmentServices } from "../agents/bindings.ts";
-import { isUpdatableCli, pinVersionOf, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
+import { effectiveCliPinVersionNow, effectiveCliVersionNow, environmentServices } from "../agents/bindings.ts";
+import { isUpdatableCli, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 import { NO_UPDATE_TARGET, type Updates } from "./records.ts";
 
 /** The command t3's runner spawns; the process router answers it (`agents/processRouter.ts`). */
@@ -394,15 +394,17 @@ export const runCliUpdate = async (
   const started = now();
   let pressed;
   try {
+    const runningVersion = effectiveCliVersionNow(cli);
+    const runningPinVersion = effectiveCliPinVersionNow(cli);
     pressed = await updates.press({
       key: `cli:${cli}`,
       target: "latest",
-      from: CLIS[cli].version,
+      from: runningVersion,
       label: CLI_LABELS[cli],
       workflow: CLI_UPDATE_WORKFLOW,
       runName: cliUpdateRunName,
-      // `running`: the pin this build runs, so CI only deploys when main already holds the newest (review F2).
-      inputs: (id) => ({ cli, update_id: id, dry_run: "false", running: pinVersionOf(cli, CLIS) }),
+      // `running`: the effective pin this Environment runs, so CI only deploys when main already holds the newest (review F2).
+      inputs: (id) => ({ cli, update_id: id, dry_run: "false", running: runningPinVersion }),
     });
   } catch (error) {
     return { exitCode: 1, stdout: "", stderr: `${error instanceof Error ? error.message : String(error)}\n` };

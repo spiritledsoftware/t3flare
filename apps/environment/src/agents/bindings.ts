@@ -11,6 +11,7 @@ import {
   type ResolvedEnvironment,
 } from "@t3flare/harness-registry";
 import type { ModelEndpoints } from "@t3flare/models/endpoints";
+import { CLIS } from "@t3flare/sandbox-image/clis";
 import type { GitHubTokens } from "./github.ts";
 import type { AgentsBindings } from "./rpc.ts";
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
@@ -24,6 +25,8 @@ import type { UsageStore } from "../usage/records.ts";
 import type { BrowserRunBinding, BrowserRunFetcher } from "../preview/browserRun.ts";
 import type { PreviewStore } from "../preview/store.ts";
 import type { Updates } from "../updates/records.ts";
+import type { CliOverridesStore } from "../updates/cliOverrides.ts";
+import { pinVersionOf, type UpdatableCli } from "../updates/pins.ts";
 import type { ParkedCards, ParkedChangeAnswer } from "../provider/cli/parked.ts";
 import type { CliSignInStore } from "../credentials/cliSignIn.ts";
 import type { KvStorage } from "../harness/keys.ts";
@@ -122,6 +125,8 @@ export interface EnvironmentServices {
   readonly previewStore: PreviewStore;
   /** In-app Updates (ADR-0037): their records and dispatches. Absent (tests) or unconfigured (every stage but prod): none. */
   readonly updates?: Updates;
+  /** Sparse per-CLI version overrides in DO KV (ADR-0054, #384). Absent (tests): Workspace image floors from `CLIS`. */
+  readonly cliOverrides?: CliOverridesStore;
   /** Sealed CLI sign-in opaque auth file store (ADR-0051 §2, SPI-1461). Absent in unit tests that omit it. */
   readonly cliSignIns?: CliSignInStore;
   /** Environment DO KV storage for secret-free caches (e.g. warm Antigravity model catalog; SPI-1464). */
@@ -216,5 +221,29 @@ export const environmentNow = (): ResolvedEnvironment => {
     return current?.environment?.() ?? resolveEnvironment(EMPTY_ENVIRONMENT);
   } catch {
     return resolveEnvironment(EMPTY_ENVIRONMENT);
+  }
+};
+
+/**
+ * Effective runtime version for `cli` (ADR-0054, #384): the newer of the Workspace image floor (`CLIS[cli].version`)
+ * and any stored CLI override in EnvironmentDO. Falls back to `CLIS[cli].version` when services are unbound.
+ */
+export const effectiveCliVersionNow = (cli: UpdatableCli): string => {
+  try {
+    return current?.cliOverrides?.effectiveVersion(cli) ?? CLIS[cli].version;
+  } catch {
+    return CLIS[cli].version;
+  }
+};
+
+/**
+ * Effective runtime pin version for `cli` (adapter `packageVersion` for Claude, binary `version` for others), falling
+ * back to `pinVersionOf(cli, CLIS)` when services are unbound.
+ */
+export const effectiveCliPinVersionNow = (cli: UpdatableCli): string => {
+  try {
+    return current?.cliOverrides?.effectivePinVersion(cli) ?? pinVersionOf(cli, CLIS);
+  } catch {
+    return pinVersionOf(cli, CLIS);
   }
 };

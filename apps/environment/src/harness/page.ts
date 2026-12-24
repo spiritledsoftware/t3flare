@@ -67,6 +67,7 @@ import { CONTAINER_PRICES, type ContainerCostTable, containerCostTable } from ".
 import { OWNER_MODES, type OwnerMode } from "../settings/changes.ts";
 import type { OwnerClientEntry } from "../settings/clients.ts";
 import { REDIRECT_URIS_EMPTY_COPY, type RedirectUrisView } from "../settings/redirectUris.ts";
+import type { CliOverridesView } from "../updates/cliOverrides.ts";
 import { sizeText } from "../settings/render.ts";
 import type { AuditEntry } from "./store.ts";
 
@@ -1371,14 +1372,44 @@ const baseBuildBlock = (record: BaseBuildRecord | undefined, canRebuild: boolean
   return `<div class="group" data-base-build><div class="row"><div><div class="row-title"><h3>Base snapshot</h3>${basePill(record)}</div><p class="desc" data-base-status>${line}</p>${edit}${hint}<p class="desc" data-base-result role="status" aria-live="polite"></p></div>${button}</div>${shown}</div>`;
 };
 
+const cliOverridesBlock = (view: CliOverridesView | undefined): string => {
+  if (view === undefined) return "";
+  const pill =
+    view.activeCount === 0
+      ? `<span class="pill pill-ok" data-cli-overrides-pill>All at image floor</span>`
+      : `<span class="pill pill-warn" data-cli-overrides-pill>${view.activeCount} ${view.activeCount === 1 ? "override" : "overrides"} active</span>`;
+  const rows = view.clis
+    .map((entry) => {
+      const floorDetail =
+        entry.floorPackageVersion !== undefined && entry.floorSdkVersion !== undefined
+          ? `<span class="src">ACP ${escapeHtml(entry.floorPackageVersion)} · SDK ${escapeHtml(entry.floorSdkVersion)}</span>`
+          : "";
+      const overrideDetail =
+        entry.overridePackageVersion !== undefined &&
+        entry.overridePackageVersion !== null &&
+        entry.overrideSdkVersion !== undefined &&
+        entry.overrideSdkVersion !== null
+          ? `<span class="src">ACP ${escapeHtml(entry.overridePackageVersion)} · SDK ${escapeHtml(entry.overrideSdkVersion)}</span>`
+          : "";
+      const overrideCell =
+        entry.override === null
+          ? `<span class="muted">Image floor</span>`
+          : `<span class="pill pill-warn"><code>${escapeHtml(entry.override)}</code></span>${overrideDetail}`;
+      return `<tr data-cli-row="${escapeHtml(entry.cli)}"><td data-label="CLI"><div><strong>${escapeHtml(entry.label)}</strong><span class="src"><code>${escapeHtml(entry.cli)}</code></span></div></td><td data-label="Image floor"><div><code>${escapeHtml(entry.floor)}</code>${floorDetail}</div></td><td data-label="Active override"><div>${overrideCell}</div></td><td data-label="Effective"><div><code>${escapeHtml(entry.effective)}</code></div></td><td class="actions" data-label="Actions"><div><button type="button" class="btn btn-sm" data-cli-override-reset="${escapeHtml(entry.cli)}"${entry.override === null ? " disabled" : ""}>Reset to image floor</button></div></td></tr>`;
+    })
+    .join("");
+  return `<div class="group" data-cli-overrides><div class="row"><div><div class="row-title"><h3>CLI agents</h3>${pill}</div><p class="desc">Each CLI agent runs the newer of the Workspace image's baked-in floor and any active CLI override. Deploying a newer Workspace image automatically supersedes overrides at or below its floor.</p><p class="desc" data-cli-overrides-result role="status" aria-live="polite"></p></div><div class="row-control"><button type="button" class="btn btn-sm" data-cli-overrides-reset-all${view.activeCount === 0 ? " disabled" : ""}>Reset all to image floor</button></div></div><div class="table-wrap"><table class="stacked cli-overrides"><thead><tr><th scope="col">CLI</th><th scope="col">Image floor</th><th scope="col">Active override</th><th scope="col">Effective</th><th scope="col"><span class="sr">Actions</span></th></tr></thead><tbody data-cli-overrides-rows>${rows}</tbody></table></div></div>`;
+};
+
 const statusSection = (
   status: Readonly<Record<string, string | number | null>>,
   baseBuild: BaseBuildRecord | undefined,
   canRebuild: boolean,
+  cliOverrides?: CliOverridesView,
 ): string => {
   const rows = Object.entries(status)
-    // The Base snapshot has its own block above the list.
-    .filter(([key]) => key !== "Base snapshot")
+    // The Base snapshot and CLI agents cards have their own blocks above the list.
+    .filter(([key]) => key !== "Base snapshot" && (cliOverrides === undefined || key !== "CLI overrides"))
     .map(([key, value]) =>
       BLOCK_STATUS_KEYS.has(key) && typeof value === "string"
         ? blockRow(key, value)
@@ -1388,6 +1419,7 @@ const statusSection = (
   return `<section id="status" aria-labelledby="status-title">
 <div class="section-head"><h1 id="status-title">${icon("status")}Status</h1></div>
 ${baseBuildBlock(baseBuild, canRebuild)}
+${cliOverridesBlock(cliOverrides)}
 <dl class="group kv">${rows}</dl>
 </section>`;
 };
@@ -1536,8 +1568,14 @@ export const renderStatusPage = (
     readonly status: Readonly<Record<string, string | number | null>>;
     readonly baseBuild?: BaseBuildRecord;
     readonly canRebuild?: boolean;
+    readonly cliOverrides?: CliOverridesView;
   },
-): string => renderShell("status", meta, statusSection(input.status, input.baseBuild, input.canRebuild === true));
+): string =>
+  renderShell(
+    "status",
+    meta,
+    statusSection(input.status, input.baseBuild, input.canRebuild === true, input.cliOverrides),
+  );
 
 export const renderChangesPage = (
   meta: ShellMeta,
@@ -1658,6 +1696,8 @@ export interface PageInput {
   readonly baseBuild?: BaseBuildRecord;
   /** The Rebuild button is shown (the Environment DO can reach the Builder). */
   readonly canRebuild?: boolean;
+  /** Active CLI overrides vs. Workspace image floors (ADR-0054, #384). */
+  readonly cliOverrides?: CliOverridesView;
   /** The test Builder's last record of a Test base build (SPI-1334), shown beside the Image setup. */
   readonly testBuild?: BaseBuildRecord;
   /** The Image setup's Test button is shown (the Environment DO can reach the test Builder). */
@@ -1713,6 +1753,7 @@ export const renderPage = (input: PageInput, activeSlug: SettingsSlug = "status"
         status: input.status,
         ...(input.baseBuild === undefined ? {} : { baseBuild: input.baseBuild }),
         ...(input.canRebuild === undefined ? {} : { canRebuild: input.canRebuild }),
+        ...(input.cliOverrides === undefined ? {} : { cliOverrides: input.cliOverrides }),
       });
     case "changes":
       return renderChangesPage(meta, input.openChanges === undefined ? {} : { openChanges: input.openChanges });

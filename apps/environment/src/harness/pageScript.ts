@@ -4,6 +4,7 @@
 import { SKILL_AGENTS, type SkillAgent } from "@t3flare/skills";
 
 import { CHANGES_SCRIPT } from "./pageChanges.ts";
+import { CLI_OVERRIDES_SCRIPT } from "./pageCliOverrides.ts";
 import { ENDPOINTS_SCRIPT } from "./pageEndpoints.ts";
 import { REDIRECT_URIS_SCRIPT } from "./pageRedirectUris.ts";
 import { WORKSPACES_SCRIPT } from "./pageWorkspaces.ts";
@@ -25,6 +26,7 @@ export const ENTITY_LABELS: Readonly<Record<string, string>> = {
   endpoints: "Model endpoints",
   "owner-clients": "Owner clients",
   workspaces: "Workspaces",
+  "cli-overrides": "CLI overrides",
 };
 
 /** Where the page asks for a new token (SPI-1366); panel.ts answers it. */
@@ -1344,6 +1346,7 @@ if (activeNav !== null && activeNav.closest(".nav")?.scrollWidth > activeNav.clo
   activeNav.scrollIntoView({ inline: "center", block: "nearest" });
 }` +
   CHANGES_SCRIPT +
+  CLI_OVERRIDES_SCRIPT +
   ENDPOINTS_SCRIPT +
   WORKSPACES_SCRIPT +
   REDIRECT_URIS_SCRIPT;

@@ -213,7 +213,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
     name: "get_status",
     class: "read",
     description:
-      "The Settings page's Status (which revisions Sessions and Workspaces took, skills, the Base snapshot), the Base snapshot's record (baseSnapshot: its state, a failed build's output), the last Test base build's (testBaseBuild), the Settings server's access switch, and this caller's open changes.",
+      "The Settings page's Status (which revisions Sessions and Workspaces took, skills, the Base snapshot, CLI overrides), the Base snapshot's record (baseSnapshot: its state, a failed build's output), the last Test base build's (testBaseBuild), read-only CLI floor vs. active CLI overrides (cliOverrides), the Settings server's access switch, and this caller's open changes.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {

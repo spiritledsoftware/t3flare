@@ -31,7 +31,6 @@ import {
 import { EMPTY_ENDPOINTS } from "@t3flare/models/endpoints";
 import { ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE, antigravityRelayTargetId } from "@t3flare/models/relay";
 import type { UsageEntry } from "@t3flare/models/usage";
-import { CLIS } from "@t3flare/sandbox-image/clis";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import { fromWorkspace, REPO_ROOT } from "@t3flare/workspace-client";
 import { makeAcpAdapter } from "@t3tools/provider-acp/server/adapter";
@@ -91,12 +90,13 @@ import {
 
 import type { AntigravityLaunchConfig } from "../../agents/acpProfiles.ts";
 import { type AuthRunnerHandle, type AuthRunnerRunInput, startAuthRunnerSession } from "../../agents/authRunner.ts";
-import { environmentServices } from "../../agents/bindings.ts";
+import { effectiveCliVersionNow, environmentServices } from "../../agents/bindings.ts";
 import type { CliSignInStore } from "../../credentials/cliSignIn.ts";
 import type { KvStorage } from "../../harness/keys.ts";
 import { workersLog } from "../../platform/workersLog.ts";
 import { cliSnapshotForCwd, environmentSkillsAccess, type SkillsAccess } from "../skills.ts";
 import { makePiDurableTextGeneration } from "../textGeneration.ts";
+import { refreshOnCliOverridesChanged } from "../../updates/cliOverrides.ts";
 import { cliMaintenance, withCliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import {
   ANTIGRAVITY_AUTH_TOKEN_FILE,
@@ -1124,7 +1124,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
       agentInfo: {
         name: "antigravity-acp",
         title: "Google Antigravity",
-        version: CLIS.antigravity.version,
+        version: effectiveCliVersionNow("antigravity"),
       },
     };
   });
@@ -1168,6 +1168,7 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
     ),
   );
   const snapshot = yield* withCliVersionAdvisory(provider.snapshot, maintenance, host);
+  yield* refreshOnCliOverridesChanged(snapshot.refresh);
 
   const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
   const relayed = t3McpForCli(realMcpSessions, () => environmentServices().t3McpUrl());

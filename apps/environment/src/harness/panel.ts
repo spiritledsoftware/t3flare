@@ -91,6 +91,8 @@ import {
   sameRedirectUriList,
   validateRedirectUris,
 } from "../settings/redirectUris.ts";
+import { type CliOverridesStore, describeCliOverrides } from "../updates/cliOverrides.ts";
+import { isUpdatableCli, UPDATABLE_CLIS } from "../updates/pins.ts";
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
 import type { OutOfBandConflict } from "../settings/scope.ts";
 import { renderChangePage, renderGonePage } from "./changePage.ts";
@@ -159,6 +161,8 @@ export interface HarnessDeps {
   readonly ownerEndpoint?: string;
   /** The Owner-client redirect URIs (ADR-0053): seeded in DO KV, edited here alone, synced at deploy time. */
   readonly redirectUris?: RedirectUrisApi;
+  /** Sparse per-CLI version overrides in DO KV (ADR-0054, #384): displayed and reset on the Status page. */
+  readonly cliOverrides?: CliOverridesStore;
   /** A change moved the Grace (ADR-0043 §5): the Environment DO brings the Sweep forward. */
   readonly sweepSettingsChanged?: () => void;
   /** A change moved what a Base build is made from (ADR-0047 §5): the Environment DO pokes the Builder. */
@@ -179,6 +183,8 @@ const WORKSPACES_ACTIONS = ["/purge", "/restore", "/stop", "/sweep"] as const;
 export const CLIENTS_API_PATH = `${SETTINGS_PAGE_PATH}/api/mcp/clients`;
 export const REDIRECT_URIS_API_PATH = `${SETTINGS_PAGE_PATH}/api/mcp/redirect-uris`;
 export const REDIRECT_URIS_APPLIED_API_PATH = `${REDIRECT_URIS_API_PATH}/applied`;
+export const CLI_OVERRIDES_API_PATH = `${SETTINGS_PAGE_PATH}/api/cli-overrides`;
+export const CLI_OVERRIDES_RESET_API_PATH = `${CLI_OVERRIDES_API_PATH}/reset`;
 
 /** The Owner's Rebuild of the Base snapshot (SPI-1332). */
 export const REBUILD_BASE_PATH = `${SETTINGS_PAGE_PATH}/api/base/rebuild`;
@@ -264,13 +270,14 @@ const refused = (status: number, reason: string) =>
 const callerName = (caller: AccessCaller) => (caller.kind === "owner" ? `owner:${caller.subject}` : "service-token");
 
 /** The panel's Status (the Settings server's `get_status` reads it too). */
-export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills">) => {
+export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills" | "cliOverrides">) => {
   const stored = deps.store.load();
   const read = deps.store.lastRead();
   const environmentRead = deps.store.lastEnvironmentRead();
   const globalMise = deps.store.lastGlobalMise();
   const containerSetup = deps.store.lastContainerSetup();
   const baseBuild = deps.store.lastBaseBuild();
+  const cliOverrides = deps.cliOverrides?.view();
   return {
     "settings revision": stored.revision,
     "last taken by a Session (revision)": read?.revision ?? null,
@@ -286,6 +293,7 @@ export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills">) => {
     [CONTAINER_SETUP_OUTPUT_STATUS]: containerSetup === undefined ? null : containerSetup.output,
     // The Builder's record (SPI-1332, ADR-0047 §4); a failed build's output is the page's block and `get_status`'s own field.
     "Base snapshot": baseBuild === undefined ? null : describeBaseBuild(baseBuild),
+    ...(cliOverrides === undefined ? {} : { "CLI overrides": describeCliOverrides(cliOverrides) }),
     Skills: skillsStatus(deps),
     "last Environment skill set refused": latestRefusal(deps) ?? null,
   };
@@ -386,6 +394,7 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
         status: harnessStatus(deps),
         ...(deps.store.lastBaseBuild() === undefined ? {} : { baseBuild: deps.store.lastBaseBuild()! }),
         ...(deps.rebuildBase === undefined ? {} : { canRebuild: true }),
+        ...(deps.cliOverrides === undefined ? {} : { cliOverrides: deps.cliOverrides.view() }),
       });
     case "changes": {
       const changes = deps.changes;
@@ -574,6 +583,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     if (path === CLIENTS_API_PATH && deps.clients !== undefined) return json({ clients: deps.clients.list() });
     if (path === REDIRECT_URIS_API_PATH && deps.redirectUris !== undefined)
       return json(await redirectUrisViewOf(deps.redirectUris, { settle: deps.caller.kind !== "service-token" }));
+    if (path === CLI_OVERRIDES_API_PATH && deps.cliOverrides !== undefined) return json(deps.cliOverrides.view());
     if (path.startsWith(WORKSPACES_API_PATH) && deps.workspaces !== undefined) {
       const workspaces = deps.workspaces;
       try {
@@ -619,6 +629,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
   const clientsRoute = path === CLIENTS_API_PATH && deps.clients !== undefined;
   const redirectUrisRoute = path === REDIRECT_URIS_API_PATH && deps.redirectUris !== undefined;
   const redirectUrisAppliedRoute = path === REDIRECT_URIS_APPLIED_API_PATH && deps.redirectUris !== undefined;
+  const cliOverridesResetRoute = path === CLI_OVERRIDES_RESET_API_PATH && deps.cliOverrides !== undefined;
   const workspacesRoute =
     deps.workspaces === undefined
       ? undefined
@@ -634,6 +645,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     !clientsRoute &&
     !redirectUrisRoute &&
     !redirectUrisAppliedRoute &&
+    !cliOverridesResetRoute &&
     workspacesRoute === undefined &&
     !rebuildRoute &&
     !testRoute
@@ -654,6 +666,8 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     return changeRedirectUris(deps, deps.redirectUris, await bodyOf(request));
   if (redirectUrisAppliedRoute && deps.redirectUris !== undefined)
     return markRedirectUrisApplied(deps, deps.redirectUris, await bodyOf(request));
+  if (cliOverridesResetRoute && deps.cliOverrides !== undefined)
+    return resetCliOverrides(deps, deps.cliOverrides, await optionalBodyOf(request));
   if (rebuildRoute && deps.rebuildBase !== undefined) {
     // Free (ADR-0047 §5): it builds the settings already saved, a build under way goes on.
     try {
@@ -1053,6 +1067,37 @@ const markRedirectUrisApplied = (
     });
   }
   return json({ appliedRevision: result.state.appliedRevision, appliedUris: result.state.appliedUris });
+};
+
+/**
+ * Reset one or all CLI overrides back to the deployed Workspace image floor (ADR-0054, #384).
+ * Owner-only Settings page / admin API route (never exposed on the Settings MCP server).
+ */
+const resetCliOverrides = (
+  deps: HarnessDeps,
+  store: CliOverridesStore,
+  parsed:
+    | { readonly ok: true; readonly body: Record<string, unknown> }
+    | { readonly ok: false; readonly error: string },
+): Response => {
+  if (!parsed.ok) return refused(400, parsed.error);
+  const { cli } = parsed.body;
+  if (cli !== undefined && !isUpdatableCli(cli)) {
+    return refused(400, `cli must be one of: ${UPDATABLE_CLIS.join(", ")}`);
+  }
+  const outcome = store.reset(cli);
+  if (outcome.changed) {
+    deps.store.audit({
+      at: deps.now?.() ?? Date.now(),
+      entity: "cli-overrides",
+      ...actorOf(deps),
+      action: cli === undefined ? "cli-overrides.reset-all" : "cli-overrides.reset",
+      target: cli ?? "all",
+      before: outcome.before,
+      after: outcome.after,
+    });
+  }
+  return json({ ok: true, changed: outcome.changed, removed: outcome.removed, ...store.view() });
 };
 
 /**

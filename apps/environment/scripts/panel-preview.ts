@@ -16,18 +16,24 @@ import { isSettingsSlug, type SettingsSlug } from "../src/harness/paths.ts";
 import { fixturePage } from "../test/fixtures/harnessPage.ts";
 import {
   DEFAULT_PREVIEW_PORT,
+  isPreviewCliOverridesState,
   isPreviewRedirectUrisState,
+  PREVIEW_CLI_OVERRIDES_STATES,
   PREVIEW_REDIRECT_URIS_STATES,
   servePreview,
 } from "./lib/panelPreview.ts";
 
-const USAGE = `usage: panel-preview.ts serve [--port <n>] [--redirect-uris-state ${PREVIEW_REDIRECT_URIS_STATES.join("|")}]   (default port ${DEFAULT_PREVIEW_PORT})\n       panel-preview.ts <out.html> [empty|<slug>]`;
+const USAGE = `usage: panel-preview.ts serve [--port <n>] [--redirect-uris-state ${PREVIEW_REDIRECT_URIS_STATES.join("|")}] [--cli-overrides-state ${PREVIEW_CLI_OVERRIDES_STATES.join("|")}]   (default port ${DEFAULT_PREVIEW_PORT})\n       panel-preview.ts <out.html> [empty|<slug>]`;
 
 const [first, ...rest] = process.argv.slice(2);
 if (first === "serve") {
   const { values } = parseArgs({
     args: rest,
-    options: { port: { type: "string" }, "redirect-uris-state": { type: "string" } },
+    options: {
+      port: { type: "string" },
+      "redirect-uris-state": { type: "string" },
+      "cli-overrides-state": { type: "string" },
+    },
   });
   const port = values.port === undefined ? DEFAULT_PREVIEW_PORT : Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
@@ -39,9 +45,15 @@ if (first === "serve") {
     console.error(`--redirect-uris-state must be one of: ${PREVIEW_REDIRECT_URIS_STATES.join(", ")}\n${USAGE}`);
     process.exit(2);
   }
+  const rawCliOverridesState = values["cli-overrides-state"];
+  if (rawCliOverridesState !== undefined && !isPreviewCliOverridesState(rawCliOverridesState)) {
+    console.error(`--cli-overrides-state must be one of: ${PREVIEW_CLI_OVERRIDES_STATES.join(", ")}\n${USAGE}`);
+    process.exit(2);
+  }
   const preview = await servePreview({
     port,
     ...(rawRedirectUrisState === undefined ? {} : { redirectUrisState: rawRedirectUrisState }),
+    ...(rawCliOverridesState === undefined ? {} : { cliOverridesState: rawCliOverridesState }),
   });
   console.log(
     `Settings page preview at ${preview.url} (127.0.0.1 only; state is in memory and resets on restart; Ctrl-C stops it)`,

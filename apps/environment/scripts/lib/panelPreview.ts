@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import http from "node:http";
 
 import { type BaseBuildRecord, resolveEnvironment } from "@t3flare/harness-registry";
+import { CLIS } from "@t3flare/sandbox-image/clis";
 
 import type { WorkspacesApi } from "../../src/agents/workspaceActions.ts";
 import { type SweepSettings, sweepSettingsOf } from "../../src/agents/deletionSettings.ts";
@@ -45,6 +46,7 @@ import {
   redirectUrisStore,
 } from "../../src/settings/redirectUris.ts";
 import type { WorkflowRun } from "../../src/updates/actions.ts";
+import { CLI_OVERRIDES_KEY, cliOverridesStore } from "../../src/updates/cliOverrides.ts";
 import { FIXTURE_AUDIT, FIXTURE_HARNESS, FIXTURE_T3_TOOLS } from "../../test/fixtures/harnessPage.ts";
 import { DAY, record, t3Tables, viewDeps } from "../../test/fixtures/workspaces.ts";
 import { CREDENTIALS_KEY, settingsFixture } from "../../test/settingsFixture.ts";
@@ -157,6 +159,11 @@ export type PreviewRedirectUrisState = (typeof PREVIEW_REDIRECT_URIS_STATES)[num
 export const isPreviewRedirectUrisState = (value: string | undefined): value is PreviewRedirectUrisState =>
   value !== undefined && (PREVIEW_REDIRECT_URIS_STATES as ReadonlyArray<string>).includes(value);
 
+export const PREVIEW_CLI_OVERRIDES_STATES = ["floor", "overridden"] as const;
+export type PreviewCliOverridesState = (typeof PREVIEW_CLI_OVERRIDES_STATES)[number];
+export const isPreviewCliOverridesState = (value: string | undefined): value is PreviewCliOverridesState =>
+  value !== undefined && (PREVIEW_CLI_OVERRIDES_STATES as ReadonlyArray<string>).includes(value);
+
 export interface PreviewOptions {
   /** The port the preview listens on: its own origins are `http://127.0.0.1:<port>` and `http://localhost:<port>`. */
   readonly port: number;
@@ -165,6 +172,8 @@ export interface PreviewOptions {
   readonly log?: (line: string) => void;
   /** Initial state of the Owner-client redirect URIs card in preview mode (ADR-0053). */
   readonly redirectUrisState?: PreviewRedirectUrisState;
+  /** Initial state of the CLI overrides card on Status in preview mode (ADR-0054, #384). */
+  readonly cliOverridesState?: PreviewCliOverridesState;
 }
 
 /** The preview's request handler and its fixture, seeded. */
@@ -503,11 +512,33 @@ export const panelPreview = async (options: PreviewOptions) => {
       newId: () => `preview-${now()}`,
     }),
   });
+  const cliOverrides = cliOverridesStore(fixture.kv, {
+    now,
+    onChanged: () => log("preview: CLI overrides changed (live drivers would refresh and Builder would rebuild)"),
+  });
+  const bumpPatch = (version: string, delta = 1): string => {
+    const parts = version.split(".").map(Number);
+    return `${parts[0] ?? 0}.${parts[1] ?? 0}.${(parts[2] ?? 0) + delta}`;
+  };
+  const seedCliOverridesState = (mode: PreviewCliOverridesState) => {
+    fixture.kv.delete(CLI_OVERRIDES_KEY);
+    if (mode === "overridden") {
+      cliOverrides.set("codex", { version: bumpPatch(CLIS.codex.version, 2), updatedAt: now() - 15 * 60_000 });
+      cliOverrides.set("claude", {
+        version: bumpPatch(CLIS.claude.version, 4),
+        packageVersion: bumpPatch(CLIS.claude.packageVersion, 1),
+        sdkVersion: bumpPatch(CLIS.claude.sdkVersion, 4),
+        updatedAt: now() - 5 * 60_000,
+      });
+    }
+  };
+  if (options.cliOverridesState !== undefined) seedCliOverridesState(options.cliOverridesState);
   const deps: HarnessDeps = {
     ...fixture.panel({ kind: "owner", subject: PREVIEW_SUBJECT }),
     host,
     now,
     ownerEndpoint: `http://${host}/_t3flare/mcp`,
+    cliOverrides,
     get redirectUris() {
       return makeRedirectUrisApi();
     },
@@ -555,6 +586,10 @@ export const panelPreview = async (options: PreviewOptions) => {
     if (request.method === "GET" && isPreviewRedirectUrisState(previewState)) {
       seedRedirectUrisState(previewState);
     }
+    const cliOverridesPreview = url.searchParams.get("preview_cli_overrides") ?? undefined;
+    if (request.method === "GET" && isPreviewCliOverridesState(cliOverridesPreview)) {
+      seedCliOverridesState(cliOverridesPreview);
+    }
     // DNS rebinding: a page on another name that resolves here must not read the page (and its CSRF token).
     const requestHost = request.headers.get("host") ?? url.host;
     if (!hosts.includes(requestHost))
@@ -589,6 +624,7 @@ export interface ServeOptions {
   readonly now?: () => number;
   readonly log?: (line: string) => void;
   readonly redirectUrisState?: PreviewRedirectUrisState;
+  readonly cliOverridesState?: PreviewCliOverridesState;
 }
 
 /** Serves the preview on 127.0.0.1 alone (`port: 0` takes a free port); resolves once it listens and is seeded. */
@@ -641,6 +677,7 @@ export const servePreview = async (options: ServeOptions = {}) => {
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.log === undefined ? {} : { log: options.log }),
       ...(options.redirectUrisState === undefined ? {} : { redirectUrisState: options.redirectUrisState }),
+      ...(options.cliOverridesState === undefined ? {} : { cliOverridesState: options.cliOverridesState }),
     }));
   } catch (error) {
     server.close();

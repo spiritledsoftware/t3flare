@@ -3,10 +3,10 @@
 // sealed CLI sign-in (`cli-sign-in/claude/<instanceId>`, signed in via the Auth runner Container) or on Anthropic
 // Messages Model endpoints through the model relay (acpDriver.ts, acpFlavor.ts, claudeAuth.ts).
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
-import { CLIS } from "@t3flare/sandbox-image/clis";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import * as Schema from "effect/Schema";
 
+import { effectiveCliVersionNow } from "../../agents/bindings.ts";
 import { type AcpCliDriverEnv, createAcpCliInstance } from "./acpDriver.ts";
 
 export const CLAUDE_CLI_DRIVER = ProviderDriverKind.make("claudeAgent");
@@ -32,7 +32,12 @@ export const ClaudeCliDriver: ProviderDriver<ClaudeSettings, ClaudeCliDriverEnv>
   defaultConfig: () => decodeSettings({ idleCompaction: "off" }),
   create: (input) =>
     createAcpCliInstance(
-      { cli: "claude", driver: CLAUDE_CLI_DRIVER, presentation: PRESENTATION, version: CLIS.claude.version },
+      {
+        cli: "claude",
+        driver: CLAUDE_CLI_DRIVER,
+        presentation: PRESENTATION,
+        version: () => effectiveCliVersionNow("claude"),
+      },
       input,
     ),
 };

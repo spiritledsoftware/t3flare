@@ -5,7 +5,6 @@
 // guard), t3's MCP credential withheld (OD-3), text generation on the Model endpoints (Pi Durable's), and the wrapper
 // (one Workspace per session, review F1). Registered by the `builtInDrivers.ts` Shadow.
 import { CodexSettings, ProviderDriverKind, type ServerProvider, type ServerProviderModel } from "@t3tools/contracts";
-import { CLIS } from "@t3flare/sandbox-image/clis";
 import { toWorkspace } from "@t3flare/workspace-client";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
@@ -36,10 +35,11 @@ import { type CodexAdapterOptions, makeCodexAdapter } from "t3/src/orchestration
 import * as CodexSampleUsage from "t3/src/usage/CodexSampleUsage.ts";
 import { ServerConfig } from "t3/src/config.ts";
 
-import { environmentServices } from "../../agents/bindings.ts";
+import { effectiveCliVersionNow, environmentServices } from "../../agents/bindings.ts";
 import { traceProtocol } from "../../agents/processRouter.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { runText } from "../textGeneration.ts";
+import { refreshOnCliOverridesChanged } from "../../updates/cliOverrides.ts";
 import { cliMaintenance, cliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import { readinessOf } from "../readiness.ts";
 import { noEndpointFor } from "../../agents/cliProfiles.ts";
@@ -193,6 +193,7 @@ export const snapshotOf = (enabled: boolean, setupMode: string | undefined) =>
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const managed = setupMode === "managed";
     const models = codexModels();
+    const version = effectiveCliVersionNow("codex");
     return buildServerProvider({
       presentation: PRESENTATION,
       enabled,
@@ -203,13 +204,13 @@ export const snapshotOf = (enabled: boolean, setupMode: string | undefined) =>
       probe: managed
         ? {
             installed: true,
-            version: CLIS.codex.version,
+            version,
             status: "error",
             auth: { status: "unauthenticated" },
             message:
               "Codex's own ChatGPT sign-in is not offered here; sign in to ChatGPT as a Model endpoint on the Settings page instead (and set Codex's setup mode back).",
           }
-        : readinessOf(models, CLIS.codex.version, `${noEndpointFor("Codex", "OpenAI Responses")}.`),
+        : readinessOf(models, version, `${noEndpointFor("Codex", "OpenAI Responses")}.`),
     });
   });
 
@@ -245,6 +246,7 @@ export const CodexCliDriver: ProviderDriver<CodexSettings, CodexCliDriverEnv> = 
     yield* Effect.forkScoped(snapshot.refresh);
     // SPI-1167: a change to the Model endpoints reaches Codex's model list at once, as it does Pi Durable's picker.
     yield* refreshOnEndpointsChanged(snapshot.refresh);
+    yield* refreshOnCliOverridesChanged(snapshot.refresh);
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const realMcpSessions = yield* McpProviderSessions.McpProviderSessions;
     const sessions: CliSessions = new Map();

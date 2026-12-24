@@ -319,6 +319,9 @@ pre.status-output{margin:0;padding:.5rem .75rem;border-radius:var(--radius);back
 .notice[data-tone=ok] .notice-ico-ok,.notice[data-tone=err] .notice-ico-err{display:inline}
 .save-note{font-size:.75rem;color:var(--muted-fg)}
 .save-note:empty{display:none}
+.muted{color:var(--muted-fg)}
+table.cli-overrides td.actions{white-space:nowrap}
+@media (max-width:640px){table.cli-overrides td.actions{white-space:normal;text-align:left}}
 @media (max-width:860px){
 .shell{grid-template-columns:minmax(0,1fr);background:none}
 .side{position:sticky;top:0;z-index:10;height:auto;flex-direction:column;gap:.5rem;padding:.625rem .75rem .5rem;border-right:0;border-bottom:1px solid var(--border);background:color-mix(in oklab,var(--sidebar) 94%,transparent);backdrop-filter:saturate(1.1) blur(12px)}

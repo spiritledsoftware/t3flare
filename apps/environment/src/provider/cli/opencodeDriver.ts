@@ -3,11 +3,11 @@
 // (acpDriver.ts, acpFlavor.ts). Never t3's
 // native OpenCode runtime: a `serverUrl` must never make t3 connect anywhere.
 import { ProviderDriverKind } from "@t3tools/contracts";
-import { CLIS } from "@t3flare/sandbox-image/clis";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import * as Schema from "effect/Schema";
 
+import { effectiveCliVersionNow } from "../../agents/bindings.ts";
 import { type AcpCliDriverEnv, createAcpCliInstance } from "./acpDriver.ts";
 
 export const OPENCODE_CLI_DRIVER = ProviderDriverKind.make("opencode");
@@ -32,7 +32,12 @@ export const OpenCodeCliDriver: ProviderDriver<OpenCodeSettings, OpenCodeCliDriv
   defaultConfig: () => decodeSettings({ enabled: true }),
   create: (input) =>
     createAcpCliInstance(
-      { cli: "opencode", driver: OPENCODE_CLI_DRIVER, presentation: PRESENTATION, version: CLIS.opencode.version },
+      {
+        cli: "opencode",
+        driver: OPENCODE_CLI_DRIVER,
+        presentation: PRESENTATION,
+        version: () => effectiveCliVersionNow("opencode"),
+      },
       input,
     ),
 };

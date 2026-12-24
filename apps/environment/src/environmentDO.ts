@@ -61,6 +61,7 @@ import { openVariables } from "./harness/variableSeal.ts";
 import { auditWorkspace, harnessStore } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
+import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
 import { sealedStore, type ValueSealer, valueSealer } from "./credentials/sealed.ts";
@@ -380,7 +381,10 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         github: () => this.github,
         timeoutMs: () => this.#outsideRequestMs(),
       }),
+      cliOverrides: this.#cliOverridesStore(),
     });
+    // Prune any stored CLI overrides now superseded by a newer deployed Workspace image floor (ADR-0054, #384).
+    this.#cliOverridesStore().load();
     // G11 (review M5): the browsers an earlier instance of this object acquired went with its sockets; Browser Run would
     // keep them until their keep-alive. Closed now, from this object's own list (never Browser Run's account-wide one).
     if (!wokeFromCleanHibernate && env.BROWSER !== undefined)
@@ -733,6 +737,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       changes: changesApiOf(await this.#settingsDeps()),
       // The Owner clients' modes (ADR-0035's 2026-11-15 refinement): set here alone, read by the endpoint.
       clients,
+      cliOverrides: this.#cliOverridesStore(),
       ...(this.env.T3FLARE_ACCESS_SETTINGS_AUD === undefined
         ? {}
         : (() => {
@@ -769,6 +774,18 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   #broker: CredentialBroker | undefined;
   #cliSignIns: CliSignInStore | undefined;
+  #cliOverrides: CliOverridesStore | undefined;
+
+  /** Sparse per-CLI version overrides in DO KV (ADR-0054, #384). */
+  #cliOverridesStore(): CliOverridesStore {
+    this.#cliOverrides ??= cliOverridesStore(this.ctx.storage.kv, {
+      onChanged: () => {
+        cliOverridesChanged();
+        this.#pokeBuilder("CLI overrides changed");
+      },
+    });
+    return this.#cliOverrides;
+  }
 
   /** Sealed CLI sign-in store (ADR-0051 §2, SPI-1461): opaque vendor auth files sealed under T3FLARE_CREDENTIALS_KEY. */
   #cliSignInStore(): CliSignInStore {
@@ -1077,9 +1094,11 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         this.env.T3FLARE_HOST === undefined && this.#host === undefined
           ? undefined
           : `https://${this.#configuredHost()}`,
-      status: () => harnessStatus({ store, skills }),
+      status: () => harnessStatus({ store, skills, cliOverrides: this.#cliOverridesStore() }),
       // The Base snapshot (SPI-1332): `get_status` reads its record, `rebuild_base` asks the Builder.
       baseBuild: () => store.lastBaseBuild(),
+      // Read-only CLI floor vs. active CLI override visibility (ADR-0054, #384).
+      cliOverrides: () => this.#cliOverridesStore().view(),
       // A Test base build (SPI-1334): `test_base_build` asks the test Builder, `get_status` reads its last result.
       // Read again from the test Builder while it says building: its reports are not awaited (`refreshedTestRecord`).
       testBaseBuild: () =>

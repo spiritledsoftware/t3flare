@@ -325,8 +325,8 @@ The Owner's script, kept in the Environment settings, that runs once in every ne
 _Avoid_: setup script, startup script, init script, entrypoint (that is the image's)
 
 **Base snapshot**:
-The Workspace image's disk after the Image setup ran on it, which a new Container starts from in place of the
-Workspace image.
+The Workspace image's disk after any active CLI overrides and the Image setup ran on it, which a new Container starts
+from in place of the Workspace image.
 _Avoid_: image (that is the Workspace image), snapshot (alone), golden image, template
 
 **Builder**:
@@ -338,7 +338,8 @@ A short-lived **Container** that belongs to no **Workspace**, in which a **CLI s
 _Avoid_: auth Container, setup Container, Builder (that builds a Base snapshot)
 
 **Base build**:
-One run of the Image setup in the Builder, ending in a Base snapshot or a failure the Settings page shows.
+One run of active CLI overrides and the Image setup in the Builder, ending in a Base snapshot or a failure the Settings
+page shows.
 _Avoid_: image build (that is Docker's, at a deploy), bake
 
 **Test base build**:
@@ -571,12 +572,23 @@ The hashes of the t3 code our files restate or emulate, the literals t3 must sti
 _Avoid_: snapshot, upstream hash
 
 **CLI pin**:
-A CLI agent's version in the Workspace image.
+A CLI agent's baked-in floor version in the Workspace image.
 _Avoid_: CLI version
 
+**CLI override**:
+A newer version of a CLI agent kept in the Environment DO ahead of the Workspace image's CLI pin and installed into the
+Base snapshot; automatically superseded when a newer Workspace image catches up to or passes it.
+_Avoid_: active CLI pin, runtime CLI pin, CLI overlay
+
+**CLI update**:
+Advancing a CLI agent in place via the Builder into the Base snapshot and recording a CLI override in the Environment
+DO, with no git commit, CI run, or Environment DO restart.
+_Avoid_: CLI bump (that moves a CLI pin in git), CLI upgrade
+
 **CLI bump**:
-The job that moves one CLI pin to its newest version, checks its hashes, compatibility manifest, and `test/cliManifest.test.ts`, and lands it.
-_Avoid_: CLI upgrade
+The git-side change that moves a CLI pin forward in the repository so future Workspace image builds carry the newer
+floor.
+_Avoid_: CLI upgrade, CLI update (that runs in place via the Builder)
 
 **Proposed pin**:
 A pin that passed its bump check and trusted `land-check.ts` verification but is not on `main`, recorded with its gate label.
@@ -595,8 +607,8 @@ Fast-forward the Deployment repository's `main` to a proposed pin, then deploy `
 _Avoid_: merge, release
 
 **Update**:
-A bump and land an Owner requests from a stock client's Update button, in their Deployment repository, of either kind:
-the server's (a t3 bump) or a CLI's (a CLI bump).
+An upgrade an Owner requests from a stock client's Update button, of either kind: the server's (a t3 bump and land in
+the Deployment repository) or a CLI's (a CLI update in place via the Builder).
 _Avoid_: self-update, upgrade
 
 **Workspace image**:

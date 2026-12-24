@@ -5,7 +5,6 @@
 // permission extension required, its mode always set), plan turns refused, text generation on the Model endpoints (Pi
 // Durable's), and the wrapper. Shown as "Pi", beside "Pi Durable".
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
-import { CLIS } from "@t3flare/sandbox-image/clis";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -29,7 +28,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makePiAdapter } from "../../../../../t3code/packages/provider-pi/src/server/adapter.ts";
 import { PiSettings } from "../../../../../t3code/packages/provider-pi/src/settings.ts";
-import { environmentServices } from "../../agents/bindings.ts";
+import { effectiveCliVersionNow, environmentServices } from "../../agents/bindings.ts";
+import { refreshOnCliOverridesChanged } from "../../updates/cliOverrides.ts";
 import { cliMaintenance, cliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import { refreshOnEndpointsChanged } from "../../endpoints/changes.ts";
 import { makePiDurableTextGeneration } from "../textGeneration.ts";
@@ -77,7 +77,7 @@ const snapshotOf = (enabled: boolean) =>
       models,
       // SPI-1151: stock's `/compact` (t3's Pi adapter runs it as pi's RPC compaction).
       slashCommands: CLI_BUILT_IN_COMMANDS.pi,
-      probe: readinessOf(models, CLIS.pi.version, `${noEndpointFor("Pi")}.`),
+      probe: readinessOf(models, effectiveCliVersionNow("pi"), `${noEndpointFor("Pi")}.`),
     });
   });
 
@@ -106,6 +106,7 @@ export const piSnapshot = (
     yield* Effect.forkScoped(snapshot.refresh);
     // SPI-1170: the list follows the endpoints at once, as the other drivers' do.
     yield* refreshOnEndpointsChanged(snapshot.refresh);
+    yield* refreshOnCliOverridesChanged(snapshot.refresh);
     return snapshot;
   });
 

@@ -16,10 +16,10 @@ import {
   selectionSlug,
 } from "@t3flare/models/endpoints";
 import { endpointsOfApi } from "@t3flare/models/relay";
-import { CLIS } from "@t3flare/sandbox-image/clis";
 import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
 
 import { type ClaudeRelay, isClaudeRelayEndpointSlug } from "../../agents/acpProfiles.ts";
+import { effectiveCliVersionNow } from "../../agents/bindings.ts";
 import { relayPickerModels, relayTextModel } from "./relayModels.ts";
 
 /** Label grouping Claude Code CLI sign-in models when Model endpoint models are also offered in the picker. */
@@ -117,10 +117,10 @@ export const isClaudeRelayModel = (slug: string, endpoints: ModelEndpoints | und
 
 /**
  * Stock Claude Code's native models for a direct CLI sign-in (resolved from t3's bundled Claude model catalog for the
- * pinned `claude` binary version). When `subProvider` is provided, groups them beside Model endpoint models.
+ * effective `claude` binary version). When `subProvider` is provided, groups them beside Model endpoint models.
  */
 export const claudeDirectModels = (
-  version: string = CLIS.claude.version,
+  version: string = effectiveCliVersionNow("claude"),
   subProvider?: string,
 ): ReadonlyArray<ServerProviderModel> => {
   const models = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, version);
@@ -132,7 +132,7 @@ export const claudeDirectModels = (
   }));
 };
 
-export const isClaudeVersionedModel = (slug: string, version: string = CLIS.claude.version): boolean =>
+export const isClaudeVersionedModel = (slug: string, version: string = effectiveCliVersionNow("claude")): boolean =>
   slug.startsWith("claude-") &&
   resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, version).some((model) => model.slug === slug);
 
