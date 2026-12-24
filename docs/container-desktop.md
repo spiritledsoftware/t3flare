@@ -57,8 +57,9 @@ by default. Loading or resizing the page is not input, and an open tab you never
 ## Container size
 
 The desktop and its daemons are small, but the apps on it are not: `standard-1` (½ vCPU, 4 GiB) is too small for
-Electron. Pick a larger size, such as the default `standard-3`, with **Container size** in the Settings page's
-Environment section. It applies at each Workspace's next Container start.
+Electron. Pick a larger size, such as the default `standard-3` or a higher-CPU preset (`cpu-3`, `standard-4`, `cpu-6`,
+`cpu-8`), with **Container size** in the Settings page's Environment section. It applies at each Workspace's next
+Container start.
 
 ## When `agent-desktop` does not start it
 

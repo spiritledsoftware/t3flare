@@ -77,8 +77,8 @@ What moves the total:
   Workspace image. Because `t3flare-docker-activate` starts `dockerd` only on the first `/var/run/docker.sock`
   connection, it uses `0 MiB` of daemon RAM on Containers that never run Docker (keeping the 2 GiB right-sizing path
   below intact) and about 133 MiB RSS once started. Pulled images and BuildKit caches live on the Container's ephemeral
-  disk under `/var/lib/docker`: use `standard-3` (16 GB disk) or `standard-4` (20 GB disk) for heavier Docker builds
-  and Testcontainers workloads rather than `standard-1` (8 GB disk).
+  disk under `/var/lib/docker`: use `standard-3` (16 GB disk), `standard-4` (20 GB disk), `cpu-6` (32 GB disk) or
+  `cpu-8` (40 GB disk) for heavier Docker builds and Testcontainers workloads rather than `standard-1` (8 GB disk).
 
 ## Base snapshots (SPI-1332, ADR-0047)
 
@@ -94,7 +94,8 @@ What moves the total:
   so it expires 30 days after its creation.
 - **Container snapshots cannot be listed or deleted.** Each Base build and a destroyed Stage leave theirs to expire 30
   days after their creation or last restore. A Container snapshot holds only the changes over the
-  image (34.5 MB for one apt package on the spike, 33.5 MB on a Stage).
+  image (34.5 MB for one apt package on the spike, 33.5 MB on a Stage) and is capped by Cloudflare at **20 GB** — even
+  on Container sizes with more than 20 GB of disk (`cpu-6` at 32 GB, `cpu-8` at 40 GB).
 - **Price.** Container snapshots are a public beta: free during it, the price after it unannounced. When Cloudflare
   prices them, count a Container snapshot per Base build for 30 days.
 - **`base-build`, `base-build-ready`, `base-build-failed`** (agents Worker logs): each phase of a build, its size and time
@@ -114,7 +115,8 @@ What moves the total:
   `memoryPeakBytes` is under 1.4 GiB, counting CLI-agent turns (an idle Codex app-server is about 160 MB; up to
   `cliProcessesPerWorkspace`, derived from the size: 16 on `standard-3`, CLI processes per Workspace). From `standard-3`, that saves about $3.24 a month at
   moderate use and $19.44 at heavy (6 GiB less, $0.009 a GiB-hour). The `durable_object`
-  scheduling policy allows any size above 1/16 vCPU, 256 MiB and 2 GB.
+  scheduling policy allows any custom size from 1/16 vCPU, 256 MiB and 2 GB up to your account's per-instance limits
+  (8 vCPU, 24 GiB and 40 GB by default, raised on request).
 - **Hibernatable client sockets for the Environment DO (audit F5, ADR-0002)** when a month's DO duration goes over
   400k GB-s (start the plan at about 350k). Saves $12.50 a month, at heavy use only; effort L.
 - **Rows written** projecting above 40 M a month: look at the per-namespace split before tuning further.

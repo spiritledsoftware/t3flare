@@ -55,9 +55,8 @@ export const DEFAULT_CONTAINER_BUDGET = 0;
 
 /**
  * The most the Container budget may be set to: a sanity bound, not a constraint (ADR-0048). Nothing in t3flare forces
- * 100, and `max_instances` does not apply under `schedulingPolicy: "durable_object"` (apps/agents/src/budget.ts); 100 of
- * the largest size (4 vCPU, 12 GiB, 20 GB) is under each of the account's documented default concurrent Container
- * limits, which bound it in fact and which t3flare does not check.
+ * 100, and `max_instances` does not apply under `schedulingPolicy: "durable_object"` (apps/agents/src/budget.ts); the
+ * account's documented default concurrent Container limits bound it in fact, and t3flare does not check them.
  */
 export const MAX_CONTAINER_BUDGET = 100;
 
@@ -702,19 +701,25 @@ export type NamedContainerType = "standard-1" | "standard-2" | "standard-3" | "s
 export type ContainerInstance = NamedContainerType | ContainerResources;
 
 /**
- * The Container sizes, by the name kept in the settings, smallest memory first. `cpu-1` is t3flare's size before this
- * setting (1 vCPU, 3 GiB, 12 GB), a custom size started as its resources; the others are Cloudflare's
- * named types, started by name, with the resources its limits page gives
- * (docs-archive-1:docs/steps/spi-1001-research-container-sizes.md §2). Not offered: `lite` and `basic` (the runtime refuses `basic`).
- * Any other size is `custom` (`CUSTOM_SIZE`, SPI-1365), its resources the Owner's settings. A stored name never changes
- * meaning: adding a size is free, removing one needs a rename map.
+ * The Container sizes, by the name kept in the settings, smallest memory first. `cpu-1` (t3flare's size before this
+ * setting: 1 vCPU, 3 GiB, 12 GB) and the higher-CPU presets (`cpu-1.5`, `cpu-2`, `cpu-3`, `cpu-6`, `cpu-8`) are custom
+ * sizes started as their resources; `standard-1` through `standard-4` are Cloudflare's named types, started by name,
+ * with the resources its limits page gives (docs-archive-1:docs/steps/spi-1001-research-container-sizes.md §2). Not
+ * offered: `lite` and `basic` (the runtime refuses `basic`). Any other size is `custom` (`CUSTOM_SIZE`, SPI-1365), its
+ * resources the Owner's settings. A stored name never changes meaning: adding a size is free, removing one needs a rename
+ * map.
  */
 export const CONTAINER_SIZES = {
   "cpu-1": { custom: true, resources: { vcpu: 1, memoryMib: 3072, diskMb: 12_000 } },
   "standard-1": { custom: false, resources: { vcpu: 0.5, memoryMib: 4096, diskMb: 8_000 } },
+  "cpu-1.5": { custom: true, resources: { vcpu: 1.5, memoryMib: 4608, diskMb: 12_000 } },
   "standard-2": { custom: false, resources: { vcpu: 1, memoryMib: 6144, diskMb: 12_000 } },
+  "cpu-2": { custom: true, resources: { vcpu: 2, memoryMib: 6144, diskMb: 12_000 } },
   "standard-3": { custom: false, resources: { vcpu: 2, memoryMib: 8192, diskMb: 16_000 } },
+  "cpu-3": { custom: true, resources: { vcpu: 3, memoryMib: 9216, diskMb: 16_000 } },
   "standard-4": { custom: false, resources: { vcpu: 4, memoryMib: 12_288, diskMb: 20_000 } },
+  "cpu-6": { custom: true, resources: { vcpu: 6, memoryMib: 18_432, diskMb: 32_000 } },
+  "cpu-8": { custom: true, resources: { vcpu: 8, memoryMib: 24_576, diskMb: 40_000 } },
 } as const satisfies Readonly<Record<string, { readonly custom: boolean; readonly resources: ContainerResources }>>;
 
 /** The size whose resources are the settings `customVcpu`, `customMemoryMib` and `customDiskMb` (SPI-1365). */
@@ -726,17 +731,17 @@ export const CONTAINER_SIZE_NAMES = [...Object.keys(CONTAINER_SIZES), CUSTOM_SIZ
 
 /**
  * The least a custom size may have: Cloudflare's minimums for a custom instance under `schedulingPolicy:
- * "durable_object"` (1/16 vCPU, 256 MiB, 2 GB; developers.cloudflare.com/containers/platform-details/limits, read
- * 2026-11-23). A named constraint. Its maximums are the account's limits (4 vCPU, 12 GiB and 20 GB by default, raised on
- * request), which t3flare cannot read: Cloudflare refuses a start past them.
+ * "durable_object"` (1/16 vCPU, 256 MiB, 2 GB; developers.cloudflare.com/containers/platform/limits/, read 2026-12-21).
+ * A named constraint. Its maximums are the account's limits (8 vCPU, 24 GiB and 40 GB by default, raised on request),
+ * which t3flare cannot read: Cloudflare refuses a start past them.
  */
 export const CUSTOM_SIZE_MINIMUMS: ContainerResources = { vcpu: 1 / 16, memoryMib: 256, diskMb: 2000 };
 
 /**
- * An account's default limits per Container instance (the same page): what the custom size's description names, never
- * checked, since an account can have them raised.
+ * An account's default limits per Container instance (developers.cloudflare.com/containers/platform/limits/, 2026-12-21):
+ * what the custom size's description names, never checked, since an account can have them raised.
  */
-export const ACCOUNT_DEFAULT_LIMITS: ContainerResources = { vcpu: 4, memoryMib: 12_288, diskMb: 20_000 };
+export const ACCOUNT_DEFAULT_LIMITS: ContainerResources = { vcpu: 8, memoryMib: 24_576, diskMb: 40_000 };
 
 /** A custom size's resources as `settings` set them. */
 export const customResources = (
@@ -1000,7 +1005,7 @@ export const ENVIRONMENT_SETTINGS = {
   imageSetup: {
     title: "Image setup",
     description:
-      "A bash script run once, as root with HOME=/root and every Variable (secret ones included), on the Workspace image after the Global mise config is laid down; its result is the Base snapshot. Once saved, a change builds a new one in the Builder, as a deploy and Rebuild do. Whatever it writes, a secret included, is in every Workspace's Container until the next Base build. Empty with no Global mise config, there is nothing to build.",
+      "A bash script run once, as root with HOME=/root and every Variable (secret ones included), on the Workspace image after the Global mise config is laid down; its result is the Base snapshot. Once saved, a change builds a new one in the Builder, as a deploy and Rebuild do. Whatever it writes, a secret included, is in every Workspace's Container until the next Base build. Cloudflare caps each Container snapshot at 20 GB (delta over the Workspace image), even on Container sizes with more than 20 GB of disk (such as cpu-6 and cpu-8). Empty with no Global mise config, there is nothing to build.",
     schema: { type: "file", maxBytes: MAX_SETUP_BYTES, default: "" },
     // Clearing it narrows; any other change puts new code in front of every new Container (#364).
     tier: "clear-free",
