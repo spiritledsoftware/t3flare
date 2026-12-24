@@ -152,6 +152,8 @@ jobs:
           FORCE: ${{ inputs.force }}
           GATE: ${{ inputs.gate }}
           T3FLARE_T3_TRACK: ${{ vars.T3FLARE_T3_TRACK }}
+          # checkout-t3code (mode: history) just fetched refs/tags/v* in this job; skip the redundant second tag fetch.
+          T3FLARE_BUMP_TAGS_FRESH: "1"
 
       - name: Report
         if: always()

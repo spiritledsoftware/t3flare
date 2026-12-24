@@ -46,6 +46,19 @@ const args = process.argv.slice(2);
 const option = optionOf(args);
 const git = (gitArgs: ReadonlyArray<string>, cwd = root) => gitIn(gitArgs, cwd);
 
+/**
+ * Maximum concurrent npm registry metadata fetches during lock provenance verification (ADR-0037 §5, ADR-0049).
+ * Guards against opening excessive simultaneous sockets against `registry.npmjs.org` while keeping multi-package
+ * `t3 bump` verifications to ~1 round-trip instead of sequential fetches.
+ */
+const MAX_CONCURRENT_REGISTRY_FETCHES = 8;
+
+/**
+ * Per-request timeout (ms) for npm registry integrity lookups during lock provenance verification (ADR-0037 §5,
+ * ADR-0049). Guards against a single stalled registry socket hanging the trusted `land-check` job indefinitely.
+ */
+const REGISTRY_REQUEST_MS = 30_000;
+
 const refuse = (reason: string): never => {
   console.error(`land-check: refused: ${reason}`);
   process.exit(1);
@@ -182,16 +195,47 @@ if (pin.kind === "cli") {
       refuse(
         `the lock holds entries neither main's nor t3's lock vouches for, outside the npm registry: ${provenance.refused.slice(0, 10).join(", ")}`,
       );
-    for (const entry of provenance.registry) {
+    const abortController = new AbortController();
+    const verifyRegistryEntry = async (entry: (typeof provenance.registry)[number]): Promise<string | undefined> => {
       const response = await fetch(`https://registry.npmjs.org/${entry.name.replaceAll("/", "%2F")}/${entry.version}`, {
         headers: { accept: "application/json" },
+        signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(REGISTRY_REQUEST_MS)]),
       });
-      const published = response.ok
-        ? ((await response.json()) as { dist?: { integrity?: string } }).dist?.integrity
-        : undefined;
-      if (published !== entry.integrity)
-        refuse(`${entry.name}@${entry.version}'s integrity is not the npm registry's (${String(published)})`);
-    }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return `${entry.name}@${entry.version}'s integrity could not be verified on the npm registry (HTTP ${response.status})`;
+      }
+      const published = ((await response.json()) as { dist?: { integrity?: string } }).dist?.integrity;
+      return published === entry.integrity
+        ? undefined
+        : `${entry.name}@${entry.version}'s integrity is not the npm registry's (${String(published)})`;
+    };
+    const registryFailures = Array.from<string | undefined>({ length: provenance.registry.length });
+    let nextRegistryIndex = 0;
+    const runRegistryWorker = async () => {
+      while (!abortController.signal.aborted && nextRegistryIndex < provenance.registry.length) {
+        const index = nextRegistryIndex++;
+        const entry = provenance.registry[index]!;
+        try {
+          const failure = await verifyRegistryEntry(entry);
+          if (failure !== undefined) {
+            registryFailures[index] = failure;
+            abortController.abort();
+          }
+        } catch (error) {
+          if (!abortController.signal.aborted) {
+            registryFailures[index] =
+              `could not verify ${entry.name}@${entry.version} against the npm registry: ${String(error)}`;
+            abortController.abort();
+          }
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(MAX_CONCURRENT_REGISTRY_FETCHES, provenance.registry.length) }, runRegistryWorker),
+    );
+    const firstRegistryFailure = registryFailures.find((failure) => failure !== undefined);
+    if (firstRegistryFailure !== undefined) refuse(firstRegistryFailure);
     console.log(
       JSON.stringify({ lockFromRegistry: provenance.registry.map((entry) => `${entry.name}@${entry.version}`) }),
     );

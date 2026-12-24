@@ -17,7 +17,14 @@ import {
   provenStatus,
   T3_TAG,
 } from "../../apps/environment/src/updates/pins.ts";
-import type { WorkflowJobSummary, WorkflowRunSummary } from "../../apps/environment/scripts/lib/deployFastPath.ts";
+import {
+  type CommitCompareSummary,
+  GITHUB_API_MAX_PER_PAGE,
+  type GitCommitSummary,
+  type PullRequestSummary,
+  type WorkflowJobSummary,
+  type WorkflowRunSummary,
+} from "../../apps/environment/scripts/lib/deployFastPath.ts";
 
 /** `--name value` from `args` (every update script's one parser). */
 export const optionOf =
@@ -177,7 +184,7 @@ export const recentBumpReports = async (count: number): Promise<Array<string | u
 
 /** Commit statuses for `sha`, newest first (read-only). */
 export const commitStatusesOf = async (sha: string): Promise<ReadonlyArray<ProofStatus>> =>
-  (await api("GET", `/commits/${sha}/statuses?per_page=100`)) as ReadonlyArray<ProofStatus>;
+  (await api("GET", `/commits/${sha}/statuses?per_page=${GITHUB_API_MAX_PER_PAGE}`)) as ReadonlyArray<ProofStatus>;
 
 /** Metadata for a single GitHub Actions workflow run (read-only). */
 export const workflowRunOf = async (runId: number): Promise<WorkflowRunSummary> =>
@@ -185,16 +192,55 @@ export const workflowRunOf = async (runId: number): Promise<WorkflowRunSummary> 
 
 /** Jobs belonging to a GitHub Actions workflow run (read-only). */
 export const workflowRunJobsOf = async (runId: number): Promise<ReadonlyArray<WorkflowJobSummary>> =>
-  ((await api("GET", `/actions/runs/${runId}/jobs?per_page=100`)) as { jobs?: Array<WorkflowJobSummary> }).jobs ?? [];
+  (
+    (await api("GET", `/actions/runs/${runId}/jobs?per_page=${GITHUB_API_MAX_PER_PAGE}`)) as {
+      jobs?: Array<WorkflowJobSummary>;
+    }
+  ).jobs ?? [];
 
 /** Completed runs of `deploy-prod.yml` on `main` for `sha` (read-only). */
 export const deployProdRunsOf = async (sha: string): Promise<ReadonlyArray<WorkflowRunSummary>> =>
   (
     (await api(
       "GET",
-      `/actions/workflows/deploy-prod.yml/runs?head_sha=${sha}&branch=main&status=completed&per_page=20`,
+      `/actions/workflows/deploy-prod.yml/runs?head_sha=${sha}&branch=main&status=completed&per_page=${GITHUB_API_MAX_PER_PAGE}`,
     )) as { workflow_runs?: Array<WorkflowRunSummary> }
   ).workflow_runs ?? [];
+
+/** Pull requests associated with commit `sha` (read-only). */
+export const commitPullsOf = async (sha: string): Promise<ReadonlyArray<PullRequestSummary>> => {
+  if (!COMMIT.test(sha)) throw new Error(`not a commit: ${sha}`);
+  return (await api(
+    "GET",
+    `/commits/${sha}/pulls?per_page=${GITHUB_API_MAX_PER_PAGE}`,
+  )) as ReadonlyArray<PullRequestSummary>;
+};
+
+/** Git commit object for `sha`, including its cryptographic `tree.sha` (read-only). */
+export const gitCommitOf = async (sha: string): Promise<GitCommitSummary> => {
+  if (!COMMIT.test(sha)) throw new Error(`not a commit: ${sha}`);
+  return (await api("GET", `/git/commits/${sha}`)) as GitCommitSummary;
+};
+
+/** Compares `baseSha...headSha` (read-only). */
+export const compareCommitsOf = async (baseSha: string, headSha: string): Promise<CommitCompareSummary> => {
+  if (!COMMIT.test(baseSha)) throw new Error(`not a commit: ${baseSha}`);
+  if (!COMMIT.test(headSha)) throw new Error(`not a commit: ${headSha}`);
+  return (await api("GET", `/compare/${baseSha}...${headSha}`)) as CommitCompareSummary;
+};
+
+/** Completed `pull_request` runs of `ci.yml` for `headSha` (read-only). */
+export const ciRunsOf = async (headSha: string): Promise<ReadonlyArray<WorkflowRunSummary>> => {
+  if (!COMMIT.test(headSha)) throw new Error(`not a commit: ${headSha}`);
+  return (
+    (
+      (await api(
+        "GET",
+        `/actions/workflows/ci.yml/runs?head_sha=${headSha}&event=pull_request&status=completed&per_page=${GITHUB_API_MAX_PER_PAGE}`,
+      )) as { workflow_runs?: Array<WorkflowRunSummary> }
+    ).workflow_runs ?? []
+  );
+};
 
 /** Records that `sha` passed `gate` (the trusted publish job only). */
 export const setProven = async (sha: string, gate: Gate): Promise<void> => {

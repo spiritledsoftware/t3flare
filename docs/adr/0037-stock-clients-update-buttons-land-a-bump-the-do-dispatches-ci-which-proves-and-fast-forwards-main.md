@@ -318,3 +318,33 @@ Refines §2 and §10 per [ADR-0054](0054-cli-updates-run-in-place-via-the-base-s
   Update path for `t3code` server Updates (`UpdateKey = "t3"` in `records.ts`), and `.github/workflows/cli-bump.yml` +
   `scripts/cli-bump.ts` remain available for manual periodic **CLI bumps** that advance the Workspace image floor in
   git.
+
+## Refinement (2026-12-24): fail-closed Proof 3 in `deploy-prod.yml` for up-to-date merged PRs
+
+Extends the #389 `deploy-prod.yml` check-skip verifier (`apps/environment/scripts/lib/deployFastPath.ts`,
+`scripts/updates-ci.ts`) with a third fail-closed proof so up-to-date merged pull requests (including human-merged
+`stable` **t3 bumps** and ordinary feature PRs) do not re-run `pnpm run check` on `main` when `ci.yml` already checked
+the exact same tree:
+
+- **Read-only permission & `ci.yml` base scope:** `deploy-prod.yml` adds read-only `pull-requests: read` (the
+  `Check fast-path eligibility` step still receives zero `prod` secrets), and `.github/workflows/ci.yml` scopes
+  `on: pull_request:` to `branches: [main]` so a PR targeting a non-`main` branch with weakened check scripts can never
+  produce a qualifying `ci.yml` run.
+- **Check-definition & root manifest guard (`CI_CHECK_DEFINITION_PATHS`, `CI_CHECK_DEFINITION_PREFIXES`):**
+  `scripts/updates-ci.ts` reads `HEAD^1..HEAD` with `git diff --no-renames --name-only -z` so rename detection cannot
+  hide a modified or deleted check file. Proof 3 fails closed if the diff is unavailable, if `HEAD` is a multi-parent
+  merge commit, or if any changed path touches `.github/workflows/ci.yml`, `.github/actions/**`, `scripts/check.ts`,
+  `scripts/lib/**`, `vite.config.ts`, `scripts/worktree-setup.ts`, `scripts/workspace-guard.ts`,
+  `scripts/gen-workspace.ts`, `scripts/verify-lock.ts`, `scripts/lock.ts`, `scripts/lockGraph.ts`, or
+  `apps/environment/build.ts`. When root `package.json` changes, Proof 3 enforces `t3ManifestRefusal` so only
+  `packageManager` and `engines.node` may change (preserving human-merged `t3 bump` PRs while blocking `scripts` or
+  dependency edits).
+- **Unambiguous PR, ancestry, cryptographic tree match & latest `ci.yml` `check` job:** Proof 3 fails closed on
+  pagination saturation (`per_page=100`) or when more than one PR shares `merge_commit_sha === HEAD`. It requires a
+  unique closed, merged, same-repo PR targeting `main` with `pr.base.sha === HEAD^1` (refusing forks and deleted
+  forks), verifies via `/git/commits/{pr.head.sha}` that `commit.sha === pr.head.sha` and `commit.tree.sha === HEAD^{tree}`
+  (committing to every file and the `t3code` submodule gitlink), verifies via `/compare/{pr.base.sha}...{pr.head.sha}`
+  that `behind_by === 0` (`status` in `ahead`/`identical`) so `ci.yml`'s merge commit matches `HEAD^{tree}`, and
+  evaluates only the latest completed same-repo `.github/workflows/ci.yml` `pull_request` run on `pr.head.ref` (failing
+  closed if a newer completed run did not succeed, or if its `check` job did not complete with `success`). Any missing
+  field or GitHub API error fails closed (`skip_check=false`).

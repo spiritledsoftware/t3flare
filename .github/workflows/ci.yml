@@ -1,7 +1,7 @@
 name: CI
 
-# Every pull request, from a branch or a fork: `pnpm run check` on the PR's merge commit, and a gitleaks scan of its
-# commits. No secrets and a read-only token, so an outside change is checked as it is without reaching anything (an
+# Every pull request to main, from a branch or a fork: `pnpm run check` on the PR's merge commit, and a gitleaks scan of
+# its commits. No secrets and a read-only token, so an outside change is checked as it is without reaching anything (an
 # outside contributor's runs wait for a maintainer's approval first). Merging deploys prod (deploy-prod.yml), and
 # `check` is a required check of ruleset `main`; `secrets` is not, yet.
 #
@@ -10,6 +10,7 @@ name: CI
 
 on:
   pull_request:
+    branches: [main]
 
 permissions:
   contents: read
