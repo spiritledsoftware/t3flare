@@ -16,7 +16,6 @@ import {
   CLIENTS_PER_KEY,
   extensionOf,
   GITHUB_RETRY_SECONDS,
-  isBinaryUpdateCli,
   MCP_RESULT_KIB,
   OUTSIDE_REQUEST_MS,
   parkAfterMsOf,
@@ -64,9 +63,8 @@ import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
 import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
-import { resolveBinaryCliRelease } from "./updates/binaryRelease.ts";
 import { inPlaceCliUpdater, type InPlaceCliUpdater } from "./updates/inPlaceCliUpdate.ts";
-import { resolveNpmCliRelease } from "./updates/npmRelease.ts";
+import { resolveCliRelease } from "./updates/npmRelease.ts";
 import { updateRepoOf } from "./updates/actions.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
@@ -845,16 +843,11 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         };
       },
       resolveRelease: (cli) =>
-        isBinaryUpdateCli(cli)
-          ? resolveBinaryCliRelease(cli, {
-              fetch: (url, init) => fetch(url, init),
-              githubToken: () => this.#readOnlyGitHubToken(),
-              timeoutMs: () => this.#outsideRequestMs(),
-            })
-          : resolveNpmCliRelease(cli, {
-              fetch: (url, init) => fetch(url, init),
-              timeoutMs: () => this.#outsideRequestMs(),
-            }),
+        resolveCliRelease(cli, {
+          fetch: (url, init) => fetch(url, init),
+          githubToken: () => this.#readOnlyGitHubToken(),
+          timeoutMs: () => this.#outsideRequestMs(),
+        }),
     });
     return this.#inPlaceCliUpdates;
   }

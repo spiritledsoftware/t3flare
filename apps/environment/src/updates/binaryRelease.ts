@@ -11,21 +11,20 @@ import {
   type BinaryUpdateCli,
   type BuilderCliOverride,
   builderCliOverride,
-  isTimeout,
   OUTSIDE_REQUEST_MS,
-  outsideRequestTimedOut,
 } from "@t3flare/harness-registry";
 import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/src/provider/antigravityCliRelease.ts";
 
 import { EXACT_VERSION } from "./pins.ts";
+import { fetchBounded, fetchNpmJson, readJsonBounded, readTextBounded, type ReleaseFetch } from "./releaseHttp.ts";
+
+export type { ReleaseFetch };
 
 export type BinaryCliOverride = Extract<BuilderCliOverride, { readonly kind: "binary" }>;
 
 export type BinaryReleaseResult =
   | { readonly ok: true; readonly release: BinaryCliOverride }
   | { readonly ok: false; readonly error: string };
-
-export type ReleaseFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface BinaryReleaseDeps {
   readonly fetch?: ReleaseFetch;
@@ -106,70 +105,13 @@ export const parseAntigravityReleaseManifest = (
     : null;
 };
 
-export const fetchBounded = async (
-  fetchFn: ReleaseFetch,
-  label: string,
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-): Promise<{ readonly ok: true; readonly response: Response } | { readonly ok: false; readonly error: string }> => {
-  try {
-    const response = await fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    return { ok: true, response };
-  } catch (error) {
-    if (isTimeout(error)) return { ok: false, error: `${label} ${outsideRequestTimedOut(timeoutMs)}` };
-    return { ok: false, error: `${label} failed: ${error instanceof Error ? error.message : String(error)}` };
-  }
-};
-
-export const readJsonBounded = async (
-  response: Response,
-  label: string,
-  timeoutMs: number,
-): Promise<{ readonly ok: true; readonly json: unknown } | { readonly ok: false; readonly error: string }> => {
-  try {
-    return { ok: true, json: await response.json() };
-  } catch (error) {
-    if (isTimeout(error)) return { ok: false, error: `${label} ${outsideRequestTimedOut(timeoutMs)}` };
-    return { ok: false, error: `${label} returned invalid JSON (fail-closed)` };
-  }
-};
-
-const readTextBounded = async (
-  response: Response,
-  label: string,
-  timeoutMs: number,
-): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string }> => {
-  try {
-    return { ok: true, text: await response.text() };
-  } catch (error) {
-    if (isTimeout(error)) return { ok: false, error: `${label} ${outsideRequestTimedOut(timeoutMs)}` };
-    return {
-      ok: false,
-      error: `${label} failed while reading body: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-};
-
 const resolveNpmLatestExactVersion = async (
   fetchFn: ReleaseFetch,
   pkgEncoded: string,
   label: string,
   timeoutMs: number,
 ): Promise<{ readonly ok: true; readonly version: string } | { readonly ok: false; readonly error: string }> => {
-  const fetched = await fetchBounded(
-    fetchFn,
-    `${label} version lookup`,
-    `https://registry.npmjs.org/${pkgEncoded}/latest`,
-    { headers: { accept: "application/json" } },
-    timeoutMs,
-  );
-  if (!fetched.ok) return fetched;
-  if (!fetched.response.ok) {
-    await fetched.response.body?.cancel().catch(() => undefined);
-    return { ok: false, error: `${label} version lookup answered HTTP ${fetched.response.status}` };
-  }
-  const body = await readJsonBounded(fetched.response, `${label} version lookup`, timeoutMs);
+  const body = await fetchNpmJson(fetchFn, `${pkgEncoded}/latest`, `${label} version lookup`, timeoutMs);
   if (!body.ok) return body;
   const json = body.json;
   const version =

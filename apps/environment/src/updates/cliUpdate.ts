@@ -38,6 +38,7 @@ import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/sr
 
 import { effectiveCliPinVersionNow, effectiveCliVersionNow, environmentServices } from "../agents/bindings.ts";
 import type { InPlaceCliUpdater } from "./inPlaceCliUpdate.ts";
+import { parseClaudeAcpReleaseDocument } from "./npmRelease.ts";
 import { isUpdatableCli, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 import { NO_UPDATE_TARGET, type Updates } from "./records.ts";
 
@@ -110,10 +111,12 @@ export const lookupLatestCliVersion = async (
       return parseAntigravityCliRelease(await response.json(), "linux", "x64")?.version ?? null;
     }
     const adapter = await npmDocument(fetchFn, `${registryName(CLIS.claude.package)}/latest`);
-    const range = (adapter?.dependencies as Record<string, unknown> | undefined)?.["@anthropic-ai/claude-agent-sdk"];
-    const sdk = typeof range === "string" ? /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(range)?.[0] : undefined;
-    if (sdk === undefined) return null;
-    return stringField(await npmDocument(fetchFn, `@anthropic-ai%2Fclaude-agent-sdk/${sdk}`), "claudeCodeVersion");
+    const acp = parseClaudeAcpReleaseDocument(adapter);
+    if (acp === null) return null;
+    return stringField(
+      await npmDocument(fetchFn, `@anthropic-ai%2Fclaude-agent-sdk/${encodeURIComponent(acp.sdkVersion)}`),
+      "claudeCodeVersion",
+    );
   } catch {
     return null;
   }

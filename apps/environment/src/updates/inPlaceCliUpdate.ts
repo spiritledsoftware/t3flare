@@ -10,24 +10,20 @@
 // 5. Commits the override atomically in `EnvironmentDO` ONLY after Builder proof succeeds, notifies
 //    `cliOverridesChanged()` so provider cards and Claude's bundled model catalog update live with zero DO restart,
 //    then commits the Base snapshot in the Builder (`builderCommitCliUpdate`). On failure, leaves committed state untouched.
-import {
-  type BaseBuildRecord,
-  type BuilderCliOverride,
-  isBinaryUpdateCli,
-  type StagedCliBuildStatus,
-} from "@t3flare/harness-registry";
+import type { BaseBuildRecord, BuilderCliOverride, StagedCliBuildStatus } from "@t3flare/harness-registry";
 
 import type { WorkspaceRpc } from "../agents/rpc.ts";
 import type { KvStorage } from "../harness/keys.ts";
-import { resolveBinaryCliRelease } from "./binaryRelease.ts";
 import {
   checkCliCompatibility,
   type CliCompatibilityResult,
   formatCliCompatibilityFailure,
 } from "./cliCompatibility.ts";
-import { CLI_OVERRIDE_LABELS, type CliOverridesStore } from "./cliOverrides.ts";
-import { resolveNpmCliRelease } from "./npmRelease.ts";
+import { CLI_OVERRIDE_LABELS, type CliOverridesStore, isClaudeAhead } from "./cliOverrides.ts";
+import { type CliReleaseResult, resolveCliRelease } from "./npmRelease.ts";
 import { compareVersions, type UpdatableCli } from "./pins.ts";
+
+export type { CliReleaseResult };
 
 /** Persisted in-flight staged CLI update record (outside `t3flare:cli:overrides`, survives DO resets). */
 export const IN_FLIGHT_CLI_UPDATE_KEY = "t3flare:cli:update:in-flight";
@@ -38,10 +34,6 @@ const DEFAULT_POLL_MS = 3_000;
 const DEFAULT_DEADLINE_MS = 31 * 60_000;
 /** Maximum log tail characters echoed back to t3's maintenance runner on Builder failure. */
 export const FAILURE_OUTPUT_TAIL_CHARS = 1_500;
-
-export type CliReleaseResult =
-  | { readonly ok: true; readonly release: BuilderCliOverride }
-  | { readonly ok: false; readonly error: string };
 
 export interface InFlightCliUpdate {
   readonly id: string;
@@ -98,22 +90,26 @@ const formatBuilderFailure = (cli: UpdatableCli, status: StagedCliBuildStatus): 
 
 const isCandidateAhead = (candidate: BuilderCliOverride, store: CliOverridesStore): boolean => {
   if (candidate.kind === "npm" && candidate.cli === "claude") {
-    const current = store.effectiveClaude();
-    const versionCmp = compareVersions(candidate.version, current.version);
-    const packageCmp = compareVersions(candidate.packageVersion, current.packageVersion);
-    const sdkCmp = compareVersions(candidate.sdkVersion, current.sdkVersion);
-    return versionCmp >= 0 && packageCmp >= 0 && sdkCmp >= 0 && (versionCmp > 0 || packageCmp > 0 || sdkCmp > 0);
+    return isClaudeAhead(candidate, store.effectiveClaude());
   }
   return compareVersions(candidate.version, store.effectiveVersion(candidate.cli)) > 0;
 };
+
+const describeTarget = (label: string, from: string, target: BuilderCliOverride): string =>
+  target.kind === "npm" && target.cli === "claude" && target.version === from
+    ? `${label} ${target.version} (adapter ${target.packageVersion}, SDK ${target.sdkVersion})`
+    : `${label} ${from} -> ${target.version}`;
+
+const describeCommitStdout = (label: string, from: string, target: BuilderCliOverride): string =>
+  target.kind === "npm" && target.cli === "claude" && target.version === from
+    ? `Updated ${label} (${target.version}, adapter ${target.packageVersion}, SDK ${target.sdkVersion}) in the Base snapshot. New Containers will use it; running Containers keep their current version until restarted.\n`
+    : `Updated ${label} from ${from} to ${target.version} in the Base snapshot. New Containers will use ${target.version}; running Containers keep their current version until restarted.\n`;
 
 export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdater => {
   const now = deps.now ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const newId = deps.newId ?? (() => crypto.randomUUID());
-  const resolveRelease =
-    deps.resolveRelease ??
-    ((cli: UpdatableCli) => (isBinaryUpdateCli(cli) ? resolveBinaryCliRelease(cli) : resolveNpmCliRelease(cli)));
+  const resolveRelease = deps.resolveRelease ?? ((cli: UpdatableCli) => resolveCliRelease(cli));
   const checkCompat = deps.checkCompatibility ?? checkCliCompatibility;
   const pollMs = deps.pollMs ?? DEFAULT_POLL_MS;
   const deadlineMs = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
@@ -169,9 +165,12 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
     deps.kv.delete(IN_FLIGHT_CLI_UPDATE_KEY);
     return {
       exitCode: 0,
-      stdout: `Updated ${label} from ${inFlight.from} to ${target.version} in the Base snapshot. New Containers will use ${target.version}; running Containers keep their current version until restarted.\n`,
+      stdout: describeCommitStdout(label, inFlight.from, target),
       stderr: "",
-      detail: `${inFlight.cli}@${target.version} (${inFlight.id})`,
+      detail:
+        target.kind === "npm" && target.cli === "claude"
+          ? `${inFlight.cli}@${target.version}+${target.packageVersion} (${inFlight.id})`
+          : `${inFlight.cli}@${target.version} (${inFlight.id})`,
     };
   };
 
@@ -302,7 +301,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
       initial = await deps.builder().builderStageCliUpdate({
         updateId,
         override: candidate,
-        reason: `CLI update: ${label} ${runningVersion} -> ${candidate.version}`,
+        reason: `CLI update: ${describeTarget(label, runningVersion, candidate)}`,
       });
     } catch (error) {
       deps.kv.delete(IN_FLIGHT_CLI_UPDATE_KEY);

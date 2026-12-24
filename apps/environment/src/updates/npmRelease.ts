@@ -1,5 +1,6 @@
 // @effect-diagnostics globalFetch:off
-// Fail-closed upstream npm release resolution for npm-installed CLI agents (ADR-0054 #386):
+// Fail-closed upstream npm release resolution for npm-installed CLI agents (ADR-0054 #386) plus the unified
+// `resolveCliRelease` dispatcher across all five CLI agents:
 // - Pi: newest exact `@earendil-works/pi-coding-agent` version from npm.
 // - Claude Code: newest exact `@agentclientprotocol/claude-agent-acp` (`packageVersion`), its exact pinned
 //   `@anthropic-ai/claude-agent-sdk` (`sdkVersion`), and the SDK's `claudeCodeVersion` (`version`).
@@ -8,17 +9,25 @@
 import {
   type BuilderCliOverride,
   builderCliOverride,
+  isBinaryUpdateCli,
+  isSemverVersion,
   type NpmUpdateCli,
   OUTSIDE_REQUEST_MS,
 } from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 
-import { fetchBounded, readJsonBounded, type ReleaseFetch } from "./binaryRelease.ts";
+import { type BinaryReleaseDeps, resolveBinaryCliRelease } from "./binaryRelease.ts";
+import type { UpdatableCli } from "./pins.ts";
+import { fetchNpmJson, registrySegment, type ReleaseFetch } from "./releaseHttp.ts";
 
 export type NpmCliOverride = Extract<BuilderCliOverride, { readonly kind: "npm" }>;
 
 export type NpmReleaseResult =
   | { readonly ok: true; readonly release: NpmCliOverride }
+  | { readonly ok: false; readonly error: string };
+
+export type CliReleaseResult =
+  | { readonly ok: true; readonly release: BuilderCliOverride }
   | { readonly ok: false; readonly error: string };
 
 export interface NpmReleaseDeps {
@@ -31,29 +40,6 @@ const CLAUDE_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-const registrySegment = (pkg: string): string => pkg.replaceAll("/", "%2F");
-
-const fetchNpmJson = async (
-  fetchFn: ReleaseFetch,
-  path: string,
-  label: string,
-  timeoutMs: number,
-): Promise<{ readonly ok: true; readonly json: unknown } | { readonly ok: false; readonly error: string }> => {
-  const fetched = await fetchBounded(
-    fetchFn,
-    label,
-    `https://registry.npmjs.org/${path}`,
-    { headers: { accept: "application/json" } },
-    timeoutMs,
-  );
-  if (!fetched.ok) return fetched;
-  if (!fetched.response.ok) {
-    await fetched.response.body?.cancel().catch(() => undefined);
-    return { ok: false, error: `${label} answered HTTP ${fetched.response.status} (fail-closed)` };
-  }
-  return readJsonBounded(fetched.response, label, timeoutMs);
-};
 
 /** Validates a Pi npm `/latest` document fail-closed. */
 export const parsePiReleaseDocument = (document: unknown): (NpmCliOverride & { readonly cli: "pi" }) | null => {
@@ -79,16 +65,8 @@ export const parseClaudeAcpReleaseDocument = (
   if (typeof rawSdk !== "string") return null;
   const packageVersion = document.version.trim();
   const sdkVersion = rawSdk.trim();
-  // Validate both fields via the strict SemVer 2.0.0 validator (rejects ranges, tags, and leading zeros).
-  const probe = builderCliOverride({
-    kind: "npm",
-    cli: "claude",
-    version: "0.0.0",
-    packageVersion,
-    sdkVersion,
-  });
-  if (probe === undefined || probe.kind !== "npm" || probe.cli !== "claude") return null;
-  return { packageVersion: probe.packageVersion, sdkVersion: probe.sdkVersion };
+  if (!isSemverVersion(packageVersion) || !isSemverVersion(sdkVersion)) return null;
+  return { packageVersion, sdkVersion };
 };
 
 /**
@@ -166,3 +144,7 @@ export const resolveNpmCliRelease = async (cli: NpmUpdateCli, deps: NpmReleaseDe
       return resolveClaudeRelease(fetchFn, timeoutMs);
   }
 };
+
+/** Resolves the latest upstream release for any of the five CLI agents, failing closed on any error. */
+export const resolveCliRelease = (cli: UpdatableCli, deps: BinaryReleaseDeps = {}): Promise<CliReleaseResult> =>
+  isBinaryUpdateCli(cli) ? resolveBinaryCliRelease(cli, deps) : resolveNpmCliRelease(cli, deps);

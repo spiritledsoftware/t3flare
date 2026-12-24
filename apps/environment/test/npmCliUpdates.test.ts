@@ -1,16 +1,18 @@
 // @effect-diagnostics globalDate:off globalTimers:off
 // In-place npm CLI updates (ADR-0054 #386): fail-closed npm resolution for Pi (`@earendil-works/pi-coding-agent`) and
 // Claude Code (`@agentclientprotocol/claude-agent-acp` -> exact `@anthropic-ai/claude-agent-sdk` -> `claudeCodeVersion`),
-// bounded timeouts & body cancellation, t3code compatibility manifest gate, stage availability independent of
-// T3FLARE_UPDATE_REPO, staged atomic commit unlocking live Claude direct models without DO restart, adapter-only
-// bumps, and failure rollback.
+// bounded timeouts & body cancellation, advisory alignment with exact-pin rules, t3code compatibility manifest gate for
+// both Pi and Claude, stage availability independent of T3FLARE_UPDATE_REPO, staged atomic commit updating live Claude
+// direct models and provider snapshot without DO restart, adapter-only bumps, and failure rollback.
 import { type BaseBuildRecord, outsideRequestTimedOut, type StagedCliBuildStatus } from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import { ProviderDriverKind } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
+import { bindEnvironmentServices, effectiveCliVersionNow, type EnvironmentServices } from "../src/agents/bindings.ts";
+import { type AcpCliDriverSpec, snapshotOf as acpSnapshotOf } from "../src/provider/cli/acpDriver.ts";
 import { claudeDirectModels, isClaudeVersionedModel } from "../src/provider/cli/claudeEndpoints.ts";
 import { checkCliCompatibility } from "../src/updates/cliCompatibility.ts";
 import {
@@ -19,7 +21,7 @@ import {
   cliOverridesStore,
   onCliOverridesChanged,
 } from "../src/updates/cliOverrides.ts";
-import { cliMaintenance, runCliUpdate } from "../src/updates/cliUpdate.ts";
+import { cliMaintenance, lookupLatestCliVersion, runCliUpdate } from "../src/updates/cliUpdate.ts";
 import { IN_FLIGHT_CLI_UPDATE_KEY, inPlaceCliUpdater } from "../src/updates/inPlaceCliUpdate.ts";
 import {
   parseClaudeAcpReleaseDocument,
@@ -34,6 +36,13 @@ const FLOORS: CliFloors = {
   antigravity: { version: "1.6.4" },
   pi: { version: "1.5.2" },
   claude: { version: "2.1.200", packageVersion: "0.100.0", sdkVersion: "0.3.200" },
+};
+
+const CLAUDE_PRESENTATION: AcpCliDriverSpec["presentation"] = {
+  displayName: "Claude",
+  showInteractionModeToggle: true,
+  supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
+  supportsConversationRollback: false,
 };
 
 const memoryKv = () => {
@@ -96,25 +105,30 @@ describe("fail-closed npm CLI release resolution (Pi and Claude Code)", () => {
     if (!bodyTimedOut.ok) expect(bodyTimedOut.error).toContain(outsideRequestTimedOut(5_000));
   });
 
-  it("resolves coupled Claude Code ACP/SDK/claudeCodeVersion and fails closed on ranges, mismatches, or missing fields", async () => {
+  it("resolves coupled Claude Code ACP/SDK/claudeCodeVersion, aligns advisory with exact SDK pin, and fails closed on ranges or mismatches", async () => {
     expect(
       parseClaudeAcpReleaseDocument({
         version: "0.112.0",
         dependencies: { "@anthropic-ai/claude-agent-sdk": "0.3.331" },
       }),
     ).toEqual({ packageVersion: "0.112.0", sdkVersion: "0.3.331" });
-    // Rejects non-exact ranges (fail closed).
     expect(
       parseClaudeAcpReleaseDocument({
         version: "0.112.0",
         dependencies: { "@anthropic-ai/claude-agent-sdk": "^0.3.331" },
       }),
     ).toBeNull();
-    // Rejects SDK document whose version disagrees or lacks claudeCodeVersion.
     expect(
       parseClaudeSdkReleaseDocument({ version: "0.3.999", claudeCodeVersion: "2.1.331" }, "0.112.0", "0.3.331"),
     ).toBeNull();
     expect(parseClaudeSdkReleaseDocument({ version: "0.3.331" }, "0.112.0", "0.3.331")).toBeNull();
+
+    // lookupLatestCliVersion("claude") also rejects non-exact SDK ranges so it never advertises an un-installable update.
+    expect(
+      await lookupLatestCliVersion("claude", async () =>
+        Response.json({ version: "0.115.0", dependencies: { "@anthropic-ai/claude-agent-sdk": "^0.3.340" } }),
+      ),
+    ).toBeNull();
 
     const ok = await resolveNpmCliRelease("claude", {
       fetch: async (url) => {
@@ -155,8 +169,8 @@ describe("fail-closed npm CLI release resolution (Pi and Claude Code)", () => {
   });
 });
 
-describe("in-place npm CLI updates: compatibility gate, live Claude catalog, adapter bumps, and rollback", () => {
-  it("enables Pi and Claude updates without T3FLARE_UPDATE_REPO, gates compatibility, commits atomically, updates Claude direct models live, and rolls back on failure", async () => {
+describe("in-place npm CLI updates: compatibility gate, live Claude snapshot/catalog, Pi happy path, and rollback", () => {
+  it("gates Pi & Claude compatibility, updates Claude direct models and provider snapshot live, commits Pi, and rolls back on failure", async () => {
     const kv = memoryKv();
     let notifications = 0;
     const stopListening = onCliOverridesChanged(() => {
@@ -174,6 +188,7 @@ describe("in-place npm CLI updates: compatibility gate, live Claude catalog, ada
     let builderGate = new Promise<void>((resolve) => void (releaseBuilderGate = resolve));
     let builderOutcome: StagedCliBuildStatus["state"] = "ready";
     let nextClaudePackageVersion: string = CLIS.claude.packageVersion;
+    let nextPiVersion = "1.6.0";
 
     const updater = inPlaceCliUpdater({
       kv,
@@ -227,7 +242,7 @@ describe("in-place npm CLI updates: compatibility gate, live Claude catalog, ada
                 sdkVersion: CLIS.claude.sdkVersion,
               },
             }
-          : { ok: true, release: { kind: "npm", cli: "pi", version: "1.6.0" } },
+          : { ok: true, release: { kind: "npm", cli: "pi", version: nextPiVersion } },
       checkCompatibility: checkCliCompatibility,
       pollMs: 1,
       sleep: async () => undefined,
@@ -239,15 +254,33 @@ describe("in-place npm CLI updates: compatibility gate, live Claude catalog, ada
       cliOverrides: store,
       inPlaceCliUpdates: updater,
       updates: undefined,
+      cliSignIns: {
+        available: true,
+        status: () => ({ signedIn: true, updatedAt: 1_700_000_000_000 }),
+        has: () => true,
+      },
     } as unknown as EnvironmentServices);
+
+    const readClaudeSnapshot = () =>
+      Effect.runPromise(
+        acpSnapshotOf(
+          {
+            cli: "claude",
+            driver: ProviderDriverKind.make("claudeAgent"),
+            presentation: CLAUDE_PRESENTATION,
+            version: () => effectiveCliVersionNow("claude"),
+          },
+          true,
+        ),
+      );
 
     try {
       // 1. Both Pi and Claude expose real update capabilities on any Stage with a Builder even with NO Update target.
       expect(cliMaintenance(ProviderDriverKind.make("pi"), "pi").update).not.toBeNull();
       expect(cliMaintenance(ProviderDriverKind.make("claudeAgent"), "claude").update).not.toBeNull();
 
-      // 2. Compatibility gate refuses incompatible Claude version BEFORE starting Builder.
-      const incompatRes = await inPlaceCliUpdater({
+      // 2. Compatibility gate refuses incompatible Claude AND incompatible Pi (< 0.84.3) BEFORE starting Builder.
+      const incompatClaude = await inPlaceCliUpdater({
         kv: memoryKv(),
         cliOverrides: cliOverridesStore(memoryKv(), {
           floors: { ...FLOORS, claude: { version: "0.0.0", packageVersion: "0.0.1", sdkVersion: "0.0.1" } },
@@ -257,18 +290,27 @@ describe("in-place npm CLI updates: compatibility gate, live Claude catalog, ada
         },
         resolveRelease: async () => ({
           ok: true,
-          release: {
-            kind: "npm",
-            cli: "claude",
-            version: "0.1.0",
-            packageVersion: "0.1.0",
-            sdkVersion: "0.1.0",
-          },
+          release: { kind: "npm", cli: "claude", version: "0.1.0", packageVersion: "0.1.0", sdkVersion: "0.1.0" },
         }),
         checkCompatibility: checkCliCompatibility,
       }).run("claude");
-      expect(incompatRes.exitCode).toBe(1);
-      expect(incompatRes.stderr).toContain("compatibility manifest");
+      expect(incompatClaude.exitCode).toBe(1);
+      expect(incompatClaude.stderr).toContain("compatibility manifest");
+
+      const incompatPi = await inPlaceCliUpdater({
+        kv: memoryKv(),
+        cliOverrides: cliOverridesStore(memoryKv(), { floors: { ...FLOORS, pi: { version: "0.0.0" } } }),
+        builder: () => {
+          throw new Error("Builder must not be called for incompatible Pi version");
+        },
+        resolveRelease: async () => ({
+          ok: true,
+          release: { kind: "npm", cli: "pi", version: "0.50.0" },
+        }),
+        checkCompatibility: checkCliCompatibility,
+      }).run("pi");
+      expect(incompatPi.exitCode).toBe(1);
+      expect(incompatPi.stderr).toContain("compatibility manifest");
 
       // Pick a real version-gated model unlocked at CLIS.claude.version vs the 2.1.200 floor.
       const floorSlugs = new Set(
@@ -278,9 +320,12 @@ describe("in-place npm CLI updates: compatibility gate, live Claude catalog, ada
         (model) => model.slug.startsWith("claude-") && !floorSlugs.has(model.slug),
       );
       expect(gatedModel).toBeDefined();
-      expect(claudeDirectModels().some((model) => model.slug === gatedModel!.slug)).toBe(false);
 
-      // 3. Staged Claude update keeps overrides & direct catalog untouched while building, then updates live on proof.
+      const snapBefore = await readClaudeSnapshot();
+      expect(snapBefore.version).toBe("2.1.200");
+      expect(snapBefore.models.some((model) => model.slug === gatedModel!.slug)).toBe(false);
+
+      // 3. Staged Claude update keeps overrides & provider snapshot untouched while building, then updates live on proof.
       const runPromise = runCliUpdate(["claude"]);
       expect(store.load()).toEqual({});
       expect(claudeDirectModels().some((model) => model.slug === gatedModel!.slug)).toBe(false);
@@ -296,37 +341,49 @@ describe("in-place npm CLI updates: compatibility gate, live Claude catalog, ada
         packageVersion: CLIS.claude.packageVersion,
         sdkVersion: CLIS.claude.sdkVersion,
       });
+      const snapAfter = await readClaudeSnapshot();
+      expect(snapAfter.version).toBe(CLIS.claude.version);
+      expect(snapAfter.models.some((model) => model.slug === gatedModel!.slug)).toBe(true);
+      expect(isClaudeVersionedModel(gatedModel!.slug)).toBe(true);
+      expect(notifications).toBe(1);
+      expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+
+      // 4. Adapter-only bump (`packageVersion` advances while `version` and `sdkVersion` stay equal) formats stdout cleanly.
+      builderGate = Promise.resolve();
+      nextClaudePackageVersion = "0.999.0";
+      const adapterBumpAns = await runCliUpdate(["claude"]);
+      expect(adapterBumpAns.exitCode).toBe(0);
+      expect(adapterBumpAns.stdout).toContain("adapter 0.999.0");
+      expect(adapterBumpAns.stdout).not.toContain(`from ${CLIS.claude.version} to ${CLIS.claude.version}`);
+      expect(stageCalls).toBe(2);
+      expect(store.effectiveClaude().packageVersion).toBe("0.999.0");
+      expect(notifications).toBe(2);
+
+      // 5. Pi happy-path staged commit updates effectiveVersion and serializes into builderOverrides() alongside Claude.
+      const piOk = await runCliUpdate(["pi"]);
+      expect(piOk.exitCode).toBe(0);
+      expect(store.effectiveVersion("pi")).toBe("1.6.0");
       expect(store.builderOverrides()).toEqual([
         {
           kind: "npm",
           cli: "claude",
           version: CLIS.claude.version,
-          packageVersion: CLIS.claude.packageVersion,
+          packageVersion: "0.999.0",
           sdkVersion: CLIS.claude.sdkVersion,
         },
+        { kind: "npm", cli: "pi", version: "1.6.0" },
       ]);
-      expect(claudeDirectModels().some((model) => model.slug === gatedModel!.slug)).toBe(true);
-      expect(isClaudeVersionedModel(gatedModel!.slug)).toBe(true);
-      expect(notifications).toBe(1);
-      expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+      expect(notifications).toBe(3);
 
-      // 4. Adapter-only bump (`packageVersion` advances while `version` and `sdkVersion` stay equal) runs a real update.
-      builderGate = Promise.resolve();
-      nextClaudePackageVersion = "0.999.0";
-      const adapterBumpAns = await runCliUpdate(["claude"]);
-      expect(adapterBumpAns.exitCode).toBe(0);
-      expect(stageCalls).toBe(2);
-      expect(store.effectiveClaude().packageVersion).toBe("0.999.0");
-      expect(notifications).toBe(2);
-
-      // 5. Failed Pi install in Builder leaves committed overrides & notifications untouched.
+      // 6. Failed Pi install in Builder leaves committed overrides & notifications untouched.
+      nextPiVersion = "1.7.0";
       builderOutcome = "failed";
       const piFail = await runCliUpdate(["pi"]);
       expect(piFail.exitCode).toBe(1);
       expect(piFail.stderr).toContain("npm ERR! E404 not found");
-      expect(store.effectiveVersion("pi")).toBe("1.5.2");
+      expect(store.effectiveVersion("pi")).toBe("1.6.0");
       expect(store.effectiveClaude().packageVersion).toBe("0.999.0");
-      expect(notifications).toBe(2);
+      expect(notifications).toBe(3);
       expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
     } finally {
       stopListening();

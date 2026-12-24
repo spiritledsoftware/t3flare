@@ -10,8 +10,6 @@ export const isBinaryUpdateCli = (value: unknown): value is BinaryUpdateCli =>
 /** npm-installed CLI agents updated in place via staged `npm install --ignore-scripts` (ADR-0054, #386). */
 export const NPM_UPDATE_CLIS = ["pi", "claude"] as const;
 export type NpmUpdateCli = (typeof NPM_UPDATE_CLIS)[number];
-export const isNpmUpdateCli = (value: unknown): value is NpmUpdateCli =>
-  typeof value === "string" && (NPM_UPDATE_CLIS as ReadonlyArray<string>).includes(value);
 
 /**
  * Verified CLI override passed to the Builder (ADR-0054, #385, #386).
@@ -47,6 +45,10 @@ const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
 
 const SEMVER_TEXT =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+
+/** Whether `value` is a strict SemVer 2.0.0 version string (exact version, no ranges or leading zeros). */
+export const isSemverVersion = (value: unknown): value is string =>
+  typeof value === "string" && SEMVER_TEXT.test(value);
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const SHA512_HEX = /^[0-9a-f]{128}$/;
 const BUILD_ID_TEXT = /^\d+$/;

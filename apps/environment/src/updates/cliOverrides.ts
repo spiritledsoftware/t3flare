@@ -8,6 +8,7 @@ import {
   builderCliOverride,
   builderCliOverrides,
   isBinaryUpdateCli,
+  isSemverVersion,
 } from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import * as Effect from "effect/Effect";
@@ -34,9 +35,6 @@ export const CLI_OVERRIDE_LABELS: Readonly<Record<UpdatableCli, string>> = {
   pi: "Pi",
   antigravity: "Antigravity",
 };
-
-const SEMVER =
-  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 /** Verified upstream release artifact metadata stored beside a binary CLI override (ADR-0054 #385). */
 export interface BinaryCliArtifact {
@@ -138,8 +136,6 @@ export interface CliOverridesStore {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
-const isValidVersion = (value: unknown): value is string => typeof value === "string" && SEMVER.test(value);
-
 const isValidTimestamp = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 
@@ -172,7 +168,7 @@ const parseBinaryArtifact = (
 };
 
 const parseSimpleOverride = (cli: UpdatableCli, raw: unknown): SimpleCliOverride | undefined => {
-  if (!isRecord(raw) || !isValidVersion(raw.version) || !isValidTimestamp(raw.updatedAt)) return undefined;
+  if (!isRecord(raw) || !isSemverVersion(raw.version) || !isValidTimestamp(raw.updatedAt)) return undefined;
   const parsedArtifact = parseBinaryArtifact(cli, raw.version, raw.artifact);
   if (!parsedArtifact.ok) return undefined;
   return {
@@ -185,9 +181,9 @@ const parseSimpleOverride = (cli: UpdatableCli, raw: unknown): SimpleCliOverride
 const parseClaudeOverride = (raw: unknown): ClaudeCliOverride | undefined => {
   if (
     !isRecord(raw) ||
-    !isValidVersion(raw.version) ||
-    !isValidVersion(raw.packageVersion) ||
-    !isValidVersion(raw.sdkVersion) ||
+    !isSemverVersion(raw.version) ||
+    !isSemverVersion(raw.packageVersion) ||
+    !isSemverVersion(raw.sdkVersion) ||
     !isValidTimestamp(raw.updatedAt)
   ) {
     return undefined;
@@ -200,19 +196,24 @@ const parseClaudeOverride = (raw: unknown): ClaudeCliOverride | undefined => {
   };
 };
 
+/** Whether a candidate Claude Code tuple is strictly ahead of `current` without downgrading any component. */
+export const isClaudeAhead = (
+  candidate: { readonly version: string; readonly packageVersion: string; readonly sdkVersion: string },
+  current: { readonly version: string; readonly packageVersion: string; readonly sdkVersion: string },
+): boolean => {
+  const versionCmp = compareVersions(candidate.version, current.version);
+  const packageCmp = compareVersions(candidate.packageVersion, current.packageVersion);
+  const sdkCmp = compareVersions(candidate.sdkVersion, current.sdkVersion);
+  return versionCmp >= 0 && packageCmp >= 0 && sdkCmp >= 0 && (versionCmp > 0 || packageCmp > 0 || sdkCmp > 0);
+};
+
 /** Whether a stored override is strictly ahead of the deployed Workspace image floor without downgrading any component. */
 export const isOverrideAboveFloor = (
   cli: UpdatableCli,
   entry: SimpleCliOverride | ClaudeCliOverride,
   floors: CliFloors = CLIS,
 ): boolean => {
-  if (cli === "claude") {
-    const claude = entry as ClaudeCliOverride;
-    const versionCmp = compareVersions(claude.version, floors.claude.version);
-    const packageCmp = compareVersions(claude.packageVersion, floors.claude.packageVersion);
-    const sdkCmp = compareVersions(claude.sdkVersion, floors.claude.sdkVersion);
-    return versionCmp >= 0 && packageCmp >= 0 && sdkCmp >= 0 && (versionCmp > 0 || packageCmp > 0 || sdkCmp > 0);
-  }
+  if (cli === "claude") return isClaudeAhead(entry as ClaudeCliOverride, floors.claude);
   return compareVersions(entry.version, floors[cli].version) > 0;
 };
 
@@ -402,9 +403,9 @@ export const cliOverridesStore = (
     if (cli === "claude") {
       const claudeInput = input as SetCliOverrideInput<"claude">;
       if (
-        !isValidVersion(claudeInput.version) ||
-        !isValidVersion(claudeInput.packageVersion) ||
-        !isValidVersion(claudeInput.sdkVersion)
+        !isSemverVersion(claudeInput.version) ||
+        !isSemverVersion(claudeInput.packageVersion) ||
+        !isSemverVersion(claudeInput.sdkVersion)
       ) {
         return {
           ok: false,
@@ -419,7 +420,7 @@ export const cliOverridesStore = (
       };
     } else {
       const simpleInput = input as SetCliOverrideInput<"codex">;
-      if (!isValidVersion(simpleInput.version)) {
+      if (!isSemverVersion(simpleInput.version)) {
         return { ok: false, error: `${CLI_OVERRIDE_LABELS[cli]} CLI override requires a valid semver version.` };
       }
       const parsedArtifact = parseBinaryArtifact(cli, simpleInput.version, simpleInput.artifact);

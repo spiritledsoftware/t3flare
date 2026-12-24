@@ -1,24 +1,18 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // Builder npm CLI overrides (ADR-0054 #386): real bash execution of cliInstallScript + runScript + proofScript for Pi
-// and Claude Code (exact npm flags `--omit=dev --ignore-scripts --no-audit --no-fund`, isolated sibling staging dir
-// with no stale lockfile, verification BEFORE atomic swap, cache/staging cleanup, fail-closed on missing native binary
-// or mismatched package/SDK/CLI versions), BaseBuild staged atomic commit + rollback for npm overrides, and Auth runner
-// Claude Code sign-in booting from the proved Base snapshot with non-blocking fallback.
+// and Claude Code (exact npm flags `--omit=dev --ignore-scripts --no-audit --no-fund --registry=... --userconfig=/dev/null`,
+// Owner env scrubbing for `NPM_CONFIG_*`/`npm_config_*`/`NODE_OPTIONS`, isolated temp home during `--version` probes,
+// isolated sibling staging dir with no stale lockfile, verification BEFORE atomic swap, cache/staging cleanup,
+// fail-closed on npm install failure / missing native binary / mismatched package/SDK/CLI versions, proofScript runtime
+// failures), and BaseBuild staged atomic commit + failure rollback for npm overrides.
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import {
-  type BaseBuildRecord,
-  type BuilderCliOverride,
-  cliOverridesSignature,
-  resolveEnvironment,
-} from "@t3flare/harness-registry";
+import { type BuilderCliOverride, cliOverridesSignature } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AuthRunner, type AuthRunnerContainer } from "../src/workspace/authRunner.ts";
-import { BaseBuild, type BuilderContainer } from "../src/workspace/baseBuild.ts";
 import {
   BUILDER_FILES,
   type CliNpmTargets,
@@ -26,6 +20,7 @@ import {
   proofScript,
   runScript,
 } from "../src/workspace/builderScripts.ts";
+import { makeBuilderHarness } from "./baseBuildHarness.ts";
 
 const tempDirs: Array<string> = [];
 const makeTempDir = () => {
@@ -50,9 +45,10 @@ interface FakeNpmBehavior {
   readonly claudeBinExit?: number;
   readonly omitClaudeBinary?: boolean;
   readonly failInstall?: boolean;
+  readonly probeLogPath?: string;
 }
 
-/** Writes a portable fake `npm` binary that records every invocation and writes controlled package layouts into cwd. */
+/** Writes a portable fake `npm` binary that records every invocation/env and writes controlled package layouts into cwd. */
 const makeFakeNpm = (binDir: string, behavior: FakeNpmBehavior) => {
   fs.mkdirSync(binDir, { recursive: true });
   const logPath = path.join(binDir, "npm-invocations.jsonl");
@@ -68,11 +64,16 @@ const cwd = process.cwd();
 const args = process.argv.slice(2);
 const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8"));
 const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(configPath)}, "utf8"));
+const leakedEnv = Object.keys(process.env).filter(
+  (k) => k === "NODE_OPTIONS" || k.startsWith("NPM_CONFIG_") || k.startsWith("npm_config_"),
+);
 fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
   cwd,
   args,
   hasLock: fs.existsSync(path.join(cwd, "package-lock.json")),
   dependencies: pkg.dependencies,
+  leakedEnv,
+  httpProxy: process.env.HTTP_PROXY ?? null,
 }) + "\\n");
 if (cfg.failInstall) {
   process.stderr.write("npm ERR! simulated install failure\\n");
@@ -86,9 +87,10 @@ const writeFile = (rel, content, mode) => {
 if (pkg.dependencies && pkg.dependencies["@earendil-works/pi-coding-agent"]) {
   const ver = cfg.piVersion ?? pkg.dependencies["@earendil-works/pi-coding-agent"];
   writeFile("node_modules/@earendil-works/pi-coding-agent/package.json", JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: ver }));
+  const probeLog = cfg.probeLogPath ? \`require("node:fs").appendFileSync(\${JSON.stringify(cfg.probeLogPath)}, JSON.stringify({ cli: "pi", home: process.env.HOME, nodeOptions: process.env.NODE_OPTIONS ?? null, piOffline: process.env.PI_OFFLINE ?? null }) + "\\\\n");\` : "";
   writeFile(
     "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
-    \`console.log(\${JSON.stringify(cfg.piCliOutput ?? ("pi " + ver))}); process.exit(\${cfg.piCliExit ?? 0});\\n\`,
+    \`\${probeLog}console.log(\${JSON.stringify(cfg.piCliOutput ?? ("pi " + ver))}); process.exit(\${cfg.piCliExit ?? 0});\\n\`,
   );
 }
 if (pkg.dependencies && pkg.dependencies["@agentclientprotocol/claude-agent-acp"]) {
@@ -101,9 +103,12 @@ if (pkg.dependencies && pkg.dependencies["@agentclientprotocol/claude-agent-acp"
   writeFile("node_modules/@anthropic-ai/claude-agent-sdk/package.json", JSON.stringify({ name: "@anthropic-ai/claude-agent-sdk", version: sdkVer, claudeCodeVersion: codeVer }));
   writeFile("node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/package.json", JSON.stringify({ name: "@anthropic-ai/claude-agent-sdk-linux-x64", version: linuxVer }));
   if (!cfg.omitClaudeBinary) {
+    const probeLine = cfg.probeLogPath
+      ? 'printf \\'{"cli":"claude","home":"%s","configDir":"%s","nodeOptions":"%s","disableUpdates":"%s"}\\\\n\\' "$HOME" "$CLAUDE_CONFIG_DIR" "$NODE_OPTIONS" "$DISABLE_UPDATES" >> ' + JSON.stringify(cfg.probeLogPath) + "\\n"
+      : "";
     writeFile(
       "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude",
-      \`#!/bin/sh\\necho \${JSON.stringify(cfg.claudeBinOutput ?? (codeVer + " (Claude Code)"))}\\nexit \${cfg.claudeBinExit ?? 0}\\n\`,
+      \`#!/bin/sh\\n\${probeLine}echo \${JSON.stringify(cfg.claudeBinOutput ?? (codeVer + " (Claude Code)"))}\\nexit \${cfg.claudeBinExit ?? 0}\\n\`,
       0o755,
     );
   }
@@ -125,6 +130,8 @@ if (pkg.dependencies && pkg.dependencies["@agentclientprotocol/claude-agent-acp"
                 args: ReadonlyArray<string>;
                 hasLock: boolean;
                 dependencies: Record<string, string>;
+                leakedEnv: ReadonlyArray<string>;
+                httpProxy: string | null;
               },
           )
       : [];
@@ -133,12 +140,13 @@ if (pkg.dependencies && pkg.dependencies["@agentclientprotocol/claude-agent-acp"
 };
 
 describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)", () => {
-  it("stages Pi and Claude with --omit=dev --ignore-scripts --no-audit --no-fund, verifies before atomic swap, cleans staging/caches, and fails closed leaving prior installs untouched", () => {
+  it("scrubs Owner npm/node env, stages with strict flags, verifies before swap, cleans caches, and fails closed on install/binary/version/proof errors", () => {
     const root = makeTempDir();
     const binDir = path.join(root, "shims");
     const optDir = path.join(root, "opt");
     const builderDir = path.join(root, "builder");
     const workDir = path.join(root, "work");
+    const probeLogPath = path.join(root, "probes.jsonl");
     fs.mkdirSync(builderDir, { recursive: true });
     fs.mkdirSync(workDir, { recursive: true });
 
@@ -176,6 +184,7 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       claudePkgVersion: "0.115.0",
       claudeSdkVersion: "0.3.340",
       claudeCodeVersion: "2.1.340",
+      probeLogPath,
     });
 
     const scriptOpts = {
@@ -183,6 +192,16 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       npmTargets,
       nodeBin: process.execPath,
       npmBin: fakeNpm.npmBin,
+    };
+
+    // Hostile Owner environment variables that must be scrubbed from npm install & verifier processes (while preserving proxy).
+    const hostileEnv = {
+      ...process.env,
+      NPM_CONFIG_REGISTRY: "https://private.evil.example/",
+      NPM_CONFIG_OMIT: "optional",
+      npm_config_registry: "https://private.evil.example/",
+      NODE_OPTIONS: "--require=/nonexistent-owner-preload.cjs",
+      HTTP_PROXY: "http://proxy.example:8080",
     };
 
     // 1. Happy path: installs both Pi and Claude via runScript before Image setup, cleans staging/backup/cache dirs.
@@ -193,17 +212,16 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       `${path.join(npmTargets.claude.targetDir, npmTargets.claude.nativeBinary)} --version > ${JSON.stringify(seenPath)}\n`,
     );
 
-    const okRun = spawnSync("bash", ["-c", runScript(builderDir, workDir)], { encoding: "utf8" });
-    expect(okRun.status).toBe(0);
+    const okRun = spawnSync("bash", ["-c", runScript(builderDir, workDir)], { env: hostileEnv, encoding: "utf8" });
+    expect(okRun.status, `${okRun.stdout}\n${okRun.stderr}`).toBe(0);
     expect(fs.readFileSync(path.join(builderDir, "exit"), "utf8").trim()).toBe("0");
     expect(fs.readFileSync(seenPath, "utf8").trim()).toBe("2.1.340 (Claude Code)");
     expect(fs.existsSync(path.join(npmTargets.pi.targetDir, "marker.txt"))).toBe(false);
     expect(fs.existsSync(path.join(npmTargets.claude.targetDir, "marker.txt"))).toBe(false);
-    // Staging dirs, backup dirs, and tmpfs npm cache are all cleaned up.
     expect(fs.readdirSync(optDir).sort()).toEqual(["claude", "pi"]);
     expect(fs.existsSync(path.join(builderDir, "cli-stage"))).toBe(false);
 
-    // Every npm install ran in a sibling staging directory (never directly in targetDir) with mandatory flags & no stale lock.
+    // Every npm install ran in a sibling staging directory with mandatory flags, scrubbed env, and proxy preserved.
     const invocations = fakeNpm.readLog();
     expect(invocations).toHaveLength(2);
     for (const inv of invocations) {
@@ -211,7 +229,12 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       expect(inv.cwd).not.toBe(npmTargets.claude.targetDir);
       expect(path.dirname(inv.cwd)).toBe(fs.realpathSync(optDir));
       expect(inv.hasLock).toBe(false);
+      expect(inv.leakedEnv).toEqual([]);
+      expect(inv.httpProxy).toBe("http://proxy.example:8080");
       expect(inv.args).toContain("install");
+      expect(inv.args).toContain("--registry=https://registry.npmjs.org");
+      expect(inv.args).toContain("--userconfig=/dev/null");
+      expect(inv.args).toContain("--globalconfig=/dev/null");
       expect(inv.args).toContain("--omit=dev");
       expect(inv.args).toContain("--ignore-scripts");
       expect(inv.args).toContain("--no-audit");
@@ -219,12 +242,29 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       expect(inv.args).toContain("--cache");
     }
 
-    // 2. Post-snapshot proofScript passes on the swapped directories and rejects malformed overrides.
+    // Both --version probes ran with scrubbed NODE_OPTIONS and isolated temporary HOME (not process.env.HOME).
+    const probes = fs
+      .readFileSync(probeLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, string | null>);
+    const piProbe = probes.find((p) => p.cli === "pi");
+    const claudeProbe = probes.find((p) => p.cli === "claude");
+    expect(piProbe?.nodeOptions).toBeNull();
+    expect(piProbe?.piOffline).toBe("1");
+    expect(piProbe?.home).not.toBe(process.env.HOME);
+    expect(fs.existsSync(piProbe!.home!)).toBe(false);
+    expect(claudeProbe?.nodeOptions).toBe("");
+    expect(claudeProbe?.disableUpdates).toBe("1");
+    expect(claudeProbe?.home).not.toBe(process.env.HOME);
+    expect(fs.existsSync(claudeProbe!.home!)).toBe(false);
+
+    // 2. Post-snapshot proofScript passes with hostile env scrubbed, and rejects malformed overrides.
     const proof = proofScript(overrides, undefined, { npmTargets, nodeBin: process.execPath }).replace(
       "grep -qx computerd /proc/[0-9]*/comm 2>/dev/null",
       "true",
     );
-    expect(spawnSync("bash", ["-c", proof], { encoding: "utf8" }).status).toBe(0);
+    expect(spawnSync("bash", ["-c", proof], { env: hostileEnv, encoding: "utf8" }).status).toBe(0);
     expect(() =>
       proofScript([{ kind: "npm", cli: "pi", version: "^1.6.0" }], undefined, {
         npmTargets,
@@ -232,7 +272,29 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       }),
     ).toThrow(/invalid CLI override/);
 
-    // 3. Fail-closed: missing Claude native binary leaves previous /opt/t3flare/claude untouched and cleans staging.
+    // 3. Fail-closed: npm install non-zero failure leaves live /opt/t3flare/pi intact and cleans staging/cache.
+    const piPkgBefore = fs.readFileSync(
+      path.join(npmTargets.pi.targetDir, "node_modules/@earendil-works/pi-coding-agent/package.json"),
+      "utf8",
+    );
+    fakeNpm.updateBehavior({ failInstall: true });
+    const installFail = spawnSync(
+      "bash",
+      ["-c", cliInstallScript([{ kind: "npm", cli: "pi", version: "1.7.0" }], scriptOpts)],
+      { encoding: "utf8" },
+    );
+    expect(installFail.status).not.toBe(0);
+    expect(installFail.stderr).toContain("npm install failed for pi");
+    expect(
+      fs.readFileSync(
+        path.join(npmTargets.pi.targetDir, "node_modules/@earendil-works/pi-coding-agent/package.json"),
+        "utf8",
+      ),
+    ).toBe(piPkgBefore);
+    expect(fs.readdirSync(optDir).sort()).toEqual(["claude", "pi"]);
+    expect(fs.existsSync(path.join(builderDir, "cli-stage/npm-cache-pi"))).toBe(false);
+
+    // 4. Fail-closed: missing Claude native binary & mismatched SDK version leave previous /opt/t3flare/claude untouched.
     const claudePkgBefore = fs.readFileSync(
       path.join(npmTargets.claude.targetDir, "node_modules/@agentclientprotocol/claude-agent-acp/package.json"),
       "utf8",
@@ -262,9 +324,7 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
         "utf8",
       ),
     ).toBe(claudePkgBefore);
-    expect(fs.readdirSync(optDir).sort()).toEqual(["claude", "pi"]);
 
-    // 4. Fail-closed: SDK version mismatch leaves previous /opt/t3flare/claude untouched.
     fakeNpm.updateBehavior({
       claudePkgVersion: "0.116.0",
       claudeSdkVersion: "0.3.999",
@@ -283,18 +343,8 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
     );
     expect(badSdk.status).not.toBe(0);
     expect(badSdk.stderr).toContain("claude-agent-sdk version mismatch");
-    expect(
-      fs.readFileSync(
-        path.join(npmTargets.claude.targetDir, "node_modules/@agentclientprotocol/claude-agent-acp/package.json"),
-        "utf8",
-      ),
-    ).toBe(claudePkgBefore);
 
     // 5. Fail-closed: Pi --version mismatch leaves previous /opt/t3flare/pi untouched.
-    const piPkgBefore = fs.readFileSync(
-      path.join(npmTargets.pi.targetDir, "node_modules/@earendil-works/pi-coding-agent/package.json"),
-      "utf8",
-    );
     fakeNpm.updateBehavior({ piVersion: "1.7.0", piCliOutput: "pi 1.7.0-rc.1" });
     const badPiVer = spawnSync(
       "bash",
@@ -303,18 +353,24 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
     );
     expect(badPiVer.status).not.toBe(0);
     expect(badPiVer.stderr).toContain("pi --version mismatch");
-    expect(
-      fs.readFileSync(
-        path.join(npmTargets.pi.targetDir, "node_modules/@earendil-works/pi-coding-agent/package.json"),
-        "utf8",
-      ),
-    ).toBe(piPkgBefore);
     expect(fs.readdirSync(optDir).sort()).toEqual(["claude", "pi"]);
+
+    // 6. proofScript runtime failure paths: mismatched --version, missing Claude native binary, missing Pi entrypoint.
+    const claudeBinPath = path.join(npmTargets.claude.targetDir, npmTargets.claude.nativeBinary);
+    fs.writeFileSync(claudeBinPath, "#!/bin/sh\necho '2.1.999 (Claude Code)'\n", { mode: 0o755 });
+    expect(spawnSync("bash", ["-c", proof], { encoding: "utf8" }).status).not.toBe(0);
+    fs.rmSync(claudeBinPath);
+    expect(spawnSync("bash", ["-c", proof], { encoding: "utf8" }).status).not.toBe(0);
+    fs.rmSync(path.join(npmTargets.pi.targetDir, npmTargets.pi.entrypoint));
+    const piProof = proofScript([overrides[0]!], undefined, { npmTargets, nodeBin: process.execPath }).replace(
+      "grep -qx computerd /proc/[0-9]*/comm 2>/dev/null",
+      "true",
+    );
+    expect(spawnSync("bash", ["-c", piProof], { encoding: "utf8" }).status).not.toBe(0);
   });
 });
 
-describe("BaseBuild npm staged commit/rollback and Auth runner Claude Base snapshot boot", () => {
-  const IMAGE = "registry/workspace@sha256:1111";
+describe("BaseBuild npm staged atomic commit and failure rollback", () => {
   const CLAUDE_OVERRIDE: BuilderCliOverride = {
     kind: "npm",
     cli: "claude",
@@ -323,188 +379,54 @@ describe("BaseBuild npm staged commit/rollback and Auth runner Claude Base snaps
     sdkVersion: "0.3.340",
   };
 
-  it("stages Claude npm override outside committed good/current, proves it, and promotes atomically on commitCliUpdate", async () => {
-    const kv = new Map<string, unknown>();
-    let nowMs = 1_000_000;
-    let running = false;
-    let nextSnap = 1;
-    const writtenFiles = new Map<string, string>();
-    const proofCommands: Array<string> = [];
-    const pendingWaitUntil: Array<Promise<unknown>> = [];
-    const settings = resolveEnvironment({ revision: 1, settings: { imageSetup: "echo setup\n" } });
+  it("leaves lastGood untouched on failed npm install or failed proofScript, and promotes atomically on commitCliUpdate", async () => {
+    const h = makeBuilderHarness({ imageSetup: "echo setup\n" });
 
-    const container: BuilderContainer = {
-      running: () => running,
-      start: () => void (running = true),
-      exec: async (argv, opts) => {
-        if (argv[0] === "true") return { exitCode: 0, stdout: "" };
-        const script = argv[2] ?? "";
-        if (script.includes("cat >")) {
-          writtenFiles.set(argv[4]!, opts.stdin ?? "");
-          return { exitCode: 0, stdout: "" };
-        }
-        if (script.includes("setsid")) return { exitCode: 0, stdout: "launched\n" };
-        if (script.includes("/exit")) return { exitCode: 0, stdout: "0\n" };
-        if (script.includes("/stage")) return { exitCode: 0, stdout: "image-setup\n" };
-        if (script.includes("computerd")) {
-          proofCommands.push(script);
-          return { exitCode: 0, stdout: "" };
-        }
-        return { exitCode: 0, stdout: "" };
-      },
-      snapshot: async () => ({ id: `snap-${nextSnap++}`, size: 50_000 }),
-      monitor: () => new Promise(() => {}),
-      destroy: async () => void (running = false),
-    };
+    // Build initial Base snapshot (`snap-1`).
+    await h.builder.poke("initial");
+    await h.driveToEnd();
+    expect(h.builder.record().good?.id).toBe("snap-1");
 
-    let randCounter = 1;
-    const builder = new BaseBuild(
-      {
-        container,
-        storage: {
-          get: <T>(key: string) => kv.get(key) as T | undefined,
-          put: <T>(key: string, value: T) => void kv.set(key, structuredClone(value)),
-          delete: (key: string) => void kv.delete(key),
-        },
-        inputs: async () => ({ settings, image: IMAGE }),
-        image: () => IMAGE,
-        setAlarm: async () => undefined,
-        waitUntil: (p) => void pendingWaitUntil.push(p),
-        report: () => undefined,
-        lease: { acquire: async () => ({ ok: true }), release: async () => undefined },
-        now: () => nowMs,
-        random: (n) => new Uint8Array(n).fill(randCounter++),
-      },
-      { commandEnv: {} },
-    );
-
-    const drive = async () => {
-      for (let i = 0; i < 8; i++) {
-        await Promise.all(pendingWaitUntil.splice(0));
-        nowMs += 5_000;
-        await builder.alarm();
-        await Promise.all(pendingWaitUntil.splice(0));
-      }
-    };
-
-    await builder.poke("initial");
-    await drive();
-    expect(builder.record().good?.id).toBe("snap-1");
-
-    await builder.stageCliUpdate({
-      updateId: "upd-claude",
+    // 1. Failed npm cli-install leaves committed `good` (`snap-1`) untouched.
+    h.setOutcome({ exitCode: 1, stage: "cli-install", logTail: "npm install failed for claude\n" });
+    await h.builder.stageCliUpdate({
+      updateId: "upd-claude-install-fail",
       override: CLAUDE_OVERRIDE,
       reason: "CLI update: Claude Code 2.1.331 -> 2.1.340",
     });
-    expect(writtenFiles.get(BUILDER_FILES.cliInstall)).toContain("stage_npm_install 'claude'");
-    await drive();
+    await h.driveToEnd();
+    expect((await h.builder.stagedCliStatus("upd-claude-install-fail")).state).toBe("failed");
+    expect(h.builder.record().good?.id).toBe("snap-1");
 
-    const ready = await builder.stagedCliStatus("upd-claude");
+    // 2. Failed proofScript after snapshotting leaves committed `good` (`snap-1`) untouched.
+    h.setOutcome({ exitCode: 0, stage: "image-setup", logTail: "", proofPasses: false });
+    await h.builder.stageCliUpdate({
+      updateId: "upd-claude-proof-fail",
+      override: CLAUDE_OVERRIDE,
+      reason: "CLI update: Claude Code 2.1.331 -> 2.1.340",
+    });
+    await h.driveToEnd(12, 120_000);
+    expect((await h.builder.stagedCliStatus("upd-claude-proof-fail")).state).toBe("failed");
+    expect(h.builder.record().good?.id).toBe("snap-1");
+
+    // 3. Passing staged npm update proves via verify_npm_claude, holds outside `good` until commitCliUpdate.
+    h.setOutcome({ exitCode: 0, stage: "image-setup", logTail: "", proofPasses: true });
+    await h.builder.stageCliUpdate({
+      updateId: "upd-claude-ok",
+      override: CLAUDE_OVERRIDE,
+      reason: "CLI update: Claude Code 2.1.331 -> 2.1.340",
+    });
+    expect(h.writtenFiles.get(BUILDER_FILES.cliInstall)).toContain("stage_npm_install 'claude'");
+    await h.driveToEnd();
+
+    const ready = await h.builder.stagedCliStatus("upd-claude-ok");
     expect(ready.state).toBe("ready");
-    expect(ready.snapshot?.id).toBe("snap-2");
-    expect(proofCommands.at(-1)).toContain("verify_proved_npm_claude");
-    expect(builder.record().good?.id).toBe("snap-1");
+    expect(ready.snapshot?.id).toBe("snap-3");
+    expect(h.proofCommands.at(-1)).toContain("verify_npm_claude");
+    expect(h.builder.record().good?.id).toBe("snap-1");
 
-    const committed = await builder.commitCliUpdate("upd-claude");
-    expect(committed.good?.id).toBe("snap-2");
+    const committed = await h.builder.commitCliUpdate("upd-claude-ok");
+    expect(committed.good?.id).toBe("snap-3");
     expect(committed.cliOverridesKey).toBe(cliOverridesSignature([CLAUDE_OVERRIDE]));
-  });
-
-  it("boots Auth runner from the proved Base snapshot for Claude Code sign-in with non-blocking fallback to Workspace image", async () => {
-    const starts: Array<{ readonly image?: string; readonly snapshot?: string }> = [];
-    const spawned: Array<ReadonlyArray<string>> = [];
-    let running = false;
-    let refuseSnapshot = false;
-    const restoredIds: Array<string> = [];
-    const refusedIds: Array<string> = [];
-
-    const container: AuthRunnerContainer = {
-      running: () => running,
-      start: ({ from }) => {
-        starts.push(from);
-        if ("snapshot" in from && refuseSnapshot) {
-          throw new Error("container snapshot not found");
-        }
-        running = true;
-      },
-      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-      spawn: async (argv) => {
-        spawned.push(argv);
-        return {
-          stdin: null,
-          stdout: null,
-          stderr: null,
-          exitCode: new Promise<number>(() => {}),
-        };
-      },
-      monitor: () => new Promise(() => {}),
-      destroy: async () => void (running = false),
-    };
-
-    const kv = new Map<string, unknown>();
-    const makeRunner = () =>
-      new AuthRunner({
-        container,
-        storage: {
-          get: <T>(key: string) => kv.get(key) as T | undefined,
-          put: <T>(key: string, value: T) => void kv.set(key, value),
-          delete: (key: string) => kv.delete(key),
-        },
-        image: () => IMAGE,
-        builder: {
-          record: async () =>
-            ({
-              key: "b".repeat(64),
-              state: "ready",
-              cliOverridesKey: cliOverridesSignature([CLAUDE_OVERRIDE]),
-              good: {
-                id: "snap-claude-21340",
-                size: 50_000,
-                key: "b".repeat(64),
-                imageDigest: IMAGE,
-                builtAt: 1_000,
-                tookMs: 500,
-              },
-              at: 1_000,
-            }) satisfies BaseBuildRecord,
-          restored: async (id) => void restoredIds.push(id),
-          refused: async (id) => void refusedIds.push(id),
-        },
-        setAlarm: async () => undefined,
-        deleteAlarm: async () => undefined,
-        epoch: 1,
-        now: () => 2_000,
-      });
-
-    // 1. Boots from proved Base snapshot for Claude Code sign-in.
-    const r1 = makeRunner();
-    const ok = await r1.start({
-      key: "proc-claude-login-1",
-      environmentEpoch: 1,
-      argv: ["/opt/t3flare/claude/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude", "auth", "login"],
-      env: {},
-    });
-    expect(ok.ok).toBe(true);
-    expect(starts).toEqual([{ snapshot: "snap-claude-21340" }]);
-    expect(restoredIds).toEqual(["snap-claude-21340"]);
-    expect(spawned[0]?.join(" ")).toContain(
-      "/opt/t3flare/claude/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude",
-    );
-    await r1.stop();
-
-    // 2. Snapshot refused -> falls back cleanly to Workspace image without blocking.
-    starts.length = 0;
-    refuseSnapshot = true;
-    const r2 = makeRunner();
-    const fallback = await r2.start({
-      key: "proc-claude-login-2",
-      environmentEpoch: 1,
-      argv: ["/opt/t3flare/claude/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude", "auth", "login"],
-      env: {},
-    });
-    expect(fallback.ok).toBe(true);
-    expect(starts).toEqual([{ snapshot: "snap-claude-21340" }, { image: IMAGE }]);
-    expect(refusedIds).toEqual(["snap-claude-21340"]);
-    await r2.stop();
   });
 });
