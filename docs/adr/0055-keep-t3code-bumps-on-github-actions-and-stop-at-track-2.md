@@ -106,7 +106,7 @@ at Track 2 and keep `t3 bumps` on GitHub Actions.**
   verifications (`assets-upload-session` per-Worker token scope, non-empty `crons`, `standard-3` vs `standard-4`
   Container size and working-set RAM under full `pnpm run check`), and the Container snapshot restore overhead.
 
-## Refinement (2026-12-24): Accepted by Owner
+## Refinement (#390, 2026-12-24): Accepted by Owner
 
 Status: accepted (2026-12-24). The Owner accepted the no-go / stop-at-Track-2 decision: **t3 bumps** stay on GitHub
 Actions, and follow-up work focuses on optimizing CI check and build wall-clock speed rather than building Track 3.

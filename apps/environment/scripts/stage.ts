@@ -197,13 +197,20 @@ const markRedirectUrisAppliedPostDeploy = async (): Promise<void> => {
 };
 
 /** Runs `pnpm run prepare:web` asynchronously, forwarding stdout and stderr directly. */
-const prepareWeb = (appVersion: string): Promise<number> =>
+const prepareWeb = (serverVersion: string): Promise<number> =>
   new Promise((resolve) => {
-    const child = spawn("pnpm", ["run", "prepare:web"], {
-      cwd: here,
-      stdio: "inherit",
-      env: { ...process.env, APP_VERSION: appVersion },
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("pnpm", ["run", "prepare:web"], {
+        cwd: here,
+        stdio: "inherit",
+        env: { ...process.env, APP_VERSION: serverVersion },
+      });
+    } catch (error) {
+      console.error("t3flare: could not run prepare:web:", error);
+      resolve(1);
+      return;
+    }
     child.on("error", (error) => {
       console.error(`t3flare: could not run prepare:web: ${error.message}`);
       resolve(1);
@@ -300,28 +307,22 @@ switch (command) {
       process.exit(2);
     }
     const needsWeb = rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"));
-    const [webStatus, workerResult, agentsResult] = await Promise.all([
+    const [webSettled, workerSettled, agentsSettled] = await Promise.allSettled([
       needsWeb ? prepareWeb(serverVersion.version) : Promise.resolve(0),
-      buildWorker({ track }).then(
-        () => ({ ok: true as const }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
-      buildAgentsWorker().then(
-        () => ({ ok: true as const }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
+      buildWorker({ track }),
+      buildAgentsWorker(),
     ]);
-    if (!workerResult.ok) {
-      console.error(
-        `t3flare: environment Worker build failed: ${workerResult.error instanceof Error ? workerResult.error.message : String(workerResult.error)}`,
-      );
+    const webStatus = webSettled.status === "fulfilled" ? webSettled.value : 1;
+    if (webStatus !== 0) {
+      console.error(`t3flare: prepare:web failed (exit ${webStatus})`);
     }
-    if (!agentsResult.ok) {
-      console.error(
-        `t3flare: agents Worker build failed: ${agentsResult.error instanceof Error ? agentsResult.error.message : String(agentsResult.error)}`,
-      );
+    if (workerSettled.status === "rejected") {
+      console.error("t3flare: environment Worker build failed:", workerSettled.reason);
     }
-    if (webStatus !== 0 || !workerResult.ok || !agentsResult.ok) {
+    if (agentsSettled.status === "rejected") {
+      console.error("t3flare: agents Worker build failed:", agentsSettled.reason);
+    }
+    if (webStatus !== 0 || workerSettled.status === "rejected" || agentsSettled.status === "rejected") {
       process.exit(webStatus !== 0 ? webStatus : 1);
     }
     fs.rmSync(redirectUrisHandoffFile(stage), { force: true });

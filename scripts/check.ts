@@ -24,18 +24,18 @@ const LAST_DETAILS_MAX_BYTES = 64 * 1024 * 1024;
  * dev machines stay responsive; a machine can set another with `VITEST_MAX_WORKERS`. Tests run alone keep Vitest's
  * default.
  */
-const CHECK_TEST_WORKERS = 2;
+const LOCAL_CHECK_TEST_WORKERS = 2;
 
 /**
  * The most worker processes each of the check's Vitest runs starts in CI (`process.env.CI` set and not `"false"` or
  * `"0"`), as `VITEST_MAX_WORKERS`. Once the fast lint, typecheck, and smaller package test tasks finish, 4 saturates
  * the 4-vCPU CI runner for the remaining long-running suites; `VITEST_MAX_WORKERS` in the environment still overrides
- * both this and {@link CHECK_TEST_WORKERS}.
+ * both this and {@link LOCAL_CHECK_TEST_WORKERS}.
  */
 const CI_CHECK_TEST_WORKERS = 4;
 
 const isCI = Boolean(process.env.CI) && process.env.CI !== "false" && process.env.CI !== "0";
-const defaultTestWorkers = isCI ? CI_CHECK_TEST_WORKERS : CHECK_TEST_WORKERS;
+const defaultTestWorkers = isCI ? CI_CHECK_TEST_WORKERS : LOCAL_CHECK_TEST_WORKERS;
 
 const child = spawn("vp", ["run", "--log", "grouped", "--concurrency-limit", "16", "check:all"], {
   stdio: ["inherit", "pipe", "pipe"],

@@ -192,3 +192,12 @@ alone. `scripts/check.ts` now runs vp with `VITEST_MAX_WORKERS=2` in the environ
 overrides each package's `maxWorkers`, and which `vp run` passes to its tasks unchanged. A `VITEST_MAX_WORKERS` already
 in the environment wins, and a test file run alone keeps Vitest's default. Every package with tests now has a
 `vitest.config.ts` with a 30 s `testTimeout`; the five that had none ran with Vitest's 5 s default.
+
+## Refinement (2026-12-24): split `node` and `workerd` Vitest tasks and CI worker cap
+
+`check:all` now splits `@t3flare/environment` and `@t3flare/agents` into `test:node` (`vitest run --project node`) and
+`test:workerd` (`vitest run --project workerd`) so Miniflare `workerd` boots run concurrently with the Node test suites
+instead of serializing behind them (13 Vitest runs in total; each package keeps `"test": "vitest run"` for local runs).
+`scripts/check.ts` keeps `LOCAL_CHECK_TEST_WORKERS = 2` for local runs on shared machines and uses
+`CI_CHECK_TEST_WORKERS = 4` when `process.env.CI` is set (and not `"false"` or `"0"`) to saturate the 4-vCPU CI runner
+once the fast tasks finish; `VITEST_MAX_WORKERS` in the environment still overrides both.
