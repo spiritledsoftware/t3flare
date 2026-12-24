@@ -139,3 +139,11 @@ layout and every probe above are unchanged. `docs/upstream-fragility.md` U74 rec
    resource (`/mcp`) before ever checking the `401` `WWW-Authenticate` `resource_metadata` challenge. Answering the
    path-inserted URL lets stock T3 Code and any other RFC 9728 client discover Access managed OAuth directly while
    keeping the root `/.well-known/oauth-*` documents t3's own.
+
+## Refinement: Executor Cloud OAuth redirect URI (2026-12-24)
+
+`https://executor.sh/api/oauth/callback` is added to `SETTINGS_OAUTH_REDIRECT_URIS` in
+`apps/environment/src/settings/endpointLayout.ts` so hosted Executor Cloud can register via Cloudflare Access managed
+OAuth DCR and connect as an Owner client to `https://<host>/_t3flare/mcp`. Loopback redirect URIs and
+`cursor://anysphere.cursor-mcp/oauth/callback` stay unchanged; only this single named HTTPS callback URI is added, not a
+wildcard.

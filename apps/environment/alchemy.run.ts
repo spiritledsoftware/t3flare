@@ -209,7 +209,7 @@ export default Alchemy.Stack(
     // and the Change page was tested with a service-token stand-in and an OAuth bearer (owner step 1, passed 2026-11-15;
     // m5a-stage-run.md items 1-4). Same policies as the admin application. Access does not bound the grant's lifetimes,
     // so they are set here (M0 P11; `expires_in` is m5a-stage-run.md item 1). The redirect allowlist is any loopback port
-    // plus Cursor's custom scheme, pending owner step 2; no https redirect.
+    // plus the named non-loopback URIs in `SETTINGS_OAUTH_REDIRECT_URIS` (ADR-0036).
     const settingsAccess = ownerEndpoint
       ? yield* Cloudflare.Access.Application("SettingsAccess", {
           name: `${name} settings`,

@@ -60,14 +60,17 @@ export const settingsProtectedResourceMetadata = (
 });
 
 /**
- * The custom-scheme redirect URIs the endpoint's managed OAuth allows besides any loopback one (plan D13; M0's
- * `redirectAllowlist`): the named clients' that are not loopback. Claude Code, pi, Codex and OpenCode redirect to
- * `localhost` or `127.0.0.1` (captured in M0); current Cursor desktop is reported to use `localhost` and older Cursor
- * this scheme. **Pending owner step 2**: Cursor was not run in M0, so this URI comes from third-party reports, not a
- * capture; `m5a-stage-run.md` records Cursor's actual redirect. No https redirect (claude.ai and Cursor web are not
- * named clients).
+ * The non-loopback redirect URIs the endpoint's managed OAuth allows besides any loopback one (plan D13; M0's
+ * `redirectAllowlist`; ADR-0036): the named clients' that are not loopback. Claude Code, pi, Codex and OpenCode
+ * redirect to `localhost` or `127.0.0.1` (captured in M0); current Cursor desktop is reported to use `localhost` and
+ * older Cursor `cursor://anysphere.cursor-mcp/oauth/callback` (**pending owner step 2**, since Cursor was not run in
+ * M0; `m5a-stage-run.md` records Cursor's actual redirect); Executor Cloud uses `https://executor.sh/api/oauth/callback`
+ * (ADR-0036 refinement, 2026-12-24).
  */
-export const SETTINGS_OAUTH_REDIRECT_URIS: ReadonlyArray<string> = ["cursor://anysphere.cursor-mcp/oauth/callback"];
+export const SETTINGS_OAUTH_REDIRECT_URIS: ReadonlyArray<string> = [
+  "cursor://anysphere.cursor-mcp/oauth/callback",
+  "https://executor.sh/api/oauth/callback",
+];
 
 /** The managed-OAuth grant's lifetimes (plan D13): Access checks no bounds, so they are set explicitly (M0 P11). */
 export const SETTINGS_OAUTH_GRANT = { accessTokenLifetime: "15m", sessionDuration: "168h" } as const;
