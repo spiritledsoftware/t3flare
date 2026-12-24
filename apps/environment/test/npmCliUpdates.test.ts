@@ -418,7 +418,7 @@ describe("in-place npm CLI updates: compatibility gate, live Claude snapshot/cat
       expect(cliMaintenance(driver, cli).update).toBeNull();
       const res = await runCliUpdate([cli]);
       expect(res.exitCode).toBe(1);
-      expect(res.stderr).toContain("no Container Builder");
+      expect(res.stderr).toContain("no Builder");
     }
     expect(dispatched).toBe(false);
   });

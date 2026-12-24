@@ -45,8 +45,8 @@ export interface BaseSnapshot {
   /** The Workspace image it was made on: a start from it on another image runs the old one. */
   readonly imageDigest: string;
   /**
-   * Non-CLI environment fingerprint (`baseEnvKey`: `BUILDER_FORMAT`, Workspace image digest, Image setup, Global mise
-   * config, Variables). Used by incremental CLI-only builds (ADR-0054 #387); absent on snapshots built before #387.
+   * Non-CLI environment fingerprint (`baseKeys().envKey`: `BUILDER_FORMAT`, Workspace image digest, Image setup, Global
+   * mise config, Variables). Used by incremental CLI-only builds (ADR-0054 #387); absent on snapshots built before #387.
    */
   readonly envKey?: string;
   /**
@@ -134,8 +134,16 @@ const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
 const isTime = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const isText = (value: unknown, max: number) => typeof value === "string" && value.length <= max;
 
+/**
+ * Upper bound on CLI override entries accepted when deserializing a `BaseSnapshot` RPC record (ADR-0049 §3). Generous
+ * over the five CLI agents; guards `baseBuildRecord` validation against malformed or oversized payloads.
+ */
+export const MAX_SNAPSHOT_CLI_OVERRIDES = 16;
+
 const isBuilderCliOverrideList = (value: unknown): value is ReadonlyArray<BuilderCliOverride> =>
-  Array.isArray(value) && value.length <= 16 && value.every((entry) => builderCliOverride(entry) !== undefined);
+  Array.isArray(value) &&
+  value.length <= MAX_SNAPSHOT_CLI_OVERRIDES &&
+  value.every((entry) => builderCliOverride(entry) !== undefined);
 
 const isSnapshot = (value: unknown): value is BaseSnapshot =>
   isObject(value) &&

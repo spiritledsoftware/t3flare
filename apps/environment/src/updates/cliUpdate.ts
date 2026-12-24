@@ -1,6 +1,6 @@
 // @effect-diagnostics globalFetch:off globalDate:off globalTimers:off effectFnOpportunity:off cryptoRandomUUID:off
 // CLI updates from t3's stock provider-update button (ADR-0054 #384–#387): Codex, Claude Code, OpenCode, Pi, and
-// Antigravity each get a real `update` capability on every Stage that has a Container Builder, whose command is
+// Antigravity each get a real `update` capability on every Stage that has a Builder, whose command is
 // `t3flare-cli-update <cli>`. t3's `ProviderMaintenanceRunner` runs it through the `ChildProcessSpawner`, which is our
 // process router: it stages and proves the updated Base snapshot in place in the Builder and commits the CLI override
 // in `EnvironmentDO` with zero GitHub Actions runs and zero `EnvironmentDO` restarts. Automatic `cli-bump.yml`
@@ -107,7 +107,7 @@ export const lookupLatestCliVersion = async (
   }
 };
 
-/** The stage's in-place Builder CLI updater, or undefined in local/test environments with no Container Builder. */
+/** The Stage's in-place Builder CLI updater, or undefined on local/test Stages with no Builder. */
 const configuredInPlaceCliUpdates = (): InPlaceCliUpdater | undefined => {
   try {
     return environmentServices().inPlaceCliUpdates;
@@ -118,8 +118,8 @@ const configuredInPlaceCliUpdates = (): InPlaceCliUpdater | undefined => {
 
 /**
  * `cli`'s maintenance capabilities (ADR-0054 #385–#387):
- * Enabled for all five CLI agents on every Stage that has a Container Builder (independent of `T3FLARE_UPDATE_REPO`);
- * environments without a Container Builder stay manual-only (automatic `cli-bump.yml` dispatch is retired).
+ * Enabled for all five CLI agents on every Stage that has a Builder (independent of `T3FLARE_UPDATE_REPO`);
+ * Stages without a Builder stay manual-only (automatic `cli-bump.yml` dispatch is retired).
  */
 export const cliMaintenance = (
   provider: ProviderDriverKind,
@@ -370,7 +370,7 @@ export interface CommandAnswer {
  * `t3flare-cli-update <cli>`:
  * Runs in place via the Base snapshot Builder for all five CLI agents (`codex`, `opencode`, `antigravity`, `pi`,
  * `claude`, ADR-0054 #385–#387) with zero GitHub Actions runs and zero `EnvironmentDO` restarts. When a Stage has no
- * Container Builder configured, refuses cleanly without dispatching `cli-bump.yml`.
+ * Builder configured, refuses cleanly without dispatching `cli-bump.yml`.
  */
 export const runCliUpdate = async (
   argv: ReadonlyArray<string>,
@@ -386,7 +386,7 @@ export const runCliUpdate = async (
     return {
       exitCode: 1,
       stdout: "",
-      stderr: "This Environment has no Container Builder configured for in-place CLI updates.\n",
+      stderr: "This Environment has no Builder configured for in-place CLI updates.\n",
     };
   }
   return inPlace.run(cli);

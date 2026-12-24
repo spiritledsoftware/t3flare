@@ -55,7 +55,7 @@ import { OWNER_HOME } from "@t3flare/sandbox-image/env";
 import { globalMiseArgs } from "@t3flare/sandbox-image/globalMise";
 
 import { baseKeys, hex, sha256Hex, unhex } from "./baseKey.ts";
-import { waitLimitMs } from "./baseStart.ts";
+import { isSnapshotRefusal, waitLimitMs } from "./baseStart.ts";
 import { blankSecrets } from "./containerSetup.ts";
 import {
   BUILDER_FILES,
@@ -416,7 +416,7 @@ export const planIncrementalBase = (input: {
   if (lastGood === null) return { mode: "full", why: "no valid last good Base snapshot" };
   if (lastGood.imageDigest !== input.image)
     return { mode: "full", why: "last good Base snapshot was built on another Workspace image" };
-  if (lastGood.envKey === undefined || lastGood.envKey !== input.envKey)
+  if (!lastGood.envKey || !input.envKey || lastGood.envKey !== input.envKey)
     return { mode: "full", why: "non-CLI environment fingerprint changed or missing on last good Base snapshot" };
   const rawPrev = lastGood.cliOverrides ?? [];
   if (rawPrev.some((entry) => builderCliOverride(entry) === undefined))
@@ -958,8 +958,16 @@ export class BaseBuild {
     }
     if (current.nothingToBuild) return this.#report();
     const last = storage.get<Build>(BUILDER_KEYS.build);
-    // A late snapshot of these settings is still being taken: it is kept, and no trigger starts another build.
-    if (last?.awaitingSnapshot === true && last.key === current.key) return this.#report();
+    // A late snapshot of these settings is kept and proved only when its build failed (`#lateSnapshot` discards
+    // canceled snapshots), and an explicit Rebuild never keeps a late incremental snapshot.
+    if (
+      last?.awaitingSnapshot === true &&
+      last.phase === "failed" &&
+      last.key === current.key &&
+      !(trigger === "rebuild" && last.mode === "incremental")
+    ) {
+      return this.#report();
+    }
     const good = this.#good();
     if (!force && good !== null && good.key === current.key) return this.#report();
     // The script failed for this key: not run again on its own, unless a Base snapshot of the key once worked and is gone.
@@ -1282,17 +1290,66 @@ export class BaseBuild {
     return this.#save(build, { leaseAt: this.#deps.now() });
   }
 
-  /** Records a refused incremental start from `lastGood` when `monitor()` rejects (within ~0.3 s of start). */
-  #watchStart(build: Build): void {
+  /** Records a refused snapshot start when `monitor()` rejects during incremental `#starting` or `#proving`. */
+  #watchMonitor(build: Build, phase: "starting" | "proving"): void {
     const { storage, container, now, setAlarm } = this.#deps;
     const key = build.stagedUpdateId !== undefined ? BUILDER_KEYS.stagedBuild : BUILDER_KEYS.build;
     container.monitor().catch((error: unknown) => {
       const kept = storage.get<Build>(key);
-      if (kept?.id === build.id && kept.phase === "starting" && kept.mode === "incremental") {
+      if (kept?.id === build.id && kept.phase === phase && (phase === "proving" || kept.mode === "incremental")) {
         storage.put(BUILDER_KEYS.refused, { build: build.id, message: errorText(error) });
         void setAlarm(now()).catch(() => undefined);
       }
     });
+  }
+
+  /** Consumes a pending `BUILDER_KEYS.refused` entry recorded for `build`, or undefined when none. */
+  #takeRefusal(build: Build): string | undefined {
+    const refused = this.#deps.storage.get<{ readonly build: string; readonly message: string }>(BUILDER_KEYS.refused);
+    if (refused?.build !== build.id) return undefined;
+    this.#deps.storage.delete(BUILDER_KEYS.refused);
+    return refused.message;
+  }
+
+  /** Marks `lastGood` gone when an incremental start from it was refused by the platform as missing/expired. */
+  #markRefusedSnapshotGone(build: Build, message: string): void {
+    if (build.incrementalFromSnapshotId === undefined || !isSnapshotRefusal(message)) return;
+    const kept = this.#deps.storage.get<KeptSnapshot>(BUILDER_KEYS.good);
+    if (kept?.id === build.incrementalFromSnapshotId && kept.gone !== true) {
+      this.#deps.storage.put<KeptSnapshot>(BUILDER_KEYS.good, { ...kept, gone: true });
+    }
+  }
+
+  /**
+   * Re-checks incremental eligibility after the Builder Container boots and fresh inputs are read (closing TOCTOU
+   * races if `lastGood`, `envKey`, or another CLI override changed mid-boot). Returns the refreshed `Build` when still
+   * eligible, or `null` after triggering automatic fallback to a clean Full rebuild.
+   */
+  async #replanIncremental(
+    build: Build,
+    image: string,
+    envKey: string,
+    targetOverrides: ReadonlyArray<BuilderCliOverride>,
+  ): Promise<Build | null> {
+    if (build.mode !== "incremental") return build;
+    const replan = planIncrementalBase({
+      lastGood: this.#good(),
+      image,
+      envKey,
+      targetOverrides,
+      forced: build.forced,
+      scheduled: build.scheduled,
+      test: this.#test,
+      incrementalFallback: build.incrementalFallback,
+    });
+    if (replan.mode !== "incremental" || replan.fromSnapshotId !== build.incrementalFromSnapshotId) {
+      await this.#fallbackToFull(
+        build,
+        replan.mode === "full" ? replan.why : "lastGood changed while booting incremental Container",
+      );
+      return null;
+    }
+    return this.#save(build, { deltaOverrides: replan.deltaOverrides });
   }
 
   /**
@@ -1348,8 +1405,11 @@ export class BaseBuild {
 
   async #starting(build: Build): Promise<void> {
     const { container, storage, now, setAlarm } = this.#deps;
-    // A canceled build's snapshot is still being taken on this Container: the new build waits for it.
-    if (this.#snapshotInFlight() !== undefined) return setAlarm(now() + POLL_MS.snapshotting);
+    // A canceled or timed-out build's snapshot is still being taken on this Container: renew any active lease and wait.
+    if (this.#snapshotInFlight() !== undefined) {
+      await this.#renewLease(build);
+      return setAlarm(now() + POLL_MS.snapshotting);
+    }
     if (build.inBudget && build.leased !== true) {
       const lease = await this.#deps.lease
         .acquire(build.budget)
@@ -1366,16 +1426,16 @@ export class BaseBuild {
     }
     build = await this.#renewLease(build);
     if (build.mode === "incremental") {
-      const refused = storage.get<{ readonly build: string; readonly message: string }>(BUILDER_KEYS.refused);
-      if (refused?.build === build.id) {
-        storage.delete(BUILDER_KEYS.refused);
-        return this.#fallbackToFull(build, `incremental start from Base snapshot refused: ${refused.message}`);
+      const refusedMessage = this.#takeRefusal(build);
+      if (refusedMessage !== undefined) {
+        this.#markRefusedSnapshotGone(build, refusedMessage);
+        return this.#fallbackToFull(build, `incremental start from Base snapshot refused: ${refusedMessage}`);
       }
       if (build.started === true && build.startingEpoch !== this.#epoch) {
         if (!container.running())
           return this.#fallbackToFull(build, "incremental Container was not running after Builder reset");
         build = this.#save(build, { startingEpoch: this.#epoch });
-        this.#watchStart(build);
+        this.#watchMonitor(build, "starting");
       }
     }
     // A Container a reset (or the platform) lost after its start, past a probe's time to come up: started again.
@@ -1399,10 +1459,12 @@ export class BaseBuild {
             instance: build.instance,
           });
         } catch (error) {
-          return this.#fallbackToFull(build, `incremental start from Base snapshot threw: ${errorText(error)}`);
+          const message = errorText(error);
+          this.#markRefusedSnapshotGone(build, message);
+          return this.#fallbackToFull(build, `incremental start from Base snapshot threw: ${message}`);
         }
         build = this.#save(build, { started: true, containerAt: now(), startingEpoch: this.#epoch });
-        this.#watchStart(build);
+        this.#watchMonitor(build, "starting");
       } else {
         container.start({ from: { image: build.image }, entrypoint: ["sleep", "infinity"], instance: build.instance });
         build = this.#save(build, { started: true, containerAt: now() });
@@ -1415,10 +1477,10 @@ export class BaseBuild {
     );
     if (!ready) {
       if (build.mode === "incremental") {
-        const refused = storage.get<{ readonly build: string; readonly message: string }>(BUILDER_KEYS.refused);
-        if (refused?.build === build.id) {
-          storage.delete(BUILDER_KEYS.refused);
-          return this.#fallbackToFull(build, `incremental start from Base snapshot refused: ${refused.message}`);
+        const refusedMessage = this.#takeRefusal(build);
+        if (refusedMessage !== undefined) {
+          this.#markRefusedSnapshotGone(build, refusedMessage);
+          return this.#fallbackToFull(build, `incremental start from Base snapshot refused: ${refusedMessage}`);
         }
       }
       return setAlarm(now() + POLL_MS.starting);
@@ -1464,28 +1526,21 @@ export class BaseBuild {
         ...(stagedCurrent.expiryMarginMs === undefined ? {} : { stagedExpiryMarginMs: stagedCurrent.expiryMarginMs }),
         ...(stagedCurrent.retryMs === undefined ? {} : { stagedRetryMs: stagedCurrent.retryMs }),
       });
-      if (build.mode === "incremental") {
-        const replan = planIncrementalBase({
-          lastGood: this.#good(),
-          image: inputs.image,
-          envKey: stagedCurrent.envKey ?? "",
-          targetOverrides: effectiveOverrides,
-          incrementalFallback: build.incrementalFallback,
-        });
-        if (replan.mode !== "incremental" || replan.fromSnapshotId !== build.incrementalFromSnapshotId) {
-          return this.#fallbackToFull(
-            build,
-            replan.mode === "full" ? replan.why : "lastGood changed while booting incremental Container",
-          );
-        }
-        build = this.#save(build, { deltaOverrides: replan.deltaOverrides });
-      }
+      const replanned = await this.#replanIncremental(
+        build,
+        inputs.image,
+        stagedCurrent.envKey ?? "",
+        effectiveOverrides,
+      );
+      if (replanned === null) return;
+      build = replanned;
     } else {
       const current = await this.#currentOf(inputs);
       if (current.key !== build.key) {
         this.#deps.storage.put(BUILDER_KEYS.current, current);
         await this.#end(build, "canceled");
-        if (!current.nothingToBuild) this.#begin(inputs, current, build.reason, false);
+        if (!current.nothingToBuild)
+          this.#begin(inputs, current, build.reason, build.scheduled === true, build.forced === true);
         return setAlarm(now() + POLL_MS.starting);
       }
       effectiveOverrides = builderCliOverrides(inputs.settings.cliOverrides);
@@ -1494,25 +1549,9 @@ export class BaseBuild {
         secrets: freshSecrets,
         ...(effectiveOverrides.length === 0 ? {} : { cliOverrides: effectiveOverrides }),
       });
-      if (build.mode === "incremental") {
-        const replan = planIncrementalBase({
-          lastGood: this.#good(),
-          image: inputs.image,
-          envKey: current.envKey ?? "",
-          targetOverrides: effectiveOverrides,
-          forced: build.forced,
-          scheduled: build.scheduled,
-          test: this.#test,
-          incrementalFallback: build.incrementalFallback,
-        });
-        if (replan.mode !== "incremental" || replan.fromSnapshotId !== build.incrementalFromSnapshotId) {
-          return this.#fallbackToFull(
-            build,
-            replan.mode === "full" ? replan.why : "lastGood changed while booting incremental Container",
-          );
-        }
-        build = this.#save(build, { deltaOverrides: replan.deltaOverrides });
-      }
+      const replanned = await this.#replanIncremental(build, inputs.image, current.envKey ?? "", effectiveOverrides);
+      if (replanned === null) return;
+      build = replanned;
     }
     const { settings } = inputs;
     const write = async (path: string, text: string) => {
@@ -1522,17 +1561,15 @@ export class BaseBuild {
       });
       if (answer.exitCode !== 0) throw new Error(`writing ${path} exited ${String(answer.exitCode)}`);
     };
+    let launchEnv: Record<string, string>;
+    let launchArgs: ReadonlyArray<string>;
     if (build.mode === "incremental") {
       const delta = build.deltaOverrides ?? [];
       if (delta.length === 0) return this.#fallbackToFull(build, "incremental build has empty CLI delta");
       await write(BUILDER_FILES.cliInstall, cliInstallScript(delta));
       await write(BUILDER_FILES.run, INCREMENTAL_RUN_SCRIPT);
-      const env = { ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
-      const launched = await container.exec(["bash", "-c", LAUNCH_SCRIPT, "t3flare-builder"], {
-        env,
-        timeoutMs: PROBE_MS,
-      });
-      if (launched.exitCode !== 0) throw new Error(`the run's launch exited ${String(launched.exitCode)}`);
+      launchEnv = { ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
+      launchArgs = [];
     } else {
       await write(BUILDER_FILES.cliInstall, cliInstallScript(effectiveOverrides));
       await write(BUILDER_FILES.setup, settings.imageSetup);
@@ -1541,22 +1578,22 @@ export class BaseBuild {
       await write(BUILDER_FILES.run, RUN_SCRIPT);
       const mise = await sha256Hex(settings.globalMiseConfig);
       // Every Variable, then COMMAND_ENV, then HOME=/root (ADR-0047's preamble): what a Container's commands get.
-      const env = { ...variableEnv(settings.variables), ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
+      launchEnv = { ...variableEnv(settings.variables), ...this.#runEnv.commandEnv, HOME: OWNER_HOME };
       // The lay-down's install has the Container start's time limit (`globalMiseInstallMinutes`), which is not part of the
       // Base key: a changed limit builds nothing again.
-      const args = globalMiseArgs({
+      launchArgs = globalMiseArgs({
         revision: settings.revision,
         sha256: mise,
         source: "environment",
         mode: "lay-down",
         minutes: settings.globalMiseInstallMinutes,
       });
-      const launched = await container.exec(["bash", "-c", LAUNCH_SCRIPT, "t3flare-builder", ...args], {
-        env,
-        timeoutMs: PROBE_MS,
-      });
-      if (launched.exitCode !== 0) throw new Error(`the run's launch exited ${String(launched.exitCode)}`);
     }
+    const launched = await container.exec(["bash", "-c", LAUNCH_SCRIPT, "t3flare-builder", ...launchArgs], {
+      env: launchEnv,
+      timeoutMs: PROBE_MS,
+    });
+    if (launched.exitCode !== 0) throw new Error(`the run's launch exited ${String(launched.exitCode)}`);
     this.#phase(build, "running");
     await setAlarm(now() + POLL_MS.running);
   }
@@ -1682,19 +1719,6 @@ export class BaseBuild {
     await this.#proving(this.#phase(build, "proving", { snapshot, provingStarted: false }));
   }
 
-  /** Records a refused start from the candidate when `monitor()` rejects (within a second of the start). */
-  #watchProof(build: Build): void {
-    const { storage, container, now, setAlarm } = this.#deps;
-    const key = build.stagedUpdateId !== undefined ? BUILDER_KEYS.stagedBuild : BUILDER_KEYS.build;
-    container.monitor().catch((error: unknown) => {
-      const kept = storage.get<Build>(key);
-      if (kept?.id === build.id && kept.phase === "proving") {
-        storage.put(BUILDER_KEYS.refused, { build: build.id, message: errorText(error) });
-        void setAlarm(now()).catch(() => undefined);
-      }
-    });
-  }
-
   async #proving(build: Build): Promise<void> {
     const { container, storage, now, setAlarm } = this.#deps;
     build = await this.#renewLease(build);
@@ -1702,19 +1726,18 @@ export class BaseBuild {
       if (container.running()) await container.destroy();
       container.start({ from: { snapshot: build.snapshot.id }, instance: build.instance });
       const proving = this.#save(build, { provingStarted: true, provingEpoch: this.#epoch, containerAt: now() });
-      this.#watchProof(proving);
+      this.#watchMonitor(proving, "proving");
       return setAlarm(now() + POLL_MS.proving);
     }
-    const refused = storage.get<{ readonly build: string; readonly message: string }>(BUILDER_KEYS.refused);
-    if (refused?.build === build.id) {
-      storage.delete(BUILDER_KEYS.refused);
-      return this.#fail(build, null, `a start from the snapshot failed: ${refused.message}`);
+    const refusedMessage = this.#takeRefusal(build);
+    if (refusedMessage !== undefined) {
+      return this.#fail(build, null, `a start from the snapshot failed: ${refusedMessage}`);
     }
     if (build.provingEpoch !== this.#epoch) {
       // A reset took the `monitor()` handler with the old instance: a start that is not running is not waited for.
       if (!container.running())
         return this.#fail(build, null, "a start from the snapshot was not running after the Builder was reset");
-      this.#watchProof(this.#save(build, { provingEpoch: this.#epoch }));
+      this.#watchMonitor(this.#save(build, { provingEpoch: this.#epoch }), "proving");
     }
     const overrides = build.cliOverrides ?? [];
     const proved = await container.exec(["bash", "-c", proofScript(overrides)], { timeoutMs: PROBE_MS }).then(

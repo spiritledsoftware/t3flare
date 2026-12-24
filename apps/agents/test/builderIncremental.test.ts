@@ -99,15 +99,15 @@ const makeIncrementalHarness = (initialSettings: {
   let nowMs = 1_000_000;
   let running = false;
   let nextSnap = 1;
-  let currentImage = IMAGE_V1;
   const starts: Array<StartRecord> = [];
   const runWrites: Array<Map<string, string>> = [];
   let currentWriteMap = new Map<string, string>();
   const proofCommands: Array<string> = [];
   const pendingWaitUntil: Array<Promise<unknown>> = [];
-  let destroyCount = 0;
 
   let startMonitorRejection: Error | undefined;
+  let onProbe: (() => void) | undefined;
+  let snapshotGate: Promise<void> | undefined;
   let runExitCodes: Array<number> = [];
   let defaultExitCode = 0;
   let snapshotFailures: Array<Error | null> = [];
@@ -136,6 +136,7 @@ const makeIncrementalHarness = (initialSettings: {
     },
     exec: async (argv, opts) => {
       if (argv[0] === "true") {
+        onProbe?.();
         return { exitCode: running ? 0 : 1, stdout: "" };
       }
       const script = argv[2] ?? "";
@@ -158,6 +159,11 @@ const makeIncrementalHarness = (initialSettings: {
       return { exitCode: 0, stdout: "" };
     },
     snapshot: async () => {
+      if (snapshotGate !== undefined) {
+        const gate = snapshotGate;
+        snapshotGate = undefined;
+        await gate;
+      }
       const err = snapshotFailures.length > 0 ? snapshotFailures.shift()! : null;
       if (err !== null) throw err;
       return { id: `snap-${nextSnap++}`, size: 8_393_384 };
@@ -172,7 +178,6 @@ const makeIncrementalHarness = (initialSettings: {
       return new Promise(() => {});
     },
     destroy: async () => {
-      destroyCount++;
       running = false;
     },
   };
@@ -186,8 +191,8 @@ const makeIncrementalHarness = (initialSettings: {
         put: <T>(key: string, value: T) => void kv.set(key, structuredClone(value)),
         delete: (key: string) => void kv.delete(key),
       },
-      inputs: async () => ({ settings, image: currentImage }),
-      image: () => currentImage,
+      inputs: async () => ({ settings, image: IMAGE_V1 }),
+      image: () => IMAGE_V1,
       setAlarm: async () => undefined,
       waitUntil: (p) => void pendingWaitUntil.push(p),
       report: () => undefined,
@@ -212,11 +217,9 @@ const makeIncrementalHarness = (initialSettings: {
     starts,
     runWrites,
     proofCommands,
-    get destroyCount() {
-      return destroyCount;
-    },
     setSettings: (next: typeof settings) => void (settings = next),
-    setImage: (next: string) => void (currentImage = next),
+    setOnProbe: (fn: (() => void) | undefined) => void (onProbe = fn),
+    setSnapshotGate: (gate: Promise<void> | undefined) => void (snapshotGate = gate),
     setStartMonitorRejection: (err: Error | undefined) => void (startMonitorRejection = err),
     setRunExitCodes: (codes: Array<number>, fallback = 0) => {
       runExitCodes = [...codes];
@@ -332,6 +335,14 @@ describe("baseKeys envKey & planIncrementalBase fail-closed eligibility", () => 
         lastGood: pre387Good,
         image: IMAGE_V1,
         envKey: "e".repeat(64),
+        targetOverrides: [CODEX_V2],
+      }).mode,
+    ).toBe("full");
+    expect(
+      planIncrementalBase({
+        lastGood: { ...good, envKey: "" },
+        image: IMAGE_V1,
+        envKey: "",
         targetOverrides: [CODEX_V2],
       }).mode,
     ).toBe("full");
@@ -543,6 +554,8 @@ describe("BaseBuild incremental A -> B -> C chaining, reset/Rebuild escape hatch
     expect(hStart.starts[3]).toEqual({ from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] });
     expect(hStart.runWrites.at(-1)!.get(BUILDER_FILES.run)).toBe(RUN_SCRIPT);
     expect(hStart.runWrites.at(-1)!.get(BUILDER_FILES.cliInstall)).toContain("install_binary_cli 'codex'");
+    // Refused `snap-1` is marked gone so it is no longer advertised as `lastGood`.
+    expect(hStart.builder.record().good).toBeNull();
 
     // 2. Non-zero cli-install exit on incremental -> falls back ONCE to Full rebuild (and fails cleanly without looping if full also fails).
     const hRun = makeIncrementalHarness({ imageSetup: "echo setup\n" });
@@ -595,5 +608,98 @@ describe("BaseBuild incremental A -> B -> C chaining, reset/Rebuild escape hatch
     expect(
       hProve.starts.filter((s) => "image" in s.from && s.from.image === IMAGE_V1 && s.entrypoint !== undefined),
     ).toHaveLength(2);
+  });
+
+  it("handles Rebuild interrupting an in-flight incremental snapshotting build, Rebuild key move mid-boot, and TOCTOU imageSetup change mid-boot", async () => {
+    // 1. Explicit Rebuild (`force: true`) interrupting a regular incremental build during `snapshotting`
+    //    must wait for the in-flight snapshot to settle and then complete a clean Full rebuild from IMAGE_V1.
+    const hSnapInterrupt = makeIncrementalHarness({ imageSetup: "echo setup\n" });
+    await hSnapInterrupt.builder.poke("initial");
+    await hSnapInterrupt.drive();
+    expect(hSnapInterrupt.builder.record().good?.id).toBe("snap-1");
+
+    hSnapInterrupt.setSettings(
+      resolveEnvironment({
+        revision: 2,
+        settings: { imageSetup: "echo setup\n", cliOverrides: [CODEX_V1] },
+      }),
+    );
+    let releaseSnap!: () => void;
+    hSnapInterrupt.setSnapshotGate(new Promise<void>((resolve) => void (releaseSnap = resolve)));
+    await hSnapInterrupt.builder.poke("codex override added");
+    await hSnapInterrupt.builder.alarm(); // running -> snapshotting (blocked on snapshotGate)
+    expect(hSnapInterrupt.builder.record()).toMatchObject({ state: "building", phase: "snapshotting" });
+
+    // Owner triggers explicit Rebuild while incremental build is in `snapshotting`.
+    await hSnapInterrupt.builder.poke("the Owner's Rebuild", { force: true });
+    expect(hSnapInterrupt.builder.record()).toMatchObject({ state: "building", phase: "starting" });
+
+    // Release the canceled incremental snapshot; the Rebuild proceeds from IMAGE_V1 (not from snap-1 or snap-2).
+    releaseSnap();
+    await hSnapInterrupt.drive();
+    expect(hSnapInterrupt.builder.record().state).toBe("ready");
+    expect(hSnapInterrupt.starts.at(-2)).toEqual({ from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] });
+    expect(hSnapInterrupt.runWrites.at(-1)!.get(BUILDER_FILES.run)).toBe(RUN_SCRIPT);
+
+    // 2. Explicit Rebuild (`force: true`) whose key moves mid-boot in `#starting` (a CLI override advances while
+    //    Container boots) MUST preserve `forced: true` and restart as a Full rebuild (NOT incremental).
+    const hRebuildMove = makeIncrementalHarness({ imageSetup: "echo setup\n", cliOverrides: [CODEX_V1] });
+    await hRebuildMove.builder.poke("initial");
+    await hRebuildMove.drive();
+    expect(hRebuildMove.builder.record().good?.id).toBe("snap-1");
+
+    let movedOnce = false;
+    hRebuildMove.setOnProbe(() => {
+      if (!movedOnce) {
+        movedOnce = true;
+        hRebuildMove.setSettings(
+          resolveEnvironment({
+            revision: 2,
+            settings: { imageSetup: "echo setup\n", cliOverrides: [CODEX_V2] },
+          }),
+        );
+      }
+    });
+    const startsBeforeMove = hRebuildMove.starts.length;
+    await hRebuildMove.builder.poke("the Owner's Rebuild", { force: true });
+    await hRebuildMove.drive();
+    expect(hRebuildMove.builder.record().state).toBe("ready");
+    const buildStartsAfterMove = hRebuildMove.starts.slice(startsBeforeMove).filter((s) => s.entrypoint !== undefined);
+    // Both the initial Rebuild start and the restarted build after key move booted from IMAGE_V1 (never incremental).
+    expect(buildStartsAfterMove).toEqual([
+      { from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] },
+      { from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] },
+    ]);
+    expect(hRebuildMove.runWrites.at(-1)!.get(BUILDER_FILES.run)).toBe(RUN_SCRIPT);
+    expect(hRebuildMove.runWrites.at(-1)!.get(BUILDER_FILES.cliInstall)).toContain(
+      "install_binary_cli 'codex' '0.181.0'",
+    );
+
+    // 3. TOCTOU replan fallback: `imageSetup` changes while an incremental staged CLI Container is booting ->
+    //    `#replanIncremental` detects the `envKey` drift and falls back cleanly to a Full rebuild from IMAGE_V1.
+    const hToctou = makeIncrementalHarness({ imageSetup: "echo setup-v1\n" });
+    await hToctou.builder.poke("initial");
+    await hToctou.drive();
+    expect(hToctou.builder.record().good?.id).toBe("snap-1");
+
+    let driftedOnce = false;
+    hToctou.setOnProbe(() => {
+      if (!driftedOnce) {
+        driftedOnce = true;
+        hToctou.setSettings(resolveEnvironment({ revision: 2, settings: { imageSetup: "echo setup-v2\n" } }));
+      }
+    });
+    const startsBeforeToctou = hToctou.starts.length;
+    await hToctou.builder.stageCliUpdate({ updateId: "upd-toctou", override: CODEX_V1, reason: "CLI update: Codex" });
+    await hToctou.drive();
+    expect((await hToctou.builder.stagedCliStatus("upd-toctou")).state).toBe("ready");
+    const toctouBuildStarts = hToctou.starts.slice(startsBeforeToctou).filter((s) => s.entrypoint !== undefined);
+    expect(toctouBuildStarts).toEqual([
+      { from: { snapshot: "snap-1" }, entrypoint: ["sleep", "infinity"] },
+      { from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] },
+    ]);
+    expect(hToctou.runWrites.at(-1)!.get(BUILDER_FILES.run)).toBe(RUN_SCRIPT);
+    expect(hToctou.runWrites.at(-1)!.get(BUILDER_FILES.setup)).toBe("echo setup-v2\n");
+    expect(hToctou.runWrites.at(-1)!.get(BUILDER_FILES.cliInstall)).toContain("install_binary_cli 'codex' '0.180.0'");
   });
 });

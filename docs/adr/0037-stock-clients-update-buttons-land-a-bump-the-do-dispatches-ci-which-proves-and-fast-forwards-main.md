@@ -312,8 +312,8 @@ Refines §2 and §10 per [ADR-0054](0054-cli-updates-run-in-place-via-the-base-s
 
 - **Automatic `cli-bump.yml` dispatch is retired.** Pressing Update on any of the five CLI agents (`codex`, `opencode`,
   `antigravity`, `pi`, `claude`) now runs in place via the **Base snapshot** **Builder** (`inPlaceCliUpdate.ts`) on
-  every Stage with a Container Builder (independent of `T3FLARE_UPDATE_REPO`), with zero GitHub Actions runs and zero
-  `EnvironmentDO` restarts. Stages without a Container Builder refuse CLI updates cleanly without dispatching CI.
+  every Stage with a Builder (independent of `T3FLARE_UPDATE_REPO`), with zero GitHub Actions runs and zero
+  `EnvironmentDO` restarts. Stages without a Builder refuse CLI updates cleanly without dispatching CI.
 - **Server Updates stay on CI; manual CLI bumps stay intact.** `bump.yml` / `land.yml` / `deploy-prod.yml` remain the
   Update path for `t3code` server Updates (`UpdateKey = "t3"` in `records.ts`), and `.github/workflows/cli-bump.yml` +
   `scripts/cli-bump.ts` remain available for manual periodic **CLI bumps** that advance the Workspace image floor in

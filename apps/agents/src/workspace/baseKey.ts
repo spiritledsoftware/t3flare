@@ -60,23 +60,10 @@ export const baseKeys = async (
           ] as const,
       ),
   );
-  const envKey = await sha256Hex(
-    JSON.stringify([format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables]),
-  );
+  const envTuple = [format, inputs.imageDigest, inputs.imageSetup, inputs.globalMiseConfig, variables] as const;
+  const envKey = await sha256Hex(JSON.stringify(envTuple));
   const overrides = builderCliOverrides(inputs.cliOverrides);
-  const key =
-    overrides.length === 0
-      ? envKey
-      : await sha256Hex(
-          JSON.stringify([
-            format,
-            inputs.imageDigest,
-            inputs.imageSetup,
-            inputs.globalMiseConfig,
-            variables,
-            overrides,
-          ]),
-        );
+  const key = overrides.length === 0 ? envKey : await sha256Hex(JSON.stringify([...envTuple, overrides]));
   return { key, envKey };
 };
 

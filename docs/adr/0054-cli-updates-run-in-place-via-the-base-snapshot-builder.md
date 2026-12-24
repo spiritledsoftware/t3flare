@@ -1,6 +1,6 @@
 # CLI updates run in place via the Base snapshot Builder
 
-Status: accepted (2026-12-24; Track 1, #384–#387). Refines
+Status: accepted (owner, 2026-12-24; initial record for Track 1, #382 / #384). Refines
 [ADR-0037](0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md)
 (CLI updates move off GitHub Actions `cli-bump.yml` onto the in-place Builder path; server Updates for `t3code` stay on
 CI) and
@@ -108,7 +108,9 @@ overridden on restore:
   Image setup files across the chain.
 - **Metadata & TTL:** `snapshotContainer({ name })` returns `{ id, size, name }` with no separate expiry field;
   Cloudflare's 30-day TTL from creation or last restore remains tracked via t3flare's 29-day `GOOD_FOR_MS` window
-  (ADR-0047), with each newly created chained snapshot starting a fresh 30-day window.
+  (ADR-0047). Each newly created chained snapshot is expected to carry an independent 30-day window (inferred from the
+  flattened snapshot delta sizes and Cloudflare's snapshot lifecycle docs, since a same-day spike cannot directly observe
+  a 30-day expiry) and is backstopped by automatic refusal fallback to a full rebuild and scheduled full rebuilds.
 
 Based on this evidence, `#387` completes Track 1 with three rules:
 
@@ -135,6 +137,6 @@ Based on this evidence, `#387` completes Track 1 with three rules:
      image before failing the build.
 3. **Retirement of automatic `cli-bump.yml` dispatch (`cliUpdate.ts`).**
    - Automatic `cli-bump.yml` workflow dispatch is removed from `EnvironmentDO`'s CLI update path: all five CLI agents
-     require a Container Builder for in-place CLI updates and refuse cleanly without dispatching CI when no Builder is
+     require a **Builder** for in-place CLI updates and refuse cleanly without dispatching CI when no Builder is
      configured. `.github/workflows/cli-bump.yml` and `scripts/cli-bump.ts` remain intact for manual periodic **CLI
      bumps** that advance the Workspace image floor in git.
