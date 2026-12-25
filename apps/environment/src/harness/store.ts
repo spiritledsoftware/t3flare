@@ -14,6 +14,8 @@ import {
   EMPTY_HARNESS,
   type GlobalMiseReport,
   globalMiseReport,
+  resolveEnvironment,
+  type ResolvedEnvironment,
   type StoredEnvironment,
   STORED_CHARACTER_BYTES,
   storedBytes,
@@ -194,11 +196,55 @@ const fitAuditLog = (log: ReadonlyArray<AuditEntry>, entry: AuditEntry): Readonl
   return all.slice(from);
 };
 
+const deepFreeze = <T>(value: T): T => {
+  if (value === null || typeof value !== "object" || ArrayBuffer.isView(value) || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+  return value;
+};
+
+const FROZEN_EMPTY_ENVIRONMENT: StoredEnvironment = deepFreeze({
+  revision: EMPTY_ENVIRONMENT.revision,
+  settings: { ...EMPTY_ENVIRONMENT.settings },
+});
+
+interface EnvironmentCacheEntry {
+  readonly stored: StoredEnvironment;
+  resolved?: ResolvedEnvironment;
+}
+
+const environmentCache = new WeakMap<KvStorage, EnvironmentCacheEntry>();
+
+const loadEnvironmentCached = (kv: KvStorage): EnvironmentCacheEntry => {
+  const cached = environmentCache.get(kv);
+  if (cached !== undefined) return cached;
+  const raw = kv.get<StoredEnvironment>(ENVIRONMENT_KEY);
+  const stored = raw === undefined ? FROZEN_EMPTY_ENVIRONMENT : deepFreeze(structuredClone(raw));
+  const entry: EnvironmentCacheEntry = { stored };
+  environmentCache.set(kv, entry);
+  return entry;
+};
+
+/**
+ * The resolved Environment settings for `kv`, memoized per `KvStorage` instance and invalidated synchronously by
+ * `harnessStore(kv).saveEnvironment`. Returned snapshots are deeply frozen so callers cannot mutate the cache.
+ */
+export const resolveEnvironmentCached = (kv: KvStorage): ResolvedEnvironment => {
+  const entry = loadEnvironmentCached(kv);
+  entry.resolved ??= deepFreeze(resolveEnvironment(entry.stored));
+  return entry.resolved;
+};
+
 export const harnessStore = (kv: KvStorage): HarnessStore => ({
   load: () => kv.get<StoredHarness>(SETTINGS_KEY) ?? EMPTY_HARNESS,
   save: (harness) => kv.put(SETTINGS_KEY, harness),
-  loadEnvironment: () => kv.get<StoredEnvironment>(ENVIRONMENT_KEY) ?? EMPTY_ENVIRONMENT,
-  saveEnvironment: (environment) => kv.put(ENVIRONMENT_KEY, environment),
+  loadEnvironment: () => loadEnvironmentCached(kv).stored,
+  saveEnvironment: (environment) => {
+    kv.put(ENVIRONMENT_KEY, environment);
+    environmentCache.delete(kv);
+  },
   audit: (entry) => {
     const log = kv.get<AuditEntry[]>(AUDIT_KEY) ?? [];
     kv.put(AUDIT_KEY, fitAuditLog(log, entry));
