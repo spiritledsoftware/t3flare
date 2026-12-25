@@ -1522,6 +1522,8 @@ export class WorkspaceDO extends ContainerHost {
         answer = await this.#budget().acquire(this.ctx.id.toString(), budget);
       if (!answer.ok) throw new Error(`t3flare: the Container cannot start: ${answer.reason}`);
       const now = this.now();
+      this.#leaseUntil = answer.until;
+      this.#leaseRenewedAt = now;
       const startedAt = await this.ctx.storage.get<number>(STARTED_AT_KEY);
       await this.ctx.storage.put({
         [LEASED_KEY]: true,
@@ -1955,6 +1957,10 @@ export class WorkspaceDO extends ContainerHost {
   #cachedAlarmAt: number | null | undefined;
   /** Memoized `idleMs` from `LAUNCH_KEY`, invalidated whenever `LAUNCH_KEY` is written or storage is wiped. */
   #cachedIdleMs: number | undefined;
+  /** Lease expiry timestamp (`until`) returned by `ContainerBudget`, cleared on stop/release/eviction. */
+  #leaseUntil: number | undefined;
+  /** Local clock timestamp when `#leaseUntil` was acquired or renewed, cleared on stop/release/eviction. */
+  #leaseRenewedAt: number | undefined;
   /** Test seam for container use/alarm scheduling; a field, not a method, so it is not part of the RPC surface. */
   protected readonly containerActivity = {
     noteUse: () => this.#noteUse(),
@@ -3088,6 +3094,8 @@ export class WorkspaceDO extends ContainerHost {
     this.#reads.reset();
     this.#staleMemo.clear();
     this.#primedRev = -2;
+    this.#leaseUntil = undefined;
+    this.#leaseRenewedAt = undefined;
     this.ctx.storage.kv.put(DESTROYED_KEY, Date.now());
     await this.ctx.storage.sync();
     console.log(
@@ -3611,13 +3619,24 @@ export class WorkspaceDO extends ContainerHost {
     this.#syncedRuntime = undefined;
     this.#skillsLockedRuntime = undefined;
     this.#workspaceTouchedOnContainer = false;
+    this.#leaseUntil = undefined;
+    this.#leaseRenewedAt = undefined;
     await this.#release();
     await this.#compactor.onContainerStopped();
   }
 
   async #release(): Promise<void> {
+    this.#leaseUntil = undefined;
+    this.#leaseRenewedAt = undefined;
     await this.#budget().release(this.ctx.id.toString());
     await this.ctx.storage.delete([LEASED_KEY, STARTED_AT_KEY]);
+  }
+
+  #shouldRenewLease(now: number): boolean {
+    if (this.#leaseUntil === undefined || this.#leaseRenewedAt === undefined) return true;
+    const leaseWindow = this.#leaseUntil - this.#leaseRenewedAt;
+    const renewMargin = Math.min(RENEW_EVERY_MS, Math.max(1_000, Math.floor(leaseWindow / 2)));
+    return now >= this.#leaseUntil - renewMargin;
   }
 
   /** The stopping Container's memory peak and CPU time from its cgroup, and how long it ran (cost audit F2). */
@@ -3685,9 +3704,19 @@ export class WorkspaceDO extends ContainerHost {
     // calls next (ADR-0032's Global mise config refinement, ADR-0047 §7).
     if (this.#steps.catchUp(this.#runtime))
       console.log(JSON.stringify({ t3flare: "container-steps-catch-up", workspace: this.#workspaceId() ?? null }));
-    const renewed = await this.#budget().renew(this.ctx.id.toString());
-    if (!renewed.ok) console.warn(JSON.stringify({ t3flare: "container-lease-lost", reason: renewed.reason }));
-    await this.#scheduleAlarm(storedLastUse ?? this.now());
+    const now = this.now();
+    if (this.#shouldRenewLease(now)) {
+      const renewed = await this.#budget().renew(this.ctx.id.toString());
+      if (renewed.ok) {
+        this.#leaseUntil = renewed.until;
+        this.#leaseRenewedAt = now;
+      } else {
+        this.#leaseUntil = undefined;
+        this.#leaseRenewedAt = undefined;
+        console.warn(JSON.stringify({ t3flare: "container-lease-lost", reason: renewed.reason }));
+      }
+    }
+    await this.#scheduleAlarm(storedLastUse ?? now);
   }
 
   /** computer's Workspace RPC (`getWorkspace()`, the Worker Shell's proxy): the caller disposes the stub. */

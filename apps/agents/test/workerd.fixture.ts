@@ -37,10 +37,41 @@ export { ContainerBudget, WorkspaceDO };
 /** A ContainerBudget on a clock that only `advance` moves, so lease timing never depends on how loaded the machine is. */
 export class FakeClockContainerBudget extends ContainerBudget {
   #clock = 1_000_000;
+  #kvCounts = { gets: 0, puts: 0, budgetGets: 0 };
   protected override readonly now = () => this.#clock;
+
+  constructor(ctx: DurableObjectState, env: ConstructorParameters<typeof ContainerBudget>[1]) {
+    super(ctx, env);
+    const kv = this.ctx.storage.kv;
+    const rawGet = kv.get.bind(kv);
+    const rawPut = kv.put.bind(kv);
+    Object.defineProperty(kv, "get", {
+      configurable: true,
+      value: (key: string) => {
+        this.#kvCounts.gets++;
+        if (key === "budget") this.#kvCounts.budgetGets++;
+        return rawGet(key);
+      },
+    });
+    Object.defineProperty(kv, "put", {
+      configurable: true,
+      value: (key: string, value: unknown) => {
+        this.#kvCounts.puts++;
+        return rawPut(key, value);
+      },
+    });
+  }
 
   advance(ms: number): void {
     this.#clock += ms;
+  }
+
+  resetKvCounts(): void {
+    this.#kvCounts = { gets: 0, puts: 0, budgetGets: 0 };
+  }
+
+  kvCounts(): { readonly gets: number; readonly puts: number; readonly budgetGets: number } {
+    return { ...this.#kvCounts };
   }
 }
 
@@ -1383,14 +1414,37 @@ export class StorageSpyWorkspaceDO extends WorkspaceDO {
   };
 
   constructor(ctx: DurableObjectState, env: WorkspaceEnv) {
+    const rawBudget = env.CONTAINER_BUDGET;
+    const budgetState = { leaseMs: undefined as number | undefined, renewCalls: 0, now: () => 4_000_000_000_000 };
+    const wrappedBudget = {
+      idFromName: (name: string) => rawBudget.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const stub = rawBudget.get(id);
+        return {
+          acquire: (holder: string, budget?: number) => stub.acquire(holder, budget),
+          release: (holder: string) => stub.release(holder),
+          state: () => stub.state(),
+          renew: async (holder: string) => {
+            budgetState.renewCalls++;
+            if (budgetState.leaseMs !== undefined) {
+              return { ok: true as const, until: budgetState.now() + budgetState.leaseMs, running: [holder] };
+            }
+            return await stub.renew(holder);
+          },
+        };
+      },
+    } as unknown as WorkspaceEnv["CONTAINER_BUDGET"];
     const stubEnv: WorkspaceEnv = {
       ...env,
+      CONTAINER_BUDGET: wrappedBudget,
       ENVIRONMENT: (env.ENVIRONMENT ?? {
         idFromName: (name: string) => name,
         get: () => ({ environmentEpoch: async () => "test-epoch" }),
       }) as WorkspaceEnv["ENVIRONMENT"],
     };
     super(ctx, stubEnv);
+    budgetState.now = () => this.#clock;
+    this.#budgetState = budgetState;
     const storage = this.ctx.storage;
     const rawGet = storage.get.bind(storage);
     const rawPut = storage.put.bind(storage);
@@ -1512,6 +1566,20 @@ export class StorageSpyWorkspaceDO extends WorkspaceDO {
 
   async triggerAlarm(): Promise<void> {
     await this.alarm();
+  }
+
+  readonly #budgetState: { leaseMs: number | undefined; renewCalls: number; now: () => number };
+
+  setFakeBudgetLeaseMs(ms: number | undefined): void {
+    this.#budgetState.leaseMs = ms;
+  }
+
+  resetBudgetCounts(): void {
+    this.#budgetState.renewCalls = 0;
+  }
+
+  budgetRenewCalls(): number {
+    return this.#budgetState.renewCalls;
   }
 
   evict(): void {

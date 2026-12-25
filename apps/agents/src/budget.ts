@@ -97,10 +97,14 @@ export class ContainerBudget extends DurableObject<BudgetEnv> {
   renew(holder: string): LeaseAnswer {
     const now = this.now();
     const live = this.#live(now);
-    if (!live.some((lease) => lease.holder === holder)) {
+    const others = live.filter((lease) => lease.holder !== holder);
+    if (others.length === live.length) {
       return { ok: false, reason: "no lease", running: live.map((lease) => lease.holder) };
     }
-    return this.acquire(holder);
+    const until = now + this.#leaseMs();
+    const next = [...others, { holder, until }];
+    this.ctx.storage.kv.put("leases", next);
+    return { ok: true, until, running: next.map((lease) => lease.holder) };
   }
 
   release(holder: string): void {

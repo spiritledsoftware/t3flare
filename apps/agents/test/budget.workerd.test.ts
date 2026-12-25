@@ -49,4 +49,33 @@ describe("ContainerBudget", () => {
     await b.release("b");
     expect((await b.acquire("c", 1)).ok).toBe(true);
   });
+
+  it("renew() performs 1 KV read and 1 KV write without re-reading leases or budget", async () => {
+    const b = settingBudget();
+    expect((await b.acquire("holder", 2)).ok).toBe(true);
+    await b.advance(100);
+    await b.resetKvCounts();
+
+    const renewed = await b.renew("holder");
+    expect(renewed).toMatchObject({ ok: true, running: ["holder"] });
+    expect(await b.kvCounts()).toEqual({ gets: 1, puts: 1, budgetGets: 0 });
+  });
+
+  it("tracks leases accurately at budget === 0 and enforces immediately when raised", async () => {
+    const b = settingBudget();
+    expect((await b.acquire("a", 0)).ok).toBe(true);
+    expect((await b.acquire("b", 0)).ok).toBe(true);
+    expect((await b.renew("a")).ok).toBe(true);
+
+    const snapshot = await b.state();
+    expect(snapshot.max).toBe(0);
+    expect(snapshot.leases.map((l) => l.holder).sort()).toEqual(["a", "b"]);
+
+    const refused = await b.acquire("c", 1);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.max).toBe(1);
+      expect([...refused.running].sort()).toEqual(["a", "b"]);
+    }
+  });
 });
