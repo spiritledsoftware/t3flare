@@ -142,6 +142,10 @@ const SETTLED_SESSION_STATUSES = ["ready", "stopped", "error"];
 
 const list = (values: ReadonlyArray<string>) => values.map((v) => `'${v}'`).join(", ");
 
+const OPEN_RUN_WHERE = `status NOT IN (${list(SETTLED_RUN_STATUSES)})`;
+const OPEN_SESSION_WHERE = `status NOT IN (${list(SETTLED_SESSION_STATUSES)})`;
+const REMOTE_SUBAGENT_WHERE = "origin = 'app_owned' AND child_thread_id IS NULL";
+
 /** A read of t3's tables failed (a table or column renamed or gone on a bump): whether work is open is unknown. */
 export class UnreadableTables extends Error {
   constructor(table: string, cause: unknown) {
@@ -164,9 +168,42 @@ const rows = <T extends Record<string, string | number | ArrayBuffer | null>>(
   }
 };
 
+const indexedSql = new WeakMap<SqlStorage, Set<string>>();
+
+/**
+ * Ensures one of t3flare's partial indexes on t3's projection tables exists, once per `SqlStorage` instance.
+ * Probes the referenced columns first so missing or renamed tables/columns fail with `UnreadableTables`
+ * (fragility U2) before any DDL runs, and never caches a failed attempt so a later check retries after a fix.
+ */
+const ensurePartialIndex = (
+  sql: SqlStorage,
+  table: string,
+  probeColumns: string,
+  indexName: string,
+  indexColumns: string,
+  where: string,
+): void => {
+  let ready = indexedSql.get(sql);
+  if (ready?.has(indexName)) return;
+  rows(sql, table, `SELECT ${probeColumns} FROM ${table} LIMIT 0`);
+  try {
+    sql.exec(`CREATE INDEX IF NOT EXISTS ${indexName} ON ${table}(${indexColumns}) WHERE ${where}`);
+  } catch (cause) {
+    throw new UnreadableTables(table, cause);
+  }
+  if (ready === undefined) {
+    ready = new Set();
+    indexedSql.set(sql, ready);
+  }
+  ready.add(indexName);
+};
+
 export interface OpenWork {
+  /** Presence flag (`0 | 1`): at least one run outside `SETTLED_RUN_STATUSES`. */
   readonly openRuns: number;
+  /** Presence flag (`0 | 1`): at least one provider session outside `SETTLED_SESSION_STATUSES`. */
   readonly openProviderSessions: number;
+  /** Presence flag (`0 | 1`): at least one pending/running outbox effect due at or before `now`. */
   readonly claimableEffects: number;
   /** Open Remote tasks whose machine answered t3's last call (SPI-1061 D7): work, as an open run is. */
   readonly remoteTasksAnswering: number;
@@ -182,6 +219,14 @@ export interface OpenWork {
 const openRemoteTasks = (sql: SqlStorage): { readonly answering: number; readonly unanswered: number } => {
   // Both tables must be readable: an unreadable link table would read every task as unanswered and reset under it.
   rows(sql, "peer_environment_links", "SELECT environment_id, last_error FROM peer_environment_links LIMIT 0");
+  ensurePartialIndex(
+    sql,
+    "orchestration_v2_projection_subagents",
+    "origin, child_thread_id, payload_json",
+    "t3flare_idle_open_remote_subagents_idx",
+    "origin",
+    REMOTE_SUBAGENT_WHERE,
+  );
   const counted = rows<{ answering: number | null; unanswered: number | null }>(
     sql,
     "orchestration_v2_projection_subagents",
@@ -205,16 +250,32 @@ const openRemoteTasks = (sql: SqlStorage): { readonly answering: number; readonl
   return { answering: counted?.answering ?? 0, unanswered: counted?.unanswered ?? 0 };
 };
 
+const exists = (sql: SqlStorage, table: string, where: string, ...params: Array<unknown>): number =>
+  rows<{ n: number }>(sql, table, `SELECT EXISTS(SELECT 1 FROM ${table} WHERE ${where} LIMIT 1) AS n`, ...params)[0]
+    ?.n ?? 0;
+
 /** The work that keeps t3 resident, read from its projection, outbox and link tables. Throws `UnreadableTables`. */
 export const openWork = (sql: SqlStorage, now: Date): OpenWork => {
-  const count = (table: string, where: string, ...params: Array<unknown>) =>
-    rows<{ n: number }>(sql, table, `SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, ...params)[0]?.n ?? 0;
-  const openRuns = count("orchestration_v2_projection_runs", `status NOT IN (${list(SETTLED_RUN_STATUSES)})`);
-  const openProviderSessions = count(
-    "orchestration_v2_projection_provider_sessions",
-    `status NOT IN (${list(SETTLED_SESSION_STATUSES)})`,
+  ensurePartialIndex(
+    sql,
+    "orchestration_v2_projection_runs",
+    "status",
+    "t3flare_idle_open_runs_idx",
+    "status",
+    OPEN_RUN_WHERE,
   );
-  const claimableEffects = count(
+  const openRuns = exists(sql, "orchestration_v2_projection_runs", OPEN_RUN_WHERE);
+  ensurePartialIndex(
+    sql,
+    "orchestration_v2_projection_provider_sessions",
+    "status",
+    "t3flare_idle_open_provider_sessions_idx",
+    "status",
+    OPEN_SESSION_WHERE,
+  );
+  const openProviderSessions = exists(sql, "orchestration_v2_projection_provider_sessions", OPEN_SESSION_WHERE);
+  const claimableEffects = exists(
+    sql,
     "orchestration_v2_effect_outbox",
     `status IN ('pending', 'running') AND available_at <= ?`,
     now.toISOString(),
