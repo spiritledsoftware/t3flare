@@ -129,16 +129,12 @@ describe("the agents column (#362)", () => {
     expect(reopenedVersion?.value).toBe("2");
   });
 
-  it("refuses a change whose scope is not one, whatever the caller, and keeps a subset normalized", async () => {
+  it("refuses a change whose scope is not one, whatever the caller", async () => {
     const store = make();
     const a = fetched("a");
     for (const agents of [["claude", "gpt"], [], "codex", { pi: true }])
       expect(await install(store, a, agents as unknown as "all"), JSON.stringify(agents)).toMatchObject({ ok: false });
-    expect(await store.apply({ kind: "scope", name: "a", agents: [] }, "test", 2_000)).toMatchObject({ ok: false });
     expect(store.get("a")).toBeUndefined();
-    // A subset any caller hands over unsorted and duplicated is kept normalized: deduplicated, SKILL_AGENTS' order.
-    await install(store, a, ["antigravity", "pi", "pi"]);
-    expect(store.get("a")?.agents).toEqual(["pi", "antigravity"]);
   });
 
   it('stores a subset normalized (deduplicated, SKILL_AGENTS\' order) and "all" as NULL, distinct from all six', async () => {

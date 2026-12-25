@@ -87,7 +87,7 @@ export default defineConfig({
       },
       "check:agents": {
         command: "node -e \"console.log('check:agents passed')\"",
-        dependsOn: each("@t3flare/agents", "test"),
+        dependsOn: each("@t3flare/agents", "test:node", "test:workerd"),
       },
       // `check:all` is the exact union of the three CI check shards so local `pnpm run check`, `deploy-prod.yml`,
       // `bump.yml`, and sharded `ci.yml` runs stay in lockstep. Add new tasks to one of the three shards above.

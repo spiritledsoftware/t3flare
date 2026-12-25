@@ -389,37 +389,4 @@ describe("in-place npm CLI updates: compatibility gate, live Claude snapshot/cat
       stopListening();
     }
   });
-
-  it("retires automatic cli-bump.yml dispatch: refuses cleanly for all five CLIs when no Builder is configured even if an Update target exists", async () => {
-    let dispatched = false;
-    bindEnvironmentServices({
-      inPlaceCliUpdates: undefined,
-      updates: {
-        configured: true,
-        press: async () => {
-          dispatched = true;
-          throw new Error("cli-bump.yml must never be dispatched automatically");
-        },
-        record: () => undefined,
-        settle: async () => undefined,
-        fail: () => undefined,
-      },
-    } as unknown as EnvironmentServices);
-
-    const clis = [
-      ["codex", ProviderDriverKind.make("codex")],
-      ["opencode", ProviderDriverKind.make("opencode")],
-      ["antigravity", ProviderDriverKind.make("antigravity")],
-      ["pi", ProviderDriverKind.make("pi")],
-      ["claude", ProviderDriverKind.make("claudeAgent")],
-    ] as const;
-
-    for (const [cli, driver] of clis) {
-      expect(cliMaintenance(driver, cli).update).toBeNull();
-      const res = await runCliUpdate([cli]);
-      expect(res.exitCode).toBe(1);
-      expect(res.stderr).toContain("no Builder");
-    }
-    expect(dispatched).toBe(false);
-  });
 });

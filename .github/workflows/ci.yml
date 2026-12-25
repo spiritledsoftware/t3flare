@@ -93,7 +93,7 @@ jobs:
               </dev/null >"$RUNNER_TEMP/docker-pull/$name.log" 2>&1 &
             echo $! > "$RUNNER_TEMP/docker-pull/$name.pid"
           }
-          pull_bg ubuntu ubuntu sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
+          pull_bg ubuntu ubuntu:26.04 sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
           pull_bg node node sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496 node:24
 
       - uses: ./.github/actions/checkout-t3code
@@ -122,7 +122,7 @@ jobs:
               docker pull -q "$img@$digest" && docker tag "$img@$digest" "$tag"
             fi
           }
-          wait_pull ubuntu ubuntu sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
+          wait_pull ubuntu ubuntu:26.04 sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
           wait_pull node node sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496 node:24
 
       - run: pnpm run check check:agents

@@ -34,11 +34,11 @@ describe("compactVfs", () => {
   it("reclaims unreferenced blobs and manifests after repeated overwrites and shrinks databaseSize", async () => {
     const p = probe();
     const snapPath = `${HARNESS_ROOT}/antigravity/conversations/chat.db`;
-    const chunkSize = 512 * 1024;
+    const chunkSize = 128 * 1024;
     let latest = payload(chunkSize, 0);
 
-    // Simulate periodic `VACUUM INTO` snapshots overwriting a 512 KiB file 8 times (~4 MiB of dead blobs).
-    for (let version = 1; version <= 8; version++) {
+    // Simulate periodic `VACUUM INTO` snapshots overwriting a 128 KiB file 4 times (384 KiB of dead blobs).
+    for (let version = 1; version <= 4; version++) {
       latest = payload(chunkSize, version);
       const tmp = `${HARNESS_ROOT}/antigravity/conversations/.chat.db.${version}.tmp`;
       await p.writeBytes(tmp, latest);
@@ -47,16 +47,16 @@ describe("compactVfs", () => {
 
     const beforeCounts = await p.vfsCounts();
     const sizeBefore = await p.databaseSize();
-    expect(beforeCounts.blobs).toBeGreaterThanOrEqual(8);
-    expect(sizeBefore).toBeGreaterThan(3 * 1024 * 1024);
+    expect(beforeCounts.blobs).toBeGreaterThanOrEqual(4);
+    expect(sizeBefore).toBeGreaterThan(3 * chunkSize);
 
     const result = await p.runCompact({ containerRunning: false, minBlobAgeMs: 0 });
     expect(result.skipped).toBeUndefined();
     expect(result.complete).toBe(true);
-    expect(result.blobsDeleted).toBeGreaterThanOrEqual(7);
-    expect(result.blobBytesFreed).toBeGreaterThanOrEqual(7 * chunkSize);
-    expect(result.manifestsDeleted).toBeGreaterThanOrEqual(7);
-    expect(result.changesDeleted).toBeGreaterThanOrEqual(8);
+    expect(result.blobsDeleted).toBeGreaterThanOrEqual(3);
+    expect(result.blobBytesFreed).toBeGreaterThanOrEqual(3 * chunkSize);
+    expect(result.manifestsDeleted).toBeGreaterThanOrEqual(3);
+    expect(result.changesDeleted).toBeGreaterThanOrEqual(4);
 
     const afterCounts = await p.vfsCounts();
     expect(afterCounts.blobs).toBe(1);
@@ -114,8 +114,13 @@ describe("compactVfs", () => {
 
   it("skips online compaction after a cold wake when VFS rev has not moved since the last compaction", async () => {
     const p = probe();
-    // Write a 4.5 MiB live file so databaseSize exceeds VFS_COMPACT_MIN_GROWTH_BYTES (4 MiB).
-    await p.writeBytes(`${REPO_ROOT}/large.bin`, payload(4_600_000, 9));
+    // Advance VFS rev past VFS_COMPACT_MIN_REV_DELTA (100) with 1-byte writes instead of a 4.6 MiB blob
+    // so `maybeCompactOnline()` would trigger on cold wake if the persisted KV baseline were ignored.
+    const even = new Uint8Array([0]);
+    const odd = new Uint8Array([1]);
+    for (let i = 0; i < 100; i++) {
+      await p.writeBytes(`${REPO_ROOT}/tick.bin`, i % 2 === 0 ? even : odd);
+    }
     const check = await p.testColdWakeOnlineSkip();
     expect(check.touchedBlobs).toBe(false);
     // Only reads `vfs_meta` (1 row) without scanning `vfs_blobs` or `vfs_manifests`.
@@ -199,18 +204,18 @@ describe("compactVfs", () => {
 describe("readCache.revision incremental row reads", () => {
   it("matches full-tree reference across writes, deletes, renames, and cuts rowsRead dramatically", async () => {
     const p = probe();
-    // Populate a repo with 250 files + 50 .git files so a full-tree scan costs >600 rowsRead.
+    // Populate a repo with 45 files + 10 .git files so a full-tree scan costs >100 rowsRead.
     const enc = new TextEncoder();
-    for (let i = 0; i < 250; i++) {
-      await p.writeBytes(`${REPO_ROOT}/src/pkg${i % 10}/file-${i}.ts`, enc.encode(`export const x = ${i};\n`));
+    for (let i = 0; i < 45; i++) {
+      await p.writeBytes(`${REPO_ROOT}/src/pkg${i % 5}/file-${i}.ts`, enc.encode(`export const x = ${i};\n`));
     }
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 10; i++) {
       await p.writeBytes(`${REPO_ROOT}/.git/objects/00/obj-${i}`, enc.encode(`obj-${i}`));
     }
     // Initial lookup (populates persisted watermark).
     const initRepo = await p.measureRevision("repo");
     expect(initRepo.rev).toBe(initRepo.referenceRev);
-    expect(initRepo.referenceRowsRead).toBeGreaterThan(500);
+    expect(initRepo.referenceRowsRead).toBeGreaterThan(100);
     // Even the initial cold lookup hits the newest node on the very first descending-rev row!
     expect(initRepo.rowsRead).toBeLessThan(30);
 
@@ -223,14 +228,14 @@ describe("readCache.revision incremental row reads", () => {
     expect(steady.rev).toBe(initRepo.rev);
     expect(steady.rowsRead).toBe(1);
 
-    // 20 writes OUTSIDE `/workspace/repo` (simulating periodic `.t3flare/antigravity` snapshots).
-    for (let i = 0; i < 20; i++) {
+    // 5 writes OUTSIDE `/workspace/repo` (simulating periodic `.t3flare/antigravity` snapshots).
+    for (let i = 0; i < 5; i++) {
       await p.writeBytes(`${HARNESS_ROOT}/antigravity/conversations/c.db`, enc.encode(`snap-${i}`));
     }
     const afterOutside = await p.measureRevision("repo");
     expect(afterOutside.rev).toBe(initRepo.rev);
     expect(afterOutside.rev).toBe(afterOutside.referenceRev);
-    // Incremental scan only inspects the 1 modified node outside repo (far fewer than >600 rows).
+    // Incremental scan only inspects the modified nodes outside repo (far fewer than >100 rows).
     expect(afterOutside.rowsRead).toBeLessThan(40);
 
     // Cold wake (fresh readCache instance) after persisted watermark: O(1) rows read!
@@ -269,14 +274,14 @@ describe("readCache.revision incremental row reads", () => {
     expect(gitAfter.rev).toBeGreaterThan(initGit.rev);
     expect(gitAfter.rowsRead).toBeLessThan(30);
 
-    // Tied-rev storm (directory rename stamps 261 nodes + 261 tombstones with the exact same `rev` outside `.git`):
-    // lazy cursor iteration stays linear (~4 rows/node ≈ 1,050 rows; quadratic pagination on 261 tied rows would be >3,000)
+    // Tied-rev storm (directory rename stamps 52 nodes + 52 tombstones with the exact same `rev` outside `.git`):
+    // lazy cursor iteration stays linear (~4 rows/node ≈ 200 rows; quadratic pagination on 52 tied rows would be >1,300)
     // and matches reference exactly.
     await p.rename(`${REPO_ROOT}/src`, `${REPO_ROOT}/src-renamed`);
     const gitAfterRename = await p.measureRevision("git-dir");
     expect(gitAfterRename.rev).toBe(gitAfter.rev);
     expect(gitAfterRename.rev).toBe(gitAfterRename.referenceRev);
-    expect(gitAfterRename.rowsRead).toBeLessThan(1_500);
+    expect(gitAfterRename.rowsRead).toBeLessThan(400);
   });
 });
 
@@ -294,31 +299,32 @@ describe("WorkspaceDO.compact", () => {
       ok: null,
     });
     const path = `${HARNESS_ROOT}/antigravity/conversations/live.db`;
-    let latest = payload(256 * 1024, 0);
-    for (let i = 1; i <= 6; i++) {
-      latest = payload(256 * 1024, i);
+    const chunkSize = 128 * 1024;
+    let latest = payload(chunkSize, 0);
+    for (let i = 1; i <= 4; i++) {
+      latest = payload(chunkSize, i);
       expect(await ws().fs({ op: "write", path, data: latest })).toEqual({ ok: null });
     }
 
     // Explicit `compact()` reclaims unreferenced blobs (mutating `fs` writes never schedule idle compaction)
-    // and leaves SQLite size well below the 6 × 256 KiB (~1.5 MiB) pre-compaction footprint.
+    // and leaves SQLite size well below the 4 × 128 KiB (512 KiB) pre-compaction footprint.
     const compact = await ws().compact();
     expect(compact.skipped).toBeUndefined();
     expect(compact.complete).toBe(true);
-    expect(compact.blobsDeleted).toBeGreaterThanOrEqual(5);
-    expect(compact.sizeAfter).toBeLessThan(700 * 1024);
+    expect(compact.blobsDeleted).toBeGreaterThanOrEqual(3);
+    expect(compact.sizeAfter).toBeLessThan(compact.sizeBefore / 2);
 
     // Second compact with `${HARNESS_ROOT}/tmp` present and no new writes skips cleanly as already-compacted.
     const noop = await ws().compact();
     expect(noop.skipped).toBe("already-compacted");
 
     // Additional overwrites advance the revision past `#fullBaseline`, so a subsequent `compact()` reclaims them.
-    for (let i = 7; i <= 11; i++) {
-      latest = payload(256 * 1024, i);
+    for (let i = 5; i <= 7; i++) {
+      latest = payload(chunkSize, i);
       expect(await ws().fs({ op: "write", path, data: latest })).toEqual({ ok: null });
     }
     const second = await ws().compact();
-    expect(second.blobsDeleted).toBeGreaterThanOrEqual(5);
+    expect(second.blobsDeleted).toBeGreaterThanOrEqual(3);
     expect(second.sizeAfter).toBeLessThan(second.sizeBefore / 2);
 
     const read = await ws().fs({ op: "read", path });

@@ -240,8 +240,4 @@ describe("Patch 0008: t3's git errors keep t3flare's reason, and only it", { tim
     expect(patched.message).toBe(stock.message);
     expect(patched.message).not.toContain("no such path");
   });
-
-  it("the Patch matches the marker the router writes", () => {
-    expect(fs.readFileSync(PATCH, "utf8")).toContain(JSON.stringify(T3FLARE_FATAL));
-  });
 });

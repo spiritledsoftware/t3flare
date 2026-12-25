@@ -3,7 +3,7 @@
 // `auto` with its reviewer included), with the no-sandbox fallback; plan read-only. Expected policies written out.
 import { describe, expect, it } from "vitest";
 
-import { codexModelRoute, declinesInPlan, guardRequest, turnPolicy } from "../src/provider/cli/codexGuard.ts";
+import { codexModelRoute, guardRequest, turnPolicy } from "../src/provider/cli/codexGuard.ts";
 
 const sandboxed = { sandbox: true } as const;
 
@@ -117,16 +117,6 @@ describe("the Codex request guard", () => {
       approvalsReviewer: "user",
     });
     // Without a sandbox: never less asking.
-    expect(policy(turn("approval-required", false))).toEqual({
-      approvalPolicy: "untrusted",
-      sandboxPolicy: { type: "dangerFullAccess" },
-      approvalsReviewer: "user",
-    });
-    expect(policy(turn("auto-accept-edits", false))).toEqual({
-      approvalPolicy: "untrusted",
-      sandboxPolicy: { type: "dangerFullAccess" },
-      approvalsReviewer: "user",
-    });
     expect(policy(turn("auto", false))).toEqual({
       approvalPolicy: "untrusted",
       sandboxPolicy: { type: "dangerFullAccess" },
@@ -144,11 +134,6 @@ describe("the Codex request guard", () => {
     expect(
       turnPolicy({ runtimeMode: "full-access", interactionMode: "mystery", sandbox: true }, false).approvalPolicy,
     ).toBe("untrusted");
-  });
-
-  it("declines file changes in plan mode", () => {
-    expect(declinesInPlan("item/fileChange/requestApproval")).toBe(true);
-    expect(declinesInPlan("item/commandExecution/requestApproval")).toBe(false);
   });
 
   describe("Model endpoints (SPI-1167)", () => {

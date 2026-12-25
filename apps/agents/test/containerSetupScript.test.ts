@@ -27,6 +27,7 @@ const run = (
     readonly window?: number;
     readonly env?: string;
   }>,
+  extra = "",
 ) => {
   const steps = cases
     .map(({ text, seconds = 60, window = 48 * 1024, env = "" }, index) => {
@@ -42,6 +43,7 @@ ${CONTAINER_SETUP_SCRIPT}
 T3FLARE_EOF
 SCRIPT=$(cat /t/script.sh)
 ${steps}
+${extra}
 `;
   const result = spawnSync("docker", ["run", "--rm", "-i", IMAGE, "bash", "-s"], {
     input: script,
@@ -49,10 +51,13 @@ ${steps}
     timeout: 120_000,
   });
   const lines = result.stdout.split("\n");
-  return cases.map((_, index) => {
-    const line = lines.find((each) => each.startsWith(`OUT ${index} `))?.slice(`OUT ${index} `.length) ?? "";
-    return parseContainerSetupAnswer(Buffer.from(line, "base64").toString("utf8"));
-  });
+  const field = (name: string) => lines.find((each) => each.startsWith(`${name} `))?.slice(name.length + 1) ?? "";
+  const parseField = (name: string) => parseContainerSetupAnswer(Buffer.from(field(name), "base64").toString("utf8"));
+  return {
+    cases: cases.map((_, index) => parseField(`OUT ${index}`)),
+    field,
+    parseField,
+  };
 };
 
 describe.skipIf(!docker)("the Container setup's wrapper script", { timeout: 120_000 }, () => {
@@ -63,52 +68,45 @@ describe.skipIf(!docker)("the Container setup's wrapper script", { timeout: 120_
     if (!pulled && process.env.CI !== undefined) throw new Error(`could not pull ${IMAGE}`);
   }, 320_000);
 
-  withImage("runs once per disk in / with HOME=/root, caps output window, and enforces TERM/KILL timeouts", () => {
-    const [ok, again, long, term, kill] = run([
-      { text: 'echo "pwd=$(pwd) home=$HOME" >> /root/log\ncat /root/log\n', env: "HOME=/elsewhere" },
-      { text: 'echo "pwd=$(pwd) home=$HOME" >> /root/log\ncat /root/log\n', env: "HOME=/elsewhere" },
-      { text: `head -c 20000 /dev/zero | tr '\\0' a\necho END\n`, window: 8192 },
-      { text: "echo started\nsleep 30\n", seconds: 1 },
-      { text: "trap '' TERM\necho stubborn\nsleep 30\n", seconds: 1 },
-    ]);
-    expect(ok).toMatchObject({ answer: { exitCode: 0, timedOut: false }, output: "pwd=/ home=/root\n" });
-    expect(again).toEqual(ok);
-    expect(long?.output.length).toBe(8192);
-    expect(long?.output.endsWith("aaaaEND\n")).toBe(true);
-    expect(term).toMatchObject({ answer: { exitCode: 124, timedOut: true }, output: "started\n" });
-    expect(kill).toMatchObject({ answer: { exitCode: 137, timedOut: true } });
-  });
-
-  withImage("a retry after a killed wrapper waits for the live script without running it twice", () => {
-    const script = `mkdir -p /t
-cat > /t/script.sh <<'T3FLARE_EOF'
-${CONTAINER_SETUP_SCRIPT}
-T3FLARE_EOF
-printf 'echo run >> /root/runs\nsleep 3\necho finished\nexit 4\n' > /t/in
+  withImage(
+    "runs once per disk in / with HOME=/root, caps output window, enforces TERM/KILL timeouts, and joins a live script after a killed wrapper",
+    () => {
+      const {
+        cases: [ok, again, long, term, kill],
+        field,
+        parseField,
+      } = run(
+        [
+          { text: 'echo "pwd=$(pwd) home=$HOME" >> /root/log\ncat /root/log\n', env: "HOME=/elsewhere" },
+          { text: 'echo "pwd=$(pwd) home=$HOME" >> /root/log\ncat /root/log\n', env: "HOME=/elsewhere" },
+          { text: `head -c 20000 /dev/zero | tr '\\0' a\necho END\n`, window: 8192 },
+          { text: "echo started\nsleep 30\n", seconds: 1 },
+          { text: "trap '' TERM\necho stubborn\nsleep 30\n", seconds: 1 },
+        ],
+        `printf 'echo run >> /root/runs\ntouch /t/ready\ni=0; until [ -f /t/killed ] || [ "$i" -ge 100 ]; do sleep 0.05; i=$((i + 1)); done\nsleep 0.3\necho finished\nexit 4\n' > /t/in
 sha=$(sha256sum /t/in | cut -c1-64)
-bash -c "$(cat /t/script.sh)" t3flare-container-setup "$sha" 60 65536 < /t/in > /t/first 2>/dev/null &
+bash -c "$SCRIPT" t3flare-container-setup "$sha" 60 65536 < /t/in > /t/first 2>/dev/null &
 first=$!
-sleep 1
-kill -9 $first
-echo "RETRY $(bash -c "$(cat /t/script.sh)" t3flare-container-setup "$sha" 60 65536 < /t/in 2>/dev/null | base64 -w0)"
-echo "RUNS $(wc -l < /root/runs)"
-`;
-    const result = spawnSync("docker", ["run", "--rm", "-i", IMAGE, "bash", "-s"], {
-      input: script,
-      encoding: "utf8",
-      timeout: 120_000,
-    });
-    const field = (name: string) =>
-      result.stdout
-        .split("\n")
-        .find((line) => line.startsWith(`${name} `))
-        ?.slice(name.length + 1) ?? "";
-    expect(field("RUNS")).toBe("1");
-    expect(parseContainerSetupAnswer(Buffer.from(field("RETRY"), "base64").toString("utf8"))).toMatchObject({
-      answer: { exitCode: 4, timedOut: false },
-      output: "finished\n",
-    });
-  });
+i=0; until [ -f /t/ready ] || [ "$i" -ge 100 ]; do sleep 0.05; i=$((i + 1)); done
+kill -9 "$first"
+wait "$first" 2>/dev/null || true
+touch /t/killed
+echo "RETRY $(bash -c "$SCRIPT" t3flare-container-setup "$sha" 60 65536 < /t/in 2>/dev/null | base64 -w0)"
+echo "RUNS $(wc -l < /root/runs)"`,
+      );
+      expect(ok).toMatchObject({ answer: { exitCode: 0, timedOut: false }, output: "pwd=/ home=/root\n" });
+      expect(again).toEqual(ok);
+      expect(long?.output.length).toBe(8192);
+      expect(long?.output.endsWith("aaaaEND\n")).toBe(true);
+      expect(term).toMatchObject({ answer: { exitCode: 124, timedOut: true }, output: "started\n" });
+      expect(kill).toMatchObject({ answer: { exitCode: 137, timedOut: true } });
+      expect(field("RUNS")).toBe("1");
+      expect(parseField("RETRY")).toMatchObject({
+        answer: { exitCode: 4, timedOut: false },
+        output: "finished\n",
+      });
+    },
+  );
 });
 
 describe("parseContainerSetupAnswer", () => {

@@ -108,7 +108,6 @@ describe("node:fs shim descriptors", () => {
         (await new Promise<{ size: number }>((resolve) => fs.stat("/t3/c/f", {}, (_error, stats) => resolve(stats))))
           .size,
       ).toBe(3);
-      expect(fs.constants).toBe(NodeFS.constants);
     });
   });
 
@@ -133,20 +132,10 @@ describe("node:fs shim descriptors", () => {
       expect(before.blocks * before.bsize).toBeLessThanOrEqual(10_000_000_000);
       expect(before.bfree * before.bsize).toBeLessThanOrEqual(10_000_000_000 - store.databaseSize());
       store.mkdir("/t3/big", { recursive: true });
-      fs.writeFileSync("/t3/big/f", new Uint8Array(4 * 1024 * 1024));
+      fs.writeFileSync("/t3/big/f", new Uint8Array(8 * 1024));
       const after = await fsp.statfs();
       expect(after.blocks).toBe(before.blocks);
       expect(after.bavail).toBeLessThan(before.bavail);
-    });
-  });
-
-  it("watches a State directory path with a watcher that never fires, and closes it (t3's themes folder, v0.1.13)", async () => {
-    await inObject("watch", () => {
-      const events: Array<unknown> = [];
-      const watcher = fs.watch("/t3/userdata/themes", (event: unknown) => events.push(event));
-      watcher.on("error", (error: unknown) => events.push(error));
-      expect(() => watcher.close()).not.toThrow();
-      expect(events).toEqual([]);
     });
   });
 

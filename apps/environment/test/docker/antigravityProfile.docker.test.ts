@@ -16,8 +16,7 @@ import * as path from "node:path";
 
 import { antigravityRelayTargetId } from "@t3flare/models/relay";
 import { PROCESS_SHELL, processCommand } from "@t3flare/sandbox-image/process";
-import { agentSkillsMount, CLI_ROOTS, discoverSkills } from "@t3flare/skills";
-import { memoryFiles } from "@t3flare/skills/testing";
+import { agentSkillsMount } from "@t3flare/skills";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { profileLaunch } from "../../src/agents/cliProfiles.ts";
@@ -45,16 +44,6 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
       path.join(envSkills, "env-hello", "SKILL.md"),
       "---\nname: env-hello\ndescription: Environment skill\n---\n\nHello from Environment.\n",
     );
-    const repoDiscovered = await discoverSkills(
-      memoryFiles({
-        "/workspace/repo/.gemini/skills/repo-hello/SKILL.md": fs.readFileSync(
-          path.join(workspace, "repo", ".gemini", "skills", "repo-hello", "SKILL.md"),
-          "utf8",
-        ),
-      }),
-      { cwd: "/workspace/repo", root: "/workspace/repo", roots: CLI_ROOTS.antigravity.skills },
-    );
-    expect(repoDiscovered.skills.map((skill) => skill.name)).toEqual(["repo-hello"]);
 
     const makeLaunch = (key: string) => {
       const answer = profileLaunch(
@@ -219,13 +208,30 @@ describe("Antigravity CLI profile & snapshot wrapper in Container (SPI-1463)", (
               skillWritable = true;
             } catch {}
 
-            // End agy and wait for the detached snapshot worker's final sync on exit (<= 1 s tick + flush).
+            // End agy and wait for the detached snapshot worker's final sync and exit.
+            const snapRoot = "/workspace/.t3flare/antigravity";
             child.kill("SIGTERM");
             await new Promise((r) => child.on("exit", r));
-            await new Promise((r) => setTimeout(r, 2500));
+            const snapExited = () => {
+              if (!snapPid) return true;
+              try {
+                const stat = fs.readFileSync("/proc/" + snapPid + "/stat", "utf8");
+                const rparen = stat.lastIndexOf(")");
+                return rparen !== -1 && stat[rparen + 2] === "Z";
+              } catch {
+                return true;
+              }
+            };
+            const snapReady = () =>
+              fs.existsSync(path.join(snapRoot, "conversations", "test-conv.db")) &&
+              fs.existsSync(path.join(snapRoot, "brain", "sess-1", "note.md")) &&
+              fs.existsSync(path.join(snapRoot, "annotations", "a.json"));
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline && (!snapExited() || !snapReady())) {
+              await new Promise((r) => setTimeout(r, 50));
+            }
             await new Promise((r) => srv.close(r));
 
-            const snapRoot = "/workspace/.t3flare/antigravity";
             const convFiles = fs.existsSync(path.join(snapRoot, "conversations"))
               ? fs.readdirSync(path.join(snapRoot, "conversations")).sort()
               : [];

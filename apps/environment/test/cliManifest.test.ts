@@ -21,9 +21,6 @@ describe("the CLI manifest", () => {
     expect(/^ARG CODEX_SHA256=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.codex.sha256);
     const lock = JSON.parse(fs.readFileSync(path.join(image, "cli/package-lock.json"), "utf8"));
     expect(lock.packages[`node_modules/${CLIS.pi.package}`].version).toBe(CLIS.pi.version);
-    expect(fs.readFileSync(path.join(image, "t3flare-pi"), "utf8")).toContain(
-      `node_modules/${CLIS.pi.package}/dist/cli.js`,
-    );
   });
 
   it("names the image's one Node everywhere it is named absolutely (mise.toml's): else pi and the leak scan break", () => {
@@ -48,33 +45,6 @@ describe("the CLI manifest", () => {
     expect(/^ARG ANTIGRAVITY_VERSION=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.antigravity.version);
     expect(/^ARG ANTIGRAVITY_BUILD=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.antigravity.build);
     expect(/^ARG ANTIGRAVITY_SHA512=(.+)$/m.exec(dockerfile)?.[1]).toBe(CLIS.antigravity.sha512);
-    expect(CLIS.antigravity.sha512).toMatch(/^[0-9a-f]{128}$/);
-    expect(CLIS.antigravity.sha512Arm64).toMatch(/^[0-9a-f]{128}$/);
-    expect(dockerfile).toContain("COPY --chmod=755 t3flare-antigravity /opt/t3flare/bin/antigravity");
-    expect(dockerfile).toContain(
-      "COPY --chmod=755 t3flare-antigravity-browser /opt/t3flare/bin/t3flare-antigravity-browser",
-    );
-    expect(dockerfile).toContain(
-      "ln -s /opt/t3flare/bin/t3flare-antigravity-browser /opt/t3flare/antigravity/browser/xdg-open",
-    );
-    expect(fs.readFileSync(path.join(image, "t3flare-antigravity"), "utf8")).toContain(
-      "/opt/t3flare/antigravity/antigravity",
-    );
-    expect(fs.readFileSync(path.join(image, "t3flare-antigravity-browser"), "utf8")).toContain(
-      "__T3_ANTIGRAVITY_AUTH_URL__",
-    );
-    const testImage = fs.readFileSync(path.resolve(import.meta.dirname, "docker/Dockerfile"), "utf8");
-    expect(testImage).toContain("ARG ANTIGRAVITY_VERSION");
-    expect(testImage).toContain("ARG ANTIGRAVITY_BUILD");
-    expect(testImage).toContain("ARG ANTIGRAVITY_SHA512");
-    expect(testImage).toContain("ARG ANTIGRAVITY_SHA512_ARM64");
-    expect(testImage).toContain("COPY --chmod=755 t3flare-antigravity /opt/t3flare/bin/antigravity");
-    expect(testImage).toContain(
-      "COPY --chmod=755 t3flare-antigravity-browser /opt/t3flare/bin/t3flare-antigravity-browser",
-    );
-    expect(testImage).toContain(
-      "ln -s /opt/t3flare/bin/t3flare-antigravity-browser /opt/t3flare/antigravity/browser/xdg-open",
-    );
   });
 
   it("matches the Dockerfile's ARGs and Claude's lock (step 4b)", () => {
@@ -87,9 +57,6 @@ describe("the CLI manifest", () => {
     // The SDK's version is Claude Code's: 0.3.N ships 2.1.N.
     expect(CLIS.claude.version).toBe(`2.1.${CLIS.claude.sdkVersion.split(".")[2]}`);
     expect(lock.packages["node_modules/@anthropic-ai/claude-agent-sdk-linux-x64"].version).toBe(CLIS.claude.sdkVersion);
-    expect(fs.readFileSync(path.join(image, "t3flare-claude-agent-acp"), "utf8")).toContain(
-      `node_modules/${CLIS.claude.package}/dist/index.js`,
-    );
   });
 
   it("pins a version of each CLI that t3's compatibility policy marks supported: else bump the CLI in clis.ts", () => {

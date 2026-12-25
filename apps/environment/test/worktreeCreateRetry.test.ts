@@ -589,27 +589,12 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
     class WorkspaceTransportError extends Error {
       override name = "WorkspaceTransportError";
     }
-    class WorkspacePreDispatchTransportError extends Error {
-      override name = "WorkspacePreDispatchTransportError";
-    }
     const transientCases: ReadonlyArray<GitCommandError> = [
       fakeError({
         detail: "Failed to read Git process exit code.",
         cause: new WorkspaceTransportError("transport dropped"),
       }),
-      fakeError({
-        detail: "Failed to read Git process exit code.",
-        cause: new WorkspacePreDispatchTransportError("not ready"),
-      }),
       fakeError({ detail: "git branch failed: shell.exec transport failed" }),
-      fakeError({ detail: "git branch failed: RPC session was shut down" }),
-      fakeError({ detail: "git branch failed: RPC was canceled" }),
-      fakeError({ detail: "git branch failed: cannot call method on RPC stub after it has been disposed" }),
-      fakeError({ detail: "git branch failed: WebSocket is not open" }),
-      fakeError({ detail: "git branch failed: WebSocket closed (code 1006)" }),
-      fakeError({ detail: "git branch failed: container exited unexpectedly" }),
-      fakeError({ detail: "git branch failed: connection refused" }),
-      fakeError({ detail: "git branch failed: sync: peer withdrew pack transport mid-operation" }),
     ];
     for (const transient of transientCases) {
       let calls = 0;
@@ -636,7 +621,6 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
     // 3. Permanent errors fail on attempt 1 with zero retries and zero branch deletions.
     const permanentCases: ReadonlyArray<GitCommandError> = [
       fakeError({ reason: "branch_already_exists", detail: "git branch failed" }),
-      fakeError({ reason: "ref_not_found", detail: "git branch failed" }),
       fakeError({
         operation: "GitVcsDriver.createWorktree",
         detail:

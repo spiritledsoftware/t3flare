@@ -71,7 +71,7 @@ interface Run {
 
 it(
   "the owner's mise config layers over the image's base, git and gh survive hostile configs, and no GitHub token leaks",
-  () => {
+  async () => {
     const work = fs.mkdtempSync(path.join(here, ".work-mise-"));
     fs.chmodSync(work, 0o777);
     const cleanup = () => {
@@ -122,8 +122,8 @@ def request(flow):
         "-s",
         "/m0proxy/log.py",
       ]);
-      for (let tries = 0; !fs.existsSync(path.join(work, "mitmproxy-ca-cert.pem")) && tries < 60; tries++)
-        spawnSync("sleep", ["1"]);
+      for (let tries = 0; !fs.existsSync(path.join(work, "mitmproxy-ca-cert.pem")) && tries < 600; tries++)
+        await new Promise((r) => setTimeout(r, 100));
       const requestsFile = path.join(work, "requests.jsonl");
       const proxyState = docker(["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", PROXY], {
         quiet: true,
@@ -138,39 +138,21 @@ def request(flow):
         },
       );
 
-      const run = (
-        env: Readonly<Record<string, string>>,
-        script: string,
-        options: { proxied?: boolean; hostsYml?: boolean; gitHelper?: boolean; plainGit?: boolean } = {},
-      ): Run => {
-        const prelude = [
-          "set -u",
-          "PY=/usr/local/share/mise/installs/python/3.14.10/bin/python3",
-          "mkdir -p /workspace/repo",
+      const shQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+      const exportEnv = (env: Readonly<Record<string, string>>) =>
+        Object.entries(env)
+          .map(([name, value]) => `export ${name}=${shQuote(value)}`)
+          .join("\n");
+      const runContainer = (script: string, options: { proxied?: boolean } = {}): Run => {
+        const flags = Object.entries(
           options.proxied === true
-            ? "cp /m0/mitmproxy-ca-cert.pem /usr/local/share/ca-certificates/m0.crt && update-ca-certificates > /dev/null 2>&1"
-            : "",
-          options.hostsYml === true
-            ? "mkdir -p /root/.config/gh && printf 'github.com:\\n    oauth_token: ghp_m0hostsyml00000000000000000000000000\\n    user: m0\\n    git_protocol: https\\n' > /root/.config/gh/hosts.yml"
-            : "",
-          options.gitHelper === true
-            ? `mkdir -p /tmp/cred/t3flare && printf ghs_m0gitcredential000000000000000000000 > /tmp/cred/t3flare/git-credential && (cd /tmp/cred && $PY -m http.server 80 --bind 127.0.0.1 > /dev/null 2>&1 &) && for i in $(seq 50); do curl -fs http://computer.internal/t3flare/git-credential > /dev/null && break; sleep 0.2; done`
-            : "",
-          options.plainGit === true
-            ? "ln -sf /usr/local/share/mise/installs/conda-git/2.56.0/bin/git /usr/local/bin/git"
-            : "",
-          "cd /workspace/repo",
-        ].filter((line) => line !== "");
-        const flags = Object.entries({
-          ...env,
-          ...(options.proxied === true
             ? {
                 HTTPS_PROXY: `http://${PROXY}:8080`,
                 HTTP_PROXY: `http://${PROXY}:8080`,
                 NO_PROXY: "computer.internal,127.0.0.1",
               }
-            : { MISE_OFFLINE: "1" }),
-        }).flatMap(([name, value]) => ["-e", `${name}=${value}`]);
+            : { MISE_OFFLINE: "1" },
+        ).flatMap(([name, value]) => ["-e", `${name}=${value}`]);
         const result = spawnSync(
           "docker",
           [
@@ -193,28 +175,18 @@ def request(flow):
           ],
           {
             encoding: "utf8",
-            input: `${prelude.join("\n")}\n${script}\n`,
+            input: `set -u\nPY=/usr/local/share/mise/installs/python/3.14.10/bin/python3\n${script}\n`,
             maxBuffer: 64 * 1024 * 1024,
-            timeout: 15 * 60_000,
+            timeout: 20 * 60_000,
           },
         );
         return { stdout: redact(result.stdout ?? ""), stderr: redact(result.stderr ?? ""), status: result.status };
       };
-      const proxiedRun = (
-        env: Readonly<Record<string, string>>,
-        script: string,
-        options: { hostsYml?: boolean; gitHelper?: boolean; plainGit?: boolean } = {},
-      ) => {
-        fs.rmSync(requestsFile, { force: true });
-        const result = run(env, script, { ...options, proxied: true });
-        const requests = (fs.existsSync(requestsFile) ? fs.readFileSync(requestsFile, "utf8") : "")
-          .split("\n")
-          .filter((line) => line !== "")
-          .map((line) => JSON.parse(line) as { method: string; host: string; path: string; authorization: string });
-        return {
-          ...result,
-          requests: requests.map((request) => ({ ...request, authorization: redact(request.authorization) })),
-        };
+      const sectionLines = (stdout: string, id: string): ReadonlyArray<string> => {
+        const lines = stdout.split("\n");
+        const start = lines.indexOf(`__BEGIN_${id}__`);
+        const end = lines.indexOf(`__END_${id}__`, start + 1);
+        return start === -1 || end === -1 ? [] : lines.slice(start + 1, end);
       };
       const lastJson = (text: string): any => {
         try {
@@ -240,28 +212,48 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
       const writeRepo = (text: string) =>
         `printf %s '${Buffer.from(text).toString("base64")}' | base64 -d > /workspace/repo/mise.toml`;
 
-      // --- version --------------------------------------------------------------------------------------------------
-      const dockerfile = fs.readFileSync(path.join(imageContext, "Dockerfile"), "utf8");
-      const pinned = /ARG MISE_VERSION=v(\S+)/.exec(dockerfile)?.[1];
-      const versionRun = run(DESIGN_ENV, "mise --version 2>/dev/null | head -1");
-      const version = versionRun.stdout.trim().split(" ")[0];
-      check("version: the image runs the pinned mise", version === pinned, { pinned, ran: versionRun.stdout });
-
-      // --- layering -------------------------------------------------------------------------------------------------
+      // --- layering & hostile-config resilience (single offline container with isolated subshells) --------------------
       const TYPICAL =
         '[settings]\nexperimental = true\njobs = 8\n\n[tools]\nnode = "24.11.1"\npython = "3.13.1"\ngo = "1.25.4"\n"github:junegunn/fzf" = "0.56.3"\n\n[env]\nOWNER_VAR = "from the global config"\n';
-      const probeWith = (env: Readonly<Record<string, string>>, globalText: string | undefined, repoText?: string) => {
-        const result = run(
-          env,
-          `${PROBE}\n${writeGlobal(globalText)}\n${repoText === undefined ? "" : writeRepo(repoText)}\nprobe`,
-        );
-        return lastJson(result.stdout);
-      };
-      const today = probeWith(TODAY_ENV, undefined);
-      const absent = probeWith(DESIGN_ENV, undefined);
-      const empty = probeWith(DESIGN_ENV, "");
-      const typical = probeWith(DESIGN_ENV, TYPICAL);
-      const override = probeWith(DESIGN_ENV, TYPICAL, '[tools]\nnode = "22.12.0"\n');
+      const removers: ReadonlyArray<{ readonly name: string; readonly text: string }> = [
+        { name: "disable_tools", text: '[settings]\ndisable_tools = ["gh", "conda:git"]\n' },
+        { name: "disable_backends", text: '[settings]\ndisable_backends = ["conda", "aqua"]\n' },
+        { name: "enable_tools", text: '[settings]\nenable_tools = ["node"]\n' },
+        { name: "invalid TOML", text: "this is = = not toml\n" },
+        { name: "gh pinned to a version that does not install", text: '[tools]\ngh = "0.0.1"\n' },
+        { name: "git named by a key mise does not know", text: '[tools]\ngit = "2.40.0"\n' },
+        { name: "[env] PATH replaced", text: '[env]\nPATH = "/nowhere"\n' },
+      ];
+      const offlineCase = (id: string, env: Readonly<Record<string, string>>, body: string) =>
+        [
+          "rm -rf /var/lib/t3flare/mise /workspace/repo/mise.toml",
+          "mkdir -p /workspace/repo && cd /workspace/repo",
+          `echo ${shQuote(`__BEGIN_${id}__`)}`,
+          "(",
+          exportEnv(env),
+          body,
+          ")",
+          `echo ${shQuote(`__END_${id}__`)}`,
+        ].join("\n");
+      const offlineRun = runContainer(
+        [
+          PROBE,
+          offlineCase("today", TODAY_ENV, `${writeGlobal(undefined)}\nprobe`),
+          offlineCase("absent", DESIGN_ENV, `${writeGlobal(undefined)}\nprobe`),
+          offlineCase("typical", DESIGN_ENV, `${writeGlobal(TYPICAL)}\nprobe`),
+          offlineCase(
+            "override",
+            DESIGN_ENV,
+            `${writeGlobal(TYPICAL)}\n${writeRepo('[tools]\nnode = "22.12.0"\n')}\nprobe`,
+          ),
+          ...removers.map(({ text }, idx) => offlineCase(`rem-${idx}`, DESIGN_ENV, `${layDown(text)}\nprobe`)),
+        ].join("\n"),
+      );
+      const probeResult = (id: string) => lastJson(sectionLines(offlineRun.stdout, id).join("\n"));
+      const today = probeResult("today");
+      const absent = probeResult("absent");
+      const typical = probeResult("typical");
+      const override = probeResult("override");
       const versions = (probe: any) =>
         Object.fromEntries(
           Object.entries(probe?.tools ?? {}).map(([tool, value]: [string, any]) => [tool, value.version]),
@@ -272,13 +264,6 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
           absent.git === today.git &&
           absent.gh === today.gh,
         { today, absent },
-      );
-      check(
-        "layering: empty global resolves as today",
-        JSON.stringify(versions(empty)) === JSON.stringify(versions(today)) &&
-          empty.git === today.git &&
-          empty.gh === today.gh,
-        { today, empty },
       );
       check(
         "layering: base is system, owner's global",
@@ -305,21 +290,8 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
           override.tools?.["github:junegunn/fzf"]?.source === GLOBAL,
         override.tools,
       );
-
-      // Hostile owner configs that could break git or gh: lay-down must keep git and gh alive.
-      const removers: ReadonlyArray<{ readonly name: string; readonly text: string }> = [
-        { name: "disable_tools", text: '[settings]\ndisable_tools = ["gh", "conda:git"]\n' },
-        { name: "disable_backends", text: '[settings]\ndisable_backends = ["conda", "aqua"]\n' },
-        { name: "enable_tools", text: '[settings]\nenable_tools = ["node"]\n' },
-        { name: "invalid TOML", text: "this is = = not toml\n" },
-        { name: "gh pinned to a version that does not install", text: '[tools]\ngh = "0.0.1"\n' },
-        { name: "git named by a key mise does not know", text: '[tools]\ngit = "2.40.0"\n' },
-        { name: "[env] PATH replaced", text: '[env]\nPATH = "/nowhere"\n' },
-      ];
-      for (const { name, text } of removers) {
-        const lines = run(DESIGN_ENV, `${PROBE}\n${layDown(text)}\nprobe`)
-          .stdout.split("\n")
-          .filter((line) => line.startsWith("{"));
+      for (const [idx, { name }] of removers.entries()) {
+        const lines = sectionLines(offlineRun.stdout, `rem-${idx}`).filter((line) => line.startsWith("{"));
         const laid = lastJson(lines[0] ?? "");
         const after = lastJson(lines[1] ?? "");
         check(
@@ -329,15 +301,133 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         );
       }
 
-      // --- requests -------------------------------------------------------------------------------------------------
+      // --- requests & token exfiltration controls/guards (single proxied container with state resets) ---------------
       const INSTALL = '[tools]\nnode = "24.11.1"\n"github:junegunn/fzf" = "0.56.3"\n';
-      const install = proxiedRun(DESIGN_ENV, `${layDown(INSTALL)}\nnode --version; fzf --version`);
-      const installAnswer = lastJson(
-        install.stdout
-          .split("\n")
-          .filter((line) => line.startsWith("{"))
-          .at(0) ?? "",
+      const FZF = '[tools]\n"github:junegunn/fzf" = "0.56.3"\n';
+      const SOURCES_ON =
+        '[settings]\ngithub.gh_cli_tokens = true\ngithub.use_git_credentials = true\ngithub.credential_command = "echo ghp_m0credentialcommand000000000000000000"\n';
+      const toApi = { MISE_USE_VERSIONS_HOST: "false" };
+      interface TokenCaseSpec {
+        readonly id: string;
+        readonly name: string;
+        readonly env: Readonly<Record<string, string>>;
+        readonly globalText: string;
+        readonly repoText: string | undefined;
+        readonly sources: { hostsYml?: boolean; gitHelper?: boolean; plainGit?: boolean };
+      }
+      const all = { hostsYml: true, gitHelper: true, plainGit: true };
+      const tokenSpecs: ReadonlyArray<TokenCaseSpec> = [
+        {
+          id: "hosts-control",
+          name: "control: hosts.yml, no guard",
+          env: LAYERED_ENV,
+          globalText: FZF,
+          repoText: undefined,
+          sources: { hostsYml: true, gitHelper: true },
+        },
+        {
+          id: "helper-control",
+          name: "control: the image's git helper (git outside the shims), owner turns git credentials on, no guard",
+          env: LAYERED_ENV,
+          globalText: `[settings]\ngithub.use_git_credentials = true\n${FZF}`,
+          repoText: undefined,
+          sources: { gitHelper: true, plainGit: true },
+        },
+        {
+          id: "command-control",
+          name: "control: owner's credential_command, no guard",
+          env: LAYERED_ENV,
+          globalText: `[settings]\ngithub.credential_command = "echo ghp_m0credentialcommand000000000000000000"\n${FZF}`,
+          repoText: undefined,
+          sources: {},
+        },
+        {
+          id: "design-owner",
+          name: "design: every source present, the owner's file turns each on",
+          env: DESIGN_ENV,
+          globalText: `${SOURCES_ON}${FZF}`,
+          repoText: undefined,
+          sources: all,
+        },
+        {
+          id: "design-repo",
+          name: "design: every source present, a repo's file turns each on",
+          env: DESIGN_ENV,
+          globalText: FZF,
+          repoText: SOURCES_ON,
+          sources: all,
+        },
+      ];
+      const tokenCaseScript = (spec: TokenCaseSpec) =>
+        [
+          "rm -rf /var/lib/t3flare/mise /workspace/repo/mise.toml /root/.local/share/mise /root/.cache/mise /root/.local/state/mise /root/.config/gh/hosts.yml /usr/local/bin/git /tmp/cred/t3flare/git-credential",
+          "mkdir -p /workspace/repo /tmp/cred/t3flare",
+          spec.sources.hostsYml === true
+            ? "mkdir -p /root/.config/gh && printf 'github.com:\\n    oauth_token: ghp_m0hostsyml00000000000000000000000000\\n    user: m0\\n    git_protocol: https\\n' > /root/.config/gh/hosts.yml"
+            : "",
+          spec.sources.gitHelper === true
+            ? "printf ghs_m0gitcredential000000000000000000000 > /tmp/cred/t3flare/git-credential"
+            : "",
+          spec.sources.plainGit === true
+            ? "ln -sf /usr/local/share/mise/installs/conda-git/2.56.0/bin/git /usr/local/bin/git"
+            : "",
+          `echo ${shQuote(`__BEGIN_${spec.id}__`)}`,
+          "req_start=$(wc -l < /m0/requests.jsonl 2>/dev/null || echo 0)",
+          "(",
+          "cd /workspace/repo",
+          exportEnv({ ...spec.env, ...toApi }),
+          writeGlobal(spec.globalText),
+          spec.repoText === undefined ? "" : writeRepo(spec.repoText),
+          "mise token github 2>&1 | sed 's/^/token: /'",
+          'cd / && mise install > /dev/null 2>&1; cd /workspace/repo && mise install > /dev/null 2>&1; echo "fzf: $(fzf --version 2>&1 | head -1)"',
+          ")",
+          "req_end=$(wc -l < /m0/requests.jsonl 2>/dev/null || echo 0)",
+          'echo "__REQS__${req_start}__${req_end}__"',
+          `echo ${shQuote(`__END_${spec.id}__`)}`,
+        ]
+          .filter((line) => line !== "")
+          .join("\n");
+
+      fs.rmSync(requestsFile, { force: true });
+      const proxiedRun = runContainer(
+        [
+          "cp /m0/mitmproxy-ca-cert.pem /usr/local/share/ca-certificates/m0.crt && update-ca-certificates > /dev/null 2>&1",
+          "mkdir -p /workspace/repo /tmp/cred/t3flare",
+          "echo __BEGIN_install__",
+          "req_start=$(wc -l < /m0/requests.jsonl 2>/dev/null || echo 0)",
+          "(",
+          "cd /workspace/repo",
+          exportEnv(DESIGN_ENV),
+          layDown(INSTALL),
+          "node --version; fzf --version",
+          ")",
+          "req_end=$(wc -l < /m0/requests.jsonl 2>/dev/null || echo 0)",
+          'echo "__REQS__${req_start}__${req_end}__"',
+          "echo __END_install__",
+          "(cd /tmp/cred && $PY -m http.server 80 --bind 127.0.0.1 > /dev/null 2>&1 &)",
+          "printf ghs_m0gitcredential000000000000000000000 > /tmp/cred/t3flare/git-credential",
+          "for i in $(seq 50); do curl -fs http://computer.internal/t3flare/git-credential > /dev/null && break; sleep 0.1; done",
+          ...tokenSpecs.map(tokenCaseScript),
+        ].join("\n"),
+        { proxied: true },
       );
+
+      const allRequests = (fs.existsSync(requestsFile) ? fs.readFileSync(requestsFile, "utf8") : "")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line) as { method: string; host: string; path: string; authorization: string })
+        .map((request) => ({ ...request, authorization: redact(request.authorization) }));
+      const sliceRequests = (lines: ReadonlyArray<string>) => {
+        const rangeLine = lines.find((line) => line.startsWith("__REQS__"));
+        const match = /^__REQS__(\d+)__(\d+)__$/.exec(rangeLine ?? "");
+        if (!match) return [];
+        return allRequests.slice(Number(match[1]), Number(match[2]));
+      };
+
+      const installLines = sectionLines(proxiedRun.stdout, "install");
+      const installStdout = installLines.join("\n");
+      const installRequests = sliceRequests(installLines);
+      const installAnswer = lastJson(installLines.filter((line) => line.startsWith("{")).at(0) ?? "");
       const byHost = (requests: ReadonlyArray<{ host: string }>) =>
         requests.reduce<Record<string, number>>(
           (counts, request) => Object.assign(counts, { [request.host]: (counts[request.host] ?? 0) + 1 }),
@@ -349,81 +439,39 @@ print(json.dumps({k:{"version":v[0]["version"],"source":v[0].get("source",{}).ge
         "requests: the install laid the file down and installed",
         installAnswer.laid === true &&
           installAnswer.install === 0 &&
-          install.stdout.includes("v24.11.1") &&
-          install.stdout.includes("0.56.3"),
-        { installAnswer, stdout: install.stdout.slice(-400), stderr: install.stderr.slice(-400) },
+          installStdout.includes("v24.11.1") &&
+          installStdout.includes("0.56.3"),
+        { installAnswer, stdout: installStdout.slice(-400), stderr: proxiedRun.stderr.slice(-400) },
       );
-      check("requests: no api.github.com request", api(install.requests) === 0, byHost(install.requests));
+      check("requests: no api.github.com request", api(installRequests) === 0, byHost(installRequests));
       check(
         "requests: no request carries a token",
-        install.requests.every((request) => request.authorization === ""),
-        install.requests,
+        installRequests.every((request) => request.authorization === ""),
+        installRequests,
       );
 
-      // --- token exfiltration controls & guards ---------------------------------------------------------------------
-      const FZF = '[tools]\n"github:junegunn/fzf" = "0.56.3"\n';
-      const SOURCES_ON =
-        '[settings]\ngithub.gh_cli_tokens = true\ngithub.use_git_credentials = true\ngithub.credential_command = "echo ghp_m0credentialcommand000000000000000000"\n';
-      const toApi = { MISE_USE_VERSIONS_HOST: "false" };
-      const tokenCase = (
-        name: string,
-        env: Readonly<Record<string, string>>,
-        globalText: string,
-        repoText: string | undefined,
-        sources: { hostsYml?: boolean; gitHelper?: boolean; plainGit?: boolean },
-      ) => {
-        const result = proxiedRun(
-          { ...env, ...toApi },
-          `${writeGlobal(globalText)}\n${repoText === undefined ? "" : writeRepo(repoText)}\nmise token github 2>&1 | sed 's/^/token: /' \ncd / && mise install > /dev/null 2>&1; cd /workspace/repo && mise install > /dev/null 2>&1; echo "fzf: $(fzf --version 2>&1 | head -1)"`,
-          sources,
-        );
-        const authorized = result.requests.filter((request) => request.authorization !== "");
+      const summarizeTokenCase = (spec: TokenCaseSpec) => {
+        const lines = sectionLines(proxiedRun.stdout, spec.id);
+        const stdout = lines.join("\n");
+        const requests = sliceRequests(lines);
+        const authorized = requests.filter((request) => request.authorization !== "");
         return {
-          name,
-          miseToken: /^token: (github\.com: .*)$/m.exec(result.stdout)?.[1] ?? null,
-          apiGithubRequests: api(result.requests),
+          name: spec.name,
+          miseToken: /^token: (github\.com: .*)$/m.exec(stdout)?.[1] ?? null,
+          apiGithubRequests: api(requests),
           withAuthorization: authorized.length,
         };
       };
-      const all = { hostsYml: true, gitHelper: true, plainGit: true };
-      const hostsControl = tokenCase("control: hosts.yml, no guard", LAYERED_ENV, FZF, undefined, {
-        hostsYml: true,
-        gitHelper: true,
-      });
-      const helperControl = tokenCase(
-        "control: the image's git helper (git outside the shims), owner turns git credentials on, no guard",
-        LAYERED_ENV,
-        `[settings]\ngithub.use_git_credentials = true\n${FZF}`,
-        undefined,
-        { gitHelper: true, plainGit: true },
-      );
-      const commandControl = tokenCase(
-        "control: owner's credential_command, no guard",
-        LAYERED_ENV,
-        `[settings]\ngithub.credential_command = "echo ghp_m0credentialcommand000000000000000000"\n${FZF}`,
-        undefined,
-        {},
-      );
-      const designCases = [
-        tokenCase("design: every source present", DESIGN_ENV, FZF, undefined, all),
-        tokenCase(
-          "design: every source present, the owner's file turns each on",
-          DESIGN_ENV,
-          `${SOURCES_ON}${FZF}`,
-          undefined,
-          all,
-        ),
-        tokenCase("design: every source present, a repo's file turns each on", DESIGN_ENV, FZF, SOURCES_ON, all),
-      ];
+      const [hostsControl, helperControl, commandControl, ...designCases] = tokenSpecs.map(summarizeTokenCase);
       check(
         "token: the hosts.yml control sends its token (the proxy sees one)",
-        hostsControl.withAuthorization > 0,
+        hostsControl!.withAuthorization > 0,
         hostsControl,
       );
-      check("token: the git helper control sends its token", helperControl.withAuthorization > 0, helperControl);
+      check("token: the git helper control sends its token", helperControl!.withAuthorization > 0, helperControl);
       check(
         "token: the credential_command control sends its token",
-        commandControl.withAuthorization > 0,
+        commandControl!.withAuthorization > 0,
         commandControl,
       );
       for (const design of designCases)

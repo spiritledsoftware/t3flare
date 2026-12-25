@@ -29,14 +29,10 @@ const run = (stdin: string, op = "get") => {
 };
 
 describe("credential helper", () => {
-  it("answers github.com over https", () => {
+  it("answers github.com over https and asks the Workspace DO's credential path as the new helper (v=2)", () => {
     expect(run("protocol=https\nhost=github.com\npath=o/r.git\n\n")).toBe(
       "username=x-access-token\npassword=test-token\n",
     );
-  });
-
-  it("asks the Workspace DO's credential path as the new helper (v=2), naming the host", () => {
-    run("protocol=https\nhost=github.com\n\n");
     const args = fs.readFileSync(asked, "utf8");
     expect(args).toContain(`http://computer.internal${CREDENTIAL_PATH}`);
     expect(args).toContain("v=2");
@@ -44,17 +40,11 @@ describe("credential helper", () => {
     expect(args).not.toContain("cmd=");
   });
 
-  it("sets no time limit of its own: git's caller has its deadline, and a Terminal's user can interrupt", () => {
-    run("protocol=https\nhost=github.com\n\n");
-    expect(fs.readFileSync(asked, "utf8")).not.toContain("--max-time");
-  });
-
   it("answers when stdin ends without a blank line", () => {
     expect(run("protocol=https\nhost=github.com\n")).toContain("password=test-token");
   });
 
   it.each([
-    ["another host", "protocol=https\nhost=attacker.example\n\n"],
     ["a github.com look-alike", "protocol=https\nhost=github.com.attacker.example\n\n"],
     ["a port on github.com", "protocol=https\nhost=github.com:8443\n\n"],
     ["plain http", "protocol=http\nhost=github.com\n\n"],

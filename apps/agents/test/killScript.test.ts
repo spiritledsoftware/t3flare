@@ -71,50 +71,42 @@ const sleeps = (left: ReadonlyArray<Proc>) =>
 
 // Each case starts a Docker container, which takes seconds under the full parallel check.
 describe.skipIf(!docker)("the kill script", { timeout: 60_000 }, () => {
-  it("kills a command's group: its shell, its child and its background grandchild", () => {
-    const result = run(`T3FLARE_EXEC=a setsid bash -c 'sleep 600 & sleep 601' &`, ["a"]);
-    expect(result.answer).toMatchObject({ survivors: 0, signal: "TERM" });
-    expect(result.left.filter((proc) => proc.mark === "a")).toEqual([]);
-    expect(result.ms).toBeLessThan(3000);
-  });
-
-  it("kills a marked process that started its own group", () => {
-    const result = run(`T3FLARE_EXEC=a setsid bash -c 'setsid sleep 600 & sleep 601' &`, ["a"]);
-    expect(result.answer).toMatchObject({ survivors: 0 });
-    expect(sleeps(result.left)).toEqual([]);
-  });
-
-  it("signals a marked process alone in a group whose leader is unmarked: the leader and the rest live", () => {
-    const result = run(`setsid bash -c 'T3FLARE_EXEC=a sleep 600 & sleep 601; :' &`, ["a"]);
-    expect(result.answer).toMatchObject({ survivors: 0 });
-    expect(sleeps(result.left)).toEqual(["sleep 601"]);
-    expect(result.left.some((proc) => proc.args.startsWith("bash -c T3FLARE_EXEC=a"))).toBe(true);
-  });
-
-  it("leaves another command's processes, and every unmarked one, alone", () => {
-    const result = run(`T3FLARE_EXEC=a setsid sleep 600 &\nT3FLARE_EXEC=b setsid sleep 601 &\nsleep 602 &`, ["a"]);
-    expect(sleeps(result.left)).toEqual(["sleep 601", "sleep 602"]);
-  });
-
-  it("kills a group that ignores TERM with KILL after the 3 s stop grace (STOP_GRACE_SECONDS, SPI-1387)", () => {
-    const result = run(`T3FLARE_EXEC=a setsid bash -c 'trap "" TERM; sleep 600 & wait' &`, ["a"]);
-    expect(result.answer).toMatchObject({ survivors: 0, signal: "KILL" });
-    expect(sleeps(result.left)).toEqual([]);
-    expect(result.ms).toBeGreaterThanOrEqual(3000);
-    expect(result.ms).toBeLessThan(4500);
-  });
-
-  it("a Container command (computer-env's wrapper under /bin/sh -c) leads its own group, and keeps its exit status", () => {
+  it("kills targeted groups, sub-groups, inBash wrappers, and marked shared-group members while sparing siblings and unmarked processes", () => {
     const quoted = (script: string) => `'${inBash(script).replaceAll("'", "'\\''")}'`;
     const probe = quoted(
       'read -r stat < /proc/$$/stat; rest=${stat##*) }; set -- $rest; echo "INFO group $(( $3 == $$ ))"; exit 3',
     );
-    const result = run(
-      `T3FLARE_EXEC=b sh -c ${probe}; echo "INFO exit $?"\nT3FLARE_EXEC=a sh -c ${quoted("sleep 600 & sleep 601")} &`,
-      ["a"],
-    );
+    const setup = [
+      // Container command (computer-env's wrapper under /bin/sh -c) leads its own group and keeps its exit status.
+      `T3FLARE_EXEC=probe sh -c ${probe}; echo "INFO exit $?"`,
+      `T3FLARE_EXEC=inbash sh -c ${quoted("sleep 609 & sleep 610")} &`,
+      // Command's group: its shell, its child, and its background grandchild.
+      `T3FLARE_EXEC=group setsid bash -c 'sleep 601 & sleep 602' &`,
+      // Marked process that started its own group.
+      `T3FLARE_EXEC=subgrp setsid bash -c 'setsid sleep 603 & sleep 604' &`,
+      // Marked process alone in a group whose leader is unmarked: the leader and the rest live.
+      `setsid bash -c 'T3FLARE_EXEC=shared sleep 605 & sleep 606; :' &`,
+      // Another command's processes and every unmarked process are left alone.
+      `T3FLARE_EXEC=other setsid sleep 607 &`,
+      `sleep 608 &`,
+    ].join("\n");
+    const killedMarks = new Set(["group", "subgrp", "shared", "inbash"]);
+
+    const result = run(setup, [...killedMarks]);
+
     expect(result.info).toEqual(["group 1", "exit 3"]);
-    expect(result.answer).toMatchObject({ survivors: 0 });
+    expect(result.answer).toMatchObject({ survivors: 0, signal: "TERM" });
+    expect(result.left.filter((proc) => killedMarks.has(proc.mark))).toEqual([]);
+    expect(sleeps(result.left)).toEqual(["sleep 606", "sleep 607", "sleep 608"]);
+    expect(result.left.some((proc) => proc.args.startsWith("bash -c T3FLARE_EXEC=shared"))).toBe(true);
+    expect(result.left.some((proc) => proc.mark === "other" && proc.args === "sleep 607")).toBe(true);
+    expect(result.ms).toBeLessThan(3000);
+  });
+
+  it("kills a group that ignores TERM with KILL after the stop grace (STOP_GRACE_SECONDS, SPI-1387)", () => {
+    const result = run(`T3FLARE_EXEC=a setsid bash -c 'trap "" TERM; sleep 600 & wait' &`, ["a"], 200);
+    expect(result.answer).toMatchObject({ survivors: 0, signal: "KILL" });
     expect(sleeps(result.left)).toEqual([]);
+    expect(result.ms).toBeGreaterThanOrEqual(200);
   });
 });

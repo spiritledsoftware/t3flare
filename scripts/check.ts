@@ -18,12 +18,12 @@ const LAST_DETAILS_MAX_BYTES = 64 * 1024 * 1024;
 
 /**
  * The most worker processes each of the check's Vitest runs starts, as Vitest's own `VITEST_MAX_WORKERS`, which
- * overrides every package's config; one already in the environment wins. The check starts twelve Vitest runs at once
- * (splitting `node` and `workerd` projects for `@t3flare/environment`, while keeping `@t3flare/agents` in one task so
- * its SQLite `workerd` tests do not compete with the initial `tsgo`/`oxlint` spike) beside the typechecks and lints,
- * and each would otherwise size its own pool to the machine's cores less one. 2 bounds the test processes a full check
- * starts to about 12 runs × 2; a machine can set another with `VITEST_MAX_WORKERS`. Tests run alone keep Vitest's
- * default.
+ * overrides every package's config; one already in the environment wins. The check starts thirteen Vitest runs at once
+ * (splitting `node` and `workerd` projects for `@t3flare/environment` and `@t3flare/agents`, now that `isolate: false`
+ * on the Node projects and trimmed workerd fixtures keep SQLite compaction well under timeout) beside the typechecks
+ * and lints, and each would otherwise size its own pool to the machine's cores less one. 2 bounds the test processes a
+ * full check starts to about 13 runs × 2; a machine can set another with `VITEST_MAX_WORKERS`. Tests run alone keep
+ * Vitest's default.
  */
 const CHECK_TEST_WORKERS = 2;
 

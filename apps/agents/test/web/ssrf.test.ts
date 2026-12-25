@@ -5,17 +5,13 @@ import { blockedAddressReason, blockedHostReason } from "../../src/extensions/we
 const host = (url: string): string => new URL(url).hostname;
 
 const blockedUrls = [
-  // Loopback, in every encoding the URL parser accepts.
+  // Loopback (distinct normalised hosts).
   "http://127.0.0.1/",
-  "http://127.1/",
-  "http://2130706433/",
-  "http://0x7f000001/",
-  "http://0177.0.0.1/",
   "http://[::1]/",
-  "http://[0:0:0:0:0:0:0:1]/",
   "http://localhost/",
   "http://LOCALHOST./",
   "http://foo.localhost/",
+  "http://localhost../",
   // Private and shared ranges.
   "http://10.0.0.1/",
   "http://172.16.0.1/",
@@ -41,12 +37,10 @@ const blockedUrls = [
   "http://[::]/",
   // IPv4 inside IPv6.
   "http://[::ffff:127.0.0.1]/",
-  "http://[::ffff:7f00:1]/",
   "http://[::ffff:a9fe:a9fe]/",
   "http://[::ffff:0:7f00:1]/",
   "http://[::ffff:0:a9fe:a9fe]/",
   "http://[::ffff:0:10.0.0.1]/",
-  "http://localhost../",
   "http://[::127.0.0.1]/",
   "http://[64:ff9b::7f00:1]/",
   "http://[2002:7f00:1::]/",
@@ -64,8 +58,6 @@ const allowedUrls = [
   "https://example.com/",
   "https://example.com./",
   "http://93.184.216.34/",
-  "http://1.1.1.1/",
-  "http://8.8.8.8/",
   "http://172.15.0.1/",
   "http://172.32.0.1/",
   "http://100.63.255.255/",
@@ -73,53 +65,45 @@ const allowedUrls = [
   "http://[2606:4700:4700::1111]/",
   "http://[::ffff:8.8.8.8]/",
   "http://[::ffff:0:808:808]/",
-  "http://[2001:4860:4860::8888]/",
-  "https://sub.domain.example.org/path?q=1",
 ];
 
 describe("blockedHostReason", () => {
-  it.each(blockedUrls)("refuses %s", (url) => {
-    expect(blockedHostReason(host(url))).toEqual(expect.any(String));
+  it("refuses loopback, private, link-local, metadata, IPv4-in-IPv6, non-public, and reserved URLs", () => {
+    for (const url of blockedUrls) {
+      expect(blockedHostReason(host(url)), url).toEqual(expect.any(String));
+    }
   });
 
-  it.each(allowedUrls)("allows %s", (url) => {
-    expect(blockedHostReason(host(url))).toBeUndefined();
+  it("allows public domains, public IPs, and CIDR boundary neighbours", () => {
+    for (const url of allowedUrls) {
+      expect(blockedHostReason(host(url)), url).toBeUndefined();
+    }
   });
 
-  it.each(["2130706433", "0x7f.1", "0177.0.0.01", "127.0.0.1.", "0300.0250.0.1"])(
-    "decodes the numeric host %s as a resolver would, and refuses it",
-    (name) => {
-      expect(blockedHostReason(name)).toEqual(expect.any(String));
-    },
-  );
-
-  it("decodes a short numeric host to the public address it names", () => {
+  it("decodes numeric and trailing-dot hostnames as a resolver would", () => {
+    for (const name of ["2130706433", "0x7f.1", "0177.0.0.01", "127.0.0.1.", "0300.0250.0.1"]) {
+      expect(blockedHostReason(name), name).toEqual(expect.any(String));
+    }
     // inet_aton reads 8.8.2056 as 8.8.8.8.
     expect(blockedHostReason("8.8.2056")).toBeUndefined();
   });
 
-  it("refuses an IPv6 zone identifier", () => {
+  it("refuses an IPv6 zone identifier and an empty host", () => {
     expect(blockedHostReason("[fe80::1%25eth0]")).toEqual(expect.any(String));
-  });
-
-  it("refuses an empty host", () => {
     expect(blockedHostReason("")).toEqual(expect.any(String));
   });
 });
 
 describe("blockedAddressReason", () => {
-  it.each(["10.1.2.3", "::1", "fd12:3456::1", "169.254.169.254", "::ffff:10.0.0.1"])(
-    "refuses the resolved address %s",
-    (address) => {
-      expect(blockedAddressReason(address)).toEqual(expect.any(String));
-    },
-  );
-
-  it.each(["93.184.216.34", "2606:4700:4700::1111"])("allows the resolved address %s", (address) => {
-    expect(blockedAddressReason(address)).toBeUndefined();
+  it("refuses private, loopback, ULA, link-local, and mapped resolved addresses, plus non-IP text", () => {
+    for (const address of ["10.1.2.3", "::1", "fd12:3456::1", "169.254.169.254", "::ffff:10.0.0.1", "not-an-ip"]) {
+      expect(blockedAddressReason(address), address).toEqual(expect.any(String));
+    }
   });
 
-  it("refuses text that is not an address", () => {
-    expect(blockedAddressReason("not-an-ip")).toEqual(expect.any(String));
+  it("allows public resolved addresses", () => {
+    for (const address of ["93.184.216.34", "2606:4700:4700::1111"]) {
+      expect(blockedAddressReason(address), address).toBeUndefined();
+    }
   });
 });

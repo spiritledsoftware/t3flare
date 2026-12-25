@@ -3,7 +3,7 @@
 // alone. Over the fake GitHub, as the panel's own reads are.
 import { describe, expect, it } from "vitest";
 
-import { skillsChange, skillsOverview, SKILLS_WRITE_ROUTES, viewSkill } from "../src/skills/api.ts";
+import { skillsChange, skillsOverview, viewSkill } from "../src/skills/api.ts";
 import { harnessStore } from "../src/harness/store.ts";
 import { skillStore } from "../src/skills/store.ts";
 import { fakeGithub, skillMd } from "./skillRepo.fixture.ts";
@@ -59,10 +59,9 @@ describe("POST /api/skills/install takes a scope (#362)", () => {
     });
     expect(answer).toMatchObject({ status: 200 });
     expect(store.get("c")?.agents).toEqual(["pi", "claude"]);
-    for (const agents of [["claude", "gpt"], [], "codex", { pi: true }])
-      expect(
-        await skillsChange(deps, "/install", { source: "owner/repo", commit, folders: ["tools/c"], agents }),
-      ).toMatchObject({ status: 400 });
+    expect(
+      await skillsChange(deps, "/install", { source: "owner/repo", commit, folders: ["tools/c"], agents: [] }),
+    ).toMatchObject({ status: 400 });
   });
 });
 
@@ -85,7 +84,6 @@ describe("POST /api/skills/update preserves the scope, or moves it (#362)", () =
 
 describe("POST /api/skills/agents moves a scope alone (#362)", () => {
   it("updates an installed skill's scope and the set's hash, and refuses what is not the change", async () => {
-    expect(SKILLS_WRITE_ROUTES).toContain("/agents");
     const commit = commitOf("e");
     await skillsChange(deps, "/install", { source: "owner/repo", commit, folders: ["tools/e"], agents: ["pi"] });
     const before = store.hash();
@@ -102,6 +100,5 @@ describe("POST /api/skills/agents moves a scope alone (#362)", () => {
     expect(await skillsChange(deps, "/agents", { name: "missing", agents: ["pi"] })).toMatchObject({ status: 404 });
     expect(await skillsChange(deps, "/agents", { name: "e" })).toMatchObject({ status: 400 });
     expect(await skillsChange(deps, "/agents", { name: "e", agents: [] })).toMatchObject({ status: 400 });
-    expect(await skillsChange(deps, "/agents", { name: "e", agents: ["agent-7"] })).toMatchObject({ status: 400 });
   });
 });

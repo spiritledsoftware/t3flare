@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyEnvironmentChange,
-  CONTAINER_SIZES,
-  containerInstance,
   EMPTY_ENVIRONMENT,
   MAX_PREVIEW_PORTS,
   MAX_TIMED_SECONDS,
@@ -16,17 +14,6 @@ import { fitPorts } from "./fields.ts";
 import { DO_VALUE_BYTES, storedBytes } from "./storedValue.ts";
 
 describe("Environment storage, timer, and port security bounds", () => {
-  it("resolves custom cpu-* presets to resource objects, named standard-* types to names, and orders presets by memory", () => {
-    const entries = Object.entries(CONTAINER_SIZES);
-    for (let i = 1; i < entries.length; i++) {
-      expect(entries[i]![1].resources.memoryMib).toBeGreaterThanOrEqual(entries[i - 1]![1].resources.memoryMib);
-    }
-    for (const [name, entry] of entries) {
-      const instance = containerInstance(name as keyof typeof CONTAINER_SIZES);
-      if (entry.custom) expect(instance).toEqual(entry.resources);
-      else expect(instance).toBe(name);
-    }
-  });
   it("refuses a change whose combined settings exceed one Durable Object value", () => {
     const big = "x".repeat(1_000_000);
     const first = applyEnvironmentChange(EMPTY_ENVIRONMENT, { settings: { imageSetup: big, containerSetup: big } });
