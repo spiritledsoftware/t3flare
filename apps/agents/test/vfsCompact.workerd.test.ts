@@ -91,6 +91,7 @@ describe("compactVfs", () => {
     });
     expect(failedNotWedged.skipped).toBeUndefined();
     expect(failedNotWedged.blobsDeleted).toBe(0); // still protected by minBlobAgeMs
+    expect(failedNotWedged.deferred).toBe(true);
 
     // Once past the grace window, unreferenced blobs are collected even with a stale 'failed' row.
     const onlineOld = await p.runCompact({
@@ -99,6 +100,7 @@ describe("compactVfs", () => {
       now: Date.now() + 10 * 60_000,
     });
     expect(onlineOld.blobsDeleted).toBeGreaterThan(0);
+    expect(onlineOld.deferred).toBe(false);
 
     // A stale 'pending' row when the Container is STOPPED must NOT wedge compaction either.
     await p.writeBytes(file, payload(128 * 1024, 3));
@@ -136,6 +138,49 @@ describe("compactVfs", () => {
     expect(afterGrace.skipped).toBeUndefined();
     expect(afterGrace.blobsDeleted).toBeGreaterThanOrEqual(1);
     expect(afterFull.skipped).toBe("already-compacted");
+  });
+
+  it("sets drained immediately when no unreferenced blobs are deferred, but retries deferred and batch-limited passes", async () => {
+    const enc = (i: number) => new Uint8Array([i & 0xff, (i >> 8) & 0xff, 0xaa, 0x55]);
+
+    // 1. Aged unreferenced blobs (all last_seen <= cutoff): pass 1 drains completely; pass 2 skips scanning (2 -> 1).
+    const aged = probe();
+    for (let i = 0; i < 100; i++) {
+      await aged.writeBytes(`${REPO_ROOT}/aged.bin`, enc(i));
+    }
+    const agedRes = await aged.testOnlineDeferredDrained({ mode: "aged", baseMs: Date.now() });
+    expect(agedRes.pass1TouchedBlobs).toBe(true);
+    expect(agedRes.pass1RowsRead).toBeGreaterThan(100);
+    expect(agedRes.pass1BlobsAfter).toBe(1);
+    expect(agedRes.pass2TouchedBlobs).toBe(false);
+    expect(agedRes.pass2RowsRead).toBeLessThanOrEqual(2);
+
+    // 2. Fresh unreferenced blobs (last_seen > cutoff): pass 1 defers (drained = false); pass 2 reclaims after +5m; pass 3 skips.
+    const fresh = probe();
+    for (let i = 0; i < 100; i++) {
+      await fresh.writeBytes(`${REPO_ROOT}/fresh.bin`, enc(i));
+    }
+    const freshRes = await fresh.testOnlineDeferredDrained({ mode: "fresh", baseMs: Date.now() });
+    expect(freshRes.pass1TouchedBlobs).toBe(true);
+    expect(freshRes.pass1BlobsAfter).toBeGreaterThan(1);
+    expect(freshRes.pass2TouchedBlobs).toBe(true);
+    expect(freshRes.pass2BlobsAfter).toBe(1);
+    expect(freshRes.pass3TouchedBlobs).toBe(false);
+    expect(freshRes.pass3RowsRead).toBeLessThanOrEqual(2);
+
+    // 3. Batch-limited pass (maxBatches = 1 over 99 unreferenced blobs): pass 1 deletes 80 (complete = false),
+    //    pass 2 continues draining the remaining 19, and pass 3 skips scanning.
+    const limited = probe();
+    for (let i = 0; i < 100; i++) {
+      await limited.writeBytes(`${REPO_ROOT}/limited.bin`, enc(i));
+    }
+    const limitedRes = await limited.testOnlineDeferredDrained({ mode: "batch-limit", baseMs: Date.now() });
+    expect(limitedRes.pass1TouchedBlobs).toBe(true);
+    expect(limitedRes.pass1BlobsAfter).toBe(20);
+    expect(limitedRes.pass2TouchedBlobs).toBe(true);
+    expect(limitedRes.pass2BlobsAfter).toBe(1);
+    expect(limitedRes.pass3TouchedBlobs).toBe(false);
+    expect(limitedRes.pass3RowsRead).toBeLessThanOrEqual(2);
   });
 
   it("aborts onContainerStopped if Container restarts across await and skips compactNow during active fs writes", async () => {
