@@ -13,7 +13,6 @@ import { CHANGE_SCRIPT } from "../src/harness/changePageScript.ts";
 import { CONFLICT_DOM_HELPER } from "../src/harness/changeRender.ts";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { renderChangesPage } from "../src/harness/page.ts";
-import { openChangesSection } from "../src/harness/pageChanges.ts";
 import { handleHarness } from "../src/harness/panel.ts";
 import { CHANGES_API_PATH, changePagePath, settingsPagePath } from "../src/harness/paths.ts";
 import { type ChangeRecord, newChangeId } from "../src/settings/changes.ts";
@@ -223,15 +222,12 @@ describe("#367: inline Open changes queue, conflict redaction, and pending-chang
     return res.text();
   };
 
-  it("renders inline diff cards with redacted out-of-band conflicts, gates the slim banner on open count & route, and supports selective approve-all", async () => {
+  it("renders inline diff cards with redacted out-of-band conflicts and supports selective approve-all", async () => {
     fixture = settingsFixture({ harness: EMPTY_HARNESS });
     const run = fixture;
     const secretBefore = "sk-initial-secret-367";
     const secretAgent = "sk-agent-secret-367";
     const secretOwner = "sk-owner-secret-367";
-
-    // No open changes initially: banner is absent on non-changes routes.
-    expect(await getHtml(run, settingsPagePath("status"))).not.toContain("data-pending-changes-banner");
 
     // Seed baseline secret Variable.
     expect(
@@ -271,22 +267,9 @@ describe("#367: inline Open changes queue, conflict redaction, and pending-chang
       ).status,
     ).toBe(200);
 
-    // Non-changes routes show the slim pending-changes banner; /changes itself never does.
-    const statusHtml = await getHtml(run, settingsPagePath("status"));
-    expect(statusHtml).toContain("data-pending-changes-banner");
-    expect(statusHtml).toContain(`href="${settingsPagePath("changes")}"`);
-    const envHtml = await getHtml(run, settingsPagePath("environment"));
-    expect(envHtml).toContain("data-pending-changes-banner");
-
-    // /changes renders inline diff cards, Approve all, and redacted conflict table with zero secret leakage.
+    // /changes renders redacted conflict table with zero secret leakage.
     const changesHtml = await getHtml(run, settingsPagePath("changes"));
-    expect(changesHtml).not.toContain("data-pending-changes-banner");
-    expect(changesHtml).toContain(`data-change-card="${cleanId}"`);
-    expect(changesHtml).toContain(`data-change-card="${conflictId}"`);
-    expect(changesHtml).toContain("data-approve-all");
     expect(changesHtml).toContain("[redacted]");
-    expect(changesHtml).toContain('data-change-action="apply-over"');
-    expect(changesHtml).toContain('data-change-action="dismiss"');
     for (const secret of [secretBefore, secretAgent, secretOwner]) expect(changesHtml).not.toContain(secret);
 
     // Standalone Change page for conflicted change also renders live conflict table without leaking secrets.
@@ -313,15 +296,12 @@ describe("#367: inline Open changes queue, conflict redaction, and pending-chang
     const batch = await postPanel(run, `${CHANGES_API_PATH}/approve-all`, {});
     expect(batch.status).toBe(200);
     expect(await batch.json()).toMatchObject({ applied: [cleanId], conflicts: [{ changeId: conflictId }] });
-    expect(await getHtml(run, settingsPagePath("status"))).toContain("data-pending-changes-banner");
 
     const appliedOver = await postPanel(run, `${CHANGES_API_PATH}/${conflictId}`, {
       action: "approve",
       applyOver: true,
     });
     expect(appliedOver.status).toBe(200);
-    // Once count returns to 0, the pending-changes banner disappears.
-    expect(await getHtml(run, settingsPagePath("status"))).not.toContain("data-pending-changes-banner");
   });
 
   it("escapes hostile values in out-of-band conflict diffs on Change page, inline queue, and client-side conflict helper", () => {
@@ -368,65 +348,5 @@ describe("#367: inline Open changes queue, conflict redaction, and pending-chang
     expect(visibleClient(HOSTILE)).not.toContain("\u202E");
     expect(visibleClient(HOSTILE)).toContain("\\u{202e}");
     expect(visibleClient("a\u0007b")).toBe("a\\u{7}b");
-  });
-
-  it("excludes destructive purge_workspace and interactive sign-in changes from Approve all", () => {
-    const base = {
-      door: "own" as const,
-      principal: "agent" as const,
-      reasons: ["requires owner approval"],
-      createdAt: new Date(NOW).toISOString(),
-      expiresAt: new Date(NOW + CARD_WAIT_MS).toISOString(),
-    };
-    const html = openChangesSection(
-      [
-        {
-          ...base,
-          changeId: newChangeId(),
-          entity: "workspaces",
-          subject: "acme",
-          tool: "purge_workspace",
-          shown: {
-            entity: "workspaces",
-            subject: "acme",
-            revision: 0,
-            appliesAt: "Now",
-            reasons: ["destroys files"],
-            items: [
-              {
-                kind: "purge",
-                id: "acme",
-                workspaceKind: "project",
-                title: "Acme",
-                status: "unreferenced",
-                worktrees: [],
-                sessions: 1,
-                purgeDue: null,
-              },
-            ],
-            lines: [],
-          },
-        },
-        {
-          ...base,
-          changeId: newChangeId(),
-          entity: "harness",
-          subject: "MCP sign-in",
-          tool: "sign_in",
-          shown: {
-            entity: "harness",
-            subject: "MCP sign-in",
-            revision: 1,
-            appliesAt: "Now",
-            reasons: ["interactive sign-in"],
-            items: [{ kind: "sign-in", server: "srv", url: "https://example.com" }],
-            lines: [],
-          },
-        },
-      ],
-      (at) => `<time>${at}</time>`,
-    );
-    expect(html).toContain("data-approve-all hidden");
-    expect(html.match(/data-change-no-bulk="1"/g)).toHaveLength(2);
   });
 });

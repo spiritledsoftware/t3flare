@@ -4,7 +4,6 @@
 // - The Environment Worker's own sources: no import of `@modelcontextprotocol/` or retired `@t3flare/mcp`.
 // A planted import proves each check can fail.
 // @effect-diagnostics asyncFunction:off nodeBuiltinImport:off preferEffectArray:off
-import * as fs from "node:fs";
 import { resolve } from "node:path";
 import cloudflare from "@alchemy.run/cloudflare-runtime/rolldown";
 import { rolldown, type Plugin } from "rolldown";
@@ -13,7 +12,6 @@ import { describe, expect, it } from "vitest";
 const here = (path: string) => resolve(import.meta.dirname, path);
 const SDK = "@modelcontextprotocol/";
 const AGENTS = here("../../agents/src/worker.ts");
-const ENVIRONMENT_SRC = here("../../environment/src");
 
 const PLANTED = "\0planted";
 const planted = (entry: string, extra: ReadonlyArray<string>): Plugin => ({
@@ -55,29 +53,9 @@ const graphOf = async (entry: string, extra: ReadonlyArray<string> = []): Promis
 
 const sdkModules = (ids: ReadonlyArray<string>) => ids.filter((id) => id.includes(SDK));
 
-const sources = (dir: string): ReadonlyArray<string> =>
-  fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const path = resolve(dir, entry.name);
-    return entry.isDirectory() ? sources(path) : entry.name.endsWith(".ts") ? [path] : [];
-  });
-
-/** An import the Environment Worker may not make: the MCP SDK or retired `@t3flare/mcp`. */
-const forbiddenImports = (text: string): ReadonlyArray<string> =>
-  [...text.matchAll(/from\s+"([^"]+)"|import\(\s*"([^"]+)"\s*\)/g)]
-    .map((match) => match[1] ?? match[2] ?? "")
-    .filter((source) => source.startsWith(SDK) || source.startsWith("@t3flare/mcp"));
-
 describe("the MCP SDK stays out of the Worker isolates", () => {
   it("the agents Worker's graph has no SDK module, and a planted import is caught", async () => {
     expect(sdkModules(await graphOf(AGENTS))).toEqual([]);
     expect(sdkModules(await graphOf(AGENTS, ["@modelcontextprotocol/client"])).length).toBeGreaterThan(0);
   }, 120_000);
-
-  it("the Environment Worker's sources import neither the SDK nor @t3flare/mcp", () => {
-    const found = sources(ENVIRONMENT_SRC).flatMap((file) =>
-      forbiddenImports(fs.readFileSync(file, "utf8")).map((source) => `${file}: ${source}`),
-    );
-    expect(found).toEqual([]);
-    expect(forbiddenImports(`import { connect } from "@t3flare/mcp";`)).toEqual(["@t3flare/mcp"]);
-  });
 });

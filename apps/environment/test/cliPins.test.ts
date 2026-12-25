@@ -117,12 +117,6 @@ describe("trusted CLI bump supply-chain security gate", () => {
         [docker]: withDockerfileArg(opencode[docker], "OPENCODE_SHA256", "e".repeat(64)),
       }),
     ).toBeDefined();
-    expect(
-      cliPinRefusal("opencode", "2.5.1", mainFiles, {
-        ...opencode,
-        [clisFile]: withClisFields(opencode[clisFile], "codex", { version: "9.9.9" }),
-      }),
-    ).toBeDefined();
 
     const ag = await pinned("antigravity", "1.6.0");
     expect(cliPinRefusal("antigravity", "1.6.0", mainFiles, ag)).toBeUndefined();

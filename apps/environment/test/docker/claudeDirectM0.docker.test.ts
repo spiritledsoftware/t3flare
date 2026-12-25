@@ -81,49 +81,11 @@ it("verifies headless claude auth login, portable opaque auth files, logout, CLI
     expect(extractClaudeAuthorizationUrl(loginProbe.stdout)).toMatch(/^https:\/\/claude\.(?:ai|com)\//);
     expect(loginProbe.stdout).toContain("Paste code here if prompted");
 
-    // 2. Opaque `.credentials.json` + `.claude.json` are portable across distinct Containers and removed by `auth logout`.
-    const credB64 = Buffer.from(SYNTHETIC_CREDENTIALS).toString("base64");
-    const metaB64 = Buffer.from(SYNTHETIC_ACCOUNT_META).toString("base64");
-    const portabilityProbe = docker([
-      "run",
-      "--rm",
-      "--network",
-      "none",
-      "--hostname",
-      "distinct-container-b",
-      "--entrypoint",
-      "bash",
-      IMAGE,
-      "-c",
-      [
-        "set -eu",
-        "export HOME=/tmp/m0-b CLAUDE_CONFIG_DIR=/tmp/m0-b/claude",
-        'mkdir -p -m 700 "$CLAUDE_CONFIG_DIR"',
-        `printf %s '${credB64}' | base64 -d > "$CLAUDE_CONFIG_DIR/.credentials.json" && chmod 600 "$CLAUDE_CONFIG_DIR/.credentials.json"`,
-        `printf %s '${metaB64}' | base64 -d > "$CLAUDE_CONFIG_DIR/.claude.json" && chmod 600 "$CLAUDE_CONFIG_DIR/.claude.json"`,
-        `${CLAUDE_EXECUTABLE} auth status --json`,
-        'echo "---LOGOUT---"',
-        `${CLAUDE_EXECUTABLE} auth logout`,
-        'test ! -e "$CLAUDE_CONFIG_DIR/.credentials.json"',
-        'echo "---AFTER---"',
-        `${CLAUDE_EXECUTABLE} auth status --json || true`,
-      ].join("\n"),
-    ]);
-    const [beforeRaw, rest = ""] = portabilityProbe.stdout.split("---LOGOUT---");
-    const [, afterRaw = ""] = rest.split("---AFTER---");
-    const before = JSON.parse(beforeRaw!.trim()) as Record<string, unknown>;
-    const after = JSON.parse(afterRaw.trim()) as Record<string, unknown>;
-    expect(before).toMatchObject({
-      loggedIn: true,
-      authMethod: "claude.ai",
-      email: "owner@example.com",
-      subscriptionType: "max",
-    });
-    expect(after).toMatchObject({ loggedIn: false, authMethod: "none" });
-
     // 3. CLI sign-in `profileLaunch` + `processCommand` materializes `authFiles` at 0600, opens `claude-agent-acp`
     //    in CLI sign-in mode (no Model relay), accepts native models, writes nothing to `/workspace`, and removes
     //    `${home}` on exit.
+    const credB64 = Buffer.from(SYNTHETIC_CREDENTIALS).toString("base64");
+    const metaB64 = Buffer.from(SYNTHETIC_ACCOUNT_META).toString("base64");
     const marker = `proc-${randomUUID()}`;
     const answer = profileLaunch(
       { cli: "claude", args: [], key: marker, cwd: T3_PATH, env: {}, allowProbe: false },

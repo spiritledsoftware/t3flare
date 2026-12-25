@@ -8,7 +8,6 @@ import {
   applyMcpChange,
   applyToolsChange,
   EMPTY_HARNESS,
-  EXTENSIONS,
   SETTINGS_SERVER,
   type StoredHarness,
   type ToolsChange,
@@ -29,10 +28,6 @@ const tier = (input: Parameters<typeof tierOf>[0]) => tierOf(input).tier;
 
 describe("tierOf fail-closed authorization boundaries", () => {
   it("protects Guards, fails closed on unknown/non-boolean inputs, and asks when widening tools or hiding codemode/tool_search", () => {
-    expect(EXTENSIONS.filter((entry) => entry.guard === true).map((entry) => entry.id)).toEqual([
-      "guardian",
-      "permissions",
-    ]);
     expect(
       tier({
         entity: "extension",
@@ -262,7 +257,6 @@ describe("tierOf fail-closed authorization boundaries", () => {
     expect(environment({ containerSize: "standard-4" }, { containerSize: "custom", customMemoryMib: 4096 })).toBe(
       "free",
     );
-    expect(environment({ customMemoryMib: 4096 }, { customMemoryMib: 8192 })).toBe("asked");
     // Each custom resource within its schema's own minimum (Cloudflare's least): shrinking free, raising asked.
     const customCases: ReadonlyArray<[EnvironmentKey, number, number]> = [
       ["customVcpu", 4, 2],

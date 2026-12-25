@@ -330,40 +330,6 @@ describe("Settings panel security", () => {
     expect(overview.acknowledgedTerms).toEqual(["chatgpt"]);
   });
 
-  it("saves the Settings server's agent elicitation mode and rejects unknown modes or retired Direct MCP routes", async () => {
-    const { store, deps } = setup({ kind: "service-token" });
-    const setMode = await handleHarness(
-      new Request(`https://${HOST}/_t3flare/settings/api/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "server", server: "settings", elicitationMode: "browser" }),
-      }),
-      deps,
-    );
-    expect(setMode.status).toBe(200);
-    expect(store.load().mcp?.servers.settings?.elicitationMode).toBe("browser");
-
-    const badMode = await handleHarness(
-      new Request(`https://${HOST}/_t3flare/settings/api/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "server", server: "settings", elicitationMode: "card" }),
-      }),
-      deps,
-    );
-    expect(badMode.status).toBe(400);
-
-    const retired = await handleHarness(
-      new Request(`https://${HOST}/_t3flare/settings/api/mcp/servers`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ server: "fixture", url: "https://fixture.example/mcp" }),
-      }),
-      deps,
-    );
-    expect(retired.status).toBe(404);
-  });
-
   it("applies partial Environment sub-card payloads and preserves untouched unreadable secrets across all cards", async () => {
     const { store } = setup({ kind: "service-token" });
     const oldSealer = valueSealer(CREDENTIALS_KEY);

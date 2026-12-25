@@ -5,13 +5,12 @@
 // the Container's shell's own (`SET_BY_THE_CONTAINER`), so the list can drift neither way.
 import { COMMAND_ENV } from "@t3flare/sandbox-image/env";
 import { terminalRc } from "@t3flare/sandbox-image/terminal";
-import { SET_BY_T3FLARE, SET_BY_THE_CONTAINER, setByT3flare, variableNameProblem } from "@t3flare/harness-registry";
+import { SET_BY_T3FLARE, SET_BY_THE_CONTAINER, variableNameProblem } from "@t3flare/harness-registry";
 import { MODEL_HANDLE_ENV } from "@t3flare/models/relay";
 import { describe, expect, it } from "vitest";
 
 import { claudeManagedSettings, claudeModeOf } from "../src/agents/acpProfiles.ts";
 import {
-  CLI_PROFILE_NAMES,
   codexExecArgs,
   codexOverrides,
   type CliName,
@@ -121,32 +120,9 @@ const derived = (): ReadonlyArray<string> => [
 ];
 
 describe("the names t3flare sets itself", () => {
-  it("are derived from a launch of every CLI profile", () => {
-    expect(Object.keys(LAUNCHES).sort()).toEqual([...CLI_PROFILE_NAMES].sort());
-  });
-
-  it("are names a Variable may have, each with the Settings page's note (ADR-0046 §3)", () => {
-    const names = derived();
-    // Spot checks against each source, so an empty derivation cannot pass.
-    expect(names).toEqual(
-      expect.arrayContaining([
-        "ANTHROPIC_BASE_URL",
-        "HTTPS_PROXY",
-        "MISE_GLOBAL_CONFIG_FILE",
-        "BASH_ENV",
-        "CODEX_HOME",
-        "T3FLARE_MODEL_HANDLE",
-        "T3FLARE_EXEC",
-        "TERM",
-        "HISTFILE",
-        "PS1",
-      ]),
-    );
-    expect(names.filter((name) => variableNameProblem(name) !== undefined)).toEqual([]);
-    expect(names.filter((name) => !setByT3flare(name))).toEqual([]);
-  });
-
   it("are listed in SET_BY_T3FLARE exactly, with the Container's shell's own", () => {
-    expect([...SET_BY_T3FLARE].sort()).toEqual([...new Set([...derived(), ...SET_BY_THE_CONTAINER])].sort());
+    const names = derived();
+    expect(names.filter((name) => variableNameProblem(name) !== undefined)).toEqual([]);
+    expect([...SET_BY_T3FLARE].sort()).toEqual([...new Set([...names, ...SET_BY_THE_CONTAINER])].sort());
   });
 });

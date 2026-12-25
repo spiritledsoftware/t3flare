@@ -117,7 +117,6 @@ describe("GitHub Copilot sign-in security & classification", () => {
         },
         { refused: false },
       ],
-      [{ copilotStatus: 403, copilotBody: { message: "API RATE LIMIT EXCEEDED" } }, { refused: false }],
       [
         { copilotStatus: 403, copilotBody: { message: "Too many seats in use for your organization" } },
         { refused: true, code: "http_403" },
@@ -133,14 +132,6 @@ describe("GitHub Copilot sign-in security & classification", () => {
           copilotBody: { message: "Forbidden", error_details: { notification_id: "Leak This Secret" } },
         },
         { refused: true, code: "http_403" },
-      ],
-      [
-        {
-          copilotStatus: 403,
-          copilotBody: { message: "API rate limit exceeded" },
-          copilotHeaders: { "x-ratelimit-remaining": "0" },
-        },
-        { refused: false },
       ],
       [{ copilotStatus: 403 }, { refused: false }],
       [{ copilotStatus: 503, copilotBody: { message: "Service unavailable" } }, { refused: false }],

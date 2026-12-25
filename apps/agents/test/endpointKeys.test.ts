@@ -28,9 +28,9 @@ describe("the relay's endpoint keys for the sync guard", () => {
     const keys = new EndpointKeyPatterns();
     await keys.remember("short", "x".repeat(MIN_SCANNED_KEY_LENGTH - 1));
     expect(keys.values()).toEqual([]);
-    for (let n = 0; n < 100; n++) await keys.remember(`e${n}`, `${LONG}-${n}`);
-    expect(keys.values()).toHaveLength(100);
-    expect(keys.values().map((pattern) => pattern.name)).toContain("endpoint:e0");
+    await keys.remember("e0", `${LONG}-0`);
+    await keys.remember("e1", `${LONG}-1`);
+    expect(keys.values().map((pattern) => pattern.name)).toEqual(["endpoint:e0", "endpoint:e1"]);
   });
 });
 

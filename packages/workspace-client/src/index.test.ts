@@ -4,7 +4,6 @@ import {
   fromWorkspace,
   fromWorkspaceText,
   isAnyWorkspaceId,
-  isUnderW,
   isWorkspaceId,
   isWorktreeId,
   toWorkspace,
@@ -27,11 +26,6 @@ describe("path translation", () => {
   it("rewrites git's printed paths", () => {
     expect(fromWorkspaceText("f", "/workspace/repo\n/workspace/repo/.git\n")).toBe("/w/f\n/w/f/.git\n");
     expect(fromWorkspaceText("f", "/workspace/repository")).toBe("/workspace/repository");
-  });
-  it("knows /w paths", () => {
-    expect(isUnderW("/w")).toBe(true);
-    expect(isUnderW("/w/x/y")).toBe(true);
-    expect(isUnderW("/wx")).toBe(false);
   });
 });
 

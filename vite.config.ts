@@ -63,9 +63,8 @@ export default defineConfig({
           "typecheck:scripts",
           "lint:scripts",
           "test:scripts",
-          ...each("@t3flare/environment", "typecheck", "lint"),
+          ...each("@t3flare/environment", "typecheck"),
           ...each("@t3flare/infra", "typecheck", "lint", "test"),
-          ...each("@t3flare/agents", "typecheck", "lint"),
           ...each("@t3flare/mcp-worker", "typecheck", "lint", "test"),
           ...each("@t3flare/codemode-sandbox", "typecheck", "lint"),
           // check.ts never typechecked these two (plan D8), nor linted them; they have no tests.
@@ -83,11 +82,11 @@ export default defineConfig({
       },
       "check:environment": {
         command: "node -e \"console.log('check:environment passed')\"",
-        dependsOn: each("@t3flare/environment", "test:node", "test:workerd"),
+        dependsOn: each("@t3flare/environment", "lint", "test:node", "test:workerd"),
       },
       "check:agents": {
         command: "node -e \"console.log('check:agents passed')\"",
-        dependsOn: each("@t3flare/agents", "test"),
+        dependsOn: each("@t3flare/agents", "typecheck", "lint", "test:node", "test:workerd"),
       },
       // `check:all` is the exact union of the three CI check shards so local `pnpm run check`, `deploy-prod.yml`,
       // `bump.yml`, and sharded `ci.yml` runs stay in lockstep. Add new tasks to one of the three shards above.

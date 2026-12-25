@@ -22,14 +22,6 @@ const binary = (size: number) => {
 };
 
 describe("fileOps write with append", () => {
-  it("appends a binary file in 4 MiB chunks byte for byte", async () => {
-    const MiB = 1024 * 1024;
-    expect(await probe().copy("/workspace/.t3flare/repo.bundle", binary(9 * MiB + 12_345), 4 * MiB)).toEqual({
-      equal: true,
-      size: 9 * MiB + 12_345,
-    });
-  });
-
   it("appends a binary file in chunks that no storage chunk lines up with", async () => {
     expect(await probe().copy("/workspace/a/b.bin", binary(2_100_003), 700_001)).toEqual({
       equal: true,
@@ -53,24 +45,19 @@ describe("fileOps write with append", () => {
 });
 
 describe("fileOps copyIn", () => {
-  const MiB = 1024 * 1024;
-
-  it("streams #copyFrom's 4 MiB chunks into one file, byte for byte", async () => {
-    expect(await probe().copyIn("/workspace/.t3flare/repo.bundle", binary(9 * MiB + 12_345), 4 * MiB)).toEqual({
-      equal: true,
-      size: 9 * MiB + 12_345,
-    });
-  });
+  const chunk = 64 * 1024;
 
   it("copies a file of a whole number of chunks, and an empty one", async () => {
     const p = probe();
-    expect(await p.copyIn("/workspace/whole.bin", binary(2 * MiB), MiB)).toEqual({ equal: true, size: 2 * MiB });
-    expect(await p.copyIn("/workspace/empty.bin", new Uint8Array(0), MiB)).toEqual({ equal: true, size: 0 });
+    expect(await p.copyIn("/workspace/whole.bin", binary(2 * chunk), chunk)).toEqual({ equal: true, size: 2 * chunk });
+    expect(await p.copyIn("/workspace/empty.bin", new Uint8Array(0), chunk)).toEqual({ equal: true, size: 0 });
   });
 
   it("answers a chunk's error and leaves no file", async () => {
     const p = probe();
-    expect(await p.copyIn("/workspace/half.bin", binary(3 * MiB), MiB, MiB)).toEqual({ error: `no chunk at ${MiB}` });
+    expect(await p.copyIn("/workspace/half.bin", binary(3 * chunk), chunk, chunk)).toEqual({
+      error: `no chunk at ${chunk}`,
+    });
     expect(await p.exists("/workspace/half.bin")).toBe(false);
   });
 });

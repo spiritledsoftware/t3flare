@@ -7,6 +7,13 @@ import { configDefaults, defineConfig, defineProject } from "vitest/config";
 import { T3_CONNECT_DEFINES } from "./src/t3/connectPublicConfig.ts";
 
 const workerd = "test/**/*.workerd.test.ts";
+// Files that call `vi.mock(...)` need module isolation; the rest share the transformed Effect + t3code module graph.
+const isolatedNode = [
+  "test/environmentStoreCache.test.ts",
+  "test/expireHook.test.ts",
+  "test/usagePage.test.ts",
+  "test/workerRouting.test.ts",
+];
 
 export default defineConfig({
   test: {
@@ -18,7 +25,16 @@ export default defineConfig({
         test: {
           name: "node",
           include: ["test/**/*.test.ts"],
-          exclude: [...configDefaults.exclude, workerd, "test/docker/**"],
+          exclude: [...configDefaults.exclude, workerd, "test/docker/**", ...isolatedNode],
+          isolate: false,
+          testTimeout: 30_000,
+        },
+      }),
+      defineProject({
+        define: T3_CONNECT_DEFINES,
+        test: {
+          name: "node-isolated",
+          include: isolatedNode,
           testTimeout: 30_000,
         },
       }),
@@ -34,7 +50,7 @@ export default defineConfig({
             },
           }),
         ],
-        test: { name: "workerd", include: [workerd], testTimeout: 30_000 },
+        test: { name: "workerd", include: [workerd], isolate: false, fileParallelism: false, testTimeout: 30_000 },
       }),
     ],
   },

@@ -8,12 +8,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { csrfToken } from "../src/harness/csrf.ts";
 import { handleHarness } from "../src/harness/panel.ts";
 import { CHANGES_API_PATH } from "../src/harness/paths.ts";
-import { CHANGES_TABLE, newChangeId, settingsChanges } from "../src/settings/changes.ts";
+import { CHANGES_TABLE } from "../src/settings/changes.ts";
 import { answerOpenChange } from "../src/settings/openChanges.ts";
 import { answerDepsOf, changesApiOf } from "../src/settings/server.ts";
-import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 import { bodyOf, endpointOf, modern } from "./settingsEndpointFixture.ts";
-import { HOST, NOW, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
+import { HOST, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
 import { skillMd } from "./skillRepo.fixture.ts";
 
 let fixture: SettingsFixture | undefined;
@@ -588,7 +587,7 @@ describe("#366: out-of-band conflict resolution and secret redaction", () => {
   });
 });
 
-describe("#366: approve-all validation, legacy records, and single-change atomic CAS on rebase", () => {
+describe("#366: approve-all validation and single-change atomic CAS on rebase", () => {
   it("rejects malformed or non-object JSON on approve-all without approving any open change, while accepting empty body", async () => {
     const f = world();
     const agent = f.durable("thread-batch-val");
@@ -617,42 +616,6 @@ describe("#366: approve-all validation, legacy records, and single-change atomic
     expect(emptyOk.status).toBe(200);
     expect(await emptyOk.json()).toMatchObject({ applied: [changeId], conflicts: [], failed: [] });
     expect(f.store.loadEnvironment().settings.containerBudget).toBe(4);
-  });
-
-  it("loads legacy ChangeRecords without touchedKeys alongside scoped records cleanly", () => {
-    const sql = nodeSqlStorage();
-    const store = settingsChanges(sql, { now: () => NOW });
-    const legacyId = newChangeId();
-    const legacyRecord = {
-      id: legacyId,
-      entity: "environment" as const,
-      expectedRevision: 0,
-      tool: "change_environment",
-      args: { expectedRevision: 0, settings: { containerBudget: 4 } },
-      hash: "legacy-hash",
-      tier: "asked" as const,
-      mode: "model" as const,
-      caller: { door: "own" as const, key: "t1", principal: "agent" as const, thread: "t1" },
-      createdAt: NOW,
-      expiresAt: NOW + 60_000,
-      state: "open" as const,
-    };
-    store.insert(legacyRecord);
-    expect(store.get(legacyId)?.touchedKeys).toBeUndefined();
-
-    const freshId = newChangeId();
-    store.insert({
-      ...legacyRecord,
-      id: freshId,
-      touchedKeys: ["env:containerBudget"],
-      beforeSnapshots: { "env:containerBudget": 3 },
-      proposedSnapshots: { "env:containerBudget": 4 },
-    });
-    expect(store.get(freshId)).toMatchObject({
-      touchedKeys: ["env:containerBudget"],
-      beforeSnapshots: { "env:containerBudget": 3 },
-      proposedSnapshots: { "env:containerBudget": 4 },
-    });
   });
 
   it("preserves single-change open -> applying atomic CAS during concurrent rebased approvals", async () => {

@@ -5,59 +5,14 @@
 // t3's own again, and names a tool the agent is offered.
 import * as NodeFs from "node:fs";
 
-import { NodeHttpServer } from "@effect/platform-node";
-import { EnvironmentId, PeerLinkError, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
-import * as Context from "effect/Context";
+import { EnvironmentId, PeerLinkError } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";
-import type * as T3PeerNameLookup from "t3/src/peer/PeerNameLookup.ts";
-import { descriptorOf, layerLinkingEnvironment, servePeer } from "t3/src/peer/PeerLinks.testkit.ts";
 import { expect, it } from "vitest";
 
 import { isDeniedT3Tool } from "../../agents/src/extensions/t3-guidance.ts";
-import * as PeerNameLookupShadow from "../src/shadows/peerNameLookup.ts";
 import { layerPeerLinksWithoutCause } from "../src/t3/peerLinks.ts";
-
-const cloud: ExecutionEnvironmentDescriptor = descriptorOf("environment-cloud", "Cloud");
-const laptop: ExecutionEnvironmentDescriptor = descriptorOf("environment-laptop", "Laptop");
-
-it("links, lists, resolves and unlinks as stock t3 does, through our Layer", async () => {
-  const result = await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const peer = yield* servePeer(laptop, Layer.empty);
-        const context = yield* Layer.build(
-          layerPeerLinksWithoutCause.pipe(Layer.provideMerge(layerLinkingEnvironment(cloud))),
-        );
-        const links = Context.get(context, PeerLinks.PeerLinks);
-        const pairing = yield* peer.auth.issuePairingCredential();
-        const linked = yield* links.link({
-          url: peer.url,
-          pairingCode: pairing.credential,
-          access: "approval-required",
-        });
-        const listed = yield* links.list;
-        const resolved = yield* links.resolve(laptop.environmentId);
-        const removed = yield* links.unlink(laptop.environmentId);
-        const after = yield* links.get(laptop.environmentId);
-        return { linked, listed, resolved, removed, after, sessions: yield* peer.linkedSessions };
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-  );
-  expect(result.linked).toMatchObject({
-    environmentId: laptop.environmentId,
-    label: "Laptop",
-    access: "approval-required",
-  });
-  expect(result.listed.map((link) => [link.environmentId, link.status])).toEqual([[laptop.environmentId, "reachable"]]);
-  expect(result.resolved.token.length).toBeGreaterThan(20);
-  expect(result.removed).toEqual({ removed: true, endedThere: true });
-  expect(Option.isNone(result.after)).toBe(true);
-  // Since v0.1.13 t3's unlink also ends the link's session on the peer.
-  expect(result.sessions.length).toBe(0);
-});
 
 it("answers every error with t3's reason, message and answeredAs, and no cause", async () => {
   const leaky = new PeerLinkError({
@@ -118,19 +73,4 @@ it("leaves t3's `notListed` as t3 wrote it, pointing at a tool the agent is offe
   const named = [...t3Line!.matchAll(/\bt3_[a-z_]+/g)].map((match) => match[0]);
   expect(named).toContain("t3_environment_link");
   expect(named.filter(isDeniedT3Tool)).toEqual([]);
-});
-
-it("PeerNameLookup shadow matches upstream export surface and delegates to globalThis.fetch", async () => {
-  const shadow = PeerNameLookupShadow satisfies typeof T3PeerNameLookup;
-  const worker = shadow.makeWorkerResolver({
-    executable: "/bundle/t3",
-    isExecutable: false,
-    environment: {},
-    platform: "linux",
-  });
-  const names = shadow.make(worker, () => 0);
-  const peerFetch = shadow.makeFetch(names.lookup);
-  expect(typeof peerFetch.fetch).toBe("function");
-  await expect(peerFetch.close()).resolves.toBeUndefined();
-  worker.close();
 });

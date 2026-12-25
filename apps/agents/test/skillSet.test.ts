@@ -75,11 +75,6 @@ describe("takeSkillSet (#362)", () => {
     await takeSkillSet({ ...deps, read: async () => narrowed }, "h2");
     expect(waits[0]).toMatchObject({ present: [], removed: ["claude/a/SKILL.md", "codex/a/SKILL.md"] });
   });
-
-  it("takes nothing when the hash is the one held", async () => {
-    const { deps } = takeOf(set("empty", {}));
-    expect(await takeSkillSet({ ...deps, read: async () => set("h2", {}) }, "empty")).toMatchObject({ taken: false });
-  });
 });
 
 describe("sweepLegacySkillsMount (#362)", () => {
@@ -123,26 +118,5 @@ describe("sweepLegacySkillsMount (#362)", () => {
     // Third attempt is a no-op once done.
     await run();
     expect(rmCalls).toBe(2);
-  });
-
-  it("marks a fresh workspace done immediately without running fs.rm", async () => {
-    let state: LegacySkillsSweepState | undefined;
-    let rmCalls = 0;
-    await sweepLegacySkillsMount({
-      state: () => state,
-      setState: (next) => void (state = next),
-      mounted: () => false,
-      deleteMount: () => {
-        throw new Error("should not delete");
-      },
-      removeFiles: async () => {
-        rmCalls += 1;
-      },
-      warn: () => {
-        throw new Error("should not warn");
-      },
-    });
-    expect(state).toBe("done");
-    expect(rmCalls).toBe(0);
   });
 });

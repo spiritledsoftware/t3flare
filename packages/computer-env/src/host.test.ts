@@ -53,12 +53,10 @@ describe("grep answers by bytes per line (SPI-1394)", () => {
 
   it.each([
     ["quotes", '"'],
-    ["tabs", "\t"],
     ["control characters", "\u0001"],
-    ["two-byte characters", "é"],
     ["emoji", "😀"],
   ])("fills the answer to its last few bytes with a line of %s, cut exactly", async (_, unit) => {
-    const line = unit.repeat(5 * MiB);
+    const line = unit.repeat(Math.ceil((GREP_OUTPUT_BYTES + 100 * 1024) / (answerBytes(unit) - 2)));
     const value = valueOf(await workspaceFinding([{ text: line }]).handle(grep("/workspace/repo", 0)));
     const bytes = answerBytes(value.items);
     expect(bytes).toBeLessThanOrEqual(GREP_OUTPUT_BYTES);

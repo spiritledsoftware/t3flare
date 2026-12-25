@@ -209,3 +209,15 @@ compaction test (`vfsCompact.workerd.test.ts`) to time out at 30 s on 4-vCPU CI 
 already finishes well ahead of the critical path (`@t3flare/environment#test:node`). `check:all` keeps the `test:node` /
 `test:workerd` split for `@t3flare/environment` only (12 Vitest runs in total) and returns `@t3flare/agents` to its
 single `test` task.
+
+## Refinement (2026-12-25): disable test isolation and restore `@t3flare/agents` split
+
+`@t3flare/environment` and `@t3flare/agents` now run their pure Node test suites with `isolate: false` (isolating only
+the four `@t3flare/environment` files that call `vi.mock` into a dedicated `node-isolated` project), eliminating
+repeated per-file `effect` + `t3code` module graph re-imports (~74% of `@t3flare/environment#test:node` CI time).
+Both `workerd` projects also set `isolate: false`, `fileParallelism: false`, and `--maxWorkers=1` so each package boots
+a single Miniflare isolate once instead of spawning competing per-file SQLite isolates (eliminating the 30 s cold-boot
+timeout flake in `vfsCompact.workerd.test.ts` and cutting per-file isolate startup). With multi-MiB workerd SQLite test
+payloads trimmed (`vfsCompact.workerd.test.ts`, `workspaceFiles.workerd.test.ts`) and `webFetchMemory.workerd.test.ts`
+removed, `check:agents` restores its `test:node` / `test:workerd` split so workerd tests overlap cleanly with
+Node/Docker tests.

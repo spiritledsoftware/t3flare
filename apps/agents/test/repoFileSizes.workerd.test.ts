@@ -14,19 +14,19 @@ describe("repoFileSizes", () => {
     const p = probe();
     expect(await p.sizes("/workspace/repo")).toEqual({ largest: 0, worktreeBytes: 0 });
     await p.write("/workspace/repo/a.txt", 10);
-    await p.write("/workspace/repo/src/deep/b.bin", 700_000);
-    await p.write("/workspace/repo/.git/objects/ab/cdef", 1_200_000);
+    await p.write("/workspace/repo/src/deep/b.bin", 70);
+    await p.write("/workspace/repo/.git/objects/ab/cdef", 120);
     await p.write("/workspace/repo/.github/x.yml", 5);
-    await p.write("/workspace/outside.bin", 5_000_000);
-    expect(await p.sizes("/workspace/repo")).toEqual({ largest: 1_200_000, worktreeBytes: 700_015 });
+    await p.write("/workspace/outside.bin", 500);
+    expect(await p.sizes("/workspace/repo")).toEqual({ largest: 120, worktreeBytes: 85 });
     await p.remove("/workspace/repo/.git/objects/ab/cdef");
-    expect(await p.sizes("/workspace/repo")).toEqual({ largest: 700_000, worktreeBytes: 700_015 });
+    expect(await p.sizes("/workspace/repo")).toEqual({ largest: 70, worktreeBytes: 85 });
     expect(await p.sizes("/workspace/missing")).toEqual({ largest: 0, worktreeBytes: 0 });
   });
 
   it("does not follow a symlink, and counts a directory as nothing", async () => {
     const p = probe();
-    await p.write("/workspace/outside/huge.bin", 3_000_000);
+    await p.write("/workspace/outside/huge.bin", 300);
     await p.symlink("/workspace/outside", "/workspace/repo/linked-dir");
     await p.symlink("/workspace/outside/huge.bin", "/workspace/repo/linked-file");
     await p.write("/workspace/repo/small.txt", 3);

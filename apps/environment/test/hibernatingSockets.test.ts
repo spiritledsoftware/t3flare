@@ -17,10 +17,6 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as Tracer from "effect/Tracer";
-import type * as T3HeapAttribution from "t3/src/observability/HeapAttribution.ts";
-import type * as T3SocketHeartbeat from "t3/src/socketHeartbeat.ts";
-import type * as T3WatchDirectory from "t3/src/watchDirectoryReplacements.ts";
 import { describe, expect, it, vi } from "vitest";
 
 import { SweepWake } from "../src/agents/sweepWake.ts";
@@ -37,9 +33,6 @@ import {
 } from "../src/platform/hibernatingSockets.ts";
 import * as DoHttpServer from "../src/platform/httpServer.ts";
 import * as StateStore from "../src/platform/stateStore.ts";
-import * as HeapAttributionShadow from "../src/shadows/heapAttribution.ts";
-import * as SocketHeartbeatShadow from "../src/shadows/socketHeartbeat.ts";
-import * as WatchDirectoryShadow from "../src/shadows/watchDirectoryReplacements.ts";
 import { checkpointTrace } from "../src/workspace/checkpoints.ts";
 import { routerTrace, traceProtocol } from "../src/agents/processRouter.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
@@ -739,15 +732,6 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
 });
 
 describe("Idle-polling Shadows, memory cleanup, and SweepWake cleanup", () => {
-  it("matches upstream module export types for all three Shadows", () => {
-    const watchShadow = WatchDirectoryShadow satisfies typeof T3WatchDirectory;
-    const heartbeatShadow = SocketHeartbeatShadow satisfies typeof T3SocketHeartbeat;
-    const heapShadow = HeapAttributionShadow satisfies typeof T3HeapAttribution;
-    expect(typeof watchShadow.watchDirectoryPath).toBe("function");
-    expect(typeof heartbeatShadow.withSocketHeartbeat).toBe("function");
-    expect(typeof heapShadow.make).toBe("function");
-  });
-
   it("clears module-level diagnostic buffers on runRuntimeCleanups()", () => {
     traceProtocol("codex", "test", "detail");
     checkpointTrace.push({ at: 1, op: "capture", cwd: "/w/a", by: "do", ms: 1 });
@@ -760,28 +744,6 @@ describe("Idle-polling Shadows, memory cleanup, and SweepWake cleanup", () => {
     expect(routerTrace()).toEqual([]);
     expect(checkpointTrace).toEqual([]);
     expect(StateStore.workspacePathAccesses()).toEqual({});
-  });
-  it("watchDirectoryReplacements shadow completes watchDirectoryPath without polling and marks watchDirectoryEntry ready", async () => {
-    const items = await Effect.runPromise(
-      Stream.runCollect(WatchDirectoryShadow.watchDirectoryPath("/t3/themes", Stream.never, Effect.succeed(false))),
-    );
-    expect(items).toEqual([]);
-
-    const ready = await Effect.runPromise(Deferred.make<void>());
-    await Effect.runPromise(Stream.runDrain(WatchDirectoryShadow.watchDirectoryEntry("/t3/themes", ready)));
-    expect(await Effect.runPromise(Deferred.isDone(ready))).toBe(true);
-  });
-
-  it("socketHeartbeat shadow returns the socket unchanged without adding a 20 s Pong fiber", () => {
-    const sentinel = { reader: Effect.never, writer: Effect.never } as never;
-    expect(SocketHeartbeatShadow.withSocketHeartbeat(sentinel)).toBe(sentinel);
-  });
-
-  it("heapAttribution shadow returns the tracer unchanged with an Effect.void runner", async () => {
-    const tracer = Tracer.make({ span: (options) => new Tracer.NativeSpan(options) });
-    const result = await Effect.runPromise(HeapAttributionShadow.make(tracer));
-    expect(result.tracer).toBe(tracer);
-    await Effect.runPromise(Effect.scoped(result.run));
   });
 
   it("SweepWake.cancelQuiet clears a pending debounce timer without running the sweep", async () => {

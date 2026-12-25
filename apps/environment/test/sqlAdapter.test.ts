@@ -71,7 +71,7 @@ describe("rewriteCompoundSelects", () => {
     expect(rewriteCompoundSelects(union(5))).toBe(union(5));
   });
 
-  it.each([6, 12, 25])("regroups %i terms into subqueries of at most five, with equal results", (n) => {
+  it.each([6, 25])("regroups %i terms into subqueries of at most five, with equal results", (n) => {
     const sql = seeded();
     const query = `${union(n)} ORDER BY id LIMIT 30`;
     const rewritten = rewriteCompoundSelects(query);

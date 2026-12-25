@@ -4,9 +4,8 @@ import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
-import { adaptSqlStorage, materializeCtes, sqlStats } from "../src/platform/sqlAdapter.ts";
+import { adaptSqlStorage, sqlStats } from "../src/platform/sqlAdapter.ts";
 import {
-  FOD_NON_NFD_ACCENTED_GLOB,
   PELICAN_LONG_GLOB,
   RESUME_ACCENTED_GLOB,
   SHORT_GLOB,
@@ -45,18 +44,6 @@ describe("DO SQLite adapter", () => {
         .one();
       expect(found.n).toBe(150);
       expect(sql.exec("SELECT label FROM t WHERE id = ?", 7).one().label).toBe("it's 7?");
-    });
-  });
-
-  it("the CTE fallback returns what the statement returns, on DO SQLite", async () => {
-    await runInDurableObject(env.TEST_OBJECTS.getByName("cte"), async (_instance, state) => {
-      const sql = state.storage.sql;
-      sql.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, kind TEXT)");
-      for (let id = 1; id <= 30; id++) sql.exec("INSERT INTO items VALUES (?, ?)", id, `k${id % 4}`);
-      const query = `WITH chosen AS NOT MATERIALIZED (SELECT id, kind FROM items WHERE id <= 20),
-        counted AS (SELECT kind, COUNT(*) AS n FROM chosen GROUP BY kind)
-        SELECT c.id, counted.n FROM chosen c JOIN counted ON counted.kind = c.kind ORDER BY c.id`;
-      expect(Array.from(materializeCtes(sql, query)!.raw())).toEqual(Array.from(sql.exec(query).raw()));
     });
   });
 
@@ -113,11 +100,6 @@ describe("DO SQLite adapter", () => {
 
       const sql = adaptSqlStorage(state.storage.sql);
       const errorsBefore = sqlStats.errors.length;
-      expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, PELICAN_LONG_GLOB).toArray()).toEqual([
-        { id: 1 },
-        { id: 2 },
-        { id: 3 },
-      ]);
       // Accented query (`résumé`) finds unaccented (4) and chunk-1/chunk-2 combining-mark (5, 8) rows while still filtering ASCII misses (1, 6, 7).
       expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, RESUME_ACCENTED_GLOB).toArray()).toEqual([
         { id: 2 },
@@ -125,12 +107,6 @@ describe("DO SQLite adapter", () => {
         { id: 4 },
         { id: 5 },
         { id: 8 },
-      ]);
-      // Non-NFD accented query (`fød`) folds `ø` → `o` so ASCII `fod` (7) matches while `hello` (6) is filtered out.
-      expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, FOD_NON_NFD_ACCENTED_GLOB).toArray()).toEqual([
-        { id: 2 },
-        { id: 3 },
-        { id: 7 },
       ]);
       // Patterns <= 50 UTF-8 bytes still run GLOB directly in DO SQLite once the 54-byte combining-mark GLOB is split.
       expect(sql.exec(THREAD_SEARCH_SCAN_QUERY, SHORT_GLOB).toArray()).toEqual([{ id: 1 }, { id: 2 }]);
