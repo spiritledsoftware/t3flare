@@ -285,6 +285,7 @@ export class VfsProbe extends DurableObject {
     readonly containerRunning?: () => boolean;
     readonly now?: () => number;
     readonly sweepTempFiles?: () => Promise<void>;
+    readonly maxBatches?: number;
   }): VfsCompactor {
     return new VfsCompactor({
       sql: options.sql ?? this.ctx.storage.sql,
@@ -299,6 +300,7 @@ export class VfsProbe extends DurableObject {
       persistScopeRevisions: () => undefined,
       sweepTempFiles: options.sweepTempFiles ?? (() => Promise.resolve()),
       ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.maxBatches === undefined ? {} : { maxBatches: options.maxBatches }),
     });
   }
 
@@ -314,6 +316,67 @@ export class VfsProbe extends DurableObject {
     return {
       rowsRead: metered.read(),
       touchedBlobs: metered.queries().some((q) => q.includes("vfs_blobs") || q.includes("vfs_manifests")),
+    };
+  }
+
+  /**
+   * Verifies deferred-aware `drained` scheduling for `maybeCompactOnline()`:
+   * - `"aged"`: all unreferenced blobs/manifests are past `ONLINE_BLOB_GRACE_MS` at `t0` -> pass 1 drains and
+   *   pass 2 at `t0 + 5m` skips scanning `vfs_blobs`/`vfs_manifests` (`rowsRead <= 2`).
+   * - `"fresh"`: unreferenced blobs are younger than `ONLINE_BLOB_GRACE_MS` at `t0` -> pass 1 defers (`drained = false`),
+   *   pass 2 at `t0 + 5m` reclaims them and drains, and pass 3 at `t0 + 10m` skips scanning.
+   * - `"batch-limit"`: aged unreferenced blobs exceed `maxBatches * COMPACT_BATCH_SIZE` -> pass 1 stops incomplete
+   *   (`complete = false`), pass 2 at `t0 + 5m` continues draining the remainder, and pass 3 at `t0 + 10m` skips.
+   */
+  async testOnlineDeferredDrained(input: {
+    readonly mode: "aged" | "fresh" | "batch-limit";
+    readonly baseMs: number;
+  }): Promise<{
+    readonly pass1RowsRead: number;
+    readonly pass1TouchedBlobs: boolean;
+    readonly pass1BlobsAfter: number;
+    readonly pass2RowsRead: number;
+    readonly pass2TouchedBlobs: boolean;
+    readonly pass2BlobsAfter: number;
+    readonly pass3RowsRead: number;
+    readonly pass3TouchedBlobs: boolean;
+  }> {
+    await this.#workspace.ready();
+    const graceMs = 5 * 60_000;
+    let clock = input.mode === "fresh" ? input.baseMs : input.baseMs + graceMs + 1_000;
+    const metered = this.#meterSql();
+    const compactor = this.#makeCompactor({
+      sql: metered.proxy,
+      containerRunning: () => true,
+      now: () => clock,
+      ...(input.mode === "batch-limit" ? { maxBatches: 1 } : {}),
+    });
+
+    const runPass = () => {
+      metered.reset();
+      compactor.maybeCompactOnline();
+      return {
+        rowsRead: metered.read(),
+        touchedBlobs: metered.queries().some((q) => q.includes("vfs_blobs") || q.includes("vfs_manifests")),
+        blobsAfter: this.vfsCounts().blobs,
+      };
+    };
+
+    const p1 = runPass();
+    clock += graceMs;
+    const p2 = runPass();
+    clock += graceMs;
+    const p3 = runPass();
+
+    return {
+      pass1RowsRead: p1.rowsRead,
+      pass1TouchedBlobs: p1.touchedBlobs,
+      pass1BlobsAfter: p1.blobsAfter,
+      pass2RowsRead: p2.rowsRead,
+      pass2TouchedBlobs: p2.touchedBlobs,
+      pass2BlobsAfter: p2.blobsAfter,
+      pass3RowsRead: p3.rowsRead,
+      pass3TouchedBlobs: p3.touchedBlobs,
     };
   }
 

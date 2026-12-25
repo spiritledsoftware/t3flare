@@ -77,6 +77,8 @@ export interface VfsCompactOptions {
   readonly keepRepoAfterRev?: number | undefined;
   /** Called immediately before pruning `vfs_changes` so scope revision watermarks are persisted first. */
   readonly beforePruneChanges?: () => void;
+  /** Optional override for `MAX_COMPACT_BATCHES` (for tests). */
+  readonly maxBatches?: number;
 }
 
 export interface VfsCompactResult {
@@ -89,6 +91,8 @@ export interface VfsCompactResult {
   readonly sizeAfter: number;
   /** True when all tables were swept to completion; false if `MAX_COMPACT_BATCHES` stopped a sweep early. */
   readonly complete: boolean;
+  /** True when at least one unreferenced blob or manifest was skipped solely because `last_seen > cutoff`. */
+  readonly deferred: boolean;
 }
 
 const asBytes = (value: ArrayBuffer | Uint8Array): Uint8Array =>
@@ -110,6 +114,7 @@ export const skippedCompactResult = (
   sizeBefore: size,
   sizeAfter: size,
   complete: reason !== "sync-active",
+  deferred: false,
 });
 
 /**
@@ -160,15 +165,17 @@ const sweepByHash = (
     readonly refCheck: string;
     readonly deleteTables: ReadonlyArray<"vfs_blob_bytes" | "vfs_blobs" | "vfs_manifests">;
     readonly cutoff: number | null;
+    readonly maxBatches: number;
   },
-): { readonly deleted: number; readonly bytes: number; readonly complete: boolean } => {
+): { readonly deleted: number; readonly bytes: number; readonly complete: boolean; readonly deferred: boolean } => {
   const { sql, transactionSync } = deps;
   let deleted = 0;
   let bytes = 0;
   let complete = true;
+  let deferred = false;
   let cursor: Uint8Array | null = null;
 
-  for (let batch = 0; batch < MAX_COMPACT_BATCHES; batch++) {
+  for (let batch = 0; batch < spec.maxBatches; batch++) {
     const step = transactionSync(() => {
       const clauses: Array<string> = [];
       const bindings: Array<unknown> = [];
@@ -176,16 +183,12 @@ const sweepByHash = (
         clauses.push("t.hash > ?");
         bindings.push(cursor);
       }
-      if (spec.cutoff !== null) {
-        clauses.push("t.last_seen <= ?");
-        bindings.push(spec.cutoff);
-      }
       clauses.push(`NOT EXISTS (${spec.refCheck})`);
       bindings.push(COMPACT_BATCH_SIZE);
 
       const rows = sql
-        .exec<{ hash: ArrayBuffer; size: number }>(
-          `SELECT t.hash AS hash, t.size AS size
+        .exec<{ hash: ArrayBuffer; size: number; last_seen: number }>(
+          `SELECT t.hash AS hash, t.size AS size, t.last_seen AS last_seen
              FROM ${spec.table} t
             WHERE ${clauses.join(" AND ")}
             ORDER BY t.hash
@@ -193,26 +196,45 @@ const sweepByHash = (
           ...bindings,
         )
         .toArray();
-      if (rows.length === 0) return { count: 0, bytes: 0, next: null as Uint8Array | null };
-
-      const hashes = rows.map((row) => asBytes(row.hash));
-      const placeholders = hashes.map(() => "?").join(", ");
-      for (const target of spec.deleteTables) {
-        sql.exec(`DELETE FROM ${target} WHERE hash IN (${placeholders})`, ...hashes);
+      if (rows.length === 0) {
+        return { scanned: 0, deleted: 0, bytes: 0, deferred: false, next: null as Uint8Array | null };
       }
+
+      const matureHashes: Array<Uint8Array> = [];
       let batchBytes = 0;
-      for (const row of rows) batchBytes += row.size;
-      return { count: rows.length, bytes: batchBytes, next: hashes.at(-1) ?? null };
+      let batchDeferred = false;
+      for (const row of rows) {
+        if (spec.cutoff === null || row.last_seen <= spec.cutoff) {
+          matureHashes.push(asBytes(row.hash));
+          batchBytes += row.size;
+        } else {
+          batchDeferred = true;
+        }
+      }
+      if (matureHashes.length > 0) {
+        const placeholders = matureHashes.map(() => "?").join(", ");
+        for (const target of spec.deleteTables) {
+          sql.exec(`DELETE FROM ${target} WHERE hash IN (${placeholders})`, ...matureHashes);
+        }
+      }
+      return {
+        scanned: rows.length,
+        deleted: matureHashes.length,
+        bytes: batchBytes,
+        deferred: batchDeferred,
+        next: asBytes(rows.at(-1)!.hash),
+      };
     });
 
-    deleted += step.count;
+    deleted += step.deleted;
     bytes += step.bytes;
-    if (step.count < COMPACT_BATCH_SIZE) break;
+    if (step.deferred) deferred = true;
+    if (step.scanned < COMPACT_BATCH_SIZE) break;
     cursor = step.next;
-    if (batch === MAX_COMPACT_BATCHES - 1) complete = false;
+    if (batch === spec.maxBatches - 1) complete = false;
   }
 
-  return { deleted, bytes, complete };
+  return { deleted, bytes, complete, deferred };
 };
 
 /**
@@ -310,6 +332,7 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
 
   const minBlobAgeMs = Math.max(0, options.minBlobAgeMs ?? 0);
   const cutoff = minBlobAgeMs > 0 ? now - minBlobAgeMs : null;
+  const maxBatches = Math.max(1, options.maxBatches ?? MAX_COMPACT_BATCHES);
 
   // 1. Keyset-paginated sweep of unreferenced `vfs_blobs` + `vfs_blob_bytes`.
   const blobs = sweepByHash(deps, {
@@ -317,6 +340,7 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
     refCheck: "SELECT 1 FROM vfs_chunks c WHERE c.hash = t.hash",
     deleteTables: ["vfs_blob_bytes", "vfs_blobs"],
     cutoff,
+    maxBatches,
   });
 
   // 2. Keyset-paginated sweep of unreferenced `vfs_manifests`.
@@ -327,8 +351,9 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
           refCheck: "SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = t.hash",
           deleteTables: ["vfs_manifests"],
           cutoff,
+          maxBatches,
         })
-      : { deleted: 0, bytes: 0, complete: true };
+      : { deleted: 0, bytes: 0, complete: true, deferred: false };
 
   // 3. Prune obsolete `vfs_changes` delete tombstones.
   const changesDeleted = pruneChanges(deps, options);
@@ -341,6 +366,7 @@ export const compactVfs = (deps: VfsCompactDeps, options: VfsCompactOptions): Vf
     sizeBefore,
     sizeAfter: sql.databaseSize,
     complete: blobs.complete && manifests.complete,
+    deferred: blobs.deferred || manifests.deferred,
   };
 };
 
@@ -351,8 +377,9 @@ interface CompactedBaseline {
 
 interface OnlineBaseline extends CompactedBaseline {
   /**
-   * True once a complete online pass ran at `rev` after every blob created at or before `rev` aged past
-   * `ONLINE_BLOB_GRACE_MS` (or ran with zero grace), so no further online scan is needed while `rev` stays unchanged.
+   * True once a complete online pass ran at `rev` with no unreferenced blobs or manifests deferred by
+   * `ONLINE_BLOB_GRACE_MS` (or ran with zero grace, or after the grace window elapsed at unchanged `rev`),
+   * so no further online scan is needed while `rev` stays unchanged.
    */
   readonly drained: boolean;
 }
@@ -385,6 +412,8 @@ export interface VfsCompactorDeps {
   readonly sweepTempFiles: () => Promise<void>;
   readonly now?: () => number;
   readonly log?: (event: Record<string, unknown>) => void;
+  /** Optional override for `MAX_COMPACT_BATCHES` (for tests). */
+  readonly maxBatches?: number;
 }
 
 /**
@@ -491,6 +520,7 @@ export class VfsCompactor {
         minBlobAgeMs,
         keepRepoAfterRev: this.#deps.lastCaptureRev(),
         beforePruneChanges: this.#deps.persistScopeRevisions,
+        ...(this.#deps.maxBatches === undefined ? {} : { maxBatches: this.#deps.maxBatches }),
       },
     );
     if (result.skipped === undefined) {
@@ -502,6 +532,7 @@ export class VfsCompactor {
       if (result.complete) {
         const drained =
           minBlobAgeMs === 0 ||
+          !result.deferred ||
           (prevOnline !== undefined && prevOnline.rev === rev && now - prevCompactedAt >= ONLINE_BLOB_GRACE_MS);
         this.#onlineBaseline = { rev, size: result.sizeAfter, drained };
         if (minBlobAgeMs === 0) {
