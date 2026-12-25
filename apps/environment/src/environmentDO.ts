@@ -21,7 +21,6 @@ import {
   parkAfterMsOf,
   REMOTE_RETRY_MINUTES,
   SAFE_MODE_AFTER_FAILURES,
-  resolveEnvironment,
   type ResolvedEnvironment,
   resolveHarness,
   ENVIRONMENT_SETTINGS,
@@ -58,7 +57,7 @@ import { resetLocks } from "./shims/proper-lockfile.ts";
 import { readSecretText } from "./platform/secretStore.ts";
 import type { AccessCaller } from "./access.ts";
 import { openVariables } from "./harness/variableSeal.ts";
-import { auditWorkspace, harnessStore } from "./harness/store.ts";
+import { auditWorkspace, harnessStore, resolveEnvironmentCached } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
 import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
@@ -1331,7 +1330,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     if (unreadable.length > 0) console.warn(JSON.stringify({ t3flare: "variables-unreadable", names: unreadable }));
     const cliOverrides = this.#cliOverridesStore().builderOverrides();
     return {
-      ...resolveEnvironment(stored),
+      ...resolveEnvironmentCached(this.ctx.storage.kv),
       variables,
       ...(cliOverrides.length === 0 ? {} : { cliOverrides }),
     };
@@ -1672,7 +1671,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /** The Environment settings as stored now (SPI-1366): the Sleep and wake settings read at each use. */
   #environmentNow(): ResolvedEnvironment {
-    return resolveEnvironment(harnessStore(this.ctx.storage.kv).loadEnvironment());
+    return resolveEnvironmentCached(this.ctx.storage.kv);
   }
 
   /**
@@ -1680,21 +1679,24 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    * (`resolveEnvironment`), and the ports it lost are named once in a log line.
    */
   #previewPortsNow(): ReadonlyArray<number> {
+    const resolved = this.#environmentNow();
     const stored = harnessStore(this.ctx.storage.kv).loadEnvironment().settings.previewPorts;
-    const { schema } = ENVIRONMENT_SETTINGS.previewPorts;
-    const { ports, dropped } = fitPorts(stored, schema.maxCount, schema.reserved);
-    const key = JSON.stringify(stored ?? null);
-    if (dropped.length > 0 && this.#previewPortsLogged !== key) {
-      this.#previewPortsLogged = key;
-      console.warn(JSON.stringify({ t3flare: "preview-ports-dropped", dropped, kept: ports }));
+    if (stored !== undefined) {
+      const { schema } = ENVIRONMENT_SETTINGS.previewPorts;
+      const { ports, dropped } = fitPorts(stored, schema.maxCount, schema.reserved);
+      const key = JSON.stringify(stored);
+      if (dropped.length > 0 && this.#previewPortsLogged !== key) {
+        this.#previewPortsLogged = key;
+        console.warn(JSON.stringify({ t3flare: "preview-ports-dropped", dropped, kept: ports }));
+      }
     }
-    return this.#environmentNow().previewPorts;
+    return resolved.previewPorts;
   }
 
   /** The idle delay: a test's or the acceptance stage's `T3FLARE_IDLE_AFTER_MS`, else the setting (SPI-1366). */
-  #idleAfterMs(): number {
+  #idleAfterMs(settings?: ResolvedEnvironment): number {
     const value = Number(this.env.T3FLARE_IDLE_AFTER_MS);
-    return Number.isFinite(value) && value > 0 ? value : this.#environmentNow().idleAfterSeconds * 1000;
+    return Number.isFinite(value) && value > 0 ? value : (settings ?? this.#environmentNow()).idleAfterSeconds * 1000;
   }
 
   #startIdleChecks() {
@@ -1924,7 +1926,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     const verdict = Idle.idleVerdict(
       this.ctx.storage.sql,
       now,
-      options.force ? 0 : this.#idleAfterMs(),
+      options.force ? 0 : this.#idleAfterMs(settings),
       settings.prWatchWakeMinutes * 60_000,
     );
     if (!verdict.reset) {
