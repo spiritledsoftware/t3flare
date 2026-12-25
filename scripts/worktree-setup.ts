@@ -16,7 +16,7 @@ import { worktreeSetup } from "./lib/worktreeSetup.ts";
 const PREFIX = "t3code setup:";
 const root = path.resolve(import.meta.dirname, "..");
 const result = worktreeSetup(root);
-if (result.kind === "repaired") console.log(`${PREFIX} ${result.message}`);
+if (result.kind === "repaired" || result.kind === "populated") console.log(`${PREFIX} ${result.message}`);
 if (result.kind === "uninitialised") console.error(`${PREFIX} ${result.message}`);
 if (result.kind === "failed") {
   console.error(`${PREFIX} ${result.message}`);
