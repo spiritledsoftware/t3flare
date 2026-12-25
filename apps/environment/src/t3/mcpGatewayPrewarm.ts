@@ -590,9 +590,10 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
 
   const prewarmOne = Effect.fn("McpGatewayPrewarmer.prewarmOne")(function* (target: GatewayPrewarmTarget) {
     const scope = yield* deps.registry.resolve(target.bearer);
-    if (scope === undefined) return;
+    if (scope === undefined) return false;
     const threadId = scope.thread.threadId;
     const credentialId = scope.thread.providerSessionId;
+    let warmed = false;
 
     yield* deps.store.singleFlight(
       threadId,
@@ -710,8 +711,6 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
             return reply;
           });
 
-        const startedAt = now();
-
         // Step 1: `server/discover` (matches `agy` 1.5.27–1.5.28's first probe).
         const discoverReply = yield* postStep(
           DISCOVER_BODY,
@@ -761,13 +760,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
             initializedPending: false,
             toolsList: undefined,
           });
-          workersLog("log", {
-            t3flare: "mcp-gateway-prewarmed",
-            server: target.name,
-            durationMs: now() - startedAt,
-            stateful: discoverSessionId !== undefined,
-            protocol: DISCOVER_PROTOCOL_VERSION,
-          });
+          warmed = true;
           return;
         }
 
@@ -814,13 +807,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
               rpcId: TOOLS_LIST_RPC_ID,
             },
           });
-          workersLog("log", {
-            t3flare: "mcp-gateway-prewarmed",
-            server: target.name,
-            durationMs: now() - startedAt,
-            stateful: discoverSessionId !== undefined,
-            protocol: DISCOVER_PROTOCOL_VERSION,
-          });
+          warmed = true;
           return;
         }
 
@@ -886,13 +873,7 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
             rpcId: TOOLS_LIST_RPC_ID,
           },
         });
-        workersLog("log", {
-          t3flare: "mcp-gateway-prewarmed",
-          server: target.name,
-          durationMs: now() - startedAt,
-          stateful: sessionId !== undefined,
-          protocol: negotiatedVersion,
-        });
+        warmed = true;
       }).pipe(
         Effect.timeoutOrElse({
           duration: Duration.millis(timeoutMs),
@@ -916,12 +897,28 @@ export const makeMcpGatewayPrewarmer = (deps: PrewarmDeps): McpGatewayPrewarmerS
         ),
       ),
     );
+    return warmed;
   });
 
   return {
     prewarm: (targets) =>
       targets.length === 0
         ? Effect.void
-        : Effect.forEach(targets, prewarmOne, { concurrency: "unbounded", discard: true }),
+        : Effect.gen(function* () {
+            const startedAt = now();
+            const results = yield* Effect.forEach(
+              targets,
+              (target) => prewarmOne(target).pipe(Effect.map((warmed) => (warmed ? target.name : undefined))),
+              { concurrency: "unbounded" },
+            );
+            const servers = results.filter((name): name is string => name !== undefined);
+            if (servers.length > 0) {
+              workersLog("log", {
+                t3flare: "mcp-gateway-prewarmed",
+                servers,
+                durationMs: now() - startedAt,
+              });
+            }
+          }),
   };
 };
