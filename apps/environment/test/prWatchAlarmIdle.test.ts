@@ -37,7 +37,7 @@ const createT3Tables = (sql: ReturnType<typeof nodeSqlStorage>) => {
     CREATE TABLE orchestration_v2_projection_subagents (id TEXT PRIMARY KEY, origin TEXT NOT NULL, child_thread_id TEXT, payload_json TEXT NOT NULL);
     CREATE TABLE peer_environment_links (environment_id TEXT PRIMARY KEY, last_error TEXT);
     CREATE TABLE scheduled_tasks (id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, next_run_at TEXT);
-    CREATE TABLE orchestration_v2_projection_threads (id TEXT PRIMARY KEY, deleted_at TEXT, payload_json TEXT NOT NULL);
+    CREATE TABLE orchestration_v2_projection_threads (id TEXT PRIMARY KEY, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL);
   `);
 };
 
