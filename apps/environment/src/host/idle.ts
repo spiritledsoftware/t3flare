@@ -310,7 +310,9 @@ export const PR_WATCH_WAKE_KEY = "t3flare:pr-watch-wake";
 
 /**
  * Watched pull requests: a `watch` on a thread's pull-request link (t3's `ThreadPullRequestLink.watch`), on a thread
- * that is neither deleted nor archived, as the reactor's `getThreadsWithPullRequests` reads them. Throws `UnreadableTables`.
+ * that is neither deleted nor archived, as the reactor's `getThreadsWithPullRequests` reads them. The predicate matches
+ * `orchestration_v2_projection_threads_pull_requests_idx` (Migration 124) so SQLite avoids scanning every thread.
+ * Throws `UnreadableTables`.
  */
 export const watchedPullRequests = (sql: SqlStorage): number =>
   rows<{ n: number }>(
@@ -319,10 +321,24 @@ export const watchedPullRequests = (sql: SqlStorage): number =>
     `SELECT COUNT(*) AS n
      FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
      WHERE t.deleted_at IS NULL
-       AND json_extract(t.payload_json, '$.archivedAt') IS NULL
-       AND json_type(t.payload_json, '$.pullRequests') = 'array'
+       AND t.archived_at IS NULL
+       AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$.pullRequests[0]') END) IS NOT NULL
        AND json_type(pr.value, '$.watch') = 'object'`,
   )[0]?.n ?? 0;
+
+/** Whether any non-deleted, non-archived thread has a watched pull request (stops at the first match). */
+const hasWatchedPullRequests = (sql: SqlStorage): boolean =>
+  rows<{ hit: number }>(
+    sql,
+    "orchestration_v2_projection_threads",
+    `SELECT 1 AS hit
+     FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') pr
+     WHERE t.deleted_at IS NULL
+       AND t.archived_at IS NULL
+       AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$.pullRequests[0]') END) IS NOT NULL
+       AND json_type(pr.value, '$.watch') = 'object'
+     LIMIT 1`,
+  ).length > 0;
 
 export interface NextDue {
   readonly at: Date | null;
@@ -358,20 +374,24 @@ export const nextDue = (sql: SqlStorage, now: Date = new Date(), prWatchWakeAt: 
     sql,
     "orchestration_v2_projection_threads",
     `SELECT
-       MIN(CASE WHEN julianday(reset_at) > julianday(?) THEN (julianday(reset_at) - 2440587.5) * 86400000 END) AS reset_ms,
-       MIN(CASE WHEN julianday(snoozed_until) > julianday(?) THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms
+       MIN(CASE WHEN julianday(reset_at) > julianday(?)
+         THEN (julianday(reset_at) - 2440587.5) * 86400000 END) AS reset_ms,
+       MIN(CASE WHEN julianday(snoozed_until) > julianday(?)
+         THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms
      FROM (
-       SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS reset_at,
-         json_extract(payload_json, '$.snoozedUntil') AS snoozed_until
+       SELECT
+         CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.resetAt') END AS reset_at,
+         CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END AS snoozed_until
        FROM orchestration_v2_projection_threads
-       WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1
+       WHERE deleted_at IS NULL
+         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1
      )`,
     nowIso,
     nowIso,
   )[0];
   const limitWakes = [limits?.reset_ms, limits?.snooze_ms].filter((v): v is number => v !== null && v !== undefined);
   const usageLimit = limitWakes.length === 0 ? null : new Date(Math.round(Math.min(...limitWakes)));
-  const prWatch = watchedPullRequests(sql) > 0 ? new Date(prWatchWakeAt) : null;
+  const prWatch = hasWatchedPullRequests(sql) ? new Date(prWatchWakeAt) : null;
   const candidates = [parseTime(outbox), parseTime(scheduled), usageLimit, prWatch].filter(
     (d): d is Date => d !== null,
   );
