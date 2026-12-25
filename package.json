@@ -7,6 +7,7 @@
     "gen:workspace": "node scripts/gen-workspace.ts",
     "build:web": "pnpm --filter @t3tools/web run build",
     "check": "node scripts/worktree-setup.ts && node scripts/workspace-guard.ts && node scripts/check.ts",
+    "check:changed": "node scripts/worktree-setup.ts && node scripts/workspace-guard.ts && node scripts/check.ts --changed",
     "bump": "node scripts/bump.ts",
     "cli-bump": "node scripts/cli-bump.ts",
     "test:docker": "pnpm --filter @t3flare/environment run test:docker",

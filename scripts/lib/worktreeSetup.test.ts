@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
 
+import { configureAdrMergeDriver } from "./adrMergeDriver.ts";
 import { gitfileTarget, worktreeSetup } from "./worktreeSetup.ts";
 
 // The scratch repositories see none of the machine's git config or hooks, nor a GIT_DIR or GIT_INDEX_FILE this test
@@ -170,5 +171,44 @@ await describe("worktreeSetup", async () => {
     assert.deepEqual(fs.readFileSync(index), before);
     assert.equal(git(worktree, "status", "--porcelain"), "");
     assert.equal(git(path.join(worktree, "t3code"), "rev-parse", "HEAD"), fixture.second);
+  });
+
+  await it("populates an uninitialised linked worktree locally via objects/info/alternates with packed objects and no network", () => {
+    const fixture = superproject();
+    // Pack main's submodule objects so the zero-subprocess pack .idx fast path is exercised on subsequent healthy checks.
+    git(path.join(fixture.main, "t3code"), "gc", "--quiet", "--aggressive");
+
+    const worktree = path.join(fixture.dir, "deep", "fresh");
+    git(fixture.main, "-c", "submodule.recurse=false", "worktree", "add", "--quiet", "-b", "fresh", worktree);
+    assert.equal(fs.existsSync(path.join(worktree, "t3code", ".git")), false);
+
+    // No network: delete upstream before populating.
+    fs.rmSync(path.join(fixture.dir, "upstream"), { recursive: true });
+
+    const populated = worktreeSetup(worktree);
+    assert.equal(populated.kind, "populated");
+
+    const own = path.join(gitDirOf(worktree), "modules", "t3code");
+    assert.equal(gitfileTarget(path.join(worktree, "t3code", ".git")), own);
+    assert.equal(fs.readFileSync(path.join(worktree, "t3code", "a.txt"), "utf8"), "two\n");
+    assert.equal(git(path.join(worktree, "t3code"), "rev-parse", "HEAD"), fixture.second);
+    assert.equal(git(worktree, "status", "--porcelain"), "");
+    assert.deepEqual(worktreeSetup(worktree), { kind: "healthy" });
+
+    // ADR merge driver configures once and then short-circuits as unchanged via the fast config check.
+    assert.equal(configureAdrMergeDriver(worktree).kind, "configured");
+    assert.deepEqual(configureAdrMergeDriver(worktree), { kind: "unchanged" });
+  });
+
+  await it("refuses to clobber a non-empty t3code directory that has no .git file", () => {
+    const fixture = superproject();
+    const worktree = path.join(fixture.dir, "deep", "nonempty");
+    git(fixture.main, "-c", "submodule.recurse=false", "worktree", "add", "--quiet", "-b", "nonempty", worktree);
+    fs.mkdirSync(path.join(worktree, "t3code"), { recursive: true });
+    fs.writeFileSync(path.join(worktree, "t3code", "keep.txt"), "precious\n");
+
+    const result = worktreeSetup(worktree);
+    assert.equal(result.kind, "failed");
+    assert.equal(fs.readFileSync(path.join(worktree, "t3code", "keep.txt"), "utf8"), "precious\n");
   });
 });
