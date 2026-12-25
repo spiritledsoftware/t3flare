@@ -36,6 +36,8 @@ export default defineConfig({
                 ENDPOINTS_PROBE: { className: "EndpointsProbe", useSQLite: true },
                 // The real Workspace DO, for RPCs that never start its Container (SPI-1436: a purge, then a new folder).
                 WORKSPACE: { className: "WorkspaceDO", useSQLite: true },
+                // WorkspaceDO with storage-op spy and fake clock for T3F-20 storage-churn invariants.
+                WORKSPACE_SPY: { className: "StorageSpyWorkspaceDO", useSQLite: true },
               },
             },
           }),

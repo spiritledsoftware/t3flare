@@ -22,8 +22,9 @@ import {
   type VfsCompactResult,
 } from "../src/workspace/vfsCompact.ts";
 
-export { ContainerBudget };
-export { WorkspaceDO } from "../src/workspace/WorkspaceDO.ts";
+import { WorkspaceDO, type WorkspaceEnv } from "../src/workspace/WorkspaceDO.ts";
+
+export { ContainerBudget, WorkspaceDO };
 
 /** A ContainerBudget on a clock that only `advance` moves, so lease timing never depends on how loaded the machine is. */
 export class FakeClockContainerBudget extends ContainerBudget {
@@ -924,5 +925,175 @@ export class EndpointsProbe extends DurableObject {
       .toArray()
       .map((row) => JSON.stringify(this.ctx.storage.sql.exec(`SELECT * FROM "${row.name}"`).toArray()));
     return { sentKey, reply, stored: `${kv}\n${tables.join("\n")}` };
+  }
+}
+
+export interface WorkspaceStorageCounts {
+  readonly getSingle: number;
+  readonly getBatch: number;
+  readonly lastUseGets: number;
+  readonly lastUsePuts: number;
+  readonly launchKvGets: number;
+  readonly getAlarm: number;
+  readonly setAlarm: number;
+  readonly deleteAlarm: number;
+}
+
+/**
+ * `WorkspaceDO` subclass with a controllable clock and storage-operation counters, used to prove T3F-20's storage
+ * churn reductions against real workerd SQLite and alarm storage.
+ */
+export class StorageSpyWorkspaceDO extends WorkspaceDO {
+  // Keep fake clock far ahead of wall-clock time so workerd's real alarm timer never fires mid-test.
+  #clock = 4_000_000_000_000;
+  #running = false;
+  protected override readonly now = () => this.#clock;
+  readonly #rawPut: DurableObjectStorage["put"];
+  readonly #rawGetAlarm: DurableObjectStorage["getAlarm"];
+  #counts = {
+    getSingle: 0,
+    getBatch: 0,
+    lastUseGets: 0,
+    lastUsePuts: 0,
+    launchKvGets: 0,
+    getAlarm: 0,
+    setAlarm: 0,
+    deleteAlarm: 0,
+  };
+
+  constructor(ctx: DurableObjectState, env: WorkspaceEnv) {
+    const stubEnv: WorkspaceEnv = {
+      ...env,
+      ENVIRONMENT: (env.ENVIRONMENT ?? {
+        idFromName: (name: string) => name,
+        get: () => ({ environmentEpoch: async () => "test-epoch" }),
+      }) as WorkspaceEnv["ENVIRONMENT"],
+    };
+    super(ctx, stubEnv);
+    const storage = this.ctx.storage;
+    const rawGet = storage.get.bind(storage);
+    const rawPut = storage.put.bind(storage);
+    const rawGetAlarm = storage.getAlarm.bind(storage);
+    const rawSetAlarm = storage.setAlarm.bind(storage);
+    const rawDeleteAlarm = storage.deleteAlarm.bind(storage);
+    const rawKvGet = storage.kv.get.bind(storage.kv);
+    this.#rawPut = rawPut;
+    this.#rawGetAlarm = rawGetAlarm;
+
+    Object.defineProperty(storage, "get", {
+      configurable: true,
+      value: (keyOrKeys: string | Array<string>, options?: DurableObjectGetOptions) => {
+        if (Array.isArray(keyOrKeys)) {
+          this.#counts.getBatch++;
+          if (keyOrKeys.includes("t3flare:container-last-use")) this.#counts.lastUseGets++;
+          return rawGet(keyOrKeys, options);
+        }
+        this.#counts.getSingle++;
+        if (keyOrKeys === "t3flare:container-last-use") this.#counts.lastUseGets++;
+        return rawGet(keyOrKeys, options);
+      },
+    });
+    Object.defineProperty(storage, "put", {
+      configurable: true,
+      value: (
+        keyOrEntries: string | Record<string, unknown>,
+        valueOrOptions?: unknown,
+        options?: DurableObjectPutOptions,
+      ) => {
+        if (typeof keyOrEntries === "string") {
+          if (keyOrEntries === "t3flare:container-last-use") this.#counts.lastUsePuts++;
+          return rawPut(keyOrEntries, valueOrOptions, options);
+        }
+        if ("t3flare:container-last-use" in keyOrEntries) this.#counts.lastUsePuts++;
+        return rawPut(keyOrEntries, valueOrOptions as DurableObjectPutOptions | undefined);
+      },
+    });
+    Object.defineProperty(storage, "getAlarm", {
+      configurable: true,
+      value: (options?: DurableObjectGetAlarmOptions) => {
+        this.#counts.getAlarm++;
+        return rawGetAlarm(options);
+      },
+    });
+    Object.defineProperty(storage, "setAlarm", {
+      configurable: true,
+      value: (scheduledTime: number | Date, options?: DurableObjectSetAlarmOptions) => {
+        this.#counts.setAlarm++;
+        return rawSetAlarm(scheduledTime, options);
+      },
+    });
+    Object.defineProperty(storage, "deleteAlarm", {
+      configurable: true,
+      value: (options?: DurableObjectSetAlarmOptions) => {
+        this.#counts.deleteAlarm++;
+        return rawDeleteAlarm(options);
+      },
+    });
+    Object.defineProperty(storage.kv, "get", {
+      configurable: true,
+      value: (key: string) => {
+        if (key === "t3flare:container-launch") this.#counts.launchKvGets++;
+        return rawKvGet(key);
+      },
+    });
+  }
+
+  override containerRunning(): boolean {
+    return this.#running;
+  }
+
+  setClock(ms: number): void {
+    this.#clock = ms;
+  }
+
+  advance(ms: number): void {
+    this.#clock += ms;
+  }
+
+  setRunning(running: boolean): void {
+    this.#running = running;
+  }
+
+  resetCounts(): void {
+    this.#counts = {
+      getSingle: 0,
+      getBatch: 0,
+      lastUseGets: 0,
+      lastUsePuts: 0,
+      launchKvGets: 0,
+      getAlarm: 0,
+      setAlarm: 0,
+      deleteAlarm: 0,
+    };
+  }
+
+  counts(): WorkspaceStorageCounts {
+    return { ...this.#counts };
+  }
+
+  async simulateUse(): Promise<number> {
+    const now = await this.containerActivity.noteUse();
+    await this.containerActivity.scheduleAlarm(now);
+    return now;
+  }
+
+  async scheduleAlarmOnly(): Promise<void> {
+    await this.containerActivity.scheduleAlarm();
+  }
+
+  async seedStorage(entries: Record<string, unknown>): Promise<void> {
+    await this.#rawPut(entries);
+  }
+
+  async readAlarm(): Promise<number | null> {
+    return await this.#rawGetAlarm();
+  }
+
+  async triggerAlarm(): Promise<void> {
+    await this.alarm();
+  }
+
+  evict(): void {
+    setTimeout(() => this.ctx.abort("test-evict"), 0);
   }
 }
