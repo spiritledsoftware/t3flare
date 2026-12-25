@@ -122,6 +122,8 @@ export interface EnvironmentEnv extends AgentsBindings {
   readonly T3FLARE_GITHUB_APP_PRIVATE_KEY?: string;
   /** Overrides IDLE_AFTER_MS (tests and the acceptance stage). */
   readonly T3FLARE_IDLE_AFTER_MS?: string;
+  /** Optional override for t3's Effect `MinimumLogLevel` (default `"Warn"`). */
+  readonly T3FLARE_LOG_LEVEL?: string;
   /** Overrides the Grace's days, in milliseconds (a Stage's tests, ADR-0043 §3): the Settings page says so. */
   readonly T3FLARE_SWEEP_GRACE_MS?: string;
   /**
@@ -1565,6 +1567,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         },
         mcpGatewayFetch: this.env.MCP_GATEWAY,
         settingsMcp: (req, caller) => this.#handleSettingsMcp(req, caller),
+        logLevel: this.env.T3FLARE_LOG_LEVEL,
       });
       await BootState.bootSucceeded(kv, new Date());
       // If `stopRuntime()` superseded this boot while it was starting, return immediately so
