@@ -17,11 +17,12 @@ command = "CI=1 pnpm install --frozen-lockfile"
 remote_only = ["dist"]
 
 [resources]
-# `pnpm run check` starts up to sixteen tasks at once (scripts/check.ts), twelve of them Vitest runs at two workers each.
-cpu = 8
-memory_mib = 16384
-# `node_modules` alone is about 3 GB, beside the pnpm store and the typecheck and test caches.
-disk_mib = 20480
+# Capped at Daytona's per-sandbox ceiling (4 vCPU / 8 GiB RAM / 10 GiB disk); raise in gitignored `offrig.local.toml`
+# on larger providers. (`pnpm run check` starts up to sixteen tasks at once in scripts/check.ts, twelve of them Vitest
+# runs at two workers each; `node_modules` alone is about 3 GB beside the pnpm store and caches.)
+cpu = 4
+memory_mib = 8192
+disk_mib = 10240
 
 [run]
 # Docker stays off: the Docker-backed tests skip when their images are not local (ci.yml pulls them), as they do on a
