@@ -341,6 +341,8 @@ export type FsOp =
     };
 
 const LAST_USE_KEY = "t3flare:container-last-use";
+/** Minimum interval between `LAST_USE_KEY` storage writes during command bursts (`#lastUse` updates in memory immediately). */
+const LAST_USE_PERSIST_INTERVAL_MS = 5_000;
 /** When the Container started (its lease taken): the idle stop logs its lifetime (cost audit F2). */
 const STARTED_AT_KEY = "t3flare:container-started-at";
 /**
@@ -549,8 +551,8 @@ export class WorkspaceDO extends ContainerHost {
     port: (port) => this.ctx.container!.getTcpPort(port),
     used: async () => {
       if (!this.#someoneWorks()) return;
-      await this.#noteUse();
-      await this.#scheduleAlarm();
+      const now = await this.#noteUse();
+      await this.#scheduleAlarm(now);
     },
     hold: () => {
       this.#previewHolds++;
@@ -642,8 +644,8 @@ export class WorkspaceDO extends ContainerHost {
       };
     };
     const used = async () => {
-      await this.#noteUse();
-      await this.#scheduleAlarm();
+      const now = await this.#noteUse();
+      await this.#scheduleAlarm(now);
     };
     this.#globalMise = new GlobalMise({
       exec: stepExec({}),
@@ -1264,9 +1266,9 @@ export class WorkspaceDO extends ContainerHost {
     } finally {
       this.#activeContainerConnects--;
       this.#running--;
-      this.#lastCommandAt = Date.now();
-      await this.#noteUse();
-      await this.#scheduleAlarm();
+      this.#lastCommandAt = this.now();
+      const now = await this.#noteUse();
+      await this.#scheduleAlarm(now);
     }
   }
 
@@ -1516,14 +1518,16 @@ export class WorkspaceDO extends ContainerHost {
       if (!answer.ok && (await this.#reclaimFrom(answer.running, answer.max ?? answer.running.length)))
         answer = await this.#budget().acquire(this.ctx.id.toString(), budget);
       if (!answer.ok) throw new Error(`t3flare: the Container cannot start: ${answer.reason}`);
-      const now = Date.now();
+      const now = this.now();
       const startedAt = await this.ctx.storage.get<number>(STARTED_AT_KEY);
       await this.ctx.storage.put({
         [LEASED_KEY]: true,
         [LAST_USE_KEY]: now,
         ...(startedAt === undefined ? { [STARTED_AT_KEY]: now } : {}),
       });
-      await this.#scheduleAlarm();
+      this.#lastUse = now;
+      this.#lastUsePersistedAt = now;
+      await this.#scheduleAlarm(now);
     };
     // Each start, lease and all, goes through the gate: refused once the Workspace is closed, waited out by the close.
     // Every start that may make a Container (SPI-1333) starts from its Base snapshot when it has one, and returns a
@@ -1707,6 +1711,7 @@ export class WorkspaceDO extends ContainerHost {
     if (pick.kind === "image" && pick.missing === true) this.ctx.waitUntil(this.#reportToBuilder({ kind: "missing" }));
     const launch: ContainerLaunch = { ...stepped, from: launchFrom(pick) };
     kv.put(LAUNCH_KEY, launch);
+    this.#cachedIdleMs = launch.idleMs;
     console.log(
       JSON.stringify({
         t3flare: "container-launch",
@@ -1894,7 +1899,10 @@ export class WorkspaceDO extends ContainerHost {
   /** The running Container's launch, recorded as started from `from`. */
   #recordFrom(from: LaunchFrom): void {
     const launch = this.ctx.storage.kv.get<ContainerLaunch>(LAUNCH_KEY);
-    if (launch !== undefined) this.ctx.storage.kv.put(LAUNCH_KEY, { ...launch, from });
+    if (launch !== undefined) {
+      this.ctx.storage.kv.put(LAUNCH_KEY, { ...launch, from });
+      this.#cachedIdleMs = launch.idleMs;
+    }
   }
 
   /**
@@ -1934,26 +1942,75 @@ export class WorkspaceDO extends ContainerHost {
     return commandEnv(this.#variables(), env);
   }
 
+  /** The clock for container idle and alarm timing; a field, not a method, so it is not part of the RPC surface. Tests swap it. */
+  protected readonly now: () => number = () => Date.now();
+  /** Most recent container activity timestamp in memory; avoids reading `LAST_USE_KEY` back after `#noteUse()`. */
+  #lastUse: number | undefined;
+  /** Timestamp of the last persisted `LAST_USE_KEY` write (`0` until persisted on this isolate). */
+  #lastUsePersistedAt = 0;
+  /** Cached scheduled alarm timestamp (`undefined` before first `getAlarm()`, `null` when no alarm is set). */
+  #cachedAlarmAt: number | null | undefined;
+  /** Memoized `idleMs` from `LAUNCH_KEY`, invalidated whenever `LAUNCH_KEY` is written or storage is wiped. */
+  #cachedIdleMs: number | undefined;
+  /** Test seam for container use/alarm scheduling; a field, not a method, so it is not part of the RPC surface. */
+  protected readonly containerActivity = {
+    noteUse: () => this.#noteUse(),
+    scheduleAlarm: (knownLastUse?: number) => this.#scheduleAlarm(knownLastUse),
+  };
+
   /** The idle time the running Container started with (ADR-0032). */
   #idleMs(): number {
-    return (
-      this.ctx.storage.kv.get<ContainerLaunch>(LAUNCH_KEY)?.idleMs ??
-      launchOf({ settings: resolveEnvironment(EMPTY_ENVIRONMENT), source: "default" }).idleMs
-    );
+    if (this.#cachedIdleMs === undefined) {
+      this.#cachedIdleMs =
+        this.ctx.storage.kv.get<ContainerLaunch>(LAUNCH_KEY)?.idleMs ??
+        launchOf({ settings: resolveEnvironment(EMPTY_ENVIRONMENT), source: "default" }).idleMs;
+    }
+    return this.#cachedIdleMs;
   }
 
-  async #scheduleAlarm(): Promise<void> {
-    const lastUse = (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? Date.now();
-    let at = Math.min(lastUse + this.#idleMs(), Date.now() + RENEW_EVERY_MS);
+  async #readLastUse(): Promise<number | undefined> {
+    if (this.#lastUse !== undefined) return this.#lastUse;
+    const stored = await this.ctx.storage.get<number>(LAST_USE_KEY);
+    if (stored !== undefined) this.#lastUse = stored;
+    return stored;
+  }
+
+  async #setAlarm(at: number): Promise<void> {
+    await this.ctx.storage.setAlarm(at);
+    this.#cachedAlarmAt = at;
+  }
+
+  async #deleteAlarm(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
+    this.#cachedAlarmAt = null;
+  }
+
+  async #scheduleAlarm(knownLastUse?: number): Promise<void> {
+    const now = this.now();
+    const lastUse = knownLastUse ?? (await this.#readLastUse()) ?? now;
+    let at = Math.min(lastUse + this.#idleMs(), now + RENEW_EVERY_MS);
     // Open terminals: their heartbeats are checked and their hold measured at least every 30 s.
     if (this.#terminals.size > 0 || this.#agentHost.size > 0 || this.#processes.size > 0 || this.#previewHolds > 0)
-      at = Math.min(at, Date.now() + 30_000);
-    const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > at) await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1000));
+      at = Math.min(at, now + 30_000);
+    const current = this.#cachedAlarmAt !== undefined ? this.#cachedAlarmAt : await this.ctx.storage.getAlarm();
+    this.#cachedAlarmAt = current;
+    if (current === null || current > at) await this.#setAlarm(Math.max(at, now + 1000));
   }
 
-  async #noteUse(): Promise<void> {
-    await this.ctx.storage.put(LAST_USE_KEY, Date.now());
+  async #noteUse(): Promise<number> {
+    const now = this.now();
+    this.#lastUse = now;
+    if (this.#lastUsePersistedAt === 0 || now - this.#lastUsePersistedAt >= LAST_USE_PERSIST_INTERVAL_MS) {
+      const previous = this.#lastUsePersistedAt;
+      this.#lastUsePersistedAt = now;
+      try {
+        await this.ctx.storage.put(LAST_USE_KEY, now);
+      } catch (error) {
+        this.#lastUsePersistedAt = previous;
+        throw error;
+      }
+    }
+    return now;
   }
 
   containerRunning(): boolean {
@@ -2033,9 +2090,9 @@ export class WorkspaceDO extends ContainerHost {
     } finally {
       this.#running--;
       if (backend === CONTAINER_BACKEND && input.passive !== true) {
-        this.#lastCommandAt = Date.now();
-        await this.#noteUse();
-        await this.#scheduleAlarm();
+        this.#lastCommandAt = this.now();
+        const now = await this.#noteUse();
+        await this.#scheduleAlarm(now);
       }
     }
   }
@@ -3016,9 +3073,12 @@ export class WorkspaceDO extends ContainerHost {
     await this.#budget()
       .release(this.ctx.id.toString())
       .catch(() => undefined);
-    await this.ctx.storage.deleteAlarm();
+    await this.#deleteAlarm();
     this.#restarting = true;
     await this.ctx.storage.deleteAll();
+    this.#lastUse = undefined;
+    this.#lastUsePersistedAt = 0;
+    this.#cachedIdleMs = undefined;
     this.ctx.storage.kv.put(DESTROYED_KEY, Date.now());
     await this.ctx.storage.sync();
     console.log(
@@ -3147,9 +3207,9 @@ export class WorkspaceDO extends ContainerHost {
     this.#rememberId(input.t3Path.startsWith("/w/") ? input.t3Path.slice(3) : undefined);
     const answer = await this.#terminals.open(input);
     // An open is use, like a command (the Container's idle stop), but not input: it does not hold the Container (F1).
-    await this.#noteUse();
+    const now = await this.#noteUse();
     this.#terminalsChanged();
-    await this.#scheduleAlarm();
+    await this.#scheduleAlarm(now);
     return answer;
   }
 
@@ -3195,9 +3255,9 @@ export class WorkspaceDO extends ContainerHost {
     this.#alive();
     const answer = await this.#agentTerminals.handle(request);
     if (request.op === "start") {
-      await this.#noteUse();
+      const now = await this.#noteUse();
       this.#terminalSync.startPushing();
-      await this.#scheduleAlarm();
+      await this.#scheduleAlarm(now);
     }
     return answer;
   }
@@ -3232,9 +3292,9 @@ export class WorkspaceDO extends ContainerHost {
     this.#rememberId(input.t3Path.startsWith("/w/") ? input.t3Path.slice(3) : undefined);
     this.#runCancels.dropBefore(input.environmentEpoch);
     const answer = await this.#processes.start(input);
-    await this.#noteUse();
+    const now = await this.#noteUse();
     this.#processesChanged();
-    await this.#scheduleAlarm();
+    await this.#scheduleAlarm(now);
     return answer;
   }
 
@@ -3291,10 +3351,10 @@ export class WorkspaceDO extends ContainerHost {
     if (this.#isAuthRunner()) return "the Auth runner";
     if (!this.containerRunning()) return "not running";
     if (reclaimBusy(this.#holdSources(), this.#terminalHold())) return "in use";
-    const lastUse = (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? 0;
+    const lastUse = (await this.#readLastUse()) ?? 0;
     // SPI-1364: some protection is needed, else two Workspaces under a full budget stop each other between commands.
     const protectionSeconds = RECLAIM_PROTECTION_SECONDS;
-    if (this.#processes.size === 0 && Date.now() - lastUse < protectionSeconds * 1000)
+    if (this.#processes.size === 0 && this.now() - lastUse < protectionSeconds * 1000)
       return `used in the last ${protectionSeconds} s`;
     return undefined;
   }
@@ -3492,11 +3552,14 @@ export class WorkspaceDO extends ContainerHost {
     readonly containerSetup: ContainerSetupState | null;
     readonly globalMiseAfterSetup: GlobalMiseState | null;
   }> {
+    const stored = await this.ctx.storage.get([LEASED_KEY, LAST_USE_KEY, STARTED_AT_KEY]);
+    const storedLastUse = stored.get(LAST_USE_KEY);
+    const storedStartedAt = stored.get(STARTED_AT_KEY);
     return {
       running: this.containerRunning(),
-      leased: (await this.ctx.storage.get<boolean>(LEASED_KEY)) === true,
-      lastUse: (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? null,
-      startedAt: (await this.ctx.storage.get<number>(STARTED_AT_KEY)) ?? null,
+      leased: stored.get(LEASED_KEY) === true,
+      lastUse: this.#lastUse ?? (typeof storedLastUse === "number" ? storedLastUse : null),
+      startedAt: typeof storedStartedAt === "number" ? storedStartedAt : null,
       launch: this.#shownLaunch(),
       globalMise: this.#globalMise.state() ?? null,
       containerSetup: this.#containerSetup.state() ?? null,
@@ -3569,6 +3632,7 @@ export class WorkspaceDO extends ContainerHost {
 
   /** Idle stop and the budget lease's renewal: the object's one alarm. */
   override async alarm(): Promise<void> {
+    this.#cachedAlarmAt = null;
     if (this.#isBuilder()) return this.#baseBuild().alarm();
     if (this.#isAuthRunner()) return this.#authRunner().alarm();
     if (this.#isDestroyed()) return;
@@ -3581,7 +3645,7 @@ export class WorkspaceDO extends ContainerHost {
       console.warn(JSON.stringify({ t3flare: "container-closed-running", workspace: this.#workspaceId() ?? null }));
       // A failed stop tries again in 30 s rather than leave the Container running unwatched (not every second, as the
       // idle schedule would for a Workspace past its idle time).
-      await this.stopContainer().catch(async () => await this.ctx.storage.setAlarm(Date.now() + 30_000));
+      await this.stopContainer().catch(async () => await this.#setAlarm(this.now() + 30_000));
       return;
     }
     await this.#terminals.expire().catch(() => undefined);
@@ -3591,9 +3655,10 @@ export class WorkspaceDO extends ContainerHost {
     const environment = environmentStub(this.env.ENVIRONMENT);
     await dropOrphanedRuns(this.#runCancels, () => environment.environmentEpoch());
     await this.#sweepSecretFiles();
-    const lastUse = (await this.ctx.storage.get<number>(LAST_USE_KEY)) ?? 0;
+    const storedLastUse = await this.#readLastUse();
+    const lastUse = storedLastUse ?? 0;
     const held = idleStopHeld(this.#holdSources(), this.#terminalHold());
-    if (this.#running === 0 && !held && Date.now() - lastUse >= this.#idleMs()) {
+    if (this.#running === 0 && !held && this.now() - lastUse >= this.#idleMs()) {
       const applied = this.#endTerminalsPastHolds();
       console.log(
         JSON.stringify({
@@ -3613,7 +3678,7 @@ export class WorkspaceDO extends ContainerHost {
       console.log(JSON.stringify({ t3flare: "container-steps-catch-up", workspace: this.#workspaceId() ?? null }));
     const renewed = await this.#budget().renew(this.ctx.id.toString());
     if (!renewed.ok) console.warn(JSON.stringify({ t3flare: "container-lease-lost", reason: renewed.reason }));
-    await this.#scheduleAlarm();
+    await this.#scheduleAlarm(storedLastUse ?? this.now());
   }
 
   /** computer's Workspace RPC (`getWorkspace()`, the Worker Shell's proxy): the caller disposes the stub. */
@@ -3784,7 +3849,7 @@ export class WorkspaceDO extends ContainerHost {
           const answer = await environmentStub(this.env.ENVIRONMENT).environmentSettings({ reader: "builder" });
           return { settings: resolveEnvironment({ revision: answer.revision, settings: answer }), image };
         },
-        setAlarm: async (at) => await this.ctx.storage.setAlarm(Math.max(at, Date.now())),
+        setAlarm: async (at) => await this.#setAlarm(Math.max(at, this.now())),
         waitUntil: (promise) => this.ctx.waitUntil(promise),
         report: (record) => {
           const environment = environmentStub(this.env.ENVIRONMENT);
@@ -3922,8 +3987,8 @@ export class WorkspaceDO extends ContainerHost {
         restored: (id) => this.#reportToBuilder({ kind: "restored", id }),
       },
       waitUntil: (promise) => this.ctx.waitUntil(promise),
-      setAlarm: async (at) => await this.ctx.storage.setAlarm(Math.max(at, Date.now())),
-      deleteAlarm: async () => await this.ctx.storage.deleteAlarm(),
+      setAlarm: async (at) => await this.#setAlarm(Math.max(at, this.now())),
+      deleteAlarm: async () => await this.#deleteAlarm(),
       epoch: this.#boot,
       now: () => Date.now(),
       log: (event) => console.log(JSON.stringify(event)),
