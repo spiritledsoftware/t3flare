@@ -348,16 +348,53 @@ const update = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promi
   });
 };
 
-/** `POST …/skills/remove` `{ name }` and `…/skills/enable` `{ name, enabled }`. */
+/** Resolves single `name` or batch `names` from a skill write body (mutually exclusive). */
+const targetNamesFromBody = (
+  body: Record<string, unknown>,
+):
+  | { readonly ok: true; readonly batch: boolean; readonly names: ReadonlyArray<string> }
+  | { readonly ok: false; readonly error: string } => {
+  if (body.name !== undefined && body.names !== undefined)
+    return { ok: false, error: "provide either name or names, not both" };
+  if (body.names !== undefined) {
+    if (!Array.isArray(body.names) || body.names.length === 0)
+      return { ok: false, error: "names must be a non-empty array of Environment skill names" };
+    const seen = new Set<string>();
+    const names: Array<string> = [];
+    for (const entry of body.names) {
+      if (typeof entry !== "string" || entry.trim() === "")
+        return { ok: false, error: "names must contain non-empty skill names" };
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        names.push(entry);
+      }
+    }
+    return { ok: true, batch: true, names };
+  }
+  return { ok: true, batch: false, names: [stringField(body, "name") ?? ""] };
+};
+
+/** `POST …/skills/remove` `{ name | names }` and `…/skills/enable` `{ name | names, enabled }`. */
 const removeOrEnable = async (
   deps: SkillsApiDeps,
   body: Record<string, unknown>,
   op: "remove" | "enable",
 ): Promise<SkillsAnswer> => {
-  const name = stringField(body, "name") ?? "";
-  if (op === "enable" && typeof body.enabled !== "boolean") return refuse(400, "the body is { name, enabled }");
+  const target = targetNamesFromBody(body);
+  if (!target.ok) return refuse(400, target.error);
+  if (op === "enable" && typeof body.enabled !== "boolean") return refuse(400, "the body is { name | names, enabled }");
+  const enabled = body.enabled === true;
   const answer = await deps.store.apply(
-    op === "remove" ? { kind: "remove", name } : { kind: "enable", name, enabled: body.enabled === true },
+    target.batch
+      ? {
+          kind: "batch",
+          changes: target.names.map((name) =>
+            op === "remove" ? ({ kind: "remove", name } as const) : ({ kind: "enable", name, enabled } as const),
+          ),
+        }
+      : op === "remove"
+        ? { kind: "remove", name: target.names[0]! }
+        : { kind: "enable", name: target.names[0]!, enabled },
     deps.caller,
     deps.now(),
     deps.expectedRevision,
@@ -365,14 +402,20 @@ const removeOrEnable = async (
   return answer.ok ? ok(answer) : (movedAnswer(answer) ?? refuse(404, `${answer.error}.`));
 };
 
-/** `POST …/skills/agents` `{ name, agents }` (#362): an installed skill's agent scope. */
+/** `POST …/skills/agents` `{ name | names, agents }` (#362): installed skill(s)' agent scope. */
 const changeAgents = async (deps: SkillsApiDeps, body: Record<string, unknown>): Promise<SkillsAnswer> => {
-  const name = stringField(body, "name") ?? "";
-  if (body.agents === undefined) return refuse(400, "the body is { name, agents }");
+  const target = targetNamesFromBody(body);
+  if (!target.ok) return refuse(400, target.error);
+  if (body.agents === undefined) return refuse(400, "the body is { name | names, agents }");
   const scope = scopeFromBody(body);
   if (!scope.ok) return refuse(400, scope.error);
   const answer = await deps.store.apply(
-    { kind: "scope", name, agents: scope.agents },
+    target.batch
+      ? {
+          kind: "batch",
+          changes: target.names.map((name) => ({ kind: "scope", name, agents: scope.agents }) as const),
+        }
+      : { kind: "scope", name: target.names[0]!, agents: scope.agents },
     deps.caller,
     deps.now(),
     deps.expectedRevision,

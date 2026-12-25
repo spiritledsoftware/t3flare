@@ -471,3 +471,20 @@ server:
   any agent not previously in scope, or expanding to `"all"`) is `asked`.
 - Normalized `agents` participates in canonical change hashing, `shown` diff rendering (both text and the Change page),
   and `touchedKeys`/`beforeSnapshots` conflict detection and silent rebase.
+
+## Refinement (2026-12-25): atomic multi-skill batching on `change_skills`
+
+Extends `change_skills` (`set_agents`, `enable`, `disable`, `remove`) to accept an optional non-empty `names: string[]`
+array (mutually exclusive with `name`), eliminating N-serial MCP round-trips and revision churn when operating on
+multiple Environment skills:
+
+- **Atomic validation and single revision bump.** Every skill in `names` is validated before any mutation; an unknown
+  skill, empty array, or passing both `name` and `names` is refused atomically with zero partial writes. A valid batch
+  applies in one SQLite transaction, computes the projected skill-set hash once, bumps the `skills` revision by `+1`,
+  and records one audit entry.
+- **Direction-based batch tiering (§3).** `tierOf` evaluates every targeted skill in the batch: `disable` and `remove`
+  are `free`, `enable` is `asked`, and `set_agents` is `free` only when every changed skill narrows scope (if any skill
+  in the batch widens or moves sideways, the entire batch is `asked`; if none change, it returns `unchanged`).
+- **Per-skill `touchedKeys`, snapshots, and rebase (#366).** Every targeted skill records its `skill:<name>` key and
+  secret-safe before/proposed snapshots, preserving overlap detection, silent rebase over disjoint skill edits, and
+  out-of-band conflict diffs.
