@@ -1,9 +1,10 @@
 // Model endpoint store security invariants: write-only sealed keys, target-rebind protection (API/baseUrl/headers),
-// credential-in-header refusal, SSRF host/IP/localhost/internal refusal, orphan-key non-adoption, and target pinning.
-import { describe, expect, it } from "vitest";
+// credential-in-header refusal, SSRF host/IP/localhost/internal refusal, orphan-key non-adoption, target pinning,
+// and EnvironmentDO-local memoization with synchronous revocation/rotation invalidation and uncached sign-in tokens.
+import { describe, expect, it, vi } from "vitest";
 
 import { sealedStore } from "../src/credentials/sealed.ts";
-import { endpointStore } from "../src/endpoints/store.ts";
+import { ENDPOINTS_KEY, endpointStore } from "../src/endpoints/store.ts";
 import { fillEndpoints } from "./endpointsFixture.ts";
 
 const KEY = "c".repeat(64);
@@ -129,5 +130,71 @@ describe("endpointStore security", () => {
       ok: false,
     });
     expect(await store.resolve("victim")).toBeUndefined();
+  });
+
+  it("memoizes load() and decrypted api-key targets, invalidates synchronously on save/remove, and never caches sign-in tokens", async () => {
+    const kv = memory();
+    const sealed = sealedStore(kv, KEY, () => 5_000);
+    let brokerCalls = 0;
+    const signIns = {
+      access: vi.fn(async () => ({
+        ok: true as const,
+        accessToken: `tok-${++brokerCalls}`,
+        expiresAt: 10_000,
+      })),
+    };
+    const store = endpointStore(kv, sealed, signIns);
+    expect(await store.save(OPENAI, { apiKey: "sk-v1" })).toMatchObject({ ok: true });
+    expect(
+      await store.save(
+        {
+          id: "chatgpt",
+          label: "ChatGPT",
+          api: "openai-responses",
+          baseUrl: "https://api.openai.com/v1",
+          auth: "chatgpt",
+          models: ["gpt-5-mini"],
+        },
+        {},
+      ),
+    ).toMatchObject({ ok: true });
+
+    const kvGetSpy = vi.spyOn(kv, "get");
+    const openSpy = vi.spyOn(sealed, "open");
+    const endpointsReads = () => kvGetSpy.mock.calls.filter(([k]) => k === ENDPOINTS_KEY).length;
+
+    // 50 consecutive relay resolve + recordUsage load + recordLimits load cycles -> 1 KV read & 1 AES-GCM decrypt.
+    for (let i = 0; i < 50; i++) {
+      const resolved = await store.resolve("openai");
+      expect(resolved?.apiKey).toBe("sk-v1");
+      expect(store.load().endpoints.some((e) => e.id === "openai")).toBe(true);
+      expect(store.load().endpoints.some((e) => e.id === "openai")).toBe(true);
+    }
+    expect(endpointsReads()).toBe(1);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+
+    // save() synchronously invalidates both caches: next resolve immediately re-reads KV and decrypts rotated key.
+    expect(await store.save(OPENAI, { apiKey: "sk-v2" })).toMatchObject({ ok: true });
+    kvGetSpy.mockClear();
+    openSpy.mockClear();
+    expect((await store.resolve("openai"))?.apiKey).toBe("sk-v2");
+    expect(endpointsReads()).toBe(1);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+
+    // remove() synchronously invalidates both caches: next resolve sees undefined immediately (0 ms revocation lag).
+    expect(store.remove("openai")).toMatchObject({ ok: true });
+    kvGetSpy.mockClear();
+    openSpy.mockClear();
+    expect(await store.resolve("openai")).toBeUndefined();
+    expect(store.load().endpoints.some((e) => e.id === "openai")).toBe(false);
+    expect(endpointsReads()).toBe(1);
+    expect(openSpy).toHaveBeenCalledTimes(0);
+
+    // Sign-in endpoints NEVER cache broker tokens: every resolve() calls signIns.access().
+    const first = await store.resolve("chatgpt");
+    const second = await store.resolve("chatgpt");
+    expect(first?.signIn).toMatchObject({ ok: true, accessToken: "tok-1" });
+    expect(second?.signIn).toMatchObject({ ok: true, accessToken: "tok-2" });
+    expect(signIns.access).toHaveBeenCalledTimes(2);
   });
 });

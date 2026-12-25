@@ -131,13 +131,51 @@ const NO_BROKER: BrokerAccess = { ok: false, ...NO_CREDENTIAL_BROKER };
 /** The save in flight, per storage. */
 const saving = new WeakMap<object, Promise<unknown>>();
 
+/** Recursively freezes a plain JSON-like value so callers cannot mutate a cached snapshot. */
+const deepFreeze = <T>(value: T): T => {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  return Object.freeze(value);
+};
+
 export const endpointStore = (
   kv: KvStorage,
   sealed: SealedStore,
   signIns?: Pick<CredentialBroker, "access">,
 ): EndpointStore => {
-  const load = (): ModelEndpoints => kv.get<ModelEndpoints>(ENDPOINTS_KEY) ?? EMPTY_ENDPOINTS;
+  // Single-writer EnvironmentDO memo: caches the parsed endpoints entity and decrypted non-sign-in targets
+  // ("api-key" | "none") in memory. Sign-in broker tokens are NEVER cached here, and save()/remove() synchronously
+  // invalidate both caches before returning so key rotation/revocation takes effect with 0 ms lag.
+  let cacheEpoch = 0;
+  let cachedEndpoints: ModelEndpoints | undefined;
+  const cachedResolved = new Map<string, ResolvedEndpoint>();
+  const invalidate = (): void => {
+    cacheEpoch++;
+    cachedEndpoints = undefined;
+    cachedResolved.clear();
+  };
+  const load = (): ModelEndpoints => {
+    if (cachedEndpoints === undefined) {
+      cachedEndpoints = deepFreeze(kv.get<ModelEndpoints>(ENDPOINTS_KEY) ?? EMPTY_ENDPOINTS);
+    }
+    return cachedEndpoints;
+  };
   const keyMark = (id: string) => sealed.mark(endpointKeyName(id));
+  const resolveApiKeyEndpoint = async (endpoint: ModelEndpoint): Promise<ResolvedEndpoint> => {
+    const cached = cachedResolved.get(endpoint.id);
+    if (cached !== undefined) return cached;
+    const epoch = cacheEpoch;
+    const apiKey = await sealed.open(endpointKeyName(endpoint.id));
+    const resolved: ResolvedEndpoint = Object.freeze({
+      endpoint,
+      apiKey,
+      unreadable: apiKey === undefined && keyMark(endpoint.id).set,
+    });
+    if (cacheEpoch === epoch && !resolved.unreadable) {
+      cachedResolved.set(endpoint.id, resolved);
+    }
+    return resolved;
+  };
   const save = async (input: unknown, { apiKey }: { readonly apiKey?: string }): Promise<EndpointSave> => {
     const valid = validateEndpoint(input);
     if (!valid.ok) return valid;
@@ -188,6 +226,7 @@ export const endpointStore = (
         if (error instanceof CredentialsKeyMissing) return { ok: false, error: error.message };
         throw error;
       }
+      invalidate();
     }
     // From here on nothing awaits: the checks run again on the entity as it is now, then it is read, bumped and written
     // in one step, so interleaved saves never write from a stale copy.
@@ -196,13 +235,17 @@ export const endpointStore = (
     const previous = current.endpoints.find((entry) => entry.id === id);
     if (after !== undefined) {
       // An endpoint that does not exist keeps no key.
-      if (previous === undefined) sealed.remove(endpointKeyName(id));
+      if (previous === undefined) {
+        sealed.remove(endpointKeyName(id));
+        invalidate();
+      }
       return { ok: false, error: after };
     }
     if (valid.endpoint.auth !== "api-key") sealed.remove(endpointKeyName(id));
     const endpoint = withMetadata(valid.endpoint);
     const endpoints = withEndpoint(current, endpoint);
     kv.put(ENDPOINTS_KEY, endpoints);
+    invalidate();
     return { ok: true, endpoints, endpoint, before: previous, added: previous === undefined, key: keyMark(id) };
   };
   return {
@@ -228,9 +271,12 @@ export const endpointStore = (
       };
       kv.put(ENDPOINTS_KEY, endpoints);
       sealed.remove(endpointKeyName(id));
+      invalidate();
       return { ok: true, endpoints, removed };
     },
     resolve: async (id) => {
+      const cached = cachedResolved.get(id);
+      if (cached !== undefined) return cached;
       const endpoint = load().endpoints.find((entry) => entry.id === id);
       if (endpoint === undefined) return undefined;
       if (isLegacyClaudeAuth(endpoint.auth)) return { endpoint, apiKey: undefined, unreadable: false };
@@ -243,9 +289,12 @@ export const endpointStore = (
           unreadable: false,
           signIn: signIns === undefined ? NO_BROKER : await signIns.access(id),
         };
-      if (endpoint.auth !== "api-key") return { endpoint, apiKey: undefined, unreadable: false };
-      const apiKey = await sealed.open(endpointKeyName(id));
-      return { endpoint, apiKey, unreadable: apiKey === undefined && keyMark(id).set };
+      if (endpoint.auth !== "api-key") {
+        const resolved: ResolvedEndpoint = Object.freeze({ endpoint, apiKey: undefined, unreadable: false });
+        cachedResolved.set(id, resolved);
+        return resolved;
+      }
+      return resolveApiKeyEndpoint(endpoint);
     },
     credential: async ({ endpointId, target }) => {
       const endpoint = load().endpoints.find((entry) => entry.id === endpointId);
@@ -265,10 +314,8 @@ export const endpointStore = (
             }
           : { apiKey: null, ...(access.signedOut ? { signedOut: true } : {}), problem: access.problem };
       }
-      const apiKey = await sealed.open(endpointKeyName(endpointId));
-      return apiKey === undefined
-        ? { apiKey: null, ...(keyMark(endpointId).set ? { unreadable: true } : {}) }
-        : { apiKey };
+      const { apiKey, unreadable } = await resolveApiKeyEndpoint(endpoint);
+      return apiKey === undefined ? { apiKey: null, ...(unreadable ? { unreadable: true } : {}) } : { apiKey };
     },
     acknowledgedTerms: () => {
       const stored = kv.get<Record<string, unknown>>(TERMS_ACK_KEY);

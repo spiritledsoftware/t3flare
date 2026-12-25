@@ -779,13 +779,15 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
 
   /** The Model endpoints (SPI-1162): their entity, and their keys sealed under the stage's credentials key. */
   #endpointStore(): EndpointStore {
-    return endpointStore(
+    this.#endpointStoreInstance ??= endpointStore(
       this.ctx.storage.kv,
       sealedStore(this.ctx.storage.kv, this.env.T3FLARE_CREDENTIALS_KEY),
       this.#credentialBroker(),
     );
+    return this.#endpointStoreInstance;
   }
 
+  #endpointStoreInstance: EndpointStore | undefined;
   #broker: CredentialBroker | undefined;
   #cliSignIns: CliSignInStore | undefined;
   #cliOverrides: CliOverridesStore | undefined;
