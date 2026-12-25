@@ -162,6 +162,8 @@ export default Alchemy.Stack(
     }
     // A shorter idle delay for test stages (ADR-0003's default is 60 s).
     const idleAfterMs = yield* Config.String("T3FLARE_IDLE_AFTER_MS").pipe(Config.withDefault(""));
+    // Optional override for t3's Effect MinimumLogLevel (default "Warn"; e.g. "Info" when debugging).
+    const logLevel = yield* Config.String("T3FLARE_LOG_LEVEL").pipe(Config.withDefault(""));
     // The first pass of a deploy to a new stage: no Durable Object bindings across the two Workers (scripts/stage.ts).
     const bootstrapPass = (yield* Config.String("T3FLARE_DEPLOY_BOOTSTRAP").pipe(Config.withDefault(""))) === "1";
     // Overrides every Durable turn's Turn limit (the setting's and its default), shortened on a stage for its check (step
@@ -449,6 +451,7 @@ export default Alchemy.Stack(
         T3FLARE_GITHUB_APP_ID: Config.String("T3FLARE_GITHUB_APP_ID"),
         T3FLARE_GITHUB_APP_PRIVATE_KEY: Config.Redacted("T3FLARE_GITHUB_APP_PRIVATE_KEY"),
         ...(idleAfterMs === "" ? {} : { T3FLARE_IDLE_AFTER_MS: idleAfterMs }),
+        ...(logLevel === "" ? {} : { T3FLARE_LOG_LEVEL: logLevel }),
         // Step 3+ (ADR-0025): test stages keep the T3 Connect account token and let the service token run the Connect
         // routes; prod discards the token after the link and admits only the owner's own identity there.
         ...(stage === "prod" ? {} : { T3FLARE_CONNECT_KEEP_ACCOUNT_TOKEN: "1", T3FLARE_CONNECT_SERVICE_TOKEN: "1" }),

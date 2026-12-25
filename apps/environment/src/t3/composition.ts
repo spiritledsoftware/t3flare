@@ -26,6 +26,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as LogLevel from "effect/LogLevel";
+import * as References from "effect/References";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -235,6 +237,7 @@ import * as RedactingConsole from "../host/redactingConsole.ts";
 import { environmentServices } from "../agents/bindings.ts";
 import { webhookBaseUrl } from "./webhookOrigin.ts";
 import { layerFlareTheme } from "./flareTheme.ts";
+import { resolveLogLevel } from "./logLevel.ts";
 import { cloudCapabilities } from "./capabilities.ts";
 import * as CloudSelfUpdate from "../updates/selfUpdate.ts";
 import { layerManagedPolicy } from "./managedPolicy.ts";
@@ -280,6 +283,8 @@ export interface CompositionOptions {
   readonly mcpGatewayFetch?: McpGatewayFetchBinding | undefined;
   /** ADR-0028 / ADR-0035: in-process Streamable HTTP handler for `/mcp/up/settings`. */
   readonly settingsMcp?: InternalSettingsMcpHandler | undefined;
+  /** Optional `T3FLARE_LOG_LEVEL` override for t3's Effect `MinimumLogLevel` (default `"Warn"`). */
+  readonly logLevel?: string | undefined;
 }
 
 /** One-time seed marker so `mcpServers.settings` is seeded once and respects later disables/deletes. */
@@ -299,6 +304,7 @@ export const BASE_DIR = "/t3";
 const HTTP_ROUTER_CONFIG = { maxParamLength: 16 * 1024 } as const;
 
 export const make = (options: CompositionOptions) => {
+  const logLevel = resolveLogLevel(options.logLevel);
   const httpServer = DoHttpServer.make(options.sockets);
   const gatewayFetch = makeGatewayFetch(options.mcpGatewayFetch);
   // t3flare: the outcome of each T3 Connect publish, read from t3's own log events (step 3+, plan section 4.4).
@@ -333,7 +339,9 @@ export const make = (options: CompositionOptions) => {
         .readFileString(derived.settingsPath)
         .pipe(Effect.option, Effect.map(Option.getOrUndefined));
       return ServerConfig.ServerConfig.of({
-        logLevel: "Info",
+        // t3flare: default to Warn to avoid formatting/redacting every t3 Info log on Workers Logs (T3F-16);
+        // `T3FLARE_LOG_LEVEL` overrides when debugging. `traceMinLevel` stays Info for trace files.
+        logLevel,
         traceMinLevel: "Info",
         traceTimingEnabled: false,
         // t3flare: coalesce span bursts into DO SQLite appends (`TRACE_BATCH_WINDOW_MS` in harness-registry).
@@ -753,7 +761,13 @@ export const make = (options: CompositionOptions) => {
   const layerServerRestart = Layer.succeed(DatabaseStorage.ServerRestart, null);
 
   const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
-    AgentAwarenessRelay.layer,
+    // t3flare: AgentAwarenessRelay logs publish lifecycle events at Info, which `publishRecorder` reads (U28).
+    // Keep Info enabled on its fibers even when the server's default `logLevel` is Warn.
+    AgentAwarenessRelay.layer.pipe(
+      Layer.provide(
+        Layer.succeed(References.MinimumLogLevel, LogLevel.isGreaterThan(logLevel, "Info") ? "Info" : logLevel),
+      ),
+    ),
     HeldHooksWaker.layer,
     layerThreadSettlementWorker,
     StorageCleanup.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
