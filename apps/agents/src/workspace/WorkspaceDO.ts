@@ -726,7 +726,11 @@ export class WorkspaceDO extends ContainerHost {
       }),
     ]);
     // SPI-1364: `GIT_READS_KEPT` (SPI-1387).
-    this.#reads = readCache(ctx.storage.sql, () => GIT_READS_KEPT);
+    this.#reads = readCache(
+      ctx.storage.sql,
+      () => GIT_READS_KEPT,
+      () => this.now(),
+    );
     this.#fileIndex = new FileIndex({
       find: (path, limit) => fileOps(this.#workspace).find(path, undefined, limit),
       revision: () => this.#reads.revision("repo"),
@@ -3021,6 +3025,9 @@ export class WorkspaceDO extends ContainerHost {
     this.ctx.storage.kv.delete(DESTROYED_KEY);
     this.#repoSizesCache = undefined;
     this.#withinGuardCache = undefined;
+    this.#reads.reset();
+    this.#staleMemo.clear();
+    this.#primedRev = -2;
     this.#compactor.reset();
     this.#gate.reopen();
   }
@@ -3078,6 +3085,9 @@ export class WorkspaceDO extends ContainerHost {
     this.#lastUse = undefined;
     this.#lastUsePersistedAt = 0;
     this.#cachedIdleMs = undefined;
+    this.#reads.reset();
+    this.#staleMemo.clear();
+    this.#primedRev = -2;
     this.ctx.storage.kv.put(DESTROYED_KEY, Date.now());
     await this.ctx.storage.sync();
     console.log(

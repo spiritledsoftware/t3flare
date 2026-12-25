@@ -13,7 +13,15 @@ import { CONTAINER_BACKEND } from "../src/workspace/constants.ts";
 import { fileOps } from "../src/workspace/files.ts";
 import { keepPrimed, primeArgvs, primeReadsFor } from "../src/workspace/gitDirReads.ts";
 import { keptFor } from "../src/workspace/gitOutput.ts";
-import { readCache, readKey, type RevisionScope } from "../src/workspace/readCache.ts";
+import {
+  HOT_MAX_ENTRIES,
+  HOT_MAX_ENTRY_CHARS,
+  HOT_MAX_TOTAL_CHARS,
+  readCache,
+  readKey,
+  TOUCH_THROTTLE_MS,
+  type RevisionScope,
+} from "../src/workspace/readCache.ts";
 import { mountWithFallback, skillSetMount, skillSetStore } from "../src/workspace/skillSet.ts";
 import {
   compactVfs,
@@ -382,22 +390,38 @@ export class VfsProbe extends DurableObject {
 
   #meterSql() {
     let rowsRead = 0;
+    let rowsWritten = 0;
     const seen: Array<string> = [];
     const raw = this.ctx.storage.sql;
-    // SAFETY: `readCache` and `VfsCompactor` only call `exec` (`toArray`/`one`/`[Symbol.iterator]`) and `databaseSize`.
+    // SAFETY: `readCache` and `VfsCompactor` only call `exec` (`toArray`/`one`/`[Symbol.iterator]`/`rowsRead`/`rowsWritten`) and `databaseSize`.
     const proxy = {
       exec: (query: string, ...bindings: Array<unknown>) => {
         seen.push(query);
         const cursor = raw.exec(query, ...bindings);
-        let accounted = 0;
+        let accountedRead = 0;
+        let accountedWritten = 0;
         const syncCount = () => {
-          const current = cursor.rowsRead;
-          if (current > accounted) {
-            rowsRead += current - accounted;
-            accounted = current;
+          const currentRead = cursor.rowsRead;
+          if (currentRead > accountedRead) {
+            rowsRead += currentRead - accountedRead;
+            accountedRead = currentRead;
+          }
+          const currentWritten = cursor.rowsWritten;
+          if (currentWritten > accountedWritten) {
+            rowsWritten += currentWritten - accountedWritten;
+            accountedWritten = currentWritten;
           }
         };
+        syncCount();
         return {
+          get rowsRead() {
+            syncCount();
+            return cursor.rowsRead;
+          },
+          get rowsWritten() {
+            syncCount();
+            return cursor.rowsWritten;
+          },
           toArray: () => {
             const out = cursor.toArray();
             syncCount();
@@ -432,12 +456,346 @@ export class VfsProbe extends DurableObject {
     return {
       proxy,
       read: () => rowsRead,
+      written: () => rowsWritten,
       queries: () => seen,
       reset: () => {
         rowsRead = 0;
+        rowsWritten = 0;
         seen.length = 0;
       },
     };
+  }
+
+  /** Measures BEFORE (uncached SELECT + unconditional UPDATE) vs AFTER `readCache` across 50 hits within 1 min. */
+  testReadCacheHitBenchmark(): {
+    readonly before: {
+      readonly selects: number;
+      readonly updates: number;
+      readonly rowsRead: number;
+      readonly rowsWritten: number;
+    };
+    readonly afterWarm: {
+      readonly selects: number;
+      readonly updates: number;
+      readonly rowsRead: number;
+      readonly rowsWritten: number;
+      readonly allMatched: boolean;
+    };
+    readonly afterColdFresh: {
+      readonly selects: number;
+      readonly updates: number;
+      readonly rowsRead: number;
+      readonly rowsWritten: number;
+      readonly allMatched: boolean;
+    };
+    readonly afterColdStale: {
+      readonly selects: number;
+      readonly updates: number;
+      readonly rowsRead: number;
+      readonly rowsWritten: number;
+      readonly allMatched: boolean;
+    };
+    readonly afterThrottleWindow: {
+      readonly selects: number;
+      readonly updates: number;
+      readonly rowsRead: number;
+      readonly rowsWritten: number;
+    };
+  } {
+    let clock = 1_000_000;
+    const metered = this.#meterSql();
+    const countOps = () => ({
+      selects: metered.queries().filter((q) => /^\s*SELECT\b/i.test(q)).length,
+      updates: metered.queries().filter((q) => /^\s*UPDATE\b/i.test(q)).length,
+      rowsRead: metered.read(),
+      rowsWritten: metered.written(),
+    });
+    const cache = readCache(
+      metered.proxy,
+      () => 500,
+      () => clock,
+    );
+    const key = "bench-status-key";
+    const payload = { exitCode: 0, stdout: "M src/index.ts\n".repeat(20), stderr: "", cut: null };
+    cache.put(key, 7, payload);
+
+    // 1. BEFORE baseline: 50 passive hits doing direct SELECT + JSON.parse + unconditional UPDATE used_at.
+    metered.reset();
+    for (let i = 0; i < 50; i++) {
+      clock += 1_000;
+      const row = metered.proxy
+        .exec<{ rev: number; answer: string }>("SELECT rev, answer FROM t3flare_git_reads WHERE key = ?", key)
+        .toArray()[0];
+      if (row === undefined) throw new Error("missing baseline row");
+      const parsed = JSON.parse(row.answer) as { stdout: string };
+      if (parsed.stdout !== payload.stdout) throw new Error("baseline mismatch");
+      metered.proxy.exec("UPDATE t3flare_git_reads SET used_at = ? WHERE key = ?", clock, key);
+    }
+    const before = countOps();
+
+    // Re-seed used_at to current clock so warm cache starts fresh.
+    cache.put(key, 7, payload);
+    metered.reset();
+
+    // 2. AFTER (warm): 50 lookup + touch hits over 50s (< 5m throttle).
+    let warmOk = true;
+    for (let i = 0; i < 50; i++) {
+      clock += 1_000;
+      const found = cache.lookup(key, 7);
+      if (found === undefined || !found.hit || found.answer.stdout !== payload.stdout) warmOk = false;
+      cache.touch(key);
+    }
+    const afterWarm = { ...countOps(), allMatched: warmOk };
+
+    // 3. AFTER (cold instance within 5m of last write): 1 SELECT to hydrate hotCache + lastUsedAt, 0 UPDATEs.
+    const coldFresh = readCache(
+      metered.proxy,
+      () => 500,
+      () => clock,
+    );
+    metered.reset();
+    let coldFreshOk = true;
+    for (let i = 0; i < 50; i++) {
+      clock += 1_000;
+      const found = coldFresh.lookup(key, 7);
+      if (found === undefined || !found.hit || found.answer.stdout !== payload.stdout) coldFreshOk = false;
+      coldFresh.touch(key);
+    }
+    const afterColdFresh = { ...countOps(), allMatched: coldFreshOk };
+
+    // 4. AFTER (cold instance after >= 5m elapsed): 1 SELECT + 1 UPDATE on first hit, then 0/0 for next 49 hits.
+    clock += TOUCH_THROTTLE_MS;
+    const coldStale = readCache(
+      metered.proxy,
+      () => 500,
+      () => clock,
+    );
+    metered.reset();
+    let coldStaleOk = true;
+    for (let i = 0; i < 50; i++) {
+      clock += 1_000;
+      const found = coldStale.lookup(key, 7);
+      if (found === undefined || !found.hit || found.answer.stdout !== payload.stdout) coldStaleOk = false;
+      coldStale.touch(key);
+    }
+    const afterColdStale = { ...countOps(), allMatched: coldStaleOk };
+
+    // 5. Advancing past another 5m throttle window writes 1 UPDATE while still doing 0 SELECTs.
+    clock += TOUCH_THROTTLE_MS;
+    metered.reset();
+    const hitAfterWindow = coldStale.lookup(key, 7);
+    if (hitAfterWindow === undefined || !hitAfterWindow.hit) throw new Error("expected hot hit after window");
+    coldStale.touch(key);
+    const afterThrottleWindow = countOps();
+
+    return { before, afterWarm, afterColdFresh, afterColdStale, afterThrottleWindow };
+  }
+
+  /** Verifies per-entry (>128 KiB), total byte (>2 MiB), and count (>64) caps + LRU promotion + oversize overwrite. */
+  testReadCacheByteCaps(): {
+    readonly oversizeSkippedHotReadCount: number;
+    readonly oversizeTouchThrottledWrites: number;
+    readonly oversizeTouchAfterWindowWrites: number;
+    readonly overwriteSmallWithOversizeRev: number | null;
+    readonly overwriteSmallWithOversizeLen: number | null;
+    readonly sixteenFitReads: number;
+    readonly promotedZeroReads: number;
+    readonly evictedOneReads: number;
+    readonly newestSixteenReads: number;
+    readonly countCapOldestReads: number;
+    readonly countCapNewestReads: number;
+  } {
+    let clock = 2_000_000;
+    const metered = this.#meterSql();
+    const cache = readCache(
+      metered.proxy,
+      () => 500,
+      () => clock,
+    );
+
+    // 1. Oversized entry (> HOT_MAX_ENTRY_CHARS) is skipped from hotCache, but touch() is still throttled.
+    const bigStdout = "b".repeat(HOT_MAX_ENTRY_CHARS + 1);
+    cache.put("big", 1, { exitCode: 0, stdout: bigStdout, stderr: "", cut: null });
+    metered.reset();
+    const bigLookup = cache.lookup("big", 1);
+    if (bigLookup === undefined || !bigLookup.hit || bigLookup.answer.stdout.length !== bigStdout.length)
+      throw new Error("oversized lookup failed");
+    const oversizeSkippedHotReadCount = metered.read();
+
+    metered.reset();
+    for (let i = 0; i < 10; i++) {
+      clock += 1_000;
+      cache.touch("big");
+    }
+    const oversizeTouchThrottledWrites = metered.written();
+
+    clock += TOUCH_THROTTLE_MS;
+    metered.reset();
+    cache.touch("big");
+    const oversizeTouchAfterWindowWrites = metered.written();
+
+    // 2. Overwriting a previously hot-cached small entry with an oversized answer evicts the stale hot entry.
+    cache.put("flip", 1, { exitCode: 0, stdout: "small-v1", stderr: "", cut: null });
+    cache.put("flip", 2, { exitCode: 0, stdout: bigStdout, stderr: "", cut: null });
+    const flipped = cache.lookup("flip", 2);
+    const overwriteSmallWithOversizeRev = flipped?.rev ?? null;
+    const overwriteSmallWithOversizeLen = flipped?.answer.stdout.length ?? null;
+
+    // 3. Total byte cap (2 MiB): 16 * 128 KiB === 2 MiB all fit; promoting entry 0 before inserting #16 evicts #1.
+    cache.reset();
+    const maxEntry = "a".repeat(HOT_MAX_ENTRY_CHARS);
+    const entriesAtCap = HOT_MAX_TOTAL_CHARS / HOT_MAX_ENTRY_CHARS; // 16
+    for (let i = 0; i < entriesAtCap; i++) {
+      cache.put(`cap-${i}`, 1, { exitCode: 0, stdout: maxEntry, stderr: "", cut: null });
+    }
+    metered.reset();
+    for (let i = 0; i < entriesAtCap; i++) {
+      if (!cache.lookup(`cap-${i}`, 1)?.hit) throw new Error(`missing cap-${i}`);
+    }
+    const sixteenFitReads = metered.read();
+
+    // Promote cap-0 to MRU, then insert cap-16 so cap-1 (LRU) is evicted from hotCache.
+    cache.lookup("cap-0", 1);
+    cache.put("cap-16", 1, { exitCode: 0, stdout: maxEntry, stderr: "", cut: null });
+
+    metered.reset();
+    if (!cache.lookup("cap-0", 1)?.hit) throw new Error("missing promoted cap-0");
+    const promotedZeroReads = metered.read();
+
+    metered.reset();
+    if (!cache.lookup("cap-16", 1)?.hit) throw new Error("missing newest cap-16");
+    const newestSixteenReads = metered.read();
+
+    metered.reset();
+    if (!cache.lookup("cap-1", 1)?.hit) throw new Error("missing SQLite-backed cap-1");
+    const evictedOneReads = metered.read();
+
+    // 4. Entry count cap (64): inserting 65 small entries evicts oldest from hotCache while keeping newest 64 hot.
+    cache.reset();
+    for (let i = 0; i <= HOT_MAX_ENTRIES; i++) {
+      cache.put(`cnt-${i}`, 1, { exitCode: 0, stdout: `v-${i}`, stderr: "", cut: null });
+    }
+    metered.reset();
+    if (!cache.lookup(`cnt-${HOT_MAX_ENTRIES}`, 1)?.hit) throw new Error("missing newest count entry");
+    const countCapNewestReads = metered.read();
+
+    metered.reset();
+    if (!cache.lookup("cnt-0", 1)?.hit) throw new Error("missing oldest count entry from SQLite");
+    const countCapOldestReads = metered.read();
+
+    return {
+      oversizeSkippedHotReadCount,
+      oversizeTouchThrottledWrites,
+      oversizeTouchAfterWindowWrites,
+      overwriteSmallWithOversizeRev,
+      overwriteSmallWithOversizeLen,
+      sixteenFitReads,
+      promotedZeroReads,
+      evictedOneReads,
+      newestSixteenReads,
+      countCapOldestReads,
+      countCapNewestReads,
+    };
+  }
+
+  /** Verifies DELETE ... RETURNING key eviction sync and lazy upper-bound rowCount across upserts and cold wakes. */
+  testReadCacheEvictionAndUpsert(): {
+    readonly evictedKeysSeenAsUndefined: boolean;
+    readonly survivingReadsFromHotCache: number;
+    readonly warmUpsertSelects: number;
+    readonly warmUpsertDeletes: number;
+    readonly rowsAfterWarmUpserts: number;
+    readonly coldUpsertDeletes: number;
+    readonly rowsAfterColdUpserts: number;
+    readonly rowsAfterSixthKey: number;
+    readonly evictedAfterSixthUndefined: boolean;
+  } {
+    let clock = 3_000_000;
+    const metered = this.#meterSql();
+    const cache = readCache(
+      metered.proxy,
+      () => 5,
+      () => clock,
+    );
+
+    // Insert 7 keys with strictly increasing timestamps; keys 0 and 1 must be evicted from SQLite AND hotCache.
+    for (let i = 0; i < 7; i++) {
+      clock += 10;
+      cache.put(`ev-${i}`, 1, { exitCode: 0, stdout: `val-${i}`, stderr: "", cut: null });
+    }
+    const evictedKeysSeenAsUndefined =
+      cache.lookup("ev-0", 1) === undefined &&
+      cache.last("ev-0") === undefined &&
+      cache.lookup("ev-1", 1) === undefined &&
+      cache.last("ev-1") === undefined;
+
+    metered.reset();
+    for (let i = 2; i < 7; i++) {
+      if (cache.lookup(`ev-${i}`, 1)?.answer.stdout !== `val-${i}`) throw new Error(`missing survivor ev-${i}`);
+    }
+    const survivingReadsFromHotCache = metered.read();
+
+    // 20 warm upserts of already-known keys at full capacity (5/5): 0 SELECTs, 0 DELETEs.
+    metered.reset();
+    for (let i = 0; i < 20; i++) {
+      clock += 10;
+      const k = `ev-${2 + (i % 5)}`;
+      cache.put(k, 2, { exitCode: 0, stdout: `updated-${i}`, stderr: "", cut: null });
+    }
+    const warmUpsertSelects = metered.queries().filter((q) => /^\s*SELECT\b/i.test(q)).length;
+    const warmUpsertDeletes = metered.queries().filter((q) => /^\s*DELETE\b/i.test(q)).length;
+    const rowsAfterWarmUpserts = cache.stats().rows;
+
+    // Cold wake (fresh instance with empty memory over full 5-row DB): upserting 3 existing keys must NOT evict!
+    const cold = readCache(
+      metered.proxy,
+      () => 5,
+      () => clock,
+    );
+    metered.reset();
+    for (const k of ["ev-2", "ev-3", "ev-4"]) {
+      clock += 10;
+      cold.put(k, 3, { exitCode: 0, stdout: `cold-${k}`, stderr: "", cut: null });
+    }
+    const coldUpsertDeletes = metered.queries().filter((q) => /^\s*DELETE\b/i.test(q)).length;
+    const rowsAfterColdUpserts = cold.stats().rows;
+
+    // Inserting a 6th distinct key must evict the oldest row (ev-5, since ev-2..ev-4 were just updated) via RETURNING.
+    clock += 10;
+    cold.put("ev-new", 4, { exitCode: 0, stdout: "brand-new", stderr: "", cut: null });
+    const rowsAfterSixthKey = cold.stats().rows;
+    const evictedAfterSixthUndefined =
+      cold.last("ev-5") === undefined && cold.last("ev-new")?.answer.stdout === "brand-new";
+
+    return {
+      evictedKeysSeenAsUndefined,
+      survivingReadsFromHotCache,
+      warmUpsertSelects,
+      warmUpsertDeletes,
+      rowsAfterWarmUpserts,
+      coldUpsertDeletes,
+      rowsAfterColdUpserts,
+      rowsAfterSixthKey,
+      evictedAfterSixthUndefined,
+    };
+  }
+
+  /** Verifies `readCache.reset()` clears hotCache, lastUsedAt, rowCount, and ready (recreating schema if dropped). */
+  testReadCacheReset(): {
+    readonly hitBeforeReset: boolean;
+    readonly undefinedAfterReset: boolean;
+    readonly recoveredAfterDropTable: boolean;
+  } {
+    const cache = readCache(this.ctx.storage.sql, () => 50);
+    cache.put("k", 1, { exitCode: 0, stdout: "before-reset", stderr: "", cut: null });
+    // Drop the backing table while hotCache still holds "k".
+    this.ctx.storage.sql.exec("DROP TABLE t3flare_git_reads");
+    const hitBeforeReset = cache.lookup("k", 1)?.answer.stdout === "before-reset";
+    cache.reset();
+    const undefinedAfterReset = cache.lookup("k", 1) === undefined && cache.last("k") === undefined;
+    cache.put("k", 2, { exitCode: 0, stdout: "after-reset", stderr: "", cut: null });
+    const recoveredAfterDropTable = cache.lookup("k", 2)?.answer.stdout === "after-reset";
+    return { hitBeforeReset, undefinedAfterReset, recoveredAfterDropTable };
   }
 
   #reuseMeter:
@@ -1095,5 +1453,22 @@ export class StorageSpyWorkspaceDO extends WorkspaceDO {
 
   evict(): void {
     setTimeout(() => this.ctx.abort("test-evict"), 0);
+  }
+
+  /** Seeds a `t3flare_git_reads` row directly in SQLite so tests can verify `#revive()` clears in-memory read caches. */
+  async seedGitRead(argv: ReadonlyArray<string>, stdout: string): Promise<void> {
+    const key = await readKey({ argv, cwd: REPO_ROOT });
+    const cache = readCache(
+      this.ctx.storage.sql,
+      () => 500,
+      () => this.#clock,
+    );
+    const rev = cache.revision("repo");
+    cache.put(key, rev, { exitCode: 0, stdout, stderr: "", cut: null });
+  }
+
+  /** Clears `t3flare_git_reads` in SQLite directly (without resetting WorkspaceDO's in-memory `#reads` / `#staleMemo`). */
+  clearGitReadsTable(): void {
+    this.ctx.storage.sql.exec("DELETE FROM t3flare_git_reads");
   }
 }
