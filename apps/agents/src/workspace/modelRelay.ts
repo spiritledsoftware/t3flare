@@ -421,8 +421,8 @@ export const handleModelRelay = async (request: Request, deps: ModelRelayDeps): 
           },
         };
   if (upstream.status < 400) {
-    // The dropped headers' names (never values) show what a CLI sends that the allowlist keeps back.
-    log(upstream.status, grant, { dropped, ...signedWith });
+    // Keep 2xx logs compact (status/latency/endpoint/sign-in hash); `dropped` headers stay on 4xx/5xx/502 error logs.
+    log(upstream.status, grant, signedWith);
     await report(undefined);
     const observed = observeUsage(
       upstream,

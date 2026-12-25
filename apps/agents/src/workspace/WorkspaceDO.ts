@@ -159,7 +159,7 @@ import {
 } from "./containerStepsGate.ts";
 import { commandEnv, VariablesBackend } from "./variables.ts";
 import { reclaimFor } from "./reclaim.ts";
-import { killInRunningContainer } from "./containerKill.ts";
+import { killInRunningContainer, killTerminalMarkers } from "./containerKill.ts";
 import { ContainerPreview } from "./containerPreview.ts";
 import { type PortProbe, probeRunningPort, scanRunningContainer, stopGroupInRunningContainer } from "./ports.ts";
 import { type KillAnswer, killAnswer } from "@t3flare/sandbox-image/kill";
@@ -1327,11 +1327,10 @@ export class WorkspaceDO extends ContainerHost {
    * undefined when the Container is not running or the script gave none.
    */
   async #killMarkers(markers: ReadonlyArray<string>): Promise<KillAnswer | undefined> {
-    const output = await killInRunningContainer(this.ctx.container, markers, this.#abortGraceMs());
-    if (output === undefined) return undefined;
-    console.log(JSON.stringify({ t3flare: "terminal-kill", markers: markers.length, answer: output.stdout.trim() }));
     // No answer: the script failed. Only an agent's stop (`TerminalHost.kill`) reads the answer; it reports that.
-    return killAnswer(output.stdout);
+    return killTerminalMarkers(this.ctx.container, markers, this.#abortGraceMs(), (event) => {
+      console.log(JSON.stringify(event));
+    });
   }
 
   /** One of `ComputerExecutionEnv`'s file operations (the Session's tools), answered as plain data. */

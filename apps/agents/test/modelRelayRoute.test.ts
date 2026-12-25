@@ -359,6 +359,40 @@ describe("authorizeModelRelay", () => {
     ).toMatchObject({ kind: "refused", status: 410 });
     expect(asked).toEqual([]);
   });
+
+  it("omits dropped headers from 2xx model-relay logs while retaining them on 4xx/5xx error logs", async () => {
+    const ok = harness({
+      upstream: async () => new Response('{"ok":true}', { status: 200 }),
+    });
+    const okRes = await handleModelRelay(
+      post('{"model":"gpt-5-mini"}', { "x-custom-dropped": "1", "user-agent": "codex/1.0" }),
+      ok.deps,
+    );
+    expect(okRes.status).toBe(200);
+    expect(ok.logs).toHaveLength(1);
+    expect(ok.logs[0]).toMatchObject({
+      t3flare: "model-relay",
+      endpoint: "openai",
+      status: 200,
+    });
+    expect(ok.logs[0]).not.toHaveProperty("dropped");
+
+    const err = harness({
+      upstream: async () => new Response('{"error":{"message":"upstream boom"}}', { status: 500 }),
+    });
+    const errRes = await handleModelRelay(
+      post('{"model":"gpt-5-mini"}', { "x-custom-dropped": "1", "user-agent": "codex/1.0" }),
+      err.deps,
+    );
+    expect(errRes.status).toBe(500);
+    expect(err.logs).toHaveLength(1);
+    expect(err.logs[0]).toMatchObject({
+      t3flare: "model-relay",
+      endpoint: "openai",
+      status: 500,
+    });
+    expect(err.logs[0]?.dropped).toEqual(expect.arrayContaining(["x-custom-dropped", "user-agent"]));
+  });
 });
 
 describe("sseErrors", () => {

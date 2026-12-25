@@ -1683,4 +1683,152 @@ describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
     expect(upstreamCalls).toHaveLength(4);
     expect(globalSpy).not.toHaveBeenCalled();
   });
+
+  it("collapses a 5-server prewarm into 1 mcp-gateway-prewarmed summary log line while keeping per-server failure warnings", async () => {
+    const serverNames = ["srv-1", "srv-2", "srv-3", "srv-4", "srv-5"] as const;
+    const currentSettings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpGatewayEnabled: true,
+      mcpServers: {
+        ...Object.fromEntries(
+          serverNames.map((name) => [
+            name,
+            {
+              enabled: true,
+              transport: { type: "http" as const, url: `https://${name}.example/mcp`, headers: [] },
+            },
+          ]),
+        ),
+        broken: {
+          enabled: true,
+          transport: { type: "http", url: "https://broken.example/mcp", headers: [] },
+        },
+      },
+    };
+
+    const gatewayFetch = makeGatewayFetch({
+      fetch: async (request) => {
+        if (request.url.includes("broken.example")) {
+          throw new Error("connection refused");
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: "prewarm-discover", result: { tools: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const mockOAuth = Layer.succeed(
+      McpClientOAuth.McpClientOAuth,
+      McpClientOAuth.McpClientOAuth.of({
+        start: () => Effect.die("unused"),
+        complete: () => Effect.die("unused"),
+        status: () => Effect.succeed("signedIn"),
+        accessToken: () => Effect.succeed("oauth-token-batch"),
+        holdsToken: () => Effect.succeed(true),
+        signOut: () => Effect.void,
+      }),
+    );
+
+    const sharedBase = layerCloudMcpGateway.pipe(
+      Layer.provideMerge(mockOAuth),
+      Layer.merge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, { getEnvironmentId: Effect.succeed(ENV_ID) } as never),
+              Layer.succeed(HttpServer.HttpServer, { address: { _tag: "UnixAddress", path: "/unused" } } as never),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(ServerSettingsService.ServerSettingsService, {
+          getSettings: Effect.succeed(currentSettings),
+          streamChanges: Stream.empty,
+        } as never),
+      ),
+      Layer.merge(
+        Layer.succeed(ProjectionStoreV2.ProjectionStoreV2, {
+          getThreadShell: () => Effect.succeed({ projectId: PROJECT_ID, toolOverrides: undefined }),
+        } as never),
+      ),
+      Layer.merge(Layer.succeed(McpSignInNotices.McpSignInNotices, { announce: () => Effect.void } as never)),
+    );
+
+    const infoLogs: Array<Record<string, unknown>> = [];
+    const warnLogs: Array<Record<string, unknown>> = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      if (typeof line === "string" && line.startsWith("{")) {
+        infoLogs.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation((line: unknown) => {
+      if (typeof line === "string" && line.startsWith("{")) {
+        warnLogs.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              sharedBase.pipe(
+                Layer.provideMerge(
+                  layerCloudMcpGatewayPrewarmer(gatewayFetch, { timeoutMs: 2_000 }).pipe(Layer.provide(sharedBase)),
+                ),
+              ),
+            );
+            const gateway = yield* McpGateway.McpGateway.pipe(Effect.provide(ctx));
+            const registry = yield* McpSessionRegistry.McpSessionRegistry.pipe(Effect.provide(ctx));
+            const prewarmer = yield* McpGatewayPrewarmer.pipe(Effect.provide(ctx));
+            const issued = yield* registry.issue({ threadId: THREAD_ID, providerInstanceId: INSTANCE_ID });
+            yield* gateway.route({
+              enabled: true,
+              providerInstanceId: INSTANCE_ID,
+              threadId: THREAD_ID,
+              credentialId: issued.config.providerSessionId,
+              endpoint: "http://127.0.0.1/mcp",
+              authorizationHeader: issued.config.authorizationHeader,
+              tools: agentTools(
+                [
+                  ...serverNames.map((name) => ({
+                    name,
+                    transport: { type: "http" as const, url: `https://${name}.example/mcp`, headers: [] },
+                  })),
+                  { name: "broken", transport: { type: "http", url: "https://broken.example/mcp", headers: [] } },
+                ],
+                [],
+              ),
+            });
+            const rawBearer = issued.config.authorizationHeader.replace(/^Bearer\s+/i, "");
+            yield* prewarmer.prewarm([
+              ...serverNames.map((name) => ({ name, bearer: rawBearer })),
+              { name: "broken", bearer: rawBearer },
+            ]);
+          }),
+        ),
+      );
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+
+    const prewarmedLogs = infoLogs.filter((entry) => entry.t3flare === "mcp-gateway-prewarmed");
+    expect(prewarmedLogs).toHaveLength(1);
+    expect(prewarmedLogs[0]).toMatchObject({
+      t3flare: "mcp-gateway-prewarmed",
+      servers: [...serverNames],
+    });
+    expect(typeof prewarmedLogs[0]?.durationMs).toBe("number");
+
+    const failedWarnings = warnLogs.filter((entry) => entry.t3flare === "mcp-gateway-prewarm-failed");
+    expect(failedWarnings).toHaveLength(1);
+    expect(failedWarnings[0]).toMatchObject({
+      t3flare: "mcp-gateway-prewarm-failed",
+      server: "broken",
+    });
+  });
 });
