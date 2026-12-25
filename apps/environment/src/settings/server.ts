@@ -145,6 +145,7 @@ import {
   scopeForEnvironment,
   scopeForExtension,
   scopeForNamedSkill,
+  scopeForNamedSkills,
   scopeForPurge,
   scopeForSkillsItem,
   scopeForTools,
@@ -658,6 +659,33 @@ const parseSkillAgentsArg = (
   return { ok: true, agents: normalizeSkillAgentScope(raw as SkillAgentScope) };
 };
 
+const parseTargetSkillNames = (
+  args: Readonly<Record<string, unknown>>,
+):
+  | { readonly ok: true; readonly batch: boolean; readonly names: ReadonlyArray<string> }
+  | { readonly ok: false; readonly error: string } => {
+  if (args.name !== undefined && args.names !== undefined)
+    return { ok: false, error: "provide either name or names, not both" };
+  if (args.names !== undefined) {
+    if (!Array.isArray(args.names) || args.names.length === 0)
+      return { ok: false, error: "names must be a non-empty array of Environment skill names" };
+    const seen = new Set<string>();
+    const names: Array<string> = [];
+    for (const entry of args.names) {
+      if (typeof entry !== "string" || entry.trim() === "")
+        return { ok: false, error: "names must contain non-empty skill names" };
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        names.push(entry);
+      }
+    }
+    return { ok: true, batch: true, names };
+  }
+  const name = stringArg(args, "name");
+  if (name === undefined) return { ok: false, error: "No Environment skill is named ." };
+  return { ok: true, batch: false, names: [name] };
+};
+
 const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, unknown>>): PlanOrRefusal => {
   const skills = deps.ops.skills;
   if (skills === undefined) return { refused: "The Environment skills are not available here." };
@@ -737,6 +765,8 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
   };
   switch (op) {
     case "install": {
+      if (args.names !== undefined)
+        return { refused: "names is only supported for op set_agents, enable, disable, or remove" };
       const source = stringArg(args, "source");
       const commit = stringArg(args, "commit");
       if (source === undefined || commit === undefined || !/^[0-9a-f]{40}$/.test(commit))
@@ -761,6 +791,8 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
       );
     }
     case "update": {
+      if (args.names !== undefined)
+        return { refused: "names is only supported for op set_agents, enable, disable, or remove" };
       const commit = stringArg(args, "commit");
       if (row === undefined) return { refused: `No Environment skill is named ${name ?? ""}.` };
       if (commit === undefined || !/^[0-9a-f]{40}$/.test(commit))
@@ -775,53 +807,122 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
       );
     }
     case "set_agents": {
-      if (row === undefined) return { refused: `No Environment skill is named ${name ?? ""}.` };
+      const target = parseTargetSkillNames(args);
+      if (!target.ok) return { refused: target.error };
       const parsedAgents = parseSkillAgentsArg(args.agents, true);
       if (!parsedAgents.ok) return { refused: parsedAgents.error };
       const agents = parsedAgents.agents;
+      const missing = target.names.filter((skillName) => skills.store.get(skillName) === undefined);
+      if (missing.length > 0) {
+        return {
+          refused:
+            missing.length === 1
+              ? `No Environment skill is named ${missing[0]}.`
+              : `No Environment skills are named ${missing.join(", ")}.`,
+        };
+      }
+      const rows = target.names.map((skillName) => skills.store.get(skillName)!);
+      const canonicalNames = [...target.names].sort();
+      const verdict =
+        rows.length === 1
+          ? tierOf({
+              entity: "skills",
+              change: { op: "set_agents", name: rows[0]!.name, before: rows[0]!.agents, after: agents },
+            })
+          : tierOf({
+              entity: "skills",
+              change: {
+                op: "batch",
+                items: rows.map((entry) => ({
+                  op: "set_agents" as const,
+                  name: entry.name,
+                  before: entry.agents,
+                  after: agents,
+                })),
+              },
+            });
+      const normalized =
+        canonicalNames.length === 1 ? { op, name: canonicalNames[0]!, agents } : { op, names: canonicalNames, agents };
       return planned(
-        tierOf({ entity: "skills", change: { op: "set_agents", name: row.name, before: row.agents, after: agents } }),
-        { op, name: row.name, agents },
+        verdict,
+        normalized,
         async (): Promise<Described> => ({
-          items: [
-            {
-              kind: "skill-agents",
-              name: row.name,
-              before: row.agents,
+          items: rows
+            .filter((entry) => rows.length === 1 || JSON.stringify(entry.agents) !== JSON.stringify(agents))
+            .map((entry) => ({
+              kind: "skill-agents" as const,
+              name: entry.name,
+              before: entry.agents,
               after: agents,
-              repo: row.repo,
-              commit: row.commit,
-            },
-          ],
+              repo: entry.repo,
+              commit: entry.commit,
+            })),
           lines: [],
         }),
-        skillsRun("/agents", { name: row.name, agents }),
-        { scope: scopeForNamedSkill(skills.store, { op: "set_agents", name: row.name, agents }) },
+        skillsRun("/agents", target.batch ? { names: target.names, agents } : { name: rows[0]!.name, agents }),
+        { scope: scopeForNamedSkills(skills.store, { op: "set_agents", names: target.names, agents }) },
       );
     }
     case "remove":
     case "enable":
     case "disable": {
-      if (row === undefined) return { refused: `No Environment skill is named ${name ?? ""}.` };
+      const target = parseTargetSkillNames(args);
+      if (!target.ok) return { refused: target.error };
+      const missing = target.names.filter((skillName) => skills.store.get(skillName) === undefined);
+      if (missing.length > 0) {
+        return {
+          refused:
+            missing.length === 1
+              ? `No Environment skill is named ${missing[0]}.`
+              : `No Environment skills are named ${missing.join(", ")}.`,
+        };
+      }
+      const rows = target.names.map((skillName) => skills.store.get(skillName)!);
+      const canonicalNames = [...target.names].sort();
+      const normalized = canonicalNames.length === 1 ? { op, name: canonicalNames[0]! } : { op, names: canonicalNames };
       const describe = async (): Promise<Described> => ({
-        items: [{ kind: "skill", op, name: row.name, repo: row.repo, commit: row.commit }],
+        items: rows.map((entry) => ({
+          kind: "skill" as const,
+          op,
+          name: entry.name,
+          repo: entry.repo,
+          commit: entry.commit,
+        })),
         lines: [],
       });
-      if (op === "remove")
+      if (op === "remove") {
+        const verdict =
+          rows.length === 1
+            ? tierOf({ entity: "skills", change: { op: "remove", name: rows[0]!.name } })
+            : tierOf({
+                entity: "skills",
+                change: { op: "batch", items: rows.map((entry) => ({ op: "remove" as const, name: entry.name })) },
+              });
         return planned(
-          tierOf({ entity: "skills", change: { op: "remove", name: row.name } }),
-          { op, name: row.name },
+          verdict,
+          normalized,
           describe,
-          skillsRun("/remove", { name }),
-          { scope: scopeForNamedSkill(skills.store, { op: "remove", name: row.name }) },
+          skillsRun("/remove", target.batch ? { names: target.names } : { name: rows[0]!.name }),
+          { scope: scopeForNamedSkills(skills.store, { op: "remove", names: target.names }) },
         );
+      }
       const enabled = op === "enable";
+      const verdict =
+        rows.length === 1
+          ? tierOf({ entity: "skills", change: { op: "enable", name: rows[0]!.name, enabled } })
+          : tierOf({
+              entity: "skills",
+              change: {
+                op: "batch",
+                items: rows.map((entry) => ({ op: "enable" as const, name: entry.name, enabled })),
+              },
+            });
       return planned(
-        tierOf({ entity: "skills", change: { op: "enable", name: row.name, enabled } }),
-        { op, name: row.name },
+        verdict,
+        normalized,
         describe,
-        skillsRun("/enable", { name, enabled }),
-        { scope: scopeForNamedSkill(skills.store, { op, name: row.name }) },
+        skillsRun("/enable", target.batch ? { names: target.names, enabled } : { name: rows[0]!.name, enabled }),
+        { scope: scopeForNamedSkills(skills.store, { op, names: target.names }) },
       );
     }
     default:

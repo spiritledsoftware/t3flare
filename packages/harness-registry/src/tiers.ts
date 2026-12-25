@@ -63,6 +63,17 @@ export type McpTierChange = McpChange;
 /** An Environment skill's agent scope (`"all"` or a non-empty list of canonical agent IDs, #362/#368). */
 export type SkillAgentScopeTier = "all" | ReadonlyArray<string>;
 
+/** One named Environment skill mutation inside a `change_skills` batch (`set_agents`, `enable`, `disable`, `remove`). */
+export type BatchSkillsTierItem =
+  | { readonly op: "remove"; readonly name: string }
+  | { readonly op: "enable"; readonly name: string; readonly enabled: boolean }
+  | {
+      readonly op: "set_agents";
+      readonly name: string;
+      readonly before: SkillAgentScopeTier;
+      readonly after: SkillAgentScopeTier;
+    };
+
 /** The Environment skills' operations (ADR-0033, #368), as a tier sees them. */
 export type SkillsTierChange =
   | { readonly op: "install" | "update" | "remove"; readonly name?: string }
@@ -72,7 +83,8 @@ export type SkillsTierChange =
       readonly name: string;
       readonly before: SkillAgentScopeTier;
       readonly after: SkillAgentScopeTier;
-    };
+    }
+  | { readonly op: "batch"; readonly items: ReadonlyArray<BatchSkillsTierItem> };
 
 export type TierInput =
   | {
@@ -418,54 +430,68 @@ const isValidScopeTier = (scope: unknown): scope is SkillAgentScopeTier =>
   scope === "all" ||
   (Array.isArray(scope) && scope.length > 0 && scope.every((id) => typeof id === "string" && id.trim() !== ""));
 
+const skillItemParts = (change: BatchSkillsTierItem): ReadonlyArray<Part> => {
+  const { name } = change;
+  switch (change.op) {
+    case "remove":
+      // Removing a skill narrows what agents have (#364); installing, updating and enabling stay asked.
+      return [{ asked: false, reason: `${name}: removed` }];
+    case "enable":
+      return [
+        change.enabled ? { asked: true, reason: `${name}: enabled` } : { asked: false, reason: `${name}: disabled` },
+      ];
+    case "set_agents": {
+      if (!isValidScopeTier(change.before) || !isValidScopeTier(change.after))
+        return [{ asked: true, reason: `${name}: invalid agent scope` }];
+      if (change.before === "all" && change.after === "all") return [];
+      // `"all"` is distinct from listing every current agent (includes future agents too): moving from `"all"` to any
+      // explicit non-empty subset narrows (`free`), and moving from any subset to `"all"` widens (`asked`).
+      if (change.before === "all") {
+        return [
+          {
+            asked: false,
+            reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (narrowed)`,
+          },
+        ];
+      }
+      if (change.after === "all") {
+        return [
+          {
+            asked: true,
+            reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (widened)`,
+          },
+        ];
+      }
+      const beforeSet = new Set(change.before);
+      const afterSet = new Set(change.after);
+      const allInBefore = [...afterSet].every((id) => beforeSet.has(id));
+      if (allInBefore && afterSet.size === beforeSet.size) return [];
+      const narrowed = allInBefore && afterSet.size < beforeSet.size;
+      return [
+        {
+          asked: !narrowed,
+          reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (${narrowed ? "narrowed" : "widened"})`,
+        },
+      ];
+    }
+  }
+};
+
 const skillsTier = (change: SkillsTierChange): TierVerdict => {
-  const name = change.name === undefined ? "skills" : change.name;
+  const name = "name" in change && change.name !== undefined ? change.name : "skills";
   switch (change.op) {
     case "install":
       return verdictOf([{ asked: true, reason: `${name}: installed` }], "skills");
     case "update":
       return verdictOf([{ asked: true, reason: `${name}: updated` }], "skills");
     case "remove":
-      // Removing a skill narrows what agents have (#364); installing, updating and enabling stay asked.
-      return verdictOf([{ asked: false, reason: `${name}: removed` }]);
+      return verdictOf(skillItemParts({ op: "remove", name }));
     case "enable":
-      return verdictOf([
-        change.enabled ? { asked: true, reason: `${name}: enabled` } : { asked: false, reason: `${name}: disabled` },
-      ]);
-    case "set_agents": {
-      if (!isValidScopeTier(change.before) || !isValidScopeTier(change.after))
-        return { tier: "asked", reasons: [`${name}: invalid agent scope`] };
-      if (change.before === "all" && change.after === "all") return verdictOf([]);
-      // `"all"` is distinct from listing every current agent (includes future agents too): moving from `"all"` to any
-      // explicit non-empty subset narrows (`free`), and moving from any subset to `"all"` widens (`asked`).
-      if (change.before === "all") {
-        return verdictOf([
-          {
-            asked: false,
-            reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (narrowed)`,
-          },
-        ]);
-      }
-      if (change.after === "all") {
-        return verdictOf([
-          {
-            asked: true,
-            reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (widened)`,
-          },
-        ]);
-      }
-      const beforeSet = new Set(change.before);
-      const afterSet = new Set(change.after);
-      const allInBefore = [...afterSet].every((id) => beforeSet.has(id));
-      if (allInBefore && afterSet.size === beforeSet.size) return verdictOf([]);
-      const narrowed = allInBefore && afterSet.size < beforeSet.size;
-      return verdictOf([
-        {
-          asked: !narrowed,
-          reason: `${name}: agent scope ${shownSkillScope(change.before)} to ${shownSkillScope(change.after)} (${narrowed ? "narrowed" : "widened"})`,
-        },
-      ]);
-    }
+      return verdictOf(skillItemParts(change));
+    case "set_agents":
+      return verdictOf(skillItemParts(change));
+    case "batch":
+      return verdictOf(change.items.flatMap(skillItemParts));
     default:
       return { tier: "asked", reasons: ["an operation this registry does not know"] };
   }

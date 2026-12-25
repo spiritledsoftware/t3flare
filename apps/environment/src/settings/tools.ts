@@ -329,7 +329,7 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
   {
     name: "change_skills",
     class: "write",
-    description: `Changes the Environment skills (using their own revision from list_skills, independent of Environment settings): op install (source, the previewed 40-hex commit, folders, optional agents defaulting to "all"), update (name, commit from check_skill_updates), set_agents (name, agents: "all" or a non-empty array of ${SKILL_AGENTS.join(", ")}; narrowing is free, widening is asked), enable, disable or remove (name). ${ASKED_NOTE}`,
+    description: `Changes the Environment skills (using their own revision from list_skills, independent of Environment settings): op install (source, the previewed 40-hex commit, folders, optional agents defaulting to "all"), update (name, commit from check_skill_updates), set_agents (name or names, agents: "all" or a non-empty array of ${SKILL_AGENTS.join(", ")}; narrowing is free, widening is asked), enable, disable or remove (name or names). Passing names (mutually exclusive with name) applies the operation to every named skill atomically under one expectedRevision and revision bump. ${ASKED_NOTE}`,
     inputSchema: {
       type: "object",
       required: ["expectedRevision", "op"],
@@ -340,6 +340,14 @@ export const SETTINGS_TOOLS: ReadonlyArray<SettingsTool> = [
         commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         folders: { type: "array", items: { type: "string" } },
         name: { type: "string" },
+        names: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { type: "string" },
+          description:
+            "Batch of Environment skill names for op set_agents, enable, disable, or remove (mutually exclusive with name; applied atomically under one expectedRevision).",
+        },
         agents: SKILL_AGENTS_SCHEMA,
         replacePending,
       },

@@ -64,6 +64,11 @@ export interface SkillSource {
   readonly commit: string;
 }
 
+export type BatchSkillItem =
+  | { readonly kind: "remove"; readonly name: string }
+  | { readonly kind: "enable"; readonly name: string; readonly enabled: boolean }
+  | { readonly kind: "scope"; readonly name: string; readonly agents: SkillAgentScope };
+
 export type SkillChange =
   | {
       readonly kind: "install";
@@ -73,7 +78,8 @@ export type SkillChange =
     }
   | { readonly kind: "remove"; readonly name: string }
   | { readonly kind: "enable"; readonly name: string; readonly enabled: boolean }
-  | { readonly kind: "scope"; readonly name: string; readonly agents: SkillAgentScope };
+  | { readonly kind: "scope"; readonly name: string; readonly agents: SkillAgentScope }
+  | { readonly kind: "batch"; readonly changes: ReadonlyArray<BatchSkillItem> };
 
 export type ChangeAnswer =
   | {
@@ -288,6 +294,18 @@ export const skillStore = (options: SkillStoreOptions) => {
     }
     if (change.kind === "enable") enabled.set(change.name, change.enabled);
     if (change.kind === "scope") scopes.set(change.name, change.agents);
+    if (change.kind === "batch") {
+      for (const item of change.changes) {
+        if (item.kind === "remove") {
+          enabled.delete(item.name);
+          scopes.delete(item.name);
+        } else if (item.kind === "enable") {
+          enabled.set(item.name, item.enabled);
+        } else {
+          scopes.set(item.name, item.agents);
+        }
+      }
+    }
     const digests: Record<string, string> = {};
     for (const row of sql.exec("SELECT name, path, sha256 FROM t3flare_env_skill_files").toArray()) {
       const name = str(row.name);
@@ -306,6 +324,93 @@ export const skillStore = (options: SkillStoreOptions) => {
 
   /** Writes `change` with the set's hash `next`, bumping the revision and auditing; inside `transactionSync`. */
   const write = (change: SkillChange, next: string, actor: AuditActor, at: number): ChangeAnswer => {
+    if (change.kind === "batch") {
+      if (change.changes.length === 0) return { ok: false, error: "at least one skill change is required" };
+      const beforeMap = new Map<string, EnvironmentSkillRow>();
+      const missing: Array<string> = [];
+      for (const item of change.changes) {
+        if (beforeMap.has(item.name)) continue;
+        const row = get(item.name);
+        if (row === undefined) missing.push(item.name);
+        else beforeMap.set(item.name, row);
+      }
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          error:
+            missing.length === 1
+              ? `no Environment skill is named ${missing[0]}`
+              : `no Environment skills are named ${missing.join(", ")}`,
+        };
+      }
+      const mutating: Array<BatchSkillItem> = [];
+      for (const item of change.changes) {
+        const row = beforeMap.get(item.name)!;
+        if (item.kind === "remove") {
+          mutating.push(item);
+        } else if (item.kind === "enable") {
+          if (row.enabled !== item.enabled) mutating.push(item);
+        } else if (!sameScope(row.agents, item.agents)) {
+          mutating.push(item);
+        }
+      }
+      if (mutating.length === 0) return { ok: true, action: "unchanged", revision: revision(), hash: hash() };
+      for (const item of mutating) {
+        if (item.kind === "remove") {
+          sql.exec("DELETE FROM t3flare_env_skill_files WHERE name = ?", item.name);
+          sql.exec("DELETE FROM t3flare_env_skills WHERE name = ?", item.name);
+        } else if (item.kind === "enable") {
+          sql.exec("UPDATE t3flare_env_skills SET enabled = ? WHERE name = ?", item.enabled ? 1 : 0, item.name);
+        } else {
+          sql.exec("UPDATE t3flare_env_skills SET agents = ? WHERE name = ?", scopeToDb(item.agents), item.name);
+        }
+      }
+      const first = mutating[0]!;
+      const action: Extract<ChangeAnswer, { ok: true }>["action"] =
+        first.kind === "remove"
+          ? "skill-remove"
+          : first.kind === "enable"
+            ? first.enabled
+              ? "skill-enable"
+              : "skill-disable"
+            : "skill-scope";
+      sql.exec(
+        "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        next,
+      );
+      sql.exec(
+        "INSERT INTO t3flare_env_skill_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        HASH_VERSION_KEY,
+        HASH_VERSION,
+      );
+      const nextRevision = revision() + 1;
+      sql.exec(
+        "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('revision', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        String(nextRevision),
+      );
+      const entry: AuditEntry =
+        mutating.length === 1
+          ? {
+              ...actor,
+              entity: "skills",
+              at,
+              action,
+              target: first.name,
+              before: auditView(beforeMap.get(first.name)),
+              after: auditView(get(first.name)),
+            }
+          : {
+              ...actor,
+              entity: "skills",
+              at,
+              action,
+              target: mutating.map((item) => item.name).join(", "),
+              before: Object.fromEntries(mutating.map((item) => [item.name, auditView(beforeMap.get(item.name))])),
+              after: Object.fromEntries(mutating.map((item) => [item.name, auditView(get(item.name))])),
+            };
+      harness.audit(entry);
+      return { ok: true, action, revision: nextRevision, hash: next };
+    }
     const before = change.kind === "install" ? get(change.skill.name) : get(change.name);
     let action: Extract<ChangeAnswer, { ok: true }>["action"];
     if (change.kind === "install") {
@@ -455,10 +560,26 @@ export const skillStore = (options: SkillStoreOptions) => {
             error: `the agents of ${change.kind === "install" ? change.skill.name : change.name} ${problem}`,
           };
       }
+      if (change.kind === "batch") {
+        if (change.changes.length === 0) return { ok: false, error: "at least one skill change is required" };
+        for (const item of change.changes) {
+          if (item.kind === "scope") {
+            const problem = skillAgentScopeProblem(item.agents);
+            if (problem !== undefined) return { ok: false, error: `the agents of ${item.name} ${problem}` };
+          }
+        }
+      }
       const scoped: SkillChange =
         change.kind === "install" || change.kind === "scope"
           ? { ...change, agents: normalizeSkillAgentScope(change.agents) }
-          : change;
+          : change.kind === "batch"
+            ? {
+                kind: "batch",
+                changes: change.changes.map((item) =>
+                  item.kind === "scope" ? { ...item, agents: normalizeSkillAgentScope(item.agents) } : item,
+                ),
+              }
+            : change;
       if (expectedRevision !== undefined) {
         const moved = (current: number): ChangeAnswer => ({
           ok: false,

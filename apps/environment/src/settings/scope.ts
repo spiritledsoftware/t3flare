@@ -321,6 +321,43 @@ export const scopeForTools = (stored: StoredHarness, change: ToolsChange): Chang
   return { touchedKeys, beforeSnapshots, proposedSnapshots };
 };
 
+/** Touched keys and before/proposed snapshots for one or more named skills (`enable`, `disable`, `remove`, `update`, `set_agents`). */
+export const scopeForNamedSkills = (
+  store: Pick<SkillStore, "get">,
+  input:
+    | { readonly op: "enable" | "disable" | "remove"; readonly names: ReadonlyArray<string> }
+    | { readonly op: "update"; readonly names: ReadonlyArray<string>; readonly commit: string }
+    | { readonly op: "set_agents"; readonly names: ReadonlyArray<string>; readonly agents: SkillAgentScope },
+): ChangeScope => {
+  const touchedKeys: Array<string> = [];
+  const beforeSnapshots: Record<string, unknown> = {};
+  const proposedSnapshots: Record<string, unknown> = {};
+  for (const name of [...new Set(input.names)].sort()) {
+    const key = `skill:${name}`;
+    const row = store.get(name);
+    const before = skillSnapshot(row);
+    let proposed: unknown;
+    if (input.op === "remove") {
+      proposed = null;
+    } else if (input.op === "update") {
+      proposed =
+        row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), commit: input.commit };
+    } else if (input.op === "set_agents") {
+      proposed =
+        row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), agents: input.agents };
+    } else {
+      proposed =
+        row === undefined
+          ? null
+          : { ...(skillSnapshot(row) as Record<string, unknown>), enabled: input.op === "enable" };
+    }
+    touchedKeys.push(key);
+    beforeSnapshots[key] = before;
+    proposedSnapshots[key] = proposed;
+  }
+  return { touchedKeys, beforeSnapshots, proposedSnapshots };
+};
+
 /** Touched key and before/proposed snapshot for a named skill operation (`enable`, `disable`, `remove`, `update`, `set_agents`). */
 export const scopeForNamedSkill = (
   store: Pick<SkillStore, "get">,
@@ -328,27 +365,12 @@ export const scopeForNamedSkill = (
     | { readonly op: "enable" | "disable" | "remove"; readonly name: string }
     | { readonly op: "update"; readonly name: string; readonly commit: string }
     | { readonly op: "set_agents"; readonly name: string; readonly agents: SkillAgentScope },
-): ChangeScope => {
-  const key = `skill:${input.name}`;
-  const row = store.get(input.name);
-  const before = skillSnapshot(row);
-  let proposed: unknown;
-  if (input.op === "remove") {
-    proposed = null;
-  } else if (input.op === "update") {
-    proposed = row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), commit: input.commit };
-  } else if (input.op === "set_agents") {
-    proposed = row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), agents: input.agents };
-  } else {
-    proposed =
-      row === undefined ? null : { ...(skillSnapshot(row) as Record<string, unknown>), enabled: input.op === "enable" };
-  }
-  return {
-    touchedKeys: [key],
-    beforeSnapshots: { [key]: before },
-    proposedSnapshots: { [key]: proposed },
-  };
-};
+): ChangeScope =>
+  input.op === "update"
+    ? scopeForNamedSkills(store, { op: "update", names: [input.name], commit: input.commit })
+    : input.op === "set_agents"
+      ? scopeForNamedSkills(store, { op: "set_agents", names: [input.name], agents: input.agents })
+      : scopeForNamedSkills(store, { op: input.op, names: [input.name] });
 
 /** Touched keys and before/proposed snapshots derived from a previewed `skills` ChangeItem (`install` or `update`). */
 export const scopeForSkillsItem = (
