@@ -61,6 +61,18 @@ const MAX_DIR_DEPTH = 256;
  */
 export const MAX_ANSWER_BYTES = 8 * 1024 * 1024 - 1024;
 
+/** Minimum interval between `t3flare_git_reads.used_at` SQLite writes for the same key on passive cache hits. */
+export const TOUCH_THROTTLE_MS = 5 * 60_000;
+
+/** Maximum number of hot git read answers held in isolate memory. */
+export const HOT_MAX_ENTRIES = 64;
+
+/** Maximum combined `stdout.length + stderr.length` of a single entry kept in the in-memory hot cache (128 KiB). */
+export const HOT_MAX_ENTRY_CHARS = 131_072;
+
+/** Maximum combined `stdout.length + stderr.length` across all entries in the in-memory hot cache (2 MiB). */
+export const HOT_MAX_TOTAL_CHARS = 2 * 1024 * 1024;
+
 /**
  * The UTF-8 bytes `text` takes inside `JSON.stringify`'s output, counted without making it (SPI-1375): a quote or
  * backslash, and `\b \f \n \r \t`, take 2; another control character, or a lone surrogate, 6 (`\u00XX`); a surrogate
@@ -246,18 +258,57 @@ const maxDeleteRevSince = (sql: SqlStorage, prefix: string, afterRev: number): n
   );
 };
 
+interface HotEntry {
+  readonly rev: number;
+  readonly answer: CachedAnswer;
+  readonly size: number;
+}
+
+const answerSize = (answer: CachedAnswer): number => answer.stdout.length + answer.stderr.length;
+
 /**
  * `maxRows`: how many answers are kept (`GIT_READS_KEPT`, SPI-1364), read at each `put`; the least recently used past it
  * is deleted.
  */
-export const readCache = (sql: SqlStorage, maxRows: () => number) => {
+export const readCache = (sql: SqlStorage, maxRows: () => number, now: () => number = Date.now) => {
   let ready = false;
   let rowCount: number | undefined;
+  let hotTotalSize = 0;
   const memo = new Map<RevisionScope, ScopeMemo>();
+  const hotCache = new Map<string, HotEntry>();
+  const lastUsedAt = new Map<string, number>();
   const ensure = () => {
     if (ready) return;
     for (const schema of SCHEMAS) sql.exec(schema);
     ready = true;
+  };
+  const hotDelete = (key: string): void => {
+    const existing = hotCache.get(key);
+    if (existing === undefined) return;
+    hotCache.delete(key);
+    hotTotalSize -= existing.size;
+  };
+  const hotSet = (key: string, rev: number, answer: CachedAnswer): void => {
+    hotDelete(key);
+    const size = answerSize(answer);
+    if (size > HOT_MAX_ENTRY_CHARS) return;
+    hotCache.set(key, { rev, answer, size });
+    hotTotalSize += size;
+    while (hotCache.size > HOT_MAX_ENTRIES || hotTotalSize > HOT_MAX_TOTAL_CHARS) {
+      const oldest = hotCache.keys().next().value;
+      if (oldest === undefined) break;
+      hotDelete(oldest);
+    }
+  };
+  const setLastUsedAt = (key: string, ts: number): void => {
+    lastUsedAt.delete(key);
+    lastUsedAt.set(key, ts);
+    const cap = Math.max(512, maxRows());
+    while (lastUsedAt.size > cap) {
+      const oldest = lastUsedAt.keys().next().value;
+      if (oldest === undefined) break;
+      lastUsedAt.delete(oldest);
+    }
   };
   const persistScope = (scope: RevisionScope, mark: ScopeWatermark) => {
     sql.exec(
@@ -277,20 +328,40 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
     key: string,
     rev: number,
   ): { readonly rev: number; readonly answer: CachedAnswer; readonly hit: boolean } | undefined => {
+    const cached = hotCache.get(key);
+    if (cached !== undefined) {
+      hotCache.delete(key);
+      hotCache.set(key, cached);
+      return {
+        rev: cached.rev,
+        answer: cached.answer,
+        hit: rev >= 0 && cached.rev === rev,
+      };
+    }
     ensure();
     const row = sql
-      .exec<{ rev: number; answer: string }>("SELECT rev, answer FROM t3flare_git_reads WHERE key = ?", key)
+      .exec<{ rev: number; answer: string; used_at: number }>(
+        "SELECT rev, answer, used_at FROM t3flare_git_reads WHERE key = ?",
+        key,
+      )
       .toArray()[0];
     if (row === undefined) return undefined;
+    const answer = JSON.parse(row.answer) as CachedAnswer;
+    setLastUsedAt(key, row.used_at);
+    hotSet(key, row.rev, answer);
     return {
       rev: row.rev,
-      answer: JSON.parse(row.answer) as CachedAnswer,
+      answer,
       hit: rev >= 0 && row.rev === rev,
     };
   };
   const touch = (key: string): void => {
+    const ts = now();
+    const prev = lastUsedAt.get(key);
+    if (prev !== undefined && ts >= prev && ts - prev < TOUCH_THROTTLE_MS) return;
     ensure();
-    sql.exec("UPDATE t3flare_git_reads SET used_at = ? WHERE key = ?", Date.now(), key);
+    const cursor = sql.exec("UPDATE t3flare_git_reads SET used_at = ? WHERE key = ?", ts, key);
+    if (cursor.rowsWritten !== 0) setLastUsedAt(key, ts);
   };
   return {
     /**
@@ -408,28 +479,46 @@ export const readCache = (sql: SqlStorage, maxRows: () => number) => {
       // Measured before it is serialized (SPI-1375): an answer past a row is never copied into JSON only to be dropped.
       const row = { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr, cut: answer.cut ?? null };
       if (rowBytes(row, MAX_ANSWER_BYTES) > MAX_ANSWER_BYTES) return;
-      if (rowCount === undefined) {
-        rowCount = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM t3flare_git_reads").one().n;
-      }
-      const existed = sql.exec("SELECT 1 FROM t3flare_git_reads WHERE key = ?", key).toArray().length > 0;
+      const ts = now();
+      const known = hotCache.has(key) || lastUsedAt.has(key);
       const json = JSON.stringify(row);
       sql.exec(
         "INSERT INTO t3flare_git_reads (key, rev, answer, used_at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET rev = excluded.rev, answer = excluded.answer, used_at = excluded.used_at",
         key,
         rev,
         json,
-        Date.now(),
+        ts,
       );
-      if (!existed) rowCount++;
+      hotSet(key, rev, row);
+      setLastUsedAt(key, ts);
+      if (rowCount !== undefined && !known) rowCount++;
       const limit = Math.max(0, maxRows());
-      if (rowCount > limit) {
-        const excess = rowCount - limit;
-        sql.exec(
-          "DELETE FROM t3flare_git_reads WHERE key IN (SELECT key FROM t3flare_git_reads ORDER BY used_at ASC LIMIT ?)",
-          excess,
-        );
-        rowCount = limit;
+      if (rowCount === undefined || rowCount > limit) {
+        rowCount = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM t3flare_git_reads").one().n;
+        if (rowCount > limit) {
+          const excess = rowCount - limit;
+          const evicted = sql
+            .exec<{ key: string }>(
+              "DELETE FROM t3flare_git_reads WHERE key IN (SELECT key FROM t3flare_git_reads ORDER BY used_at ASC LIMIT ?) RETURNING key",
+              excess,
+            )
+            .toArray();
+          for (const { key: evictedKey } of evicted) {
+            hotDelete(evictedKey);
+            lastUsedAt.delete(evictedKey);
+          }
+          rowCount = Math.max(0, rowCount - evicted.length);
+        }
       }
+    },
+    /** Clears all in-memory caches and watermarks so a revived/reprovisioned Workspace never serves stale reads. */
+    reset(): void {
+      ready = false;
+      rowCount = undefined;
+      hotTotalSize = 0;
+      memo.clear();
+      hotCache.clear();
+      lastUsedAt.clear();
     },
     stats(): { readonly rows: number } {
       ensure();
