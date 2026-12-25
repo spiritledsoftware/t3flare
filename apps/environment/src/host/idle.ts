@@ -35,6 +35,8 @@ export const activity = {
   adminInFlight: 0,
   /** When the last real client activity occurred, last active socket closed, or last request ended (ms since epoch). */
   idleSince: Date.now(),
+  /** Monotonic counter incremented on every real client activity (request, RPC socket open/activity, preview socket). */
+  events: 0,
 };
 
 /**
@@ -73,6 +75,7 @@ export const activeHolds = (now: number): Array<string> => {
 
 export const socketOpened = () => {
   activity.sockets++;
+  activity.events++;
 };
 
 export const socketClosed = () => {
@@ -83,6 +86,7 @@ export const socketClosed = () => {
 export const rpcSocketOpened = () => {
   activity.rpcSockets++;
   activity.idleSince = Date.now();
+  activity.events++;
 };
 
 export const rpcSocketClosed = () => {
@@ -98,10 +102,12 @@ export const rpcSocketDetached = () => {
 /** Marks real client activity on an open RPC socket (non-ping, non-idle-heartbeat traffic). */
 export const activityTouched = () => {
   activity.idleSince = Date.now();
+  activity.events++;
 };
 
 export const requestStarted = () => {
   activity.inFlight++;
+  activity.events++;
 };
 
 export const requestEnded = () => {
@@ -368,6 +374,30 @@ export const standingAlarm = (current: number | null, openRemote: number, now: n
 export const PR_WATCH_WAKE_MS = DEFAULT_PR_WATCH_WAKE_MINUTES * 60_000;
 /** The PR watch's wake set at the last reset (ms since epoch), in DO storage: the alarm reads it with t3 down. */
 export const PR_WATCH_WAKE_KEY = "t3flare:pr-watch-wake";
+/**
+ * Shorter idle hold after a PR-watch-only alarm wake: guards `PullRequestWatchReactor.start()`'s asynchronous sweep
+ * without holding the full t3 runtime awake for the default 60 s `idleAfterSeconds`. Cleared immediately on any real
+ * HTTP/WS/RPC activity so interactive wakes revert to the full configured delay.
+ */
+export const PR_WATCH_ALARM_IDLE_AFTER_MS = 15_000;
+
+/**
+ * True when an alarm wake is due solely because of `sources.pullRequestWatch` (no open Remote task wake and no other
+ * due source within `dueCutoffMs`). Fails safe to `false` on any unknown or unparseable source timestamp.
+ */
+export const isPrWatchOnlyDue = (due: NextDue, remote: number | null, dueCutoffMs: number): boolean => {
+  if (remote !== null) return false;
+  const prWatchAt = due.sources.pullRequestWatch;
+  if (prWatchAt === null || prWatchAt === undefined) return false;
+  const prWatchMs = Date.parse(prWatchAt);
+  if (Number.isNaN(prWatchMs) || prWatchMs > dueCutoffMs) return false;
+  for (const [source, value] of Object.entries(due.sources)) {
+    if (source === "pullRequestWatch" || value === null) continue;
+    const ms = Date.parse(value);
+    if (Number.isNaN(ms) || ms <= dueCutoffMs) return false;
+  }
+  return true;
+};
 
 /**
  * Watched pull requests: a `watch` on a thread's pull-request link (t3's `ThreadPullRequestLink.watch`), on a thread

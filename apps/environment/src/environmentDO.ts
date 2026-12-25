@@ -204,6 +204,10 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #hibernating = false;
   #host: string | undefined;
   #idleTimer: ReturnType<typeof setInterval> | undefined;
+  /** Capped idle delay for a PR-watch-only alarm wake; cleared on any real activity or runtime reset. */
+  #alarmWakeIdleAfterMs: number | undefined;
+  /** `Idle.activity.events` snapshot when `#alarmWakeIdleAfterMs` was armed, to detect any subsequent real activity. */
+  #alarmWakeActivitySeq: number | undefined;
   #lastBoot: BootReport | undefined;
   #constructedAt = Date.now();
   /** The stored `previewPorts` whose dropped ports were last logged, so each such list is named once (SPI-1390). */
@@ -1524,13 +1528,25 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   /** Boots t3 if it is not running. Throws SafeModeError in safe mode. */
   boot(trigger: string, request?: Request): Promise<Runtime> {
     this.#ensureInitialized();
+    if (trigger !== "alarm-pr-watch") {
+      this.#alarmWakeIdleAfterMs = undefined;
+      this.#alarmWakeActivitySeq = undefined;
+    }
     if (this.#runtime === undefined) {
+      if (trigger === "alarm-pr-watch" && Idle.activity.inFlight === 0 && Idle.activity.sockets === 0) {
+        this.#alarmWakeIdleAfterMs = Idle.PR_WATCH_ALARM_IDLE_AFTER_MS;
+        this.#alarmWakeActivitySeq = Idle.activity.events;
+      }
       const starting: Promise<Runtime> = this.#startRuntime(
         trigger,
         request,
         (): boolean => this.#runtime === starting,
       ).catch((error) => {
-        if (this.#runtime === starting) this.#runtime = undefined;
+        if (this.#runtime === starting) {
+          this.#runtime = undefined;
+          this.#alarmWakeIdleAfterMs = undefined;
+          this.#alarmWakeActivitySeq = undefined;
+        }
         throw error;
       });
       this.#runtime = starting;
@@ -1587,7 +1603,8 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // close it with 1012 so it immediately reconnects and re-subscribes to this freshly booted runtime.
       this.#sockets.closeHibernatedSockets("Environment woke");
       // A boot follows a deploy, which may bring a new Workspace image: the Builder checks its key (ADR-0047 §5).
-      this.#pokeBuilder("the Environment booted");
+      // Alarm wakes cannot introduce a new deployed image, so skip poking the Builder on them.
+      if (!trigger.startsWith("alarm")) this.#pokeBuilder("the Environment booted");
       this.#startIdleChecks();
       // SPI-1404: a parked change answered on its page while t3 was down, or expired since, is brought in line.
       void this.#clearParkedChanges(runtime);
@@ -1627,6 +1644,8 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     this.#ensureInitialized();
     const runtime = this.#runtime;
     this.#runtime = undefined;
+    this.#alarmWakeIdleAfterMs = undefined;
+    this.#alarmWakeActivitySeq = undefined;
     this.#stopIdleChecks();
     if (!options.preserveSockets) this.#sockets.closeAllLiveSockets("Environment restarting");
     if (runtime === undefined) {
@@ -1699,7 +1718,13 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   /** The idle delay: a test's or the acceptance stage's `T3FLARE_IDLE_AFTER_MS`, else the setting (SPI-1366). */
   #idleAfterMs(settings?: ResolvedEnvironment): number {
     const value = Number(this.env.T3FLARE_IDLE_AFTER_MS);
-    return Number.isFinite(value) && value > 0 ? value : (settings ?? this.#environmentNow()).idleAfterSeconds * 1000;
+    const configured =
+      Number.isFinite(value) && value > 0 ? value : (settings ?? this.#environmentNow()).idleAfterSeconds * 1000;
+    if (this.#alarmWakeIdleAfterMs !== undefined && Idle.activity.events !== this.#alarmWakeActivitySeq) {
+      this.#alarmWakeIdleAfterMs = undefined;
+      this.#alarmWakeActivitySeq = undefined;
+    }
+    return this.#alarmWakeIdleAfterMs === undefined ? configured : Math.min(configured, this.#alarmWakeIdleAfterMs);
   }
 
   #startIdleChecks() {
@@ -2056,39 +2081,46 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // If t3's tables cannot be read, the due work is unknown: boot t3 rather than miss a wake (fragility U2).
       // Remote tasks (SPI-1061 D7): their retry, or at once for one left open by a deploy or an eviction.
       let due: Date | null;
+      let prWatchOnly = false;
+      const now = Date.now();
+      const dueCutoffMs = now + 1000;
       try {
         // A watch with no stored wake (one a reset before G12 left) is due now.
-        const t3Due = Idle.nextDue(
+        const t3NextDue = Idle.nextDue(
           this.ctx.storage.sql,
-          new Date(),
-          this.ctx.storage.kv.get<number>(Idle.PR_WATCH_WAKE_KEY) ?? Date.now(),
-        ).at;
+          new Date(now),
+          this.ctx.storage.kv.get<number>(Idle.PR_WATCH_WAKE_KEY) ?? now,
+        );
+        const t3Due = t3NextDue.at;
         const remote = Idle.remoteWakeAt(
           this.ctx.storage.kv.get<Idle.RemoteRetry>(Idle.REMOTE_RETRY_KEY),
           Idle.openRemoteTaskCount(this.ctx.storage.sql),
         );
         due = remote === null ? t3Due : new Date(Math.min(remote, t3Due?.getTime() ?? Number.POSITIVE_INFINITY));
+        prWatchOnly = Idle.isPrWatchOnlyDue(t3NextDue, remote, dueCutoffMs);
       } catch (error) {
         if (!(error instanceof Idle.UnreadableTables)) throw error;
         console.error(JSON.stringify({ t3flare: "alarm-due-unreadable", error: error.message }));
         due = new Date(0);
       }
-      if (due === null || due.getTime() > Date.now() + 1000) {
+      if (due === null || due.getTime() > dueCutoffMs) {
         const at = Math.min(due?.getTime() ?? Number.POSITIVE_INFINITY, this.#nextSweep());
         await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1000));
         return;
       }
+      const trigger = prWatchOnly ? "alarm-pr-watch" : "alarm";
       console.log(
         JSON.stringify({
           t3flare: "alarm-wake",
+          trigger,
           remoteRetry: this.ctx.storage.kv.get<Idle.RemoteRetry>(Idle.REMOTE_RETRY_KEY) ?? null,
         }),
       );
       try {
-        await this.boot("alarm");
+        await this.boot(trigger);
       } catch (error) {
         // Safe mode or a failed boot: the alarm is not retried; the owner sees it in the health route.
-        console.error(JSON.stringify({ t3flare: "alarm-wake-failed", error: String(error) }));
+        console.error(JSON.stringify({ t3flare: "alarm-wake-failed", trigger, error: String(error) }));
       }
     }
   }
