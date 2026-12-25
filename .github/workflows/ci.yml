@@ -20,34 +20,133 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # `pnpm run check` is fanned out across three parallel 4-vCPU runners (`check:static`, `check:environment`,
+  # `check:agents`, whose union is `check:all` in vite.config.ts) and aggregated by the required `check` job below.
+  # Every job uses `cache: "false"` so untrusted PRs never write the pnpm store `deploy-prod.yml` restores (ADR-0037 §4).
+  check-static:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
-      # Shallow single-commit fetch of t3code (no history or tags needed for `pnpm run check`; avoids a ~60s full clone).
+      # Shallow single-commit fetch of t3code (no history or tags needed; avoids a ~60s full clone).
       - uses: ./.github/actions/checkout-t3code
-
-      # The Docker-backed tests run only when their image is already local (apps/agents/test/*Script.test.ts,
-      # processWrapper, terminalWrapper), so pull them here, by digest, under the tags the tests name. ubuntu:26.04 is
-      # the Workspace image's base at the Dockerfile's digest (globalMiseScript.test.ts pins the same).
-      - name: Pull the test images
-        run: |
-          pull() { docker pull -q "$1@$2" && docker tag "$1@$2" "$3"; }
-          pull ubuntu sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
-          pull node sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496 node:24
 
       - uses: ./.github/actions/setup
         with:
           cache: "false"
 
-      - run: pnpm run check
+      - run: pnpm run check check:static
+
+  check-environment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
+      VITEST_MAX_WORKERS: "3"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: ./.github/actions/checkout-t3code
+
+      - uses: ./.github/actions/setup
+        with:
+          cache: "false"
+
+      - run: pnpm run check check:environment
+
+  check-agents:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
+      VITEST_MAX_WORKERS: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The Docker-backed tests run only when their image is already local (apps/agents/test/*Script.test.ts,
+      # processWrapper, terminalWrapper), so pull them here, by digest, in parallel in the background while
+      # checkout-t3code and setup run. ubuntu:26.04 is the Workspace image's base at the Dockerfile's digest
+      # (globalMiseScript.test.ts pins the same).
+      - name: Start pulling test images
+        run: |
+          mkdir -p "$RUNNER_TEMP/docker-pull"
+          pull_bg() {
+            local name="$1" img="$2" digest="$3" tag="$4"
+            env -u RUNNER_TRACKING_ID bash -c '
+              set -euo pipefail
+              docker pull -q "$1@$2"
+              docker tag "$1@$2" "$3"
+              echo 0 > "$4.rc"
+            ' _ "$img" "$digest" "$tag" "$RUNNER_TEMP/docker-pull/$name" \
+              </dev/null >"$RUNNER_TEMP/docker-pull/$name.log" 2>&1 &
+            echo $! > "$RUNNER_TEMP/docker-pull/$name.pid"
+          }
+          pull_bg ubuntu ubuntu sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
+          pull_bg node node sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496 node:24
+
+      - uses: ./.github/actions/checkout-t3code
+
+      - uses: ./.github/actions/setup
+        with:
+          cache: "false"
+
+      - name: Wait for test images
+        run: |
+          wait_pull() {
+            local name="$1" img="$2" digest="$3" tag="$4"
+            local pid_file="$RUNNER_TEMP/docker-pull/$name.pid"
+            local rc_file="$RUNNER_TEMP/docker-pull/$name.rc"
+            local log_file="$RUNNER_TEMP/docker-pull/$name.log"
+            if [ -f "$pid_file" ]; then
+              local pid
+              pid=$(cat "$pid_file")
+              while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+            fi
+            if [ -f "$log_file" ] && [ -s "$log_file" ]; then
+              cat "$log_file"
+            fi
+            if [ "$(cat "$rc_file" 2>/dev/null || true)" != "0" ] || ! docker image inspect "$tag" >/dev/null 2>&1; then
+              echo "Background pull for $tag did not complete cleanly; pulling synchronously"
+              docker pull -q "$img@$digest" && docker tag "$img@$digest" "$tag"
+            fi
+          }
+          wait_pull ubuntu ubuntu sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c ubuntu:26.04
+          wait_pull node node sha256:9d266751ca3d7fdbe651c878ffd5ad0a42fed49a18c283509267c97f025b7496 node:24
+
+      - run: pnpm run check check:agents
+
+  # Required check of ruleset `main` and verified by `deploy-prod.yml` Proof 3 (`hasCompletedSuccessfulJob(..., "check")`).
+  check:
+    needs: [check-static, check-environment, check-agents]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all check jobs succeeded
+        env:
+          STATIC: ${{ needs.check-static.result }}
+          ENVIRONMENT: ${{ needs.check-environment.result }}
+          AGENTS: ${{ needs.check-agents.result }}
+        run: |
+          echo "check-static: $STATIC"
+          echo "check-environment: $ENVIRONMENT"
+          echo "check-agents: $AGENTS"
+          if [ "$STATIC" != "success" ] || [ "$ENVIRONMENT" != "success" ] || [ "$AGENTS" != "success" ]; then
+            echo "One or more check jobs did not succeed." >&2
+            exit 1
+          fi
 
   secrets:
     runs-on: ubuntu-latest

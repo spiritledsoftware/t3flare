@@ -27,7 +27,8 @@ const LAST_DETAILS_MAX_BYTES = 64 * 1024 * 1024;
  */
 const CHECK_TEST_WORKERS = 2;
 
-const child = spawn("vp", ["run", "--log", "grouped", "--concurrency-limit", "16", "check:all"], {
+const target = process.argv[2] ?? "check:all";
+const child = spawn("vp", ["run", "--log", "grouped", "--concurrency-limit", "16", target], {
   stdio: ["inherit", "pipe", "pipe"],
   env: { ...process.env, VITEST_MAX_WORKERS: process.env.VITEST_MAX_WORKERS ?? String(CHECK_TEST_WORKERS) },
 });

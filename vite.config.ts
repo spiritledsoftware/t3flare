@@ -52,8 +52,8 @@ export default defineConfig({
       "typecheck:scripts": { command: "effect-tsgo tsrs --noEmit", cwd: "scripts" },
       "lint:scripts": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error scripts",
       "test:scripts": "node --test 'scripts/**/*.test.ts'",
-      "check:all": {
-        command: "node -e \"console.log('check passed')\"",
+      "check:static": {
+        command: "node -e \"console.log('check:static passed')\"",
         dependsOn: [
           "check:patches",
           "check:fs",
@@ -63,9 +63,9 @@ export default defineConfig({
           "typecheck:scripts",
           "lint:scripts",
           "test:scripts",
-          ...each("@t3flare/environment", "typecheck", "lint", "test:node", "test:workerd"),
+          ...each("@t3flare/environment", "typecheck", "lint"),
           ...each("@t3flare/infra", "typecheck", "lint", "test"),
-          ...each("@t3flare/agents", "typecheck", "lint", "test"),
+          ...each("@t3flare/agents", "typecheck", "lint"),
           ...each("@t3flare/mcp-worker", "typecheck", "lint", "test"),
           ...each("@t3flare/codemode-sandbox", "typecheck", "lint"),
           // check.ts never typechecked these two (plan D8), nor linted them; they have no tests.
@@ -80,6 +80,20 @@ export default defineConfig({
             "skills",
           ].flatMap((name) => each(`@t3flare/${name}`, "typecheck", "lint", "test")),
         ],
+      },
+      "check:environment": {
+        command: "node -e \"console.log('check:environment passed')\"",
+        dependsOn: each("@t3flare/environment", "test:node", "test:workerd"),
+      },
+      "check:agents": {
+        command: "node -e \"console.log('check:agents passed')\"",
+        dependsOn: each("@t3flare/agents", "test"),
+      },
+      // `check:all` is the exact union of the three CI check shards so local `pnpm run check`, `deploy-prod.yml`,
+      // `bump.yml`, and sharded `ci.yml` runs stay in lockstep. Add new tasks to one of the three shards above.
+      "check:all": {
+        command: "node -e \"console.log('check passed')\"",
+        dependsOn: ["check:static", "check:environment", "check:agents"],
       },
     },
   },
