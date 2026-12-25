@@ -2,7 +2,7 @@
 
 ## Rules
 
-- In a new git worktree of this repository, run `node scripts/worktree-setup.ts`, then `pnpm install --frozen-lockfile` at the root, before any other command: a prepared checkout's `t3code/.git` can point nowhere, and then `git switch`, `git status` and `git add` fail; until the install, `pnpm run` and `pnpm exec` fail.
+- In a new git worktree of this repository, initialize the `t3code` submodule first when `t3code/` is uninitialized (`git submodule update --init t3code`), then run `node scripts/worktree-setup.ts`, then `pnpm install --frozen-lockfile` at the root, before any other command: an uninitialized or broken `t3code/.git` causes `git switch`, `git status`, `git add`, and `pnpm` patch resolution to fail; until the install completes, `pnpm run` and `pnpm exec` fail.
 - Verify a change locally with targeted checks only, never `pnpm run check`: CI's required `check` runs the full suite. The commands are in [CONTRIBUTING.md's Checks](CONTRIBUTING.md#checks). A failed `check` names the failing task in its last lines; exit 137 means stopped, and `[t3, not failing]` lines are t3's own.
 - Tests follow **when in doubt, throw it out**: write a test only when it proves a security or isolation boundary, a non-trivial algorithm, parser or protocol, a concurrency or data-loss invariant, or a real platform or upstream seam. Skip constant and default mirrors, trivial wrappers or predicates, HTML/copy scraping, and mock-verifies-mock glue; keep one sharp test per invariant rather than repetitive matrices.
 - Test deploys go to a throwaway Stage of your own Deployment, from `apps/environment/scripts/stage.ts`, which needs Docker running. `prod` belongs to its Deployment repository's CI.
