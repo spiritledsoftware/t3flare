@@ -21,7 +21,6 @@ export type WorktreeSetupResult =
   | { readonly kind: "healthy" }
   | { readonly kind: "populated"; readonly message: string }
   | { readonly kind: "repaired"; readonly message: string }
-  | { readonly kind: "uninitialised"; readonly message: string }
   | { readonly kind: "failed"; readonly message: string };
 
 /**
@@ -333,10 +332,19 @@ type Layout = {
 
 type Inspection =
   | { readonly kind: "healthy" }
-  | { readonly kind: "uninitialised"; readonly message: string }
   | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "uninitialised"; readonly layout: Layout; readonly pin: string }
   | { readonly kind: "uninitialised-worktree"; readonly layout: Layout; readonly pin: string }
   | { readonly kind: "broken"; readonly layout: Layout; readonly pin: string };
+
+/** Whether `workTree` has at least one checked-out entry besides `.git`. */
+const hasWorkTreeFiles = (workTree: string): boolean => {
+  try {
+    return fs.readdirSync(workTree).some((entry) => entry !== ".git");
+  } catch {
+    return false;
+  }
+};
 
 const readPinnedCommit = (root: string, subPath: string): string | undefined =>
   /^160000 commit ([0-9a-f]+)\t/.exec(git(["-C", root, "ls-tree", "HEAD", "--", subPath]).out)?.[1];
@@ -395,19 +403,19 @@ export const inspectCheckout = (root: string): Inspection => {
   }
 
   if (stat === undefined) {
+    const pin = readPinnedCommit(root, subPath);
+    if (pin === undefined) return { kind: "failed", message: `${subPath} is not a submodule at HEAD of ${root}` };
     if (isLinkedWorktree && fs.existsSync(path.join(mainModuleDir, "objects"))) {
-      const pin = readPinnedCommit(root, subPath);
-      if (pin === undefined) return { kind: "failed", message: `${subPath} is not a submodule at HEAD of ${root}` };
       return { kind: "uninitialised-worktree", layout, pin };
     }
-    return { kind: "uninitialised", message: `${subPath} is not checked out; run: ${INIT_COMMAND}` };
+    return { kind: "uninitialised", layout, pin };
   }
   if (stat.isDirectory()) {
     // An embedded repository: the checkout's own, never rewritten here.
-    if (hasCommitAtHead(gitfile)) return { kind: "healthy" };
+    if (hasCommitAtHead(gitfile) && hasWorkTreeFiles(workTree)) return { kind: "healthy" };
     return {
       kind: "failed",
-      message: `${subPath}/.git is a repository with no commit at HEAD; move ${subPath} aside and run: ${INIT_COMMAND}`,
+      message: `${subPath}/.git is a repository with no checked-out commit at HEAD; move ${subPath} aside and run: ${INIT_COMMAND}`,
     };
   }
   if (stat.isFile()) {
@@ -418,7 +426,8 @@ export const inspectCheckout = (root: string): Inspection => {
       target !== undefined &&
       resolvedTarget !== undefined &&
       resolvedTarget === resolvedModuleDir &&
-      hasCommitAtHead(target)
+      hasCommitAtHead(target) &&
+      hasWorkTreeFiles(workTree)
     ) {
       return { kind: "healthy" };
     }
@@ -624,6 +633,22 @@ const repair = ({ layout, pin }: { readonly layout: Layout; readonly pin: string
         message: `could not update core.worktree in ${moduleDir} (${configured.err}); move ${subPath} aside and run: ${INIT_COMMAND}`,
       };
     }
+    if (!hasWorkTreeFiles(workTree)) {
+      const checkedOut = git([
+        `--git-dir=${moduleDir}`,
+        `--work-tree=${workTree}`,
+        "checkout",
+        "--quiet",
+        "--force",
+        "HEAD",
+      ]);
+      if (!checkedOut.ok) {
+        return {
+          kind: "failed",
+          message: `could not check out ${subPath} from ${moduleDir} (${checkedOut.err}); move ${subPath} aside and run: ${INIT_COMMAND}`,
+        };
+      }
+    }
     try {
       pointAtModuleDir(layout);
     } catch (error) {
@@ -636,11 +661,51 @@ const repair = ({ layout, pin }: { readonly layout: Layout; readonly pin: string
   }
   if (!fs.existsSync(path.join(mainModuleDir, "objects"))) {
     return {
-      kind: "uninitialised",
-      message: `${subPath}/.git points nowhere and the main checkout has no ${SUBMODULE} objects to borrow; run: ${INIT_COMMAND}`,
+      kind: "failed",
+      message: `${subPath}/.git points nowhere and the main checkout has no ${SUBMODULE} objects to borrow; move ${subPath} aside and run: ${INIT_COMMAND}`,
     };
   }
   return installBorrowedModuleDir(layout, pin, "repair");
+};
+
+/**
+ * Initialises an uninitialised submodule directly via `git submodule update --init` when offline borrowing from the
+ * main checkout is not available (main checkout itself, or linked worktree whose main checkout never initialised
+ * `t3code`). Fails loudly if `workTree` is non-empty, git fails, or the submodule is still not healthy afterward.
+ */
+const initSubmodule = ({ layout }: { readonly layout: Layout }): WorktreeSetupResult => {
+  const { root, subPath, workTree } = layout;
+
+  let empty: boolean;
+  try {
+    empty = !fs.existsSync(workTree) || fs.readdirSync(workTree).length === 0;
+  } catch (error) {
+    return { kind: "failed", message: `could not inspect ${subPath} (${formatError(error)})` };
+  }
+  if (!empty) {
+    return {
+      kind: "failed",
+      message: `${subPath} has no .git file but is non-empty; move ${subPath} aside and run: ${INIT_COMMAND}`,
+    };
+  }
+
+  const updated = git(["-C", root, "submodule", "update", "--init", "--", subPath]);
+  if (!updated.ok) {
+    return {
+      kind: "failed",
+      message: `could not initialise ${subPath} (${updated.err || "git submodule update failed"}); run: ${INIT_COMMAND}`,
+    };
+  }
+
+  const verified = inspectCheckout(root);
+  if (verified.kind !== "healthy") {
+    return {
+      kind: "failed",
+      message: `${subPath} is still not healthy after ${INIT_COMMAND}; inspect ${subPath} and run: ${INIT_COMMAND}`,
+    };
+  }
+
+  return { kind: "populated", message: `initialised ${subPath} via ${INIT_COMMAND}` };
 };
 
 const populateWorktree = ({ layout, pin }: { readonly layout: Layout; readonly pin: string }): WorktreeSetupResult => {
@@ -710,9 +775,9 @@ const populateWorktree = ({ layout, pin }: { readonly layout: Layout; readonly p
 };
 
 /**
- * Checks, populates (for linked worktrees when main has objects), or repairs the t3code submodule of the checkout at
- * `root`. Healthy writes nothing; an uninitialised main checkout, or a broken one with no module dir in this checkout
- * or the main checkout to borrow from, is reported and left alone.
+ * Checks, populates (for linked worktrees when main has objects), auto-initialises via `git submodule update --init`,
+ * or repairs the t3code submodule of the checkout at `root`. Healthy writes nothing; any failure to initialise or
+ * repair returns `{ kind: "failed", message }` so callers exit non-zero loudly.
  */
 export const worktreeSetup = (root: string): WorktreeSetupResult => {
   const inspection = inspectCheckout(root);
@@ -721,6 +786,8 @@ export const worktreeSetup = (root: string): WorktreeSetupResult => {
       return repair(inspection);
     case "uninitialised-worktree":
       return populateWorktree(inspection);
+    case "uninitialised":
+      return initSubmodule(inspection);
     default:
       return inspection;
   }
