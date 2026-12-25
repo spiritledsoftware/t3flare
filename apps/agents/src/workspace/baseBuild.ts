@@ -252,7 +252,7 @@ type KeptSnapshot = BaseSnapshot & { readonly gone?: true; readonly restoredAt?:
 /** The image watch (SPI-1333): until when, and the image last read. */
 interface ImageWatch {
   readonly until: number;
-  readonly image: string;
+  readonly image?: string;
 }
 
 /** A snapshot call this instance made, and how it ended. */
@@ -931,8 +931,12 @@ export class BaseBuild {
     const inputs = await this.#inputs();
     const current = await this.#currentOf(inputs);
     storage.put(BUILDER_KEYS.current, current);
-    // Every trigger watches the image a while: a deploy's new image may reach this object after its boot's poke.
-    storage.put(BUILDER_KEYS.watch, { until: this.#deps.now() + IMAGE_WATCH_MS, image: inputs.image });
+    if (!current.nothingToBuild && inputs.image !== undefined) {
+      // Every trigger watches the image a while: a deploy's new image may reach this object after its boot's poke.
+      storage.put(BUILDER_KEYS.watch, { until: this.#deps.now() + IMAGE_WATCH_MS, image: inputs.image });
+    } else {
+      storage.delete(BUILDER_KEYS.watch);
+    }
     // Crash recovery: if EnvironmentDO committed a CLI override right before calling commitCliUpdate, adopt the proved snapshot.
     const stagedResult = storage.get<StagedCliResult>(BUILDER_KEYS.stagedResult);
     if (
@@ -956,7 +960,7 @@ export class BaseBuild {
       if (keepRunning) return this.#report();
       await this.#end(build, "canceled");
     }
-    if (current.nothingToBuild) return this.#report();
+    if (current.nothingToBuild || inputs.image === undefined) return this.#report();
     const last = storage.get<Build>(BUILDER_KEYS.build);
     // A late snapshot of these settings is kept and proved only when its build failed (`#lateSnapshot` discards
     // canceled snapshots), and an explicit Rebuild never keeps a late incremental snapshot.
@@ -1190,13 +1194,17 @@ export class BaseBuild {
     return at > now() ? at : undefined;
   }
 
-  /** The image watch is on (SPI-1333); one past its bound is dropped. */
+  /** The image watch is on (SPI-1333); one past its bound, or with nothing to build or no image, is dropped. */
   #watching(): boolean {
-    const watch = this.#deps.storage.get<ImageWatch>(BUILDER_KEYS.watch);
+    const { storage, now } = this.#deps;
+    const watch = storage.get<ImageWatch>(BUILDER_KEYS.watch);
     if (watch === undefined) return false;
-    if (this.#deps.now() <= watch.until) return true;
-    this.#deps.storage.delete(BUILDER_KEYS.watch);
-    return false;
+    const current = storage.get<Current>(BUILDER_KEYS.current);
+    if (current?.nothingToBuild === true || watch.image === undefined || now() > watch.until) {
+      storage.delete(BUILDER_KEYS.watch);
+      return false;
+    }
+    return true;
   }
 
   /** While watching: the Workspace image moved since the last read (a deploy's rollout reached this object). */
