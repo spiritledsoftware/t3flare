@@ -6,7 +6,6 @@ import { describe, it } from "node:test";
 import {
   activeSecurityOverrides,
   filterT3EdgePins,
-  SECURITY_OVERRIDES,
   securityOverrideAllowance,
   type SecurityOverride,
 } from "../lockGraph.ts";
@@ -31,12 +30,6 @@ await describe("SECURITY_OVERRIDES", async () => {
     // Once upstream moves past `from`, the override deactivates automatically.
     const none = activeSecurityOverrides(["cross-spawn@7.1.2", "dompurify@3.5.2"], SAMPLE_OVERRIDES);
     assert.deepEqual(none, []);
-
-    // Built-in allowlist covers cross-spawn and dompurify.
-    assert.deepEqual(
-      SECURITY_OVERRIDES.map((entry) => entry.name),
-      ["cross-spawn", "dompurify"],
-    );
   });
 
   await it("suppresses T3_EDGE_PINS targeting an actively overridden package while keeping other pins", () => {
@@ -66,6 +59,17 @@ await describe("SECURITY_OVERRIDES", async () => {
     );
     assert.deepEqual([...exact.allowedMissing], ["dompurify@3.4.17"]);
     assert.deepEqual([...exact.allowedExtra], ["dompurify@3.5.2"]);
+    assert.deepEqual(exact.remainingVulnerable, []);
+
+    // Vulnerable `from` version surviving alongside `to` is rejected (no allowance granted, reported as remaining).
+    const bothInstalled = securityOverrideAllowance(
+      new Set(["cross-spawn@7.0.6", "cross-spawn@7.1.2", "dompurify@3.4.17"]),
+      new Set(["cross-spawn@7.0.6", "cross-spawn@7.1.2", "dompurify@3.4.17", "dompurify@3.5.2"]),
+      SAMPLE_OVERRIDES,
+    );
+    assert.deepEqual([...bothInstalled.allowedMissing], []);
+    assert.deepEqual([...bothInstalled.allowedExtra], []);
+    assert.deepEqual(bothInstalled.remainingVulnerable, ["cross-spawn@7.0.6", "dompurify@3.4.17"]);
 
     // Arbitrary version resolution is rejected (neither missing nor extra allowed).
     const wrongVersion = securityOverrideAllowance(

@@ -165,12 +165,15 @@ export const filterT3EdgePins = (
 export interface SecurityOverrideAllowance {
   readonly allowedMissing: ReadonlySet<string>;
   readonly allowedExtra: ReadonlySet<string>;
+  /** Declared `name@fromVer` keys from active entries that still remain in `mine`. */
+  readonly remainingVulnerable: ReadonlyArray<string>;
 }
 
 /**
  * Computes which `name@version` keys may be missing from `mine` (`name@fromVer`) and extra in `mine` (`name@toVer`)
  * for a single t3 importer in `verify-lock.ts`. An entry applies only when `theirsRequired` contains at least one
- * declared `from` version AND `mine` actually resolved to `name@toVer`.
+ * declared `from` version, `mine` actually resolved to `name@toVer`, and NO declared `from` version of that entry
+ * remains in `mine`.
  */
 export const securityOverrideAllowance = (
   theirsRequired: ReadonlySet<string>,
@@ -179,7 +182,13 @@ export const securityOverrideAllowance = (
 ): SecurityOverrideAllowance => {
   const allowedMissing = new Set<string>();
   const allowedExtra = new Set<string>();
+  const remainingVulnerable: Array<string> = [];
   for (const entry of activeSecurityOverrides(theirsRequired, overrides)) {
+    const surviving = entry.from.map((fromVer) => `${entry.name}@${fromVer}`).filter((fromKey) => mine.has(fromKey));
+    if (surviving.length > 0) {
+      remainingVulnerable.push(...surviving);
+      continue;
+    }
     const targetKey = `${entry.name}@${entry.to}`;
     if (!mine.has(targetKey)) continue;
     for (const fromVer of entry.from) {
@@ -188,5 +197,5 @@ export const securityOverrideAllowance = (
     }
     allowedExtra.add(targetKey);
   }
-  return { allowedMissing, allowedExtra };
+  return { allowedMissing, allowedExtra, remainingVulnerable };
 };
