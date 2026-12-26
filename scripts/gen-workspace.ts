@@ -46,6 +46,8 @@ const OUR_OVERRIDES: Record<string, string> = {
   // just-bash (3.6.0, and 3.6.1, the latest) pins guarded-fetch 0.1.3, which pins undici 7.29.0: open Dependabot alerts
   // (< 7.30.1). 7.30.2 is the 7.x t3's graph already installs. Drop this once a just-bash release moves past them.
   "guarded-fetch>undici": "7.30.2",
+  // Open Dependabot alerts on domutils <= 4.0.2; htmlparser2@12.0.0 allows ^4.0.2, and t3code does not install it.
+  "htmlparser2>domutils": "4.1.2",
 };
 
 // Dependency build scripts are denied (review H4): nothing in the Worker needs a native build, and CI's deploy step
