@@ -194,6 +194,7 @@ export interface GuardedRuntimeOptions {
  */
 export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRuntimeOptions = {}): Runtime => {
   const slot: GuardSlot = { planCaptured: false, turnUsageRecorded: false };
+  let planSeq = 0;
   let sessionUpdateHandler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
   const recordDirectUsage = (entries: ReadonlyArray<UsageEntry>): void => {
     if (entries.length === 0 || options.directUsage === undefined) return;
@@ -272,7 +273,11 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
               sessionId: params.sessionId,
               update: {
                 sessionUpdate: "plan_update",
-                plan: { planId: "exit-plan-mode", type: "markdown", content: plan },
+                plan: {
+                  planId: `exit-plan-mode:${++planSeq}:${params.toolCall.toolCallId}`,
+                  type: "markdown",
+                  content: plan,
+                },
               } as unknown as EffectAcpSchema.SessionNotification["update"],
             });
             slot.planCaptured = true;

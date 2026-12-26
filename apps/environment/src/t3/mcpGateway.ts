@@ -219,7 +219,7 @@ const sameStaticUpstreams = (
 
 /**
  * Wraps stock `McpGateway.layer` so static-header HTTPS MCP servers (e.g. API key / Bearer header) are also routed
- * through `/mcp/up/<name>` when `mcpGatewayEnabled` is on, keeping their secret headers out of Containers (ADR-0016).
+ * through `/mcp/up/<name>` when gateway routing is enabled, keeping their secret headers out of Containers (ADR-0016).
  */
 export const layerCloudMcpGateway = Layer.effectContext(
   Effect.gen(function* () {
@@ -353,7 +353,8 @@ export const layerCloudMcpGateway = Layer.effectContext(
 
     const gateway = McpGateway.McpGateway.of({
       route,
-      stdio: base.stdio,
+      // Stdio MCP servers never run in the Environment DO (ADR-0016, ADR-0028).
+      stdio: () => Effect.succeed(undefined),
       signInTarget: base.signInTarget,
       upstream: base.upstream,
       signInRequired: base.signInRequired,

@@ -931,7 +931,7 @@ describe("in-process /mcp/up/settings routing", () => {
               thirdPartyIssued.config.providerSessionId,
               "settings",
             );
-            // Even with mcpGatewayEnabled: false, settings routes to /mcp/up/settings.
+            // Even with route.enabled: false, settings routes to /mcp/up/settings.
             const routed = yield* gatewaySvc.route({
               enabled: false,
               providerInstanceId: INSTANCE_ID,

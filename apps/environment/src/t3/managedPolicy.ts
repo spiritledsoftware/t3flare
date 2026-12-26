@@ -37,11 +37,6 @@ export const T3FLARE_POLICY = {
     // place via the Base snapshot Builder (`cliUpdate.ts`, ADR-0054) and `ProviderAutoUpdate.layer` is not mounted
     // (`composition.ts`).
     autoUpdateProviders: off,
-    // Stock MCP gateway is on by default, unlocked: agents reach configured HTTP MCP servers through `/mcp/up/*` via
-    // the bindings-free `t3flare-mcp` Worker (`t3/mcpGateway.ts`), keeping secrets out of Containers (ADR-0016,
-    // ADR-0028). `mcpServers` is unlocked; the built-in `settings` entry is seeded once at boot (`composition.ts`) so
-    // the Owner can disable or remove it in Settings → Tools.
-    mcpGatewayEnabled: { value: true, locked: false },
   },
   limits: {
     // t3's product analytics (PostHog, `ingest.t3.codes`) is off in the Cloud Environment (owner decision D1, SPI-995).
