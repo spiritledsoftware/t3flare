@@ -3,7 +3,8 @@
 // pinning, and plan-mode edit/exit-plan refusal even under full-access (review F1).
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProviderDriverKind, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpAdapter, type AcpAdapterRuntimeInput } from "@t3tools/provider-acp/server/adapter";
 import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
@@ -176,8 +177,6 @@ const makeHarness = Effect.fn("makeHarness")(function* (
           extendEnv: false,
         },
         authenticateOnAuthRequired: false,
-        ownDetachedProcessGroup: true,
-        processGroupPlatform: process.platform,
       }),
     );
     return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));
@@ -232,16 +231,34 @@ const session = Effect.fn("session")(function* (
     Effect.forkScoped,
   );
   const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  yield* runtime.startTurn(
-    makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now: yield* DateTime.now, modelSelection }),
-  );
+  const startTurn = Effect.fn("startTurn")(function* (ordinal: number) {
+    yield* runtime.startTurn(
+      makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        runtimePolicy,
+        now: yield* DateTime.now,
+        ordinal,
+        modelSelection,
+      }),
+    );
+  });
+  yield* startTurn(1);
   const until = Effect.fn("until")(function* (predicate: (event: ProviderAdapter.ProviderAdapterEvent) => boolean) {
     while (true) {
       const event = yield* Queue.take(events);
       if (predicate(event)) return event;
     }
   }, Effect.timeout("20 seconds"));
-  return { runtime, until, seen, agentLog, terminal: until((event) => event.type === "turn.terminal") };
+  return {
+    runtime,
+    startTurn,
+    until,
+    seen,
+    agentLog,
+    terminal: until((event) => event.type === "turn.terminal"),
+  };
 });
 
 const pendingRequest = (event: ProviderAdapter.ProviderAdapterEvent) =>
@@ -405,7 +422,7 @@ describe("ACP adapter flavors (Claude Code & OpenCode)", () => {
       }),
     ));
 
-  it("captures Claude's plan and denies exit-plan even under full-access (review F1)", () =>
+  it("captures Claude's plan with distinct planIds across turns and denies exit-plan even under full-access (review F1)", () =>
     test(
       Effect.gen(function* () {
         const harness = yield* session(
@@ -418,16 +435,26 @@ describe("ACP adapter flavors (Claude Code & OpenCode)", () => {
                 permission("switch_mode", [], CLAUDE.exitPlanOptions, { plan: "# Plan\n1. Write d.txt" }),
                 { result: { stopReason: "cancelled" } },
               ],
+              [
+                permission("switch_mode", [], CLAUDE.exitPlanOptions, { plan: "# Plan 2\n1. Write e.txt" }),
+                { result: { stopReason: "cancelled" } },
+              ],
             ],
           }),
           { runtimeMode: "full-access", interactionMode: "plan" },
         );
-        const terminal = yield* harness.terminal;
-        expect(answers(harness.agentLog())).toEqual(["reject"]);
-        expect(harness.seen.some((e) => e.type === "turn_item.updated" && e.turnItem.type === "proposed_plan")).toBe(
-          true,
+        const firstTerminal = yield* harness.terminal;
+        expect(firstTerminal.type === "turn.terminal" && firstTerminal.status).toBe("completed");
+        yield* harness.startTurn(2);
+        const secondTerminal = yield* harness.until((event) => event.type === "turn.terminal");
+        expect(secondTerminal.type === "turn.terminal" && secondTerminal.status).toBe("completed");
+        expect(answers(harness.agentLog())).toEqual(["reject", "reject"]);
+        const plans = harness.seen.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "proposed_plan" ? [event.turnItem] : [],
         );
-        expect(terminal.type === "turn.terminal" && terminal.status).toBe("completed");
+        expect(plans.map((plan) => plan.markdown)).toEqual(["# Plan\n1. Write d.txt", "# Plan 2\n1. Write e.txt"]);
+        expect(new Set(plans.map((plan) => plan.planId)).size).toBe(2);
+        expect(new Set(plans.map((plan) => plan.runId)).size).toBe(2);
       }),
     ));
 

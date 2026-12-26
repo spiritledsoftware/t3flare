@@ -1,6 +1,7 @@
 // What the Durable agent provider really does (t3's capability system: docs/orchestration-v2/provider-capability-system.md),
 // from the step 2a plan, section 3. Shape follows t3's Pi adapter (packages/provider-pi/src/server/adapter.ts).
-import { ProviderDriverKind, type OrchestrationV2ProviderCapabilities } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 
 export const PI_DURABLE_DRIVER = ProviderDriverKind.make("piDurable");
 

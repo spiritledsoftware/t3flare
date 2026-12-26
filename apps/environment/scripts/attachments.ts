@@ -5,7 +5,7 @@
 // the agent told the image was not shown. Run against a stage:
 //
 //   node scripts/stage.ts run <stage> attachments [--out file.json]
-import { WS_METHODS } from "@t3tools/contracts";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { deflateSync } from "node:zlib";

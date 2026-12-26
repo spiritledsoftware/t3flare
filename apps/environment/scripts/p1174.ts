@@ -22,7 +22,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 
-import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
+import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { RpcClient } from "effect/rpc";

@@ -1,7 +1,7 @@
 // Step 3's leak check (plan section 4.6, review C8): every secret this Environment knows, looked for in a Workspace's
 // Container and in Sessions' state. Run from the admin route `POST /_t3flare/check/peer-leak`; answers names only.
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";

@@ -4,14 +4,9 @@
 // (`rm -rf /` under `"execute ls"`), and ensures client terminals are never advertised to ACP agents.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  MessageId,
-  type OrchestrationV2RuntimeRequest,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { MessageId, ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2RuntimeRequest } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpAdapter, type AcpAdapterRuntimeInput } from "@t3tools/provider-acp/server/adapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -164,8 +159,6 @@ const session = Effect.fn("session")(function* (
           extendEnv: false,
         },
         authenticateOnAuthRequired: false,
-        ownDetachedProcessGroup: true,
-        processGroupPlatform: process.platform,
       }),
     );
     return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));

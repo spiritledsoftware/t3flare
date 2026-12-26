@@ -3,7 +3,7 @@
 // until it is. Prints them as a JSON array; the bump puts them in its report and its pull request's body.
 //
 //   node scripts/capabilities-unclassified.ts
-import { ExecutionEnvironmentCapabilities } from "@t3tools/contracts";
+import { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
 
 import { unclassifiedCapabilities } from "../src/t3/capabilities.ts";
 

@@ -15,7 +15,8 @@
 // `tools/call`, pagination, SSE, `DELETE`, reconnects) streams straight through to the upstream.
 import { MCP_RESULT_KIB } from "@t3flare/harness-registry";
 import { SETTINGS_SERVER } from "@t3flare/harness-registry/mcp";
-import { mcpServerVariableRecord, type ThreadId } from "@t3tools/contracts";
+import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";

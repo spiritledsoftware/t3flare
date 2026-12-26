@@ -18,13 +18,13 @@
 //   computerd as the server, refuses a group that holds a shell, a CLI agent or computerd (`shared-group`).
 // - `registerTerminalProcesses`, `unregisterTerminal` and `trackAgent` are no-ops: the terminal layer names its shells'
 //   owners itself, and attribution comes from markers, not pids.
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS,
   type DiscoveredLocalServer,
   PREVIEW_URL_MAX_LENGTH,
   PreviewStopLocalServerError,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/preview";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { toWorkspace } from "@t3flare/workspace-client";
 import type { PortScan, ScannedListener } from "@t3flare/sandbox-image/ports";

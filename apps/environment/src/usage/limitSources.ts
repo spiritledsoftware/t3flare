@@ -5,7 +5,7 @@
 // SPI-1174: each subscription endpoint whose answers report limit windows is one more source (`limits.ts`), from the
 // readings the Environment DO keeps: pushed a few seconds after readings are kept (a burst once), and looked at again
 // every minute, so a stale meter says when it was last read and a window past its reset shows reset.
-import { UsageLimitSourceError, type UsageLimitSourceSnapshot } from "@t3tools/contracts";
+import { UsageLimitSourceError, type UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
 import type { ModelEndpoints } from "@t3flare/models/endpoints";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

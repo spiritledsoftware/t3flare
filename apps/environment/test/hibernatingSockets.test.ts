@@ -2,7 +2,7 @@
 // Unit tests for DO WebSocket hibernation, RPC frame classification, idle-socket parking,
 // HTTP response stream abortion on shutdown, and the idle-polling Shadows.
 import type { DurableObjectState, WebSocket as CfWebSocket } from "@cloudflare/workers-types/index.ts";
-import { WS_METHODS } from "@t3tools/contracts";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

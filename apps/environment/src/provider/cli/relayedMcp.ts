@@ -8,7 +8,7 @@
 //   headers, an OAuth client secret, or a non-HTTPS / credentialed URL so third-party secrets never enter a Container
 //   (ADR-0016). Headerless public/un-signed-in HTTPS servers pass through so OAuth sign-in notices still trigger.
 import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
-import type { ResolvedMcpServer } from "@t3tools/contracts";
+import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type { McpProviderSessionTools } from "@t3tools/provider-core/server/mcpSession";
 import * as Effect from "effect/Effect";

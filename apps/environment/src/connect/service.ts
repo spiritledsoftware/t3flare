@@ -26,7 +26,7 @@ import { relayUrlConfig } from "t3/src/cloud/publicConfig.ts";
 import * as ServerEnvironment from "t3/src/environment/ServerEnvironment.ts";
 import * as ManagedLimits from "t3/src/policy/managedLimits.ts";
 import * as AgentAwarenessRelay from "t3/src/relay/AgentAwarenessRelay.ts";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

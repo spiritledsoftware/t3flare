@@ -2,7 +2,8 @@
 // t3's workspace services for paths in a Workspace (step 2a plan, section 2). The stock WorkspaceEntries and
 // WorkspaceFileSystem read the disk through `node:fs` and index it with fff; a Workspace's files are its Durable
 // Object's, over RPC. These Layers answer `/w/…` from the Workspace DO and hand every other path to the stock service.
-import type { FilesystemEntryMetadata, ProjectContentMatch, ProjectEntry } from "@t3tools/contracts";
+import type { FilesystemEntryMetadata } from "@t3tools/contracts/filesystem";
+import type { ProjectContentMatch, ProjectEntry } from "@t3tools/contracts/project";
 import {
   W_ROOT,
   isUnderW,

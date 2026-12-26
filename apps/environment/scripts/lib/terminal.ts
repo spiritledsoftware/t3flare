@@ -1,7 +1,7 @@
 // @effect-diagnostics globalDate:off globalDateInEffect:off globalRandom:off anyUnknownInErrorContext:off
 // A headless client of t3's terminal (step 2b): `terminal.attach` streamed on one /ws socket, with writes, resizes and
 // closes on the same client, as the web client's terminal drawer does.
-import { WsRpcGroup } from "@t3tools/contracts";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";

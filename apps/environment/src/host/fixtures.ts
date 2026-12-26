@@ -5,17 +5,9 @@
 // message.updated, turn-item.updated, run.updated) through t3's EventSinkV2, which stores the events and
 // applies t3's projections in one transaction. Thread window, shell snapshot and search then read real
 // projection rows with turn items.
-import {
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
-  EventId,
-  MessageId,
-  NodeId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+import { EventId, MessageId, NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent, OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

@@ -5,7 +5,7 @@
 // on the allowlist below is sent once more, after 1 s, when its call fails with the socket read or closed; any other
 // failure, a second drop, and every other method (a dispatch, a settings write, a project mutation) fail as they are.
 // resetRetry.ts covers the scripts' fetch the same way. What this leans on in t3 and effect: fragility U98.
-import type { SourceControlRepositoryError } from "@t3tools/contracts";
+import type { SourceControlRepositoryError } from "@t3tools/contracts/sourceControl";
 import type { RpcClientError } from "effect/rpc/RpcClientError";
 
 type WsCall = (cookie: string, method: string, payload: unknown) => Promise<unknown>;

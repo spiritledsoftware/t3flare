@@ -1,6 +1,6 @@
 // What the ACP CLIs on the model relay share (Claude Code, SPI-1168; OpenCode, SPI-1169): the picker's list of their
 // endpoints' models, and the small model they run for their own background work. Pure.
-import type { ServerProviderModel } from "@t3tools/contracts";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import {
   defaultTextModel,
   endpointSlug,

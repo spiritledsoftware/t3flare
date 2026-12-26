@@ -3,7 +3,7 @@
 // own compaction) and Codex's `/goal`. Not for Claude Code and OpenCode: t3's ACP adapter answers `/compact` "This
 // provider does not support /compact" without a flavor that compacts (`supportsCompaction`, `compactSession`). Never
 // `/feedback`: t3flare refuses that upload (ADR-0015). The CLIs' dynamic command lists are not listed.
-import type { ServerProviderSlashCommand } from "@t3tools/contracts";
+import type { ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import type { CliAgent } from "@t3flare/skills";
 import { COMPACT_SLASH_COMMAND } from "@t3tools/provider-core/server/snapshotProbe";
 

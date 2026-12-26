@@ -4,7 +4,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EXTENSIONS, type ExtensionEntry } from "@t3flare/harness-registry";
-import { ProjectId, SecretRef } from "@t3tools/contracts";
+import { ProjectId, SecretRef } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ThreadManagementService from "t3/src/orchestration-v2/ThreadManagementService.ts";

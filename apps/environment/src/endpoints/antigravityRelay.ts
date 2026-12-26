@@ -4,12 +4,9 @@
 // `apiKey` field in `ServerSecretStore` (`t3flare/secret/provider-config-<b64url(instanceId)>-<b64url("antigravity")>-<b64url("apiKey")>`),
 // leaving `SECRET_REDACTED` in `settings.json`. Reading both directly from the Environment DO's storage lets
 // `EnvironmentDO.modelRelayTarget` resolve `ag-<hash>` targets without booting t3 or letting real API keys enter a Container.
-import {
-  AntigravitySettings,
-  isSecretReference,
-  ProviderDriverKind,
-  resolveProviderInstanceEnabled,
-} from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { AntigravitySettings, resolveProviderInstanceEnabled } from "@t3tools/contracts/settings";
+import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
 import { isRecord } from "@t3flare/models/endpoints";
 import {
   type AntigravityRelayAuthMethod,

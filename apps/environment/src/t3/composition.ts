@@ -4,8 +4,9 @@
 // module-private, so this file restates the ones we keep; each departure is marked
 // `t3flare:`.
 import type { DurableObjectStorage } from "@cloudflare/workers-types";
-import type { RepositoryIdentity } from "@t3tools/contracts";
-import { CALM_HOST_PRESSURE, EnvironmentHttpApi } from "@t3tools/contracts";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import { CALM_HOST_PRESSURE } from "@t3tools/contracts/resourceTelemetry";
 import * as Clock from "effect/Clock";
 import * as Option from "effect/Option";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
@@ -43,7 +44,9 @@ import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as DatabaseStorage from "t3/src/persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "t3/src/storageCleanup.ts";
 import * as PullRequestSyncReactor from "t3/src/orchestration-v2/PullRequestSyncReactor.ts";
+import * as AgentPullRequestEnds from "t3/src/orchestration-v2/AgentPullRequestEnds.ts";
 import * as PullRequestWatchReactor from "t3/src/orchestration-v2/PullRequestWatchReactor.ts";
+import * as ThreadCommandExecutor from "t3/src/orchestration-v2/ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "t3/src/orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as BackgroundPolicy from "t3/src/background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "t3/src/background/HostPowerMonitor.ts";
@@ -175,6 +178,7 @@ import * as WorktreeSetupTracker from "t3/src/project/WorktreeSetupTracker.ts";
 import * as Observability from "t3/src/observability/Observability.ts";
 import * as ServerEnvironment from "t3/src/environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "t3/src/environment/DirectEndpoints.ts";
+import * as PrivateNetworkListener from "t3/src/environment/PrivateNetworkListener.ts";
 import * as RemoteOpenTargets from "t3/src/environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "t3/src/auth/http.ts";
 import * as CodexManagedTokenBroker from "t3/src/provider/CodexManagedTokenBroker.ts";
@@ -207,6 +211,7 @@ import * as ProcessGroupMetrics from "t3/src/resourceTelemetry/ProcessGroupMetri
 import * as ResourceTelemetry from "t3/src/resourceTelemetry/ResourceTelemetry.ts";
 import * as AntigravityUsage from "t3/src/provider/Drivers/AntigravityUsage.ts";
 import * as UsageService from "t3/src/usage/UsageService.ts";
+import * as WrappedService from "t3/src/wrapped/WrappedService.ts";
 import * as CodexUsageHistory from "t3/src/usage/CodexUsageHistory.ts";
 import * as RuntimeLayer from "t3/src/orchestration-v2/runtimeLayer.ts";
 import * as ThreadViewers from "t3/src/orchestration-v2/ThreadViewers.ts";
@@ -770,7 +775,16 @@ export const make = (options: CompositionOptions) => {
     ),
     HeldHooksWaker.layer,
     layerThreadSettlementWorker,
-    StorageCleanup.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
+    StorageCleanup.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ProjectionStoreV2.layer,
+          ThreadCommandExecutor.layer,
+          RuntimeLayer.layerEventSink,
+          IdAllocator.layer,
+        ),
+      ),
+    ),
     // t3flare: a project's or a thread's deletion wakes the Workspace Sweep (ADR-0043 §5).
     DeletionWake.layer,
     // t3flare: the size from Durable Object storage, no repair (DO SQLite refuses the storage PRAGMAs).
@@ -798,6 +812,7 @@ export const make = (options: CompositionOptions) => {
       }),
     ).pipe(
       Layer.provide(PullRequestWatchReactor.layer),
+      Layer.provide(AgentPullRequestEnds.layer),
       Layer.provide(layerPullRequestService),
       Layer.provide(ProjectionStoreV2.layer),
     ),
@@ -860,7 +875,9 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
     Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
     // As t3's `server.ts` (since v0.1.14): settlement registers queued settle scripts; storage cleanup reads them.
-    Layer.provideMerge(Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer)),
+    Layer.provideMerge(
+      Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer, WrappedService.layer),
+    ),
     Layer.provideMerge(SecretCheck.layer),
     Layer.provideMerge(SecretResolver.layer),
     // Above the settings it writes when a theme is applied (as t3's `server.ts`).
@@ -939,10 +956,30 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(layerResourceDiagnostics),
     Layer.provideMerge(TraceDiagnostics.layer),
     Layer.provideMerge(TriageService.layer.pipe(Layer.provide(layerWorktreeCreateRetry))),
-    Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(layerManagedPolicy))),
+    Layer.provideMerge(
+      AnalyticsService.layer.pipe(
+        Layer.provide(layerManagedPolicy),
+        Layer.provide(layerServerSettings),
+        Layer.provide(layerSecretStore),
+      ),
+    ),
     Layer.provideMerge(layerExternalLauncher),
     Layer.provideMerge(RemoteOpenTargets.layer.pipe(Layer.provide(ProcessRunner.layer))),
-    Layer.provideMerge(DirectEndpoints.layer.pipe(Layer.provide(layerServerEnvironment))),
+    Layer.provideMerge(
+      DirectEndpoints.layer.pipe(
+        Layer.provide(layerServerEnvironment),
+        Layer.provide(layerCloudManagedEndpointRuntime.pipe(Layer.provide(layerManagedPolicy))),
+        // t3flare: no host LAN sockets in a Durable Object; DirectEndpoints reads an empty listener set.
+        Layer.provide(
+          Layer.succeed(
+            PrivateNetworkListener.PrivateNetworkListener,
+            PrivateNetworkListener.PrivateNetworkListener.of({
+              listen: () => Effect.succeed(new Set<string>()),
+            }),
+          ),
+        ),
+      ),
+    ),
     Layer.provideMerge(ServerLifecycleEvents.layer),
     Layer.provide(NetService.layer),
   );
@@ -1177,7 +1214,12 @@ export const make = (options: CompositionOptions) => {
         Layer.provideMerge(layerCloudMcpServerIcons(gatewayFetch)),
         Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
         Layer.provide(layerActivation),
-        Layer.provideMerge(RelayTracing.layerServerRelayBroker.pipe(Layer.provide(layerManagedPolicy))),
+        Layer.provideMerge(
+          RelayTracing.layerServerRelayBroker.pipe(
+            Layer.provide(layerManagedPolicy),
+            Layer.provide(layerServerSettings),
+          ),
+        ),
         Layer.provideMerge(DoHttpServer.layer(httpServer)),
         // t3flare: t3's loggers, and the publish recorder beside them (step 3+).
         Layer.provide(

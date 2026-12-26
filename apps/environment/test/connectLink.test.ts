@@ -8,7 +8,7 @@ import { generateKeyPairSync } from "node:crypto";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -137,6 +137,7 @@ const run = <A, E>(
         publishThread: () => Effect.void,
         drain: Effect.void,
         requestCatchUp: () => Effect.void,
+        forgetLink: Effect.void,
         start: () => Effect.void,
       }),
     ),
@@ -162,6 +163,7 @@ const run = <A, E>(
         recoveryRequests: Stream.empty,
         requestRecovery: () => Effect.void,
         restartConnector: () => Effect.succeed(false),
+        tunnelWanted: Stream.empty,
         tunnelConnected: Stream.empty,
         inspectConnector: Effect.succeed(null),
         readinessChanged: Stream.empty,

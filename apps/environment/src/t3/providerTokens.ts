@@ -8,7 +8,8 @@
 // credential; `gh auth token` keeps answering what t3 asks without a repo.
 import { ENVIRONMENT_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import { isUnderW, toWorkspace } from "@t3flare/workspace-client";
-import { type IssueTrackerKind, type SourceControlProviderKind } from "@t3tools/contracts";
+import type { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import {
   repositoryPathFromRemoteUrl,
   type SourceControlProvider,

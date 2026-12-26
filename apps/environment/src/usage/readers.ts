@@ -1,7 +1,7 @@
 // t3's usage readers for t3flare's agents (`shadows/builtInDrivers.ts`). t3's own readers scan each CLI's transcripts on
 // the host; here the agents run in Durable Objects and Containers, so each reader reads t3flare's own usage records
 // (`records.ts`, SPI-1173), one source per agent: every Model endpoint's requests.
-import type { UsageProviderKind } from "@t3tools/contracts";
+import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import type { ProviderUsageReader, ProviderUsageScan } from "@t3tools/provider-core/server/usage";
 import * as Effect from "effect/Effect";
 

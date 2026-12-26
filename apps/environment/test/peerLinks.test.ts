@@ -5,7 +5,8 @@
 // t3's own again, and names a tool the agent is offered.
 import * as NodeFs from "node:fs";
 
-import { EnvironmentId, PeerLinkError } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";

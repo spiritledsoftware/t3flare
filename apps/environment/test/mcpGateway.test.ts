@@ -1,20 +1,15 @@
 // Cloud MCP gateway tests (ADR-0016, ADR-0024, ADR-0028):
-// - Managed policy leaves `mcpGatewayEnabled` and `mcpServers` unlocked.
+// - Managed policy leaves `mcpServers` unlocked.
 // - All outbound MCP gateway, OAuth, and icon HTTP calls execute through the `MCP_GATEWAY` binding, never `globalThis.fetch`.
-// - Static-header HTTPS servers are routed through `/mcp/up/<name>` when `mcpGatewayEnabled` is on and stripped from
+// - Static-header HTTPS servers are routed through `/mcp/up/<name>` when gateway routing is enabled and stripped from
 //   Container configs when off; stdio servers are always dropped before reaching Containers.
 // - ACP driver activation merges t3flare relay servers with `t3-code` and MCP gateway HTTP servers.
 // @effect-diagnostics asyncFunction:off globalFetch:off effectFnOpportunity:off
 import { SETTINGS_MCP_INTERNAL_URL } from "@t3flare/harness-registry/mcp";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  type ResolvedMcpServer,
-  type ServerSettings,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Effect from "effect/Effect";
@@ -194,7 +189,6 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
     }> = [];
     let currentSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: true,
       mcpServers: {
         commissary: {
           enabled: true,
@@ -418,9 +412,15 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
     );
     expect(redirected.status).toBe(502);
 
-    // 4. Turning mcpGatewayEnabled off revokes access immediately (404).
+    // 4. Disabling the server in settings revokes access immediately (404).
     upstreamStatus = 200;
-    currentSettings = { ...currentSettings, mcpGatewayEnabled: false };
+    currentSettings = {
+      ...currentSettings,
+      mcpServers: {
+        ...currentSettings.mcpServers,
+        commissary: { ...currentSettings.mcpServers.commissary!, enabled: false },
+      },
+    };
     const afterOff = await webHandler(
       new Request("https://env.example/mcp/up/commissary", {
         method: "POST",
@@ -442,7 +442,6 @@ describe("layerCloudMcpGateway and layerCloudMcpGatewayHttp", () => {
     const upstreamRequests: Array<{ url: string; auth: string | null }> = [];
     const oauthSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: true,
       mcpServers: {
         linear: {
           enabled: true,
@@ -845,14 +844,13 @@ describe("Pi CLI MCP gateway wiring", () => {
 });
 
 describe("in-process /mcp/up/settings routing", () => {
-  it("routes settings in-process even when mcpGatewayEnabled is false, never touches gatewayFetch, and returns 404 when disabled", async () => {
+  it("routes settings in-process even when route.enabled is false, never touches gatewayFetch, and returns 404 when disabled", async () => {
     const gatewayFetchSpy = vi.fn<typeof globalThis.fetch>(async () => {
       throw new Error("internal settings MCP must never call outbound gatewayFetch");
     });
     const internalCalls: Array<{ readonly method: string; readonly thread: string; readonly agent: string }> = [];
     let currentSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: false,
       mcpServers: {
         settings: {
           enabled: true,
@@ -933,7 +931,7 @@ describe("in-process /mcp/up/settings routing", () => {
               thirdPartyIssued.config.providerSessionId,
               "settings",
             );
-            // Even with mcpGatewayEnabled: false, settings routes to /mcp/up/settings.
+            // Even with route.enabled: false, settings routes to /mcp/up/settings.
             const routed = yield* gatewaySvc.route({
               enabled: false,
               providerInstanceId: INSTANCE_ID,
@@ -1051,7 +1049,6 @@ describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
     }> = [];
     let currentSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: true,
       mcpServers: {
         executor: {
           enabled: true,
@@ -1325,7 +1322,6 @@ describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
 
     const currentSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: true,
       mcpServers: {
         executor: {
           enabled: true,
@@ -1478,7 +1474,6 @@ describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
     }> = [];
     const currentSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: true,
       mcpServers: {
         executor: {
           enabled: true,
@@ -1688,7 +1683,6 @@ describe("McpGatewayPrewarmer and layerCloudMcpGatewayHttp hand-off", () => {
     const serverNames = ["srv-1", "srv-2", "srv-3", "srv-4", "srv-5"] as const;
     const currentSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
-      mcpGatewayEnabled: true,
       mcpServers: {
         ...Object.fromEntries(
           serverNames.map((name) => [

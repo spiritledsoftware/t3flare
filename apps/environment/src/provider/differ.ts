@@ -6,19 +6,21 @@ import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresen
 import {
   RuntimeRequestId,
   type NodeId,
-  OrchestrationV2ExecutionNode,
-  type OrchestrationV2PlanArtifact,
-  OrchestrationV2ProviderFailure,
-  OrchestrationV2ProviderRef,
-  OrchestrationV2RuntimeRequest,
-  OrchestrationV2TurnItem,
   PlanId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanArtifact,
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderRef,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";

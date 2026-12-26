@@ -4,7 +4,7 @@
 // sign-in turns (relayed `gemini-api-key` turns are counted solely by the Model relay in `relayUsage.ts`, so they are
 // never passed here and never double-counted). Never polls Google's internal quota API. Pure.
 import { hasTokens, tokensOf, type UsageEntry } from "@t3flare/models/usage";
-import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 /**

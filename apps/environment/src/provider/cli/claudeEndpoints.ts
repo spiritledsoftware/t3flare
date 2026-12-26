@@ -6,7 +6,7 @@
 //   `claude` version), talking directly to Anthropic without the model relay.
 // Both can coexist: when signed in directly, native Claude models appear first (with the default) and any Anthropic
 // Messages Model endpoints remain selectable beside them. Pure.
-import type { ServerProviderModel } from "@t3tools/contracts";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import {
   endpointSlug,
   isRetiredSlug,

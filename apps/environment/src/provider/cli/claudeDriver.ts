@@ -2,7 +2,8 @@
 // over t3's ACP adapter, running `claude-agent-acp` in the Workspace's Container either directly to Anthropic using a
 // sealed CLI sign-in (`cli-sign-in/claude/<instanceId>`, signed in via the Auth runner Container) or on Anthropic
 // Messages Model endpoints through the model relay (acpDriver.ts, acpFlavor.ts, claudeAuth.ts).
-import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import * as Schema from "effect/Schema";
 

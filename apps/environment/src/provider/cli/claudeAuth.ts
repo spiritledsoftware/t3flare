@@ -6,7 +6,8 @@
 // `cli-sign-in/claude/<instanceId>` without ever parsing, refreshing, or sharing vendor tokens.
 import { AUTH_TIMEOUT_MS, MAX_CLI_SIGN_IN_HINT_LENGTH } from "@t3flare/harness-registry";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
-import { ProviderSetupError, type ProviderAuthState, type ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError, type ProviderAuthState } from "@t3tools/contracts/providerSetup";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

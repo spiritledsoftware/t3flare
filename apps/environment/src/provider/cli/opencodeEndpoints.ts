@@ -3,7 +3,7 @@
 // refused at its spawn, SPI-1176): one OpenCode provider per endpoint, each at the relay's per-endpoint URL (OpenCode
 // takes a base URL per provider, so no model-routed URL is needed), and a model switch between two endpoints stays in
 // the thread's process. Its small model is the text-generation model when that is one of these endpoints' models. Pure.
-import type { ServerProviderModel } from "@t3tools/contracts";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { type ModelEndpoint, type ModelEndpoints, selectionSlug } from "@t3flare/models/endpoints";
 import { relayedEndpoints } from "@t3flare/models/relay";
 

@@ -5,7 +5,7 @@
 // Workspace is its own clone in its own Container, so a parent Workspace can be on a commit the project's clone never
 // fetched (SPI-1454). This driver, given to t3's MCP services only, fetches such a commit into the project once and
 // retries; on any failure the original error stands, so t3's refusal (which names `isolation: "shared"`) is unchanged.
-import { GitCommandError } from "@t3tools/contracts";
+import { GitCommandError } from "@t3tools/contracts/git";
 import { isUnderW, normalize, W_ROOT, WORKTREES_SEGMENT } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

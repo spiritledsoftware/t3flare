@@ -12,7 +12,7 @@
 // with flare orange (pageBrand.ts's FLARE_FROM, FLARE_TO for focus), light its zinc with the deeper orange, dark ink
 // on the orange in both. Theme colours are opaque, so the page's translucent tokens become near greys: a border, for
 // one, sits between the page's 9% white on black (#171717) and on a card (#272727).
-import type { EnvironmentThemeFile } from "@t3tools/contracts";
+import type { EnvironmentThemeFile } from "@t3tools/contracts/server";
 import type { ThemeColorRole } from "@t3tools/shared/themePalettes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

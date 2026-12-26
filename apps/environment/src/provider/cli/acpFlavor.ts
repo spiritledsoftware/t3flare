@@ -13,7 +13,8 @@
 //   when it is asked (F1), and so `auto` falls back to the asking mode when Claude does not offer it.
 // The approval card is t3's own ("for the session" included); an agent changing its own mode is its business, as in
 // stock t3.
-import type { OrchestrationV2ProviderFailure, RuntimeMode } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { AcpPermissionDisposition } from "@t3tools/provider-acp/server/clientPolicy";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -162,9 +163,8 @@ const planTurnEnd = (
   };
 };
 
-/** What `registerExtensions` gives the runtime it wraps: t3's proposed-plan capture. */
+/** Per-prompt state for `guardedRuntime`. */
 export interface GuardSlot {
-  capture: ((input: { readonly planMarkdown: string }) => Effect.Effect<void>) | undefined;
   /** A plan was handed to t3 during the running prompt: Claude's stop after the denied ExitPlanMode is the plan's end. */
   planCaptured: boolean;
   /** Direct CLI sign-in usage was already recorded from a v2 `state_update` for the running prompt (prevents v1 dedupe). */
@@ -185,18 +185,17 @@ export interface GuardedRuntimeOptions {
   readonly directUsage?: DirectUsageRecorder;
 }
 
-/** The slot of each runtime this module wrapped, for the flavor's `registerExtensions`. */
-export const guardSlots = new WeakMap<object, GuardSlot>();
-
 /**
  * The runtime t3's adapter drives, wrapped:
- * - Claude's `ExitPlanMode` request in plan mode hands its plan to t3 (review F1) before t3's handler denies it, and the
- *   prompt Claude then stops as cancelled ends with its plan;
+ * - Claude's `ExitPlanMode` request in plan mode hands its plan to t3 as an ACP v2 `plan_update` notification
+ *   (review F1) before t3's handler denies it, and the prompt Claude then stops as cancelled ends with its plan;
  * - `setMode` to Claude's auto mode falls back to the asking mode when the agent does not offer auto (t3's nearest);
  * - Direct CLI sign-in turns (never relayed turns) record per-turn ACP usage into `t3flare_usage` (SPI-1466).
  */
 export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRuntimeOptions = {}): Runtime => {
-  const slot: GuardSlot = { capture: undefined, planCaptured: false, turnUsageRecorded: false };
+  const slot: GuardSlot = { planCaptured: false, turnUsageRecorded: false };
+  let planSeq = 0;
+  let sessionUpdateHandler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
   const recordDirectUsage = (entries: ReadonlyArray<UsageEntry>): void => {
     if (entries.length === 0 || options.directUsage === undefined) return;
     slot.turnUsageRecorded = true;
@@ -250,8 +249,9 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
           ? { ...result, stopReason: "end_turn" as const }
           : result;
       }),
-    handleSessionUpdate: (handler) =>
-      runtime.handleSessionUpdate((notification) => {
+    handleSessionUpdate: (handler) => {
+      sessionUpdateHandler = handler;
+      return runtime.handleSessionUpdate((notification) => {
         if (cli === "claude" && options.directUsage?.active() === true) {
           recordDirectUsage(
             extractClaudeAcpNotificationUsage(notification, {
@@ -262,19 +262,29 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
           );
         }
         return handler(planTurnEnd(slot, notification));
-      }),
+      });
+    },
     handleRequestPermission: (handler) =>
       runtime.handleRequestPermission((params, context) =>
         Effect.gen(function* () {
           const plan = cli === "claude" ? exitPlanMarkdown(params) : undefined;
-          if (plan !== undefined && slot.capture !== undefined && (yield* inPlanMode)) {
-            yield* slot.capture({ planMarkdown: plan });
+          if (plan !== undefined && sessionUpdateHandler !== undefined && (yield* inPlanMode)) {
+            yield* sessionUpdateHandler({
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "plan_update",
+                plan: {
+                  planId: `exit-plan-mode:${++planSeq}:${params.toolCall.toolCallId}`,
+                  type: "markdown",
+                  content: plan,
+                },
+              } as unknown as EffectAcpSchema.SessionNotification["update"],
+            });
             slot.planCaptured = true;
           }
           return yield* handler(params, context);
         }),
       ),
   };
-  guardSlots.set(wrapped, slot);
   return wrapped;
 };

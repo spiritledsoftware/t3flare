@@ -592,17 +592,22 @@ const htmlCapture = async (environment: {
     );
     return { pngBase64: shot.png.length, contentHeight: shot.contentHeight, console: shot.consoleMessages };
   });
-  await step(lines, "measureHtmlHeights (stock, bridged)", () =>
-    runtime.run(
-      HeadlessChrome.measureHtmlHeights({
+  await step(lines, "measureHtmlRender (stock, bridged)", async () => {
+    const heights: Record<number, number> = {};
+    const result = await runtime.run(
+      HeadlessChrome.measureHtmlRender({
         executable: HTML_BROWSER_EXECUTABLE,
         noSandbox: false,
         html: chart,
         widths: [360, 720, 1280],
+        onHeight: (width, height) => {
+          heights[width] = height;
+        },
         urlFragment: "",
       }),
-    ),
-  );
+    );
+    return { heights, text: result };
+  });
   return lines;
 };
 

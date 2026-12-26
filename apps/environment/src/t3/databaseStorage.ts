@@ -5,7 +5,7 @@
 // is not: free pages, and a repair, since the platform owns the file. So the page shows the real size, no reclaimable
 // space and a database that needs no repair, and a request to reclaim says why there is nothing to do. t3's history
 // compaction (the same service's six-hourly prune of the event store) runs as stock.
-import { DatabaseReclaimError, type DatabaseStorageStatus } from "@t3tools/contracts";
+import { DatabaseReclaimError, type DatabaseStorageStatus } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";

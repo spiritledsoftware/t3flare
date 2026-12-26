@@ -17,17 +17,12 @@
 //
 // Secret-free discovered models, `thought_level` capabilities, and `rememberedRuntimeModes` are cached in DO KV so
 // provider snapshots stay warm across Environment DO restarts without spawning a Container.
-import {
-  AntigravitySettings,
-  isSecretReference,
-  ProviderDriverKind,
-  type ProviderInstanceId,
-  ProviderSetupError,
-  RuntimeMode,
-  type ServerProvider,
-  ServerProviderModel,
-  settingsSecretLiteral,
-} from "@t3tools/contracts";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import { type ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+import { AntigravitySettings } from "@t3tools/contracts/settings";
+import { isSecretReference, settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { EMPTY_ENDPOINTS } from "@t3flare/models/endpoints";
 import { ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE, antigravityRelayTargetId } from "@t3flare/models/relay";
 import type { UsageEntry } from "@t3flare/models/usage";
@@ -855,10 +850,6 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
                 extendEnv: false,
                 shell: false,
               },
-              ownDetachedProcessGroup: true,
-              ownDescendantProcessGroups: false,
-              linuxCgroupController: null,
-              processGroupPlatform: "linux",
             }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
           });
 
@@ -982,10 +973,6 @@ export const createAntigravityCliInstance = Effect.fn("AntigravityCliDriver.crea
           extendEnv: false,
           shell: false,
         },
-        ownDetachedProcessGroup: true,
-        ownDescendantProcessGroups: false,
-        linuxCgroupController: null,
-        processGroupPlatform: "linux",
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
       return {
         ...rawRuntime,

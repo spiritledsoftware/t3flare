@@ -2,7 +2,7 @@
 // Deployment's t3 track, strictly newer than the running one by t3's own semver compare. A track switch (`channel`) or
 // a staged update (`stageOnly`) is refused: the t3 track is a Deployment setting, and the Cloud Environment lands what CI
 // proves. The bump pins exactly the client's tag, as the client then waits for `serverVersion` to equal its target.
-import type { ServerSelfUpdateInput } from "@t3tools/contracts";
+import type { ServerSelfUpdateInput } from "@t3tools/contracts/server";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 
 import { type T3Track, trackOfVersion } from "./pins.ts";

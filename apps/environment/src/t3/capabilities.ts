@@ -9,7 +9,7 @@
 //
 // Three classifications (ADR-0023): kept (t3's own value goes out), stripped, and advertised by t3flare: a value t3 never
 // sends in the DO (it has no launcher or desktop app), which t3flare sends itself where its own code does the feature.
-import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts";
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
 
 type Classification = { readonly keep: true } | { readonly strip: string } | { readonly advertise: string };
 const keep = { keep: true } as const;

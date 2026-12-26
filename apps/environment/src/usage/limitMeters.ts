@@ -5,7 +5,7 @@
 // - **Stale meters say so.** A window not read for `STALE_AFTER_MS` (no answer on the endpoint since) gives its source
 //   t3's `error`, which t3 shows as a notice beside the still-shown meters: when it was last read.
 // - **A passed reset shows reset** (0 % used, no reset time), as the vendor's window is, until an answer reads it again.
-import type { UsageLimitSourceSnapshot } from "@t3tools/contracts";
+import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
 import { isLegacyClaudeAuth, type ModelEndpoints } from "@t3flare/models/endpoints";
 import { familyOfWindow, type LimitFamily, windowKind, windowLabel } from "@t3flare/models/limits";
 

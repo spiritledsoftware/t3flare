@@ -2,10 +2,11 @@ diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/
 index 8da2e848dae..b905a2895bb 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
-@@ -144,7 +144,11 @@ const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
+@@ -148,9 +148,13 @@ const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
    Layer.provide(IdAllocator.layer),
  );
  
+ // The server provides this same layer to PullRequestWatchReactor; memoized, they share one map.
 -const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
 +// t3flare: an idle provider session is released after 10 minutes, not 30: a CLI agent's session holds its
 +// Workspace's Container while it lives (step 4a, review F7; docs/cost.md).
@@ -14,4 +15,5 @@ index 8da2e848dae..b905a2895bb 100644
 +}).pipe(
    Layer.provide(
      Layer.mergeAll(
+       AgentPullRequestEnds.layer,
        layerEventSink,

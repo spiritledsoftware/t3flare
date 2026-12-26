@@ -2,7 +2,7 @@
 // running `opencode acp` in the Workspace's Container on the Model endpoints it speaks, through the model relay
 // (acpDriver.ts, acpFlavor.ts). Never t3's
 // native OpenCode runtime: a `serverUrl` must never make t3 connect anywhere.
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import * as Schema from "effect/Schema";

@@ -9,7 +9,7 @@
 // their vendor (refused, parity D3) or read their key only from the environment or a settings file (not offered; the
 // owner's call: docs-archive-1:docs/steps/parity-batch-2.md). So no registry agent is installed, at runtime or
 // in the image (ADR-0024's pin is unchanged).
-import type { AcpRegistrySearchAgent } from "@t3tools/contracts";
+import type { AcpRegistrySearchAgent } from "@t3tools/contracts/acpRegistry";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as Effect from "effect/Effect";

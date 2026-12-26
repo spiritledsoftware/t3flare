@@ -5,13 +5,8 @@
 // rows, so a change shows at once (an Environment skill beats a Repo skill of its name), and are off with the Harness
 // `skills` switch; a CLI agent's are at its own roots, with the Environment's rows merged by that CLI's own rule for a
 // same-named pair (SPI-1153).
-import type {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ServerProvider,
-  ServerProviderSkill,
-  ServerProviderSlashCommand,
-} from "@t3tools/contracts";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderSkill, ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
 import { matchInlineSkills } from "@t3tools/shared/inlineSkills";

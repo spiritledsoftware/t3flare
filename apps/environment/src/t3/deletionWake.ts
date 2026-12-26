@@ -6,7 +6,7 @@
 // `KeepAwake` reads it) carries all three. Project events are its own (`ApplicationProjectEvent`, `type` at the top), and the
 // event sink publishes every committed orchestration event to it too (`EventSink.ts`'s `publishStoredEvents`:
 // `eventStore.publishCommitted(events)`), wrapped as `{ sequence, commandId, event }`. Fragility U94.
-import type { ApplicationStoredEvent } from "@t3tools/contracts";
+import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";

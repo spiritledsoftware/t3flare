@@ -4,7 +4,8 @@
 // as t3's migrations create it and t3's encoder writes it.
 import * as fs from "node:fs";
 
-import { NodeId, OrchestrationV2Command, OrchestrationV2RuntimeRequest, RuntimeRequestId } from "@t3tools/contracts";
+import { NodeId, RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2Command, OrchestrationV2RuntimeRequest } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vitest";
 
