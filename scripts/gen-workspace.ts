@@ -10,7 +10,17 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse, stringify } from "yaml";
-import { bareKey, closure, depPatchKey, nameOfKey, providedPackageNames, readLock, versionsByName } from "./lock.ts";
+import {
+  activeSecurityOverrides,
+  bareKey,
+  closure,
+  depPatchKey,
+  filterT3EdgePins,
+  nameOfKey,
+  providedPackageNames,
+  readLock,
+  versionsByName,
+} from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const t3 = path.join(root, "t3code");
@@ -128,14 +138,19 @@ for (const key of t3Reachable) {
   }
 }
 
+const activeSecurity = activeSecurityOverrides(t3Reachable);
+const securityOverrides: Record<string, string> = Object.fromEntries(
+  activeSecurity.map((entry) => [entry.name, entry.to]),
+);
+
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const patchedDependencies: Record<string, string> = {};
 for (const [key, file] of Object.entries<string>(ws.patchedDependencies ?? {})) {
-  // When OUR_OVERRIDES pins a package to another exact version (e.g. alchemy 2.0.0-beta.88, which already absorbed t3's
-  // beta.85 Artifacts.cached patch), drop t3's old-version patch before round 1 of relock.ts so pnpm does not fail
-  // with ERR_PNPM_UNUSED_PATCH while reading the pre-relock lockfile.
+  // When OUR_OVERRIDES or an active SECURITY_OVERRIDES entry pins a package to another exact version (e.g. alchemy
+  // 2.0.0-beta.88, which already absorbed t3's beta.85 Artifacts.cached patch), drop t3's old-version patch before
+  // round 1 of relock.ts so pnpm does not fail with ERR_PNPM_UNUSED_PATCH while reading the pre-relock lockfile.
   const name = nameOfKey(key);
-  const override = OUR_OVERRIDES[name];
+  const override = securityOverrides[name] ?? OUR_OVERRIDES[name];
   if (override !== undefined && EXACT_VERSION.test(override) && key !== `${name}@${override}`) continue;
   if (installed.has(key)) patchedDependencies[key] = `${PREFIX}${file}`;
 }
@@ -197,12 +212,8 @@ for (const key of Object.keys(ws)) {
   else if (key === "allowBuilds")
     out.allowBuilds = Object.fromEntries(Object.entries(allowBuilds).sort(([a], [b]) => a.localeCompare(b)));
   else if (key === "overrides") {
-    const pins = Object.fromEntries(
-      Object.entries(T3_EDGE_PINS)
-        .filter(([pin]) => ws.overrides[pin] === undefined)
-        .sort(([a], [b]) => a.localeCompare(b)),
-    );
-    out.overrides = { ...ws.overrides, ...OUR_OVERRIDES, ...VITE_PLUS_OVERRIDES, ...pins };
+    const pins = filterT3EdgePins(T3_EDGE_PINS, ws.overrides ?? {}, activeSecurity);
+    out.overrides = { ...ws.overrides, ...OUR_OVERRIDES, ...securityOverrides, ...VITE_PLUS_OVERRIDES, ...pins };
   } else out[key] = ws[key];
 }
 // A `pnpm run` with missing or stale dependencies fails instead of installing (review M3).

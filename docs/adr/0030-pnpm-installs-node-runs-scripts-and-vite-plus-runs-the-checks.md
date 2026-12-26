@@ -221,3 +221,17 @@ timeout flake in `vfsCompact.workerd.test.ts` and cutting per-file isolate start
 payloads trimmed (`vfsCompact.workerd.test.ts`, `workspaceFiles.workerd.test.ts`) and `webFetchMemory.workerd.test.ts`
 removed, `check:agents` restores its `test:node` / `test:workerd` split so workerd tests overlap cleanly with
 Node/Docker tests.
+
+## Refinement (2026-12-26): audited security overrides for t3code's graph
+
+`scripts/lockGraph.ts` now defines an explicit, audited `SECURITY_OVERRIDES` allowlist (re-exported via `scripts/lock.ts`)
+shared by `scripts/gen-workspace.ts` and `scripts/verify-lock.ts`, so t3flare can remediate high/critical Dependabot
+advisories inside `t3code`'s transitive graph without waiting on an upstream `t3code` release or relaxing closure
+verification for any other dependency. Each entry lists `{ name, from, to, why }` and activates only when `t3code`'s
+reachable closure contains at least one declared `from` version: `gen-workspace.ts` emits active overrides into the root
+`pnpm-workspace.yaml` (taking precedence over `t3code`'s overrides, skipping conflicting `T3_EDGE_PINS` targeting that
+package, and dropping stale `t3code` patches for replaced versions), and `verify-lock.ts` permits only the exact
+`(name@from -> name@to)` swap per `t3` importer while still failing on any other version or unrelated closure drift.
+Once upstream `t3code` moves past `from`, the entry deactivates automatically and never downgrades `t3code`. Initial
+entries: `cross-spawn` `7.0.6 -> 7.1.2` (Dependabot `#28`, `#43`, `#44`) and `dompurify` `3.4.17 -> 3.5.2` (Dependabot
+`#42`, `#37`).

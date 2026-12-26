@@ -10,7 +10,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse } from "yaml";
-import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName, type Json } from "./lock.ts";
+import {
+  bareKey,
+  closure,
+  depPatchKey,
+  providedPackageNames,
+  readLock,
+  securityOverrideAllowance,
+  versionsByName,
+  type Json,
+} from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const PREFIX = "t3code/";
@@ -58,8 +67,9 @@ for (const dir of t3Importers) {
   const theirsAll = new Set([...closure(t3, [t3Dir])].map((key) => fromOurRoot(bareKey(key))));
   const mine = new Set([...closure(ours, [dir])].map(bareKey));
   compared += theirsRequired.size;
-  const missing = [...theirsRequired].filter((key) => !mine.has(key) && !driftT3.has(key));
-  const extra = [...mine].filter((key) => !theirsAll.has(key) && !driftOurs(key));
+  const { allowedMissing, allowedExtra } = securityOverrideAllowance(theirsRequired, mine);
+  const missing = [...theirsRequired].filter((key) => !mine.has(key) && !driftT3.has(key) && !allowedMissing.has(key));
+  const extra = [...mine].filter((key) => !theirsAll.has(key) && !driftOurs(key) && !allowedExtra.has(key));
   if (missing.length > 0 || extra.length > 0) {
     failures.push(
       `${dir}: t3 installs but we do not: ${missing.join(", ") || "-"}; we install but t3 does not: ${extra.join(", ") || "-"}`,
