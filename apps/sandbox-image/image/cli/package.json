@@ -4,6 +4,6 @@
   "license": "MIT",
   "description": "The pi CLI the Workspace image installs (step 4a); its version is apps/sandbox-image/src/clis.ts's.",
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2"
+    "@earendil-works/pi-coding-agent": "1.12.0"
   }
 }
