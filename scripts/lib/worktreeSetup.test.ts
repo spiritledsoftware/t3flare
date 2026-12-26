@@ -211,4 +211,45 @@ await describe("worktreeSetup", async () => {
     assert.equal(result.kind, "failed");
     assert.equal(fs.readFileSync(path.join(worktree, "t3code", "keep.txt"), "utf8"), "precious\n");
   });
+
+  await it("auto-initialises an uninitialised submodule via git submodule update --init when main has no objects", () => {
+    const fixture = superproject();
+    // Fresh clone without --recurse-submodules: t3code is uninitialised and has no main module objects to borrow.
+    const uninit = path.join(fixture.dir, "uninit-clone");
+    git(fixture.dir, "clone", "--quiet", fixture.main, uninit);
+    assert.equal(fs.existsSync(path.join(uninit, "t3code", ".git")), false);
+
+    const fileProtocolConfig = path.join(fixture.dir, "file-protocol.gitconfig");
+    fs.writeFileSync(fileProtocolConfig, '[protocol "file"]\n\tallow = always\n');
+    const prevGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = fileProtocolConfig;
+    try {
+      const cli = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "..", "worktree-setup.ts"), uninit], {
+        encoding: "utf8",
+      });
+      assert.equal(cli.status, 0, `stderr: ${cli.stderr}`);
+      assert.match(cli.stdout, /t3code setup: initialised t3code via git submodule update --init t3code/);
+    } finally {
+      process.env.GIT_CONFIG_GLOBAL = prevGlobalConfig;
+    }
+
+    assert.equal(fs.readFileSync(path.join(uninit, "t3code", "a.txt"), "utf8"), "two\n");
+    assert.equal(git(path.join(uninit, "t3code"), "rev-parse", "HEAD"), fixture.second);
+    assert.deepEqual(worktreeSetup(uninit), { kind: "healthy" });
+  });
+
+  await it("exits non-zero with an actionable stderr message when t3code cannot be initialised", () => {
+    const fixture = superproject();
+    const uninit = path.join(fixture.dir, "uninit-fail");
+    git(fixture.dir, "clone", "--quiet", fixture.main, uninit);
+    // Remove upstream so `git submodule update --init t3code` fails.
+    fs.rmSync(path.join(fixture.dir, "upstream"), { recursive: true });
+
+    const cli = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "..", "worktree-setup.ts"), uninit], {
+      encoding: "utf8",
+    });
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /t3code setup: could not initialise t3code/);
+    assert.match(cli.stderr, /git submodule update --init t3code/);
+  });
 });
