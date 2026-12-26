@@ -17,7 +17,7 @@
 // A row's `requests` is the answers it adds up; t3's page counts records, so its record counts are rows (a quarter hour
 // of one session on one model), not requests. Tokens, costs and sessions (distinct session ids) are exact.
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
-import type { UsageProviderKind } from "@t3tools/contracts";
+import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import type { EndpointModel, EndpointModelCost, ModelEndpoints } from "@t3flare/models/endpoints";
 import { isAntigravityRelayTargetId } from "@t3flare/models/relay";

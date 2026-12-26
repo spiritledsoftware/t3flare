@@ -24,19 +24,17 @@
 //   Code checks its key at open) carries the process's relay record too, as t3's open error's setup cause (SPI-1223).
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 import { toWorkspace } from "@t3flare/workspace-client";
-import {
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2UserInputQuestion,
-  type ProviderApprovalDecision,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderSessionId,
-  ProviderSetupError,
-  RuntimeRequestId,
-} from "@t3tools/contracts";
+import { type ProviderSessionId, RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+  OrchestrationV2UserInputQuestion,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

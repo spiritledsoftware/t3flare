@@ -14,6 +14,7 @@ packages:
   - t3code/packages/issue-tracker-linear
   - t3code/packages/provider-acp
   - t3code/packages/provider-acp-registry
+  - t3code/packages/provider-copilot
   - t3code/packages/provider-core
   - t3code/packages/provider-cursor
   - t3code/packages/provider-fx
@@ -28,6 +29,7 @@ packages:
   - t3code/packages/shared
   - t3code/packages/source-control-azure-devops
   - t3code/packages/source-control-bitbucket
+  - t3code/packages/source-control-bitbucket-data-center
   - t3code/packages/source-control-core
   - t3code/packages/source-control-cursor-origin
   - t3code/packages/source-control-definitions
@@ -65,7 +67,6 @@ catalog:
   "@alchemy.run/drizzle": 2.0.0-beta.88
   "@alchemy.run/planetscale": 2.0.0-beta.88
   "@alchemy.run/test": 2.0.0-beta.88
-  "@clerk/backend": 3.39.0
   "@clerk/clerk-js": 6.50.4
   "@clerk/electron": 0.1.28
   "@clerk/electron-passkeys": 0.0.3
@@ -80,7 +81,7 @@ catalog:
   "@effect/openapi-generator": 4.2.0
   "@effect/platform-bun": 4.2.0
   "@effect/platform-node": 4.2.0
-  "@effect/platform-node-shared": 4.2.0
+  "@effect/platform-node-shared": 4.2.2
   "@effect/sql-pg": 4.2.0
   "@effect/sql-sqlite-do": 4.2.0
   "@effect/vitest": 4.2.0
@@ -107,7 +108,7 @@ catalog:
   "@types/ws": 8.18.2
   alchemy: 2.0.0-beta.88
   culori: ^4.0.2
-  effect: 4.2.0
+  effect: 4.2.2
   electron-webauthn: 1.3.1
   jose: 6.2.2
   jsonc-parser: 3.3.1
@@ -127,9 +128,11 @@ catalog:
   ws: 8.22.0
   yaml: ^2.9.0
   mdast-util-directive: 3.1.0
+  micromark: 4.0.2
   micromark-extension-directive: 4.0.0
   micromark-util-character: 2.1.1
   micromark-util-decode-string: 2.0.1
+  micromark-util-subtokenize: 2.1.0
   micromark-util-types: 2.0.2
   rehype-raw: 7.0.0
   rehype-sanitize: 6.0.0
@@ -153,9 +156,10 @@ overrides:
   alchemy: "catalog:"
   expo-audio: 58.0.12
   expo-camera: 58.0.14
+  expo-image-manipulator: 58.0.16
   expo-network: 58.0.5
   "@clerk/expo-native-components": 1.1.3
-  "@cursor/sdk": 1.5.5
+  "@cursor/sdk": 1.7.0
   expo-sharing: 58.0.23
   expo-widgets: 58.0.29
   "@ff-labs/fff-node": 0.11.0
@@ -191,7 +195,14 @@ overrides:
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-linux-x64-musl": "-"
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-win32-arm64": "-"
   "@anthropic-ai/claude-agent-sdk>@anthropic-ai/claude-agent-sdk-win32-x64": "-"
-  "@clerk/backend": "catalog:"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-arm64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-darwin-x64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-linux-arm64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-linux-x64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-linuxmusl-arm64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-linuxmusl-x64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-win32-arm64": "-"
+  "@microsoft/copilot-sdk>@microsoft/copilot-sdk-win32-x64": "-"
   "@clerk/clerk-js": "catalog:"
   "@clerk/clerk-js>@base-org/account": "-"
   "@clerk/clerk-js>@coinbase/wallet-sdk": "-"
@@ -242,6 +253,11 @@ overrides:
   vitest: 5.1.2
   oxlint: 1.96.0
   tsrs: 7.1.0-beta.tsrs7
+  "@aws-sdk/client-bedrock-runtime@3.1127.0>@aws-sdk/token-providers": 3.1127.0
+  "@aws-sdk/client-bedrock-runtime@3.1127.0>@smithy/node-http-handler": 4.12.1
+  "@aws-sdk/credential-provider-http@3.973.2>@smithy/node-http-handler": 4.14.2
+  "@aws-sdk/credential-provider-sso@3.974.2>@aws-sdk/token-providers": 3.1194.0
+  "@aws-sdk/nested-clients@3.998.10>@smithy/node-http-handler": 4.14.2
   "@babel/code-frame@7.29.17>@babel/helper-validator-identifier": 7.29.17
   "@babel/code-frame@7.29.7>@babel/helper-validator-identifier": 7.29.7
   "@babel/core@7.29.7>@babel/code-frame": 7.29.7
@@ -292,33 +308,53 @@ overrides:
   "@babel/types@7.29.8>@babel/helper-validator-identifier": 7.29.7
   "@clack/core@1.6.0>sisteransi": 2.0.0
   "@clack/prompts@1.9.0>sisteransi": 2.0.0
-  "@effect/platform-node-shared@4.2.0>ws": 8.22.0
+  "@earendil-works/pi-ai@1.10.0>@smithy/node-http-handler": 4.12.1
+  "@earendil-works/pi-ai@1.10.0>http-proxy-agent": 9.1.0
+  "@earendil-works/pi-ai@1.10.0>https-proxy-agent": 9.1.0
+  "@earendil-works/pi-coding-agent@1.10.0>brace-expansion": 5.0.12
+  "@earendil-works/pi-coding-agent@1.10.0>chalk": 6.0.0
+  "@earendil-works/pi-coding-agent@1.10.0>cross-spawn": 7.1.2
+  "@earendil-works/pi-coding-agent@1.10.0>diff": 8.0.4
+  "@earendil-works/pi-coding-agent@1.10.0>hosted-git-info": 9.0.3
+  "@earendil-works/pi-coding-agent@1.10.0>ignore": 7.0.8
+  "@earendil-works/pi-coding-agent@1.10.0>minimatch": 11.0.9
+  "@earendil-works/pi-coding-agent@1.10.0>semver": 7.8.5
+  "@earendil-works/pi-coding-agent@1.10.0>undici": 8.12.4
+  "@earendil-works/pi-mcp@1.10.0>cross-spawn": 7.1.2
+  "@earendil-works/pi-tui@1.10.0>marked": 18.0.11
+  "@effect/platform-node-shared@4.2.2>ws": 8.22.0
   "@effect/platform-node@4.2.0>undici": 8.12.4
   "@electron/get@5.1.0>debug": 4.4.3
   "@electron/get@5.1.0>env-paths": 3.0.0
   "@electron/get@5.1.0>semver": 7.8.5
   "@electron/get@5.1.0>undici": 7.30.2
-  "@generaltranslation/auth@12.0.0-samsara.21>open": 11.0.4
-  "@generaltranslation/compiler@12.0.0-samsara.21>@babel/generator": 7.29.17
-  "@generaltranslation/compiler@12.0.0-samsara.21>@babel/parser": 7.29.18
-  "@generaltranslation/compiler@12.0.0-samsara.21>@babel/traverse": 7.29.18
-  "@generaltranslation/compiler@12.0.0-samsara.21>@babel/types": 7.29.18
-  "@generaltranslation/compiler@12.0.0-samsara.21>magic-string": 0.30.21
-  "@generaltranslation/compiler@12.0.0-samsara.21>unplugin": 2.3.11
-  "@generaltranslation/svelte-extractor@12.0.0-samsara.21>magic-string": 1.4.5
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>@babel/parser": 7.29.18
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>@babel/traverse": 7.29.18
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>@babel/types": 7.29.18
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>enhanced-resolve": 5.27.2
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>entities": 7.0.1
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>es-module-lexer": 3.0.5
-  "@generaltranslation/vue-extractor@12.0.0-samsara.21>semver": 7.8.6
+  "@generaltranslation/auth@12.0.0>open": 11.0.4
+  "@generaltranslation/compiler@12.0.0>@babel/generator": 7.29.17
+  "@generaltranslation/compiler@12.0.0>@babel/parser": 7.29.18
+  "@generaltranslation/compiler@12.0.0>@babel/traverse": 7.29.18
+  "@generaltranslation/compiler@12.0.0>@babel/types": 7.29.18
+  "@generaltranslation/compiler@12.0.0>magic-string": 0.30.21
+  "@generaltranslation/compiler@12.0.0>unplugin": 2.3.11
+  "@generaltranslation/svelte-extractor@12.0.0>magic-string": 1.4.5
+  "@generaltranslation/vue-extractor@12.0.0>@babel/parser": 7.29.18
+  "@generaltranslation/vue-extractor@12.0.0>@babel/traverse": 7.29.18
+  "@generaltranslation/vue-extractor@12.0.0>@babel/types": 7.29.18
+  "@generaltranslation/vue-extractor@12.0.0>enhanced-resolve": 5.27.2
+  "@generaltranslation/vue-extractor@12.0.0>entities": 7.0.1
+  "@generaltranslation/vue-extractor@12.0.0>es-module-lexer": 3.0.5
+  "@generaltranslation/vue-extractor@12.0.0>semver": 7.8.6
+  "@google/genai@3.6.1>p-retry": 4.6.2
+  "@google/genai@3.6.1>ws": 8.22.0
+  "@microsoft/copilot-sdk@2.0.16>koffi": 3.3.8
+  "@microsoft/copilot-sdk@2.0.16>vscode-jsonrpc": 10.0.0
   "@modelcontextprotocol/sdk@1.32.2>ajv": 8.20.0
   "@modelcontextprotocol/sdk@1.32.2>ajv-formats": 3.0.1
   "@modelcontextprotocol/sdk@1.32.2>content-type": 1.0.5
+  "@modelcontextprotocol/sdk@1.32.2>cross-spawn": 7.0.6
   "@modelcontextprotocol/sdk@1.32.2>jose": 6.2.2
   "@modelcontextprotocol/sdk@1.32.2>json-schema-typed": 8.0.2
   "@noble/curves@1.9.1>@noble/hashes": 1.8.0
+  "@opencode-ai/sdk@1.15.13>cross-spawn": 7.0.6
   "@pierre/diffs@1.7.0-beta.4>@pierre/highlights": 0.5.1
   "@pierre/diffs@1.7.0-beta.4>diff": 9.0.0
   "@pierre/diffs@1.7.0-beta.4>hast-util-to-html": 9.0.5
@@ -348,9 +384,11 @@ overrides:
   "@testing-library/dom@10.4.2>pretty-format": 27.5.1
   "@types/hast@3.0.5>@types/unist": 3.0.3
   "@types/mdast@4.0.4>@types/unist": 3.0.3
+  "@types/proper-lockfile@4.1.4>@types/retry": 0.12.5
   "@vercel/config@0.3.0>@vercel/routing-utils": 6.2.0
   "@vercel/routing-utils@6.2.0>ajv": 6.15.0
   "@vercel/routing-utils@6.2.0>path-to-regexp": 6.3.0
+  "@vitejs/plugin-react@6.4.0>@rolldown/pluginutils": 1.1.2
   "@vitest/browser@5.1.2>@vitest/utils": 5.1.2
   "@vitest/browser@5.1.2>magic-string": 1.4.5
   "@vitest/browser@5.1.2>pngjs": 7.0.0
@@ -377,6 +415,7 @@ overrides:
   body-parser@2.4.0>debug: 4.4.3
   body-parser@2.4.0>iconv-lite: 0.7.3
   body-parser@2.4.0>on-finished: 2.4.1
+  brace-expansion@5.0.12>balanced-match: 4.0.4
   chokidar@5.0.0>readdirp: 5.0.0
   cliui@8.0.1>string-width: 4.2.3
   cliui@8.0.1>strip-ansi: 6.0.1
@@ -387,9 +426,11 @@ overrides:
   compression@1.8.2>negotiator: 0.6.4
   compression@1.8.2>safe-buffer: 5.2.1
   cross-spawn@7.0.6>which: 2.0.2
+  cross-spawn@7.1.2>which: 2.0.2
   debug@2.6.9>ms: 2.0.0
   debug@4.4.3>ms: 2.1.3
-  electron@44.12.2>@electron/get: 5.1.0
+  ecdsa-sig-formatter@1.0.11>safe-buffer: 5.2.1
+  electron@44.13.3>@electron/get: 5.1.0
   estree-util-visit@2.0.0>@types/unist: 3.0.3
   express-rate-limit@8.7.3>debug: 4.4.3
   express@5.2.1>accepts: 2.0.0
@@ -405,31 +446,34 @@ overrides:
   express@5.2.1>serve-static: 2.2.1
   express@5.2.1>statuses: 2.0.2
   fast-xml-parser@5.7.3>@nodable/entities: 2.1.1
+  fetch-blob@3.2.0>web-streams-polyfill: 3.3.3
   finalhandler@2.1.1>debug: 4.4.3
   finalhandler@2.1.1>encodeurl: 2.0.0
   finalhandler@2.1.1>on-finished: 2.4.1
   finalhandler@2.1.1>statuses: 2.0.2
-  generaltranslation@12.0.0-samsara.21>@noble/hashes: 2.4.0
+  gaxios@7.3.1>https-proxy-agent: 7.0.6
+  gaxios@7.3.1>node-fetch: 3.3.2
+  generaltranslation@12.0.0>@noble/hashes: 2.4.0
   global-agent@4.1.8>matcher: 4.0.0
   global-agent@4.1.8>semver: 7.8.5
   global-agent@4.1.8>serialize-error: 8.1.0
-  gt-remark@12.0.0-samsara.21>mdast-util-find-and-replace: 3.0.5
-  gt-remark@12.0.0-samsara.21>mdast-util-gfm-table: 2.0.1
-  gt-remark@12.0.0-samsara.21>mdast-util-gfm-task-list-item: 2.0.1
-  gt@12.0.0-samsara.21>@babel/generator: 7.29.17
-  gt@12.0.0-samsara.21>@babel/parser: 7.29.18
-  gt@12.0.0-samsara.21>@babel/traverse: 7.29.18
-  gt@12.0.0-samsara.21>@babel/types: 7.29.18
-  gt@12.0.0-samsara.21>chalk: 5.6.2
-  gt@12.0.0-samsara.21>commander: 14.0.3
-  gt@12.0.0-samsara.21>dotenv: 17.4.2
-  gt@12.0.0-samsara.21>enhanced-resolve: 5.27.2
-  gt@12.0.0-samsara.21>open: 11.0.4
-  gt@12.0.0-samsara.21>package-manager-detector: 1.10.0
-  gt@12.0.0-samsara.21>resolve: 1.22.14
-  gt@12.0.0-samsara.21>semver: 7.8.6
-  gt@12.0.0-samsara.21>string-width: 8.3.0
-  gt@12.0.0-samsara.21>unist-util-visit: 5.2.0
+  gt-remark@12.0.0>mdast-util-find-and-replace: 3.0.5
+  gt-remark@12.0.0>mdast-util-gfm-table: 2.0.1
+  gt-remark@12.0.0>mdast-util-gfm-task-list-item: 2.0.1
+  gt@12.0.0>@babel/generator: 7.29.17
+  gt@12.0.0>@babel/parser: 7.29.18
+  gt@12.0.0>@babel/traverse: 7.29.18
+  gt@12.0.0>@babel/types: 7.29.18
+  gt@12.0.0>chalk: 5.6.2
+  gt@12.0.0>commander: 14.0.3
+  gt@12.0.0>dotenv: 17.4.2
+  gt@12.0.0>enhanced-resolve: 5.27.2
+  gt@12.0.0>open: 11.0.4
+  gt@12.0.0>package-manager-detector: 1.10.0
+  gt@12.0.0>resolve: 1.22.14
+  gt@12.0.0>semver: 7.8.6
+  gt@12.0.0>string-width: 8.3.0
+  gt@12.0.0>unist-util-visit: 5.2.0
   hast-util-from-parse5@8.0.3>@types/unist: 3.0.3
   hast-util-raw@9.1.0>@types/unist: 3.0.3
   hast-util-raw@9.1.0>parse5: 7.3.0
@@ -437,10 +481,59 @@ overrides:
   hast-util-to-html@9.0.5>@types/unist: 3.0.3
   hast-util-to-html@9.0.7>@types/unist: 3.0.3
   hast-util-to-jsx-runtime@2.3.6>@types/unist: 3.0.3
+  hosted-git-info@9.0.3>lru-cache: 11.5.3
   http-errors@2.0.1>statuses: 2.0.2
+  http-proxy-agent@9.1.0>agent-base: 9.0.0
+  http-proxy-agent@9.1.0>debug: 4.4.3
+  https-proxy-agent@7.0.6>agent-base: 7.1.4
+  https-proxy-agent@7.0.6>debug: 4.4.3
+  https-proxy-agent@9.1.0>agent-base: 9.0.0
+  https-proxy-agent@9.1.0>debug: 4.4.3
   is-inside-container@1.0.0>is-docker: 3.0.0
+  jwa@2.0.1>safe-buffer: 5.2.1
+  jws@4.0.1>safe-buffer: 5.2.1
   katex@0.16.47>commander: 8.3.0
   katex@0.18.10>commander: 15.1.0
+  koffi@3.3.6>@koromix/koffi-android-arm64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-android-x64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-darwin-arm64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-darwin-x64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-freebsd-arm64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-freebsd-ia32: 3.3.6
+  koffi@3.3.6>@koromix/koffi-freebsd-x64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-arm: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-arm64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-ia32: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-loong64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-ppc64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-riscv64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-linux-x64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-openbsd-arm64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-openbsd-ia32: 3.3.6
+  koffi@3.3.6>@koromix/koffi-openbsd-x64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-win32-arm64: 3.3.6
+  koffi@3.3.6>@koromix/koffi-win32-ia32: 3.3.6
+  koffi@3.3.6>@koromix/koffi-win32-x64: 3.3.6
+  koffi@3.3.8>@koromix/koffi-android-arm64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-android-x64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-darwin-arm64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-darwin-x64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-freebsd-arm64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-freebsd-ia32: 3.3.8
+  koffi@3.3.8>@koromix/koffi-freebsd-x64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-arm: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-arm64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-ia32: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-loong64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-ppc64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-riscv64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-linux-x64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-openbsd-arm64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-openbsd-ia32: 3.3.8
+  koffi@3.3.8>@koromix/koffi-openbsd-x64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-win32-arm64: 3.3.8
+  koffi@3.3.8>@koromix/koffi-win32-ia32: 3.3.8
+  koffi@3.3.8>@koromix/koffi-win32-x64: 3.3.8
   lru-cache@5.1.1>yallist: 3.1.1
   matcher@4.0.0>escape-string-regexp: 4.0.0
   mdast-util-directive@3.1.0>@types/unist: 3.0.3
@@ -465,31 +558,34 @@ overrides:
   micromark@4.0.2>debug: 4.4.3
   micromatch@4.0.8>picomatch: 2.3.2
   mime-types@3.0.2>mime-db: 1.54.0
+  minimatch@11.0.9>brace-expansion: 5.0.12
   node-fetch@2.7.0>whatwg-url: 5.0.0
   node-pty@1.2.0-beta.15>node-addon-api: 7.1.1
   oas-resolver@2.5.6>yargs: 17.7.2
   onnxruntime-node@1.31.1>global-agent: 4.1.8
   open@11.0.4>define-lazy-prop: 3.0.0
   openid-client@6.9.1>jose: 6.3.1
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-android-arm-eabi: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-android-arm64: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-darwin-arm64: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-darwin-x64: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-freebsd-x64: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-arm-gnueabihf: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-arm-musleabihf: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-arm64-gnu: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-arm64-musl: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-ppc64-gnu: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-riscv64-gnu: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-riscv64-musl: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-s390x-gnu: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-x64-gnu: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-linux-x64-musl: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-openharmony-arm64: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-win32-arm64-msvc: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-win32-ia32-msvc: 0.156.0
-  oxc-transform-react@0.156.0>@oxc-transform-react/binding-win32-x64-msvc: 0.156.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-android-arm-eabi: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-android-arm64: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-darwin-arm64: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-darwin-x64: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-freebsd-x64: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-arm-gnueabihf: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-arm-musleabihf: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-arm64-gnu: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-arm64-musl: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-ppc64-gnu: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-riscv64-gnu: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-riscv64-musl: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-s390x-gnu: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-x64-gnu: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-linux-x64-musl: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-openharmony-arm64: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-win32-arm64-msvc: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-win32-ia32-msvc: 0.164.0
+  oxc-transform-react@0.164.0>@oxc-transform-react/binding-win32-x64-msvc: 0.164.0
+  p-retry@4.6.2>@types/retry: 0.12.0
+  p-retry@4.6.2>retry: 0.13.1
   parse-entities@4.0.2>@types/unist: 2.0.11
   parse5@7.3.0>entities: 6.0.1
   parse5@8.0.1>entities: 8.1.0
@@ -500,7 +596,9 @@ overrides:
   pretty-format@27.5.1>ansi-regex: 5.0.1
   pretty-format@27.5.1>ansi-styles: 5.2.0
   pretty-format@27.5.1>react-is: 17.0.2
+  proper-lockfile@4.1.2>retry: 0.12.0
   proper-lockfile@4.1.2>signal-exit: 3.0.7
+  protobufjs@7.6.6>long: 5.3.2
   raw-body@3.0.2>iconv-lite: 0.7.3
   readable-stream@2.3.8>safe-buffer: 5.1.2
   resolve@1.22.14>is-core-module: 2.18.0
@@ -526,9 +624,11 @@ overrides:
   strip-ansi@7.2.0>ansi-regex: 6.2.2
   sumchecker@3.0.1>debug: 4.4.3
   supports-color@8.1.1>has-flag: 4.0.0
+  swagger2openapi@7.0.8>node-fetch: 2.7.0
   swagger2openapi@7.0.8>yargs: 17.7.2
   tar@7.5.22>yallist: 5.0.0
   tinyglobby@0.2.17>picomatch: 4.0.7
+  transcribe-cpp@0.6.0>koffi: 3.3.6
   type-is@2.1.0>content-type: 2.1.0
   type-is@2.1.0>mime-types: 3.0.2
   unified@11.0.5>@types/unist: 3.0.3
@@ -589,12 +689,13 @@ patchedDependencies:
   "@pierre/trees@1.0.0": t3code/patches/@pierre__trees@1.0.0.patch
   node-pty@1.2.0-beta.15: t3code/patches/node-pty@1.2.0-beta.15.patch
   "@muse-code/sdk@1.4.6": t3code/patches/@muse-code__sdk@1.4.6.patch
-  "@effect/platform-node-shared@4.2.0": t3code/patches/@effect__platform-node-shared@4.2.0.patch
-  "@cursor/sdk@1.5.5": t3code/patches/@cursor__sdk@1.5.5.patch
-  effect@4.2.0: t3code/patches/effect@4.2.0.patch
+  "@effect/platform-node-shared@4.2.2": t3code/patches/@effect__platform-node-shared@4.2.2.patch
+  "@cursor/sdk@1.7.0": t3code/patches/@cursor__sdk@1.7.0.patch
+  effect@4.2.2: t3code/patches/effect@4.2.2.patch
   "@vitest/browser@5.1.2": t3code/patches/@vitest__browser@5.1.2.patch
   "@zip.js/zip.js@2.25.0": t3code/patches/@zip.js__zip.js@2.25.0.patch
   "@opencode-ai/sdk@1.15.13": t3code/patches/@opencode-ai__sdk@1.15.13.patch
+  "@microsoft/copilot-sdk@2.0.16": t3code/patches/@microsoft__copilot-sdk@2.0.16.patch
   "@alchemy.run/cloudflare@2.0.0-beta.88": patches/deps/@alchemy.run__cloudflare@2.0.0-beta.88.patch
   "@cloudflare/computer@0.11.2": patches/deps/@cloudflare__computer@0.11.2.patch
   "@earendil-works/pi-durable@1.5.0": patches/deps/@earendil-works__pi-durable@1.5.0.patch
@@ -629,25 +730,25 @@ minimumReleaseAgeExclude:
   - "@effect/tsgo-win32-arm64@0.76.2"
   - "@effect/tsgo-win32-x64@0.76.2"
   - "@effect/tsgo@0.76.2"
-  - "@anthropic-ai/claude-agent-sdk@0.3.321"
+  - "@anthropic-ai/claude-agent-sdk@0.3.326"
   - "@pierre/diffs@1.7.0-beta.4"
   - "@pierre/highlights@0.5.0"
-  - "@cursor/sdk-darwin-arm64@1.5.5"
-  - "@cursor/sdk-darwin-x64@1.5.5"
-  - "@cursor/sdk-linux-arm64@1.5.5"
-  - "@cursor/sdk-linux-x64@1.5.5"
-  - "@cursor/sdk-win32-x64@1.5.5"
-  - "@cursor/sdk@1.5.5"
+  - "@cursor/sdk-darwin-arm64@1.7.0"
+  - "@cursor/sdk-darwin-x64@1.7.0"
+  - "@cursor/sdk-linux-arm64@1.7.0"
+  - "@cursor/sdk-linux-x64@1.7.0"
+  - "@cursor/sdk-win32-x64@1.7.0"
+  - "@cursor/sdk@1.7.0"
   - "@effect/atom-react@4.2.0"
   - "@effect/graphql-generator@4.2.0"
   - "@effect/openapi-generator@4.2.0"
   - "@effect/platform-bun@4.2.0"
-  - "@effect/platform-node-shared@4.2.0"
+  - "@effect/platform-node-shared@4.2.2"
   - "@effect/platform-node@4.2.0"
   - "@effect/sql-pg@4.2.0"
   - "@effect/sql-sqlite-do@4.2.0"
   - "@effect/vitest@4.2.0"
-  - effect@4.2.0
+  - effect@4.2.2
   - "@voidzero-dev/vite-plus-core@8.4.0"
   - "@voidzero-dev/vite-plus-darwin-arm64@1.9.0"
   - "@voidzero-dev/vite-plus-darwin-x64@1.9.0"
@@ -658,29 +759,29 @@ minimumReleaseAgeExclude:
   - "@voidzero-dev/vite-plus-win32-arm64-msvc@1.9.0"
   - "@voidzero-dev/vite-plus-win32-x64-msvc@1.9.0"
   - vite-plus@1.9.0
-  - "@clerk/backend@3.39.0"
   - "@clerk/clerk-js@6.50.4"
   - "@clerk/electron@0.1.28"
   - "@clerk/expo-native-components@1.1.3"
   - "@clerk/expo@4.18.8"
   - "@clerk/react@6.22.1"
   - "@clerk/shared@4.53.3"
-  - "@generaltranslation/api@12.0.0-samsara.21"
-  - "@generaltranslation/auth@12.0.0-samsara.21"
-  - "@generaltranslation/compiler@12.0.0-samsara.21"
-  - "@generaltranslation/format@12.0.0-samsara.21"
-  - "@generaltranslation/icu@12.0.0-samsara.21"
-  - "@generaltranslation/python-extractor@12.0.0-samsara.21"
-  - "@generaltranslation/react-core@12.0.0-samsara.21"
-  - "@generaltranslation/supported-locales@12.0.0-samsara.21"
-  - "@generaltranslation/svelte-extractor@12.0.0-samsara.21"
-  - "@generaltranslation/vue-extractor@12.0.0-samsara.21"
-  - generaltranslation@12.0.0-samsara.21
-  - gt-i18n@12.0.0-samsara.21
-  - gt-react-native@12.0.0-samsara.21
-  - gt-react@12.0.0-samsara.21
-  - gt-remark@12.0.0-samsara.21
-  - gt@12.0.0-samsara.21
+  - "@generaltranslation/api@12.0.0"
+  - "@generaltranslation/auth@12.0.0"
+  - "@generaltranslation/compiler@12.0.0"
+  - "@generaltranslation/format@12.0.0"
+  - "@generaltranslation/icu@12.0.0"
+  - "@generaltranslation/python-extractor@12.0.0"
+  - "@generaltranslation/react-core@12.0.0"
+  - "@generaltranslation/supported-locales@12.0.0"
+  - "@generaltranslation/svelte-extractor@12.0.0"
+  - "@generaltranslation/vue-extractor@12.0.0"
+  - "@generaltranslation/web@12.0.0"
+  - generaltranslation@12.0.0
+  - gt-i18n@12.0.0
+  - gt-react-native@12.0.0
+  - gt-react@12.0.0
+  - gt-remark@12.0.0
+  - gt@12.0.0
   - nitro-hermes@0.6.1
   - nitro-hermes-darwin-arm64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bd8fa4c217e528a82
   - nitro-hermes-darwin-x64@0.0.0-g563b73fc868409b3b59ca77278b9fad963e507aa.bd8fa4c217e528a82

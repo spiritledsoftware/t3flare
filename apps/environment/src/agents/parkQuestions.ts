@@ -5,7 +5,8 @@
 // - `thread.user-input.dismiss`, which resolves it as cancelled with no message and no turn.
 // What this leans on in t3 is upstream-fragility U110; `test/parkQuestions.test.ts` pins it to t3's schema and DDL.
 import type { SqlStorage } from "@cloudflare/workers-types/index.ts";
-import { CommandId, type OrchestrationV2Command, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { CommandId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as ThreadManagementService from "t3/src/orchestration-v2/ThreadManagementService.ts";
 

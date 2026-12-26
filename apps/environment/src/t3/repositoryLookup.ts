@@ -11,7 +11,7 @@ import {
   SourceControlProviderError,
   SourceControlRepositoryError,
   type SourceControlProviderKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";

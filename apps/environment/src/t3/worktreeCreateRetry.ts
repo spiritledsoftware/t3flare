@@ -6,7 +6,7 @@
 // confirms whether `newBranch` was absent; recovery deletes an orphaned branch only when we know this call created (or
 // could have created) it, it still points at `startPoint`, and live `worktree list --porcelain` confirms no worktree
 // has it checked out — never touching any pre-existing branch belonging to the Owner.
-import type { GitCommandError } from "@t3tools/contracts";
+import type { GitCommandError } from "@t3tools/contracts/git";
 import { startRefusal } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

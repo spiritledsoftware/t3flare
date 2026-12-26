@@ -17,11 +17,11 @@
 // the steer's restart). A Turn limit hit while a card is open parks the turn too.
 import { timeLimitHit } from "@t3flare/harness-registry";
 import { PARK_QUESTION_MARKER } from "@t3flare/session-protocol";
-import {
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2UserInputQuestion,
-  RuntimeRequestId,
-} from "@t3tools/contracts";
+import { RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2UserInputQuestion,
+} from "@t3tools/contracts/orchestrationV2";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 

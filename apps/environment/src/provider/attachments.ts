@@ -9,7 +9,7 @@
 // row (PI_DURABLE_PROMPT_BYTES); an ACP agent's is held in the Environment isolate on its way to the CLI's stdin
 // (ACP_PROMPT_BYTES). A Pi Durable model's own limit on one image (`perImageBase64Of`) holds too: an image past it
 // would fail every request of the conversation it is stored in.
-import { type ChatAttachment, isProviderSendTurnSupportedImageMimeType } from "@t3tools/contracts";
+import { type ChatAttachment, isProviderSendTurnSupportedImageMimeType } from "@t3tools/contracts/chatAttachment";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
   type ImageInput,

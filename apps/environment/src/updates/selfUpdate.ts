@@ -15,7 +15,7 @@ import {
   ServerSelfUpdateError,
   type ServerLifecycleStreamEvent,
   type ServerSelfUpdateOutcome,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

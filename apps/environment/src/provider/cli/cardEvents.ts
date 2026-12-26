@@ -1,20 +1,22 @@
 // The cards the CLI wrapper raises on a thread's live turn as t3 shows them (ADR-0028, SPI-1389): one runtime request, its
 // node and its turn item. A relay card is a live approval or `user_input` request the wrapper answers; a parked card's
 // question is a non-blocking `user_input` request t3 answers with a message.
-import {
-  type NodeId,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2UserInputQuestion,
-  type ProviderRequestKind,
-  type ProviderThreadId,
-  type ProviderTurnId,
-  type RunId,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type {
+  NodeId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+  OrchestrationV2UserInputQuestion,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";

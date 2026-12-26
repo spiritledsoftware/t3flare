@@ -11,7 +11,8 @@
 // Any other model is the owner's, and is never replaced; an owner who picks exactly one of those values is read as unset
 // (upstream-fragility U67). One sync runs at a time, so two endpoint changes in a row
 // never read the setting before the other has written it.
-import { DEFAULT_SERVER_SETTINGS, defaultInstanceIdForDriver } from "@t3tools/contracts";
+import { defaultInstanceIdForDriver } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { defaultSmallModel, EMPTY_ENDPOINTS, isRetiredSlug } from "@t3flare/models/endpoints";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

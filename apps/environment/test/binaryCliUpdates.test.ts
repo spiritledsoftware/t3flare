@@ -10,7 +10,7 @@ import {
   outsideRequestTimedOut,
   type StagedCliBuildStatus,
 } from "@t3flare/harness-registry";
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";

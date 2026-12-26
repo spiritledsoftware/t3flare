@@ -3,7 +3,7 @@
 // t3flare" instead of offering a switch that fails, starts git's automatic fetch off as a default the Owner may change
 // (each fetch starts a Workspace's Container), and sets two limits: t3's product analytics off, and the preview tunnel off. The
 // capability flags are the other half (`./capabilities.ts`).
-import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import * as Layer from "effect/Layer";
 import * as ManagedPolicy from "t3/src/policy/ManagedPolicy.ts";
 

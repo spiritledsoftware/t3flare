@@ -3,7 +3,8 @@
 // pinning, and plan-mode edit/exit-plan refusal even under full-access (review F1).
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProviderDriverKind, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpAdapter, type AcpAdapterRuntimeInput } from "@t3tools/provider-acp/server/adapter";
 import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
@@ -176,8 +177,6 @@ const makeHarness = Effect.fn("makeHarness")(function* (
           extendEnv: false,
         },
         authenticateOnAuthRequired: false,
-        ownDetachedProcessGroup: true,
-        processGroupPlatform: process.platform,
       }),
     );
     return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));

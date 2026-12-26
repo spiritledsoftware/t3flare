@@ -13,7 +13,8 @@
 // `@agentclientprotocol/claude-agent-acp` pins, `@opencode/cli` (OpenCode 2.x's npm package, whose versions are the
 // `v*` GitHub releases), and Google's official Antigravity CLI `manifests/linux_amd64.json` validated with t3's
 // `parseAntigravityCliRelease`. Pi Durable is ours and has no update.
-import type { ProviderDriverKind, ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts/server";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import {
   enrichProviderSnapshotWithVersionAdvisory,

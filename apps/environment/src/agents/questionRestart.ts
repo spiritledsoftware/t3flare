@@ -5,7 +5,7 @@
 // from another environment (`delegatedFrom`) whose run was cancelled while its question waited gets that question
 // raised again: a continuation of the cancelled run (`restartContinuationOfRunId`, which the laptop's wait follows) whose
 // prompt carries the question as t3 stored it, and the stale request dismissed. The agent asks it again with `ask_user`.
-import type { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
+import type { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Effect from "effect/Effect";
 import * as ThreadManagementService from "t3/src/orchestration-v2/ThreadManagementService.ts";

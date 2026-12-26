@@ -1,6 +1,7 @@
 // The Pi Durable picker's models (ADR-0034): each Model endpoint's models as `<endpointId>/<modelId>`, grouped by endpoint,
 // each with its thinking picker (the option t3's Pi provider calls `thinking`).
-import type { ModelCapabilities, ProviderOptionChoice, ServerProviderModel } from "@t3tools/contracts";
+import type { ModelCapabilities, ProviderOptionChoice } from "@t3tools/contracts/model";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { DEFAULT_THINKING, THINKING_LEVELS } from "@t3flare/models";
 import {

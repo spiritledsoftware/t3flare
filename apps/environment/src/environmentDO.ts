@@ -1205,7 +1205,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
           }
           const [{ SecretRequests }, { ProjectId, SecretRef }, Effect] = await Promise.all([
             import("t3/src/secrets/SecretRequests.ts"),
-            import("@t3tools/contracts"),
+            import("@t3tools/contracts/baseSchemas"),
             import("effect/Effect"),
           ]);
           return (input) =>

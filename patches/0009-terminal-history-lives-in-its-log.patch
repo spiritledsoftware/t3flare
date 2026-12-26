@@ -156,7 +156,7 @@ index 4e4eb06e08f..02260a42b85 100644
  // Pop beyond Ghostty's eight-entry Kitty stacks on both screens before clearing
  // flags. A 1049 round trip preserves the main cursor, text, and scrollback.
  const INHERITED_INPUT_RESET =
-@@ -1677,8 +1754,12 @@ function unfinishedSequenceReplay(held: string): string {
+@@ -1709,8 +1786,12 @@ function unfinishedSequenceReplay(held: string): string {
    return introducer + tail;
  }
  
@@ -168,7 +168,7 @@ index 4e4eb06e08f..02260a42b85 100644
 +  history: string,
 +  supportsSnapshotSequenceState: boolean,
 +) {
-   const held = session.pendingHistoryControlSequence;
+   const held = String(session.pendingHistoryControlSequence);
    const oversized = held.startsWith(OVERSIZED_SEQUENCE);
    // A long CSI compacts into a faithful replay, so only strings and oversized prefixes are omitted.
 @@ -2370,7 +2451,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func

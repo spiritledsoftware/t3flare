@@ -6,7 +6,7 @@
 // last agent message of `--json`'s event stream, since `--output-last-message` would write it in the Container.
 // The model is the selection's, through the model relay (`cliProfiles.ts`). Every other operation is Pi Durable's text
 // generation (`textGeneration.ts`).
-import { TextGenerationError } from "@t3tools/contracts";
+import { TextGenerationError } from "@t3tools/contracts/git";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { toJsonSchemaObject } from "@t3tools/provider-core/server/textGenerationUtils";
 import * as Effect from "effect/Effect";

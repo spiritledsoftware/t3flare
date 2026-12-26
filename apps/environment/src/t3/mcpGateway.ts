@@ -9,12 +9,10 @@
 //    grant; this layer also routes static-header HTTP servers through `/mcp/up/<name>` behind the thread's T3 bearer so
 //    API keys and static Bearer tokens stay in the Environment DO.
 import { SETTINGS_MCP_INTERNAL_URL, SETTINGS_SERVER } from "@t3flare/harness-registry/mcp";
-import {
-  mcpServerVariableRecord,
-  type ProviderInstanceId,
-  type ResolvedMcpServer,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { mcpServerVariableRecord, type ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -344,16 +342,18 @@ export const layerCloudMcpGateway = Layer.effectContext(
       } satisfies StaticHeaderRoute;
     });
 
-    const bumpPolicyChanged = Effect.gen(function* () {
-      warmed.evictAll();
-      const fresh = yield* Deferred.make<void>();
-      const ended = yield* Ref.getAndSet(policyEpoch, fresh);
-      yield* Deferred.succeed(ended, undefined);
-      yield* base.policyChanged;
-    });
+    const bumpPolicyChanged = (settings: ServerSettingsValue) =>
+      Effect.gen(function* () {
+        warmed.evictAll();
+        const fresh = yield* Deferred.make<void>();
+        const ended = yield* Ref.getAndSet(policyEpoch, fresh);
+        yield* Deferred.succeed(ended, undefined);
+        yield* base.policyChanged(settings);
+      });
 
     const gateway = McpGateway.McpGateway.of({
       route,
+      stdio: base.stdio,
       signInTarget: base.signInTarget,
       upstream: base.upstream,
       signInRequired: base.signInRequired,
@@ -549,18 +549,10 @@ export const layerCloudMcpGatewayHttp = (
               text: { value: Effect.sync(() => new TextDecoder().decode(body)), configurable: true },
             }) as HttpServerRequest.HttpServerRequest;
 
-          const stillAllowed = (
-            threadId: ThreadId,
-            upstream: McpGateway.McpGatewayUpstream,
-            ignoreGatewayToggle = false,
-          ) =>
+          const stillAllowed = (threadId: ThreadId, upstream: McpGateway.McpGatewayUpstream) =>
             Effect.gen(function* () {
               const current = yield* settings.getSettings;
-              return gatewayStillAllows(
-                ignoreGatewayToggle ? { ...current, mcpGatewayEnabled: true } : current,
-                yield* projections.getThreadShell(threadId),
-                upstream,
-              );
+              return gatewayStillAllows(current, yield* projections.getThreadShell(threadId), upstream);
             }).pipe(Effect.orElseSucceed(() => false));
 
           const handleInternalSettingsRoute = Effect.fn("CloudMcpGatewayHttp.handleInternalSettingsRoute")(function* (
@@ -573,7 +565,7 @@ export const layerCloudMcpGatewayHttp = (
             if (settingsMcp === undefined) {
               return refuse(502, "mcp_upstream_unreachable", "The built-in Settings MCP server is unavailable.");
             }
-            if (!(yield* stillAllowed(scope.thread.threadId, route.upstream, true)) || !(yield* route.active)) {
+            if (!(yield* stillAllowed(scope.thread.threadId, route.upstream)) || !(yield* route.active)) {
               return HttpServerResponse.empty({ status: 404 });
             }
             const resolved = yield* registry.resolve(bearer);

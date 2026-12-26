@@ -31,7 +31,7 @@
 // - **Uploads by path** read the file from the tab's own Workspace (`/w/<id>/…` or the agent's `/workspace/…`) and pass
 //   it as a buffer; a path in another Workspace is refused.
 // - Never `recording`, never a Live View URL, and no URL or cookie is logged (review L5).
-import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts";
+import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
 import { BROWSER_PROFILE_SAVE_SECONDS, MAX_PREVIEW_PORTS } from "@t3flare/harness-registry";
 import { containerPreviewHost, toWorkspace } from "@t3flare/workspace-client";
 import * as NodeOS from "node:os";
@@ -97,6 +97,18 @@ export const presentAsChrome = async (
   const identity = chromeIdentity(userAgent, { ...host, release: NodeOS.release() });
   if (identity) await cdp.send("Emulation.setUserAgentOverride", identity);
 };
+
+/**
+ * Browser Run does not expose host loopback or browser-level permission grants, and `ServerBrowser` awaits this
+ * unconditionally when opening a tab; leave it a no-op so preview tabs open cleanly.
+ */
+export const grantPreviewPermissions = async (_context: BrowserContext, _page: Page): Promise<void> => {};
+
+/**
+ * Stock reaches into Playwright Node's private main-frame CDP session to minimize headless Linux windows when unviewed.
+ * `@cloudflare/playwright` on Browser Run has no such window controller, so return `undefined` (stock's fallback).
+ */
+export const pagePainting = async (_page: Page): Promise<((painting: boolean) => void) | undefined> => undefined;
 
 /**
  * The most often an open profile context's state is saved, while it has changed: `BROWSER_PROFILE_SAVE_SECONDS`

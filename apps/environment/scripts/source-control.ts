@@ -3,7 +3,7 @@
 // the process router answered for it. Creates no project or thread.
 //
 //   node scripts/stage.ts run <stage> source-control
-import { WS_METHODS } from "@t3tools/contracts";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 
 import { admin, pair, wsCall } from "./lib/client.ts";
 

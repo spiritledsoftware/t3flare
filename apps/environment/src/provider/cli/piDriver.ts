@@ -4,7 +4,8 @@
 // a spawning probe), t3's MCP credential withheld (OD-3), the spawn's profile from `agents/cliProfiles.ts` (t3's
 // permission extension required, its mode always set), plan turns refused, text generation on the Model endpoints (Pi
 // Durable's), and the wrapper. Shown as "Pi", beside "Pi Durable".
-import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,

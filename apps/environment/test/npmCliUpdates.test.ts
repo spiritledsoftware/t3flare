@@ -6,7 +6,7 @@
 // direct models and provider snapshot without DO restart, adapter-only bumps, and failure rollback.
 import { type BaseBuildRecord, outsideRequestTimedOut, type StagedCliBuildStatus } from "@t3flare/harness-registry";
 import { CLIS } from "@t3flare/sandbox-image/clis";
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
 import { afterEach, describe, expect, it } from "vitest";

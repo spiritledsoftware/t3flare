@@ -12,7 +12,8 @@
 //   node scripts/stage.ts run pushdepth pushdepth [--turns 12] [--turn-ms 25000] [--out file.json]
 import * as fs from "node:fs";
 
-import { ORCHESTRATION_V2_WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import { RpcClient } from "effect/rpc";
 

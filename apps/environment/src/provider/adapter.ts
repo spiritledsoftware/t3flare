@@ -4,16 +4,16 @@
 // thread's Session DO (agents Worker): commands go to the Session over DO RPC; its pushes come back through the session
 // sink and the differ turns them into t3's events. The Session is the durable party: a provider session holds nothing
 // a restart would lose but its cursor, and re-reads the Session's state (`snapshot`) whenever it opens or sees a gap.
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isDelegatedAppThread,
-  type ModelSelection,
   type OrchestrationV2ProviderRef,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
-  type ProviderInstanceId,
-  ProviderSetupError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";

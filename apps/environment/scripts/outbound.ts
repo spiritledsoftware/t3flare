@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { type AuthMcpClientAccess, mcpClientScopes } from "@t3tools/contracts";
+import { type AuthMcpClientAccess, mcpClientScopes } from "@t3tools/contracts/auth";
 
 import {
   admin,

@@ -2,7 +2,7 @@
 // leak hygiene, not a gate: a `PeerLinkError`'s `cause` can hold the transport error of a sign-in or a call, and with it
 // the request (an address, the pairing code, the bearer), and it would go back over the WS RPC. Every method is t3's;
 // only `cause` is dropped. Layer over t3's service (ADR-0001); U45.
-import { PeerLinkError } from "@t3tools/contracts";
+import { PeerLinkError } from "@t3tools/contracts/peerLink";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";

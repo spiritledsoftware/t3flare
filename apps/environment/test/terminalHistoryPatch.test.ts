@@ -14,7 +14,7 @@ import * as vm from "node:vm";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { TerminalAttachStreamEvent, TerminalSessionSnapshot } from "@t3tools/contracts";
+import type { TerminalAttachStreamEvent, TerminalSessionSnapshot } from "@t3tools/contracts/terminal";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Deferred from "effect/Deferred";

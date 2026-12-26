@@ -11,7 +11,7 @@
 // endpoint id on the way out. pi's session files keep its own provider ids, which follow from the endpoint's id (which
 // never changes), so a session resumes in a new process. A `set_model` naming `anthropic` (an old thread's provider,
 // which no endpoint can have) names the default model's endpoint and model instead.
-import type { ServerProviderModel } from "@t3tools/contracts";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { type ModelEndpoint, type ModelEndpoints, parseEndpointSlug } from "@t3flare/models/endpoints";
 import { endpointIdOfProvider, endpointProviderId, relayedEndpoints } from "@t3flare/models/relay";
 

@@ -5,7 +5,7 @@
 // (isomorphic-git in the DO, the Container's git only where the DO says it needs it), and runs the stock operations
 // for every other cwd. The driver's other reads stay stock: they reach git through the process router, whose passive
 // reads the Workspace DO answers without starting its Container (M2's read cache, M3's stale reads).
-import { VcsProcessExitError, type VcsError } from "@t3tools/contracts";
+import { VcsProcessExitError, type VcsError } from "@t3tools/contracts/vcs";
 import { isUnderW, normalize, type CheckpointAnswer, type CheckpointOp } from "@t3flare/workspace-client";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -70,6 +70,7 @@ const ours = (stock: VcsDriver.VcsCheckpointOps): VcsDriver.VcsCheckpointOps => 
   // and never asks `captureHeadCheckpoint` for one.
   resolveCleanHead: (cwd) => (isUnderW(cwd) ? Effect.succeed(null) : stock.resolveCleanHead(cwd)),
   captureHeadCheckpoint: (input) => stock.captureHeadCheckpoint(input),
+  saveIndex: (cwd) => (isUnderW(cwd) ? Effect.succeed(Effect.void) : stock.saveIndex(cwd)),
   hasCheckpointRef: (input) =>
     isUnderW(input.cwd)
       ? call("checkpoints.hasCheckpointRef", input.cwd, { op: "has", ref: input.checkpointRef }).pipe(

@@ -10,7 +10,7 @@
 // 2. Close the socket and poll the admin health route (which neither boots t3 nor counts as activity) until
 //    the object has reset: a new construction, t3 stopped, the alarm set at the task's time.
 // 3. Poll until the alarm has fired: t3 running again, booted by the alarm.
-import { WsRpcGroup, WS_METHODS } from "@t3tools/contracts";
+import { WsRpcGroup, WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { RpcClient, RpcSerialization } from "effect/rpc";

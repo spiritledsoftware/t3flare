@@ -1,11 +1,7 @@
 // Antigravity Model relay security invariants: non-colliding `ag-<hash>` target ids, Vertex `gcpLocation` SSRF
 // validation, auth-mode refusals without key leaks, and stock t3 `settingsSecrets.ts` secret-name parity.
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerSettings,
-} from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { ENDPOINT_ID, validateEndpoint } from "@t3flare/models/endpoints";
 import {
   ANTIGRAVITY_GEMINI_BASE_URL,

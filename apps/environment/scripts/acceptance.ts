@@ -30,7 +30,8 @@
 // 9b. With `--antigravity` (SPI-1465; ADR-0051): an approval-required `gemini-api-key` turn through the Model relay
 //     (`GOOGLE_GEMINI_BASE_URL` + `antigravityRelayTargetId`), proving the pinned binary boots in a Container and
 //     leaves no credential leak (`lib/antigravityAcceptance.ts`).
-import { WsRpcGroup, WS_METHODS, ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import { WsRpcGroup, WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

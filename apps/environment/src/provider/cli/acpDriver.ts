@@ -6,12 +6,9 @@
 // API the CLI speaks (it needs setup without one, SPI-1176), never a spawning probe; t3's MCP credential is withheld
 // (OD-3); text generation is Pi Durable's; 4a's wrapper runs around the adapter (one process per session, the hold, the
 // Turn limit).
-import {
-  type ChatAttachment,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { defaultProviderContinuationIdentity, type ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -64,7 +61,6 @@ import {
   cliRuntimeModeForSessionMode,
   cliSessionModeForPolicy,
   guardedRuntime,
-  guardSlots,
   PINNED_MODE,
 } from "./acpFlavor.ts";
 import { RESERVED_SERVER_NAMES } from "@t3flare/harness-registry/mcp";
@@ -187,10 +183,6 @@ const spawnRuntime = (cli: AcpCli) => (input: AcpAdapterRuntimeInput) =>
           cli === "claude"
             ? { command: "claude-agent-acp", args: [], cwd: input.cwd, env: {}, extendEnv: false, shell: false }
             : { command: "opencode", args: ["acp"], cwd: input.cwd, env: {}, extendEnv: false, shell: false },
-        ownDetachedProcessGroup: true,
-        ownDescendantProcessGroups: false,
-        linuxCgroupController: null,
-        processGroupPlatform: "linux",
         // A sign-in is never offered (ADR-0016): an auth_required is the endpoint credential's failure (cliPromptFailure).
         authenticateOnAuthRequired: false,
       }),
@@ -354,6 +346,44 @@ const applyClaudeModelSelection = (
     return undefined;
   });
 
+/**
+ * Applies an OpenCode model selection over ACP after translating t3's model slug to the endpoint's OpenCode model id.
+ */
+const applyOpenCodeModelSelection = (
+  options: Pick<AcpFlavorOptions, "modelEndpoints">,
+): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
+  Effect.fn("AcpCliDriver.applyOpenCodeModelSelection")(function* ({ runtime, startResult, modelSelection }) {
+    const requestedModel = opencodeModelId(modelSelection.model, options.modelEndpoints?.());
+    if (requestedModel.length === 0) return undefined;
+    const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
+    if (modelOption !== undefined) {
+      const isListed = collectSessionConfigOptionValues(modelOption).includes(requestedModel);
+      if (!isListed) {
+        if (requestedModel === "default" || requestedModel === "auto") return undefined;
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+          "The requested model is not available in this session.",
+        );
+      }
+      yield* runtime.setConfigOption(modelOption.id, requestedModel);
+      return requestedModel;
+    }
+    const modelState = startResult.sessionSetupResult.models;
+    if (modelState != null) {
+      const isListed = modelState.availableModels.some((entry) => entry.modelId === requestedModel);
+      if (!isListed) {
+        if (requestedModel === "default" || requestedModel === "auto") return undefined;
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+          "The requested model is not available in this session.",
+        );
+      }
+      if (modelState.currentModelId !== requestedModel) {
+        yield* runtime.setSessionModel(requestedModel);
+      }
+      return requestedModel;
+    }
+    return undefined;
+  });
+
 /** The flavor: plan §3.2's table, back to t3's own modes (owner, 2026-11-12). Every runtime is wrapped (`guardedRuntime`). */
 export const acpFlavor = (
   cli: AcpCli,
@@ -400,22 +430,7 @@ export const acpFlavor = (
   promptFailure: (cause) =>
     cliPromptFailure(cause, { directCliSignIn: cli === "claude" && options.directSignedIn?.() === true }),
   requiresSignIn: () => false,
-  resolveModelId: (selection) => {
-    const version = resolveSpecVersion(options.version);
-    return cli === "claude"
-      ? claudeModelId(selection.model, options.modelEndpoints?.(), {
-          directSignedIn: options.directSignedIn?.() === true,
-          ...(version === undefined ? {} : { version }),
-        })
-      : opencodeModelId(selection.model, options.modelEndpoints?.());
-  },
   ...options.prompt,
-  // Review F1: the plan is captured when Claude asks to leave plan mode (guardedRuntime), not after the turn settles.
-  registerExtensions: ({ runtime, captureProposedPlan }) =>
-    Effect.sync(() => {
-      const slot = guardSlots.get(runtime);
-      if (slot !== undefined) slot.capture = captureProposedPlan;
-    }),
   // Standard ACP v2 work state and subagent session events (take effect only when the agent negotiates ACP v2).
   followAgentWorkState: true,
   extractSubagentSessionEvent: extractAcpSubagentSessionEvent,
@@ -425,7 +440,9 @@ export const acpFlavor = (
         extractSubagentUpdate: extractClaudeSubagentUpdate,
         isProvisionalSubagentTool: isClaudeProvisionalSubagentTool,
       }
-    : {}),
+    : {
+        applyModelSelection: applyOpenCodeModelSelection(options),
+      }),
 });
 
 /** The prompt hooks of a flavor (`acpPromptBuilder`'s). */

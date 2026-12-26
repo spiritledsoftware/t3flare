@@ -12,7 +12,8 @@
 // Every failure says which endpoint failed, and never holds a vendor's body or a key. On an endpoint's
 // model, a failure t3's own operations add after the reply (`fromRunner`: `generatedThreadTitle`'s placeholder title, and
 // `withoutInvestigation`'s refusal) is named too (`namingEndpoint`).
-import { type ModelSelection, TextGenerationError } from "@t3tools/contracts";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {

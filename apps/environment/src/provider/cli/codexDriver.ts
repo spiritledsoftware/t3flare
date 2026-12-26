@@ -4,7 +4,9 @@
 // SPI-1176; never a spawning probe), its own app-server client factory (a spawn in the thread's Workspace, the request
 // guard), t3's MCP credential withheld (OD-3), text generation on the Model endpoints (Pi Durable's), and the wrapper
 // (one Workspace per session, review F1). Registered by the `builtInDrivers.ts` Shadow.
-import { CodexSettings, ProviderDriverKind, type ServerProvider, type ServerProviderModel } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+import { CodexSettings } from "@t3tools/contracts/settings";
 import { toWorkspace } from "@t3flare/workspace-client";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";

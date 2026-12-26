@@ -6,7 +6,7 @@
 // 2. it relays Gemini API traffic through the Model relay (`GOOGLE_GEMINI_BASE_URL` + `antigravityRelayTargetId`),
 // 3. the turn completes and edits the repo with approvals, and
 // 4. zero credential leaks appear in the Workspace DO or Container (`/check/leak` scans `endpoint:<relayTargetId>`).
-import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import { antigravityRelayTargetId } from "@t3flare/models/relay";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 

@@ -1,6 +1,7 @@
 // Truthful capabilities & managed policy: upstream ExecutionEnvironmentCapabilities contract check,
 // fail-closed stripping of unclassified/update capabilities, and ManagedPolicy lock enforcement.
-import { DEFAULT_SERVER_SETTINGS, ExecutionEnvironmentCapabilities, globalIdleCompaction } from "@t3tools/contracts";
+import { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
+import { DEFAULT_SERVER_SETTINGS, globalIdleCompaction } from "@t3tools/contracts/settings";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

@@ -4,7 +4,7 @@
 // in it. What a tab's page sees is read through the stage-only `tab-eval` spike op (a second CDP connection).
 import * as https from "node:https";
 
-import { WsRpcGroup } from "@t3tools/contracts";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { RpcClient } from "effect/rpc";
