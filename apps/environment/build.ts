@@ -458,6 +458,28 @@ const DEFINES = {
 };
 
 /**
+ * Embedded source assets t3's own server bundle (`t3code/apps/server/vite.config.ts`) injects at build time:
+ * - `__T3CODE_SERVER_ASSETS__`: `rawAsset()` reads from this map instead of `fs.readFileSync(new URL(path, import.meta.url))`
+ *   (which fails in workerd because `/bundle/...` does not exist).
+ * - `__T3CODE_PI_MCP_EXTENSION__`: `mcpExtensionSource.ts` reads this string instead of `fs.readFileSync("./mcpExtension.ts")`.
+ */
+export const t3EmbeddedAssetDefines = (t3Root: string = T3_ROOT): Record<string, string> => {
+  const serverSrc = path.join(t3Root, "apps/server/src");
+  const assetFiles = fs.globSync("**/*.raw.{html,js,mjs,cjs}", { cwd: serverSrc }).sort();
+  if (assetFiles.length === 0) {
+    throw new Error(`t3flare: found no *.raw.{html,js,mjs,cjs} server assets under ${serverSrc}`);
+  }
+  const serverAssets = Object.fromEntries(
+    assetFiles.map((file) => [file.replaceAll("\\", "/"), fs.readFileSync(path.join(serverSrc, file), "utf8")]),
+  );
+  const piMcpExtension = fs.readFileSync(path.join(t3Root, "packages/provider-pi/src/server/mcpExtension.ts"), "utf8");
+  return {
+    __T3CODE_SERVER_ASSETS__: JSON.stringify(serverAssets),
+    __T3CODE_PI_MCP_EXTENSION__: JSON.stringify(piMcpExtension),
+  };
+};
+
+/**
  * Bundles the Worker to `dist/worker/`, as alchemy would, and writes `dist/build-report.json`. The Deployment's t3
  * `track` (ADR-0041) names the pin's Server version, and the bundle's server Update policy takes only its releases.
  */
@@ -466,8 +488,11 @@ export const buildWorker = async (options: {
   readonly quiet?: boolean;
   /** Keep the bundle in memory and write nothing (`--check-fs`). Default true. */
   readonly write?: boolean;
+  /** Where to emit the worker bundle when `write` is true. Defaults to `dist/worker`. */
+  readonly outDir?: string;
 }): Promise<BuildReport> => {
   const write = options.write ?? true;
+  const outDir = options.outDir ?? path.join(here, "dist/worker");
   const { rolldown } = await import("rolldown");
   const { default: cloudflare } = await import("@alchemy.run/cloudflare-runtime/rolldown");
   const fsAlias: FsAliasReport = {
@@ -488,6 +513,7 @@ export const buildWorker = async (options: {
     commit: ourCommit(),
     builtAt: new Date().toISOString(),
   };
+  const defines = { ...DEFINES, ...t3EmbeddedAssetDefines() };
   const bundle = await rolldown({
     input: path.join(here, "src/worker.ts"),
     cwd: here,
@@ -502,20 +528,20 @@ export const buildWorker = async (options: {
       cloudflare({ compatibilityDate: COMPATIBILITY.date, compatibilityFlags: COMPATIBILITY.flags }),
     ],
     resolve: { alias: { ...BUILTIN_STUBS, ...PACKAGE_SHIMS } },
-    transform: { define: { ...DEFINES, __T3FLARE_BUILD__: JSON.stringify(identity) } },
+    transform: { define: { ...defines, __T3FLARE_BUILD__: JSON.stringify(identity) } },
     checks: { unresolvedImport: false, ineffectiveDynamicImport: false },
     experimental: { lazyBarrel: true },
     optimization: { inlineConst: { mode: "smart", pass: 3 } },
   });
   const outputOptions = {
-    dir: path.join(here, "dist/worker"),
+    dir: outDir,
     format: "esm",
     sourcemap: "hidden",
     minify: true,
     keepNames: true,
     strictExecutionOrder: true,
   } as const;
-  if (write) fs.rmSync(path.join(here, "dist/worker"), { recursive: true, force: true });
+  if (write) fs.rmSync(outDir, { recursive: true, force: true });
   const out = write ? await bundle.write(outputOptions) : await bundle.generate(outputOptions);
   await bundle.close();
   const coverage = await checkFsCoverage(fsAlias.usages);
@@ -539,13 +565,15 @@ export const buildWorker = async (options: {
       builtinStubs: Object.keys(BUILTIN_STUBS),
       packageShims: Object.keys(PACKAGE_SHIMS),
       dependencyStubs: Object.keys(DEPENDENCY_STUBS),
-      defines: Object.keys(DEFINES),
+      defines: Object.keys(defines),
       manifestStamps: { files: STAMPED_MANIFESTS, importers: stamp.importers },
     },
     moduleStateProbe: probe,
     bytes,
   };
-  if (write) fs.writeFileSync(path.join(here, "dist/build-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  if (write && options.outDir === undefined) {
+    fs.writeFileSync(path.join(here, "dist/build-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  }
   // After the report, so it shows what failed; a bundle that would reach workerd's file system never ships.
   const failure = fsCoverageFailure(coverage);
   if (failure !== undefined) throw new Error(failure);
