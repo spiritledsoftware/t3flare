@@ -408,6 +408,8 @@ overrides:
   '@effect/sql-d1': 4.2.0
   guarded-fetch>undici: 7.30.2
   htmlparser2>domutils: 4.1.2
+  cross-spawn: 7.1.2
+  dompurify: 3.5.2
   vitest: 5.1.2
   oxlint: 1.96.0
   tsrs: 7.1.0-beta.tsrs7
@@ -471,14 +473,12 @@ overrides:
   '@earendil-works/pi-ai@1.10.0>https-proxy-agent': 9.1.0
   '@earendil-works/pi-coding-agent@1.10.0>brace-expansion': 5.0.12
   '@earendil-works/pi-coding-agent@1.10.0>chalk': 6.0.0
-  '@earendil-works/pi-coding-agent@1.10.0>cross-spawn': 7.1.2
   '@earendil-works/pi-coding-agent@1.10.0>diff': 8.0.4
   '@earendil-works/pi-coding-agent@1.10.0>hosted-git-info': 9.0.3
   '@earendil-works/pi-coding-agent@1.10.0>ignore': 7.0.8
   '@earendil-works/pi-coding-agent@1.10.0>minimatch': 11.0.9
   '@earendil-works/pi-coding-agent@1.10.0>semver': 7.8.5
   '@earendil-works/pi-coding-agent@1.10.0>undici': 8.12.4
-  '@earendil-works/pi-mcp@1.10.0>cross-spawn': 7.1.2
   '@earendil-works/pi-tui@1.10.0>marked': 18.0.11
   '@effect/platform-node-shared@4.2.2>ws': 8.22.0
   '@effect/platform-node@4.2.0>undici': 8.12.4
@@ -508,11 +508,9 @@ overrides:
   '@modelcontextprotocol/sdk@1.32.2>ajv': 8.20.0
   '@modelcontextprotocol/sdk@1.32.2>ajv-formats': 3.0.1
   '@modelcontextprotocol/sdk@1.32.2>content-type': 1.0.5
-  '@modelcontextprotocol/sdk@1.32.2>cross-spawn': 7.0.6
   '@modelcontextprotocol/sdk@1.32.2>jose': 6.2.2
   '@modelcontextprotocol/sdk@1.32.2>json-schema-typed': 8.0.2
   '@noble/curves@1.9.1>@noble/hashes': 1.8.0
-  '@opencode-ai/sdk@1.15.13>cross-spawn': 7.0.6
   '@pierre/diffs@1.7.0-beta.4>@pierre/highlights': 0.5.1
   '@pierre/diffs@1.7.0-beta.4>diff': 9.0.0
   '@pierre/diffs@1.7.0-beta.4>hast-util-to-html': 9.0.5
@@ -1629,8 +1627,8 @@ importers:
         specifier: 9.0.0
         version: 9.0.0
       dompurify:
-        specifier: ^3.4.17
-        version: 3.4.17
+        specifier: 3.5.2
+        version: 3.5.2
       effect:
         specifier: 4.2.2
         version: 4.2.2(patch_hash=e1da98d4a21fddb18e560660e7d9cfb450961e1d793f208221c610750111f453)
@@ -6818,10 +6816,6 @@ packages:
     engines: {node: '>=0.8'}
     hasBin: true
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
-    engines: {node: '>= 8'}
-
   cross-spawn@7.1.2:
     resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
     engines: {node: '>= 8'}
@@ -6944,8 +6938,8 @@ packages:
     resolution: {integrity: sha512-gYzvtM72ZtxQO0T048kd6HWSbbGCNOUwcnfQ01cqIJ4X2IYKFFHZ5mKvrQETcFXxsRObZulDaKmy//R7TPtsBg==}
     engines: {node: '>=20.19.0'}
 
-  dompurify@3.4.17:
-    resolution: {integrity: sha512-B/pSlYVHQ58kqISD/yDjuJ1yfzI34m1gF4lAod2bwSRhiN4K5Cl3H8Af7hqB2PmTL911tdEudnnXn5FnhRoz0w==}
+  dompurify@3.5.2:
+    resolution: {integrity: sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==}
 
   domutils@4.1.2:
     resolution: {integrity: sha512-oSgrKh9KaGyxAsJSThQksmgAExC1H+pns6jiR63KYshmOIO96L5mt77RwcjsVT9SyRH/AyjLOVqORK49HQ+XAg==}
@@ -11170,7 +11164,7 @@ snapshots:
       ajv-formats: 3.0.1
       content-type: 1.0.5
       cors: 2.8.6
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
       express: 5.2.1(supports-color@10.2.2)
@@ -11271,7 +11265,7 @@ snapshots:
 
   '@opencode-ai/sdk@1.15.13(patch_hash=8baa895f1aa22188d41ec6b96e3cbce8d43af74e7e8f57ea497341df40bc1fe4)':
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
 
   '@opencode/client@2.0.28(effect@4.2.2(patch_hash=e1da98d4a21fddb18e560660e7d9cfb450961e1d793f208221c610750111f453))':
     dependencies:
@@ -12996,12 +12990,6 @@ snapshots:
 
   crc-32@1.2.2: {}
 
-  cross-spawn@7.0.6:
-    dependencies:
-      path-key: 3.1.1
-      shebang-command: 2.0.0
-      which: 2.0.2
-
   cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
@@ -13098,7 +13086,7 @@ snapshots:
     dependencies:
       domelementtype: 3.0.0
 
-  dompurify@3.4.17:
+  dompurify@3.5.2:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
 

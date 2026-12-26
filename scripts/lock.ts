@@ -24,11 +24,17 @@ export const readLock = (file: string): Lock => {
 };
 
 export {
+  activeSecurityOverrides,
   bareKey,
   closure,
   DEPENDENCY_FIELDS,
   depPatchKey,
+  filterT3EdgePins,
   nameOfKey,
   providedPackageNames,
+  SECURITY_OVERRIDES,
+  securityOverrideAllowance,
+  type SecurityOverride,
+  type SecurityOverrideAllowance,
   versionsByName,
 } from "./lockGraph.ts";

@@ -10,7 +10,17 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parse } from "yaml";
-import { bareKey, closure, depPatchKey, providedPackageNames, readLock, versionsByName, type Json } from "./lock.ts";
+import {
+  activeSecurityOverrides,
+  bareKey,
+  closure,
+  depPatchKey,
+  providedPackageNames,
+  readLock,
+  securityOverrideAllowance,
+  versionsByName,
+  type Json,
+} from "./lock.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const PREFIX = "t3code/";
@@ -50,16 +60,22 @@ const fromOurRoot = (key: string) => (key.startsWith("file:") ? `file:${PREFIX}$
 const providedNames = providedPackageNames([{ lock: ours, importers: Object.keys(ours.importers) }]);
 const t3Importers = Object.keys(ours.importers).filter((dir) => dir.startsWith(PREFIX));
 let compared = 0;
+const t3RequiredAll = new Set<string>();
 for (const dir of t3Importers) {
   const t3Dir = dir.slice(PREFIX.length);
   const theirsRequired = new Set(
     [...closure(t3, [t3Dir], { optionalPeerNames: providedNames })].map((key) => fromOurRoot(bareKey(key))),
   );
+  for (const key of theirsRequired) t3RequiredAll.add(key);
   const theirsAll = new Set([...closure(t3, [t3Dir])].map((key) => fromOurRoot(bareKey(key))));
   const mine = new Set([...closure(ours, [dir])].map(bareKey));
   compared += theirsRequired.size;
-  const missing = [...theirsRequired].filter((key) => !mine.has(key) && !driftT3.has(key));
-  const extra = [...mine].filter((key) => !theirsAll.has(key) && !driftOurs(key));
+  const { allowedMissing, allowedExtra, remainingVulnerable } = securityOverrideAllowance(theirsRequired, mine);
+  if (remainingVulnerable.length > 0) {
+    failures.push(`${dir}: security override left vulnerable version installed: ${remainingVulnerable.join(", ")}`);
+  }
+  const missing = [...theirsRequired].filter((key) => !mine.has(key) && !driftT3.has(key) && !allowedMissing.has(key));
+  const extra = [...mine].filter((key) => !theirsAll.has(key) && !driftOurs(key) && !allowedExtra.has(key));
   if (missing.length > 0 || extra.length > 0) {
     failures.push(
       `${dir}: t3 installs but we do not: ${missing.join(", ") || "-"}; we install but t3 does not: ${extra.join(", ") || "-"}`,
@@ -72,8 +88,16 @@ const names = versionsByName(Object.keys(ours.packages ?? {}));
 const effect = [...(names.get("effect") ?? [])];
 if (effect.length !== 1) failures.push(`effect resolves to ${effect.length} versions: ${effect.join(", ")}`);
 
-// Patches.
+// Patches & active security overrides across the whole lock.
 const installed = new Set([...closure(ours, Object.keys(ours.importers))].map(bareKey));
+for (const entry of activeSecurityOverrides(t3RequiredAll)) {
+  for (const fromVer of entry.from) {
+    const fromKey = `${entry.name}@${fromVer}`;
+    if (installed.has(fromKey)) {
+      failures.push(`security override for ${entry.name} left ${fromKey} installed in the root lock`);
+    }
+  }
+}
 const patched = new Set(Object.keys(ours.patchedDependencies ?? {}));
 const t3Patches = Object.keys(
   (parse(fs.readFileSync(path.join(root, "t3code/pnpm-workspace.yaml"), "utf8")) as Json).patchedDependencies ?? {},
