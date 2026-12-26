@@ -11,17 +11,17 @@ export const CLIS = {
     sha256Arm64: "ed81fa2c7d209689af061b6f305ed554218de92a1c2c4019142b28f66fa64add",
   },
   pi: {
-    version: "1.5.2",
+    version: "1.12.0",
     /** npm's package, locked with its dependencies in image/cli/package-lock.json. */
     package: "@earendil-works/pi-coding-agent",
   },
   /** Step 4b: Claude Code over ACP. `version` is Claude Code's (the `claude` the SDK's platform package holds). */
   claude: {
-    version: "2.1.331",
+    version: "2.1.355",
     /** npm's package, locked with its dependencies in image/claude/package-lock.json. */
     package: "@agentclientprotocol/claude-agent-acp",
-    packageVersion: "0.112.0",
-    sdkVersion: "0.3.331",
+    packageVersion: "0.119.2",
+    sdkVersion: "0.3.355",
   },
   /** Step 4b: OpenCode over ACP. */
   opencode: {
