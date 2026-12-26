@@ -19,6 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { parseCheckArgs, planChangedCheck } from "./lib/changedTasks.ts";
+import { resolveConcurrencyLimit } from "./lib/checkConcurrency.ts";
 import { failureReport, type LastDetails } from "./lib/checkFailure.ts";
 
 /**
@@ -39,7 +40,12 @@ const LAST_DETAILS_MAX_BYTES = 64 * 1024 * 1024;
  */
 const CHECK_TEST_WORKERS = 2;
 
-const CONCURRENCY_LIMIT = 16;
+/**
+ * Maximum concurrent tasks for `vp run` and the `--changed` worker pool. Bounded by CPU count (clamped to `[2, 16]`)
+ * so 4-vCPU CI runners do not oversubscribe heavy typechecks, lints, and `workerd` SQLite suites past timeout;
+ * `CHECK_CONCURRENCY` overrides this when set to a positive integer.
+ */
+const CONCURRENCY_LIMIT = resolveConcurrencyLimit(os.availableParallelism(), process.env.CHECK_CONCURRENCY);
 
 const checkEnv = (): NodeJS.ProcessEnv => ({
   ...process.env,

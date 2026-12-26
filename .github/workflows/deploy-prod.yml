@@ -150,7 +150,10 @@ jobs:
 
       - name: Check
         if: steps.fast_path.outputs.skip_check != 'true'
-        run: pnpm run check
+        run: |
+          pnpm run check check:static
+          pnpm run check check:environment
+          pnpm run check check:agents
 
       # Trusted `prod`-only `dist/web` cache (ADR-0037 §4, #389): never restored or saved on `bump`. Exact key only
       # (no `restore-keys`), covering OS/arch, pinned `t3code` commit, stamped `SERVER_VERSION`, and every `prepare:web` input.
