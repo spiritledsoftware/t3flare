@@ -7,6 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import type { DurableObjectStorage } from "@cloudflare/workers-types/index.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { UsageDay } from "@t3tools/contracts/usage";
@@ -19,6 +20,7 @@ import * as ServerConfig from "t3/src/config.ts";
 import * as ServerSettings from "t3/src/serverSettings.ts";
 import * as UsageService from "t3/src/usage/UsageService.ts";
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
+import * as DoSql from "../src/platform/sql.ts";
 import { acceptUsage, usageStore } from "../src/usage/records.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
@@ -32,9 +34,14 @@ const summaryOf = async (
 ) => {
   const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3flare-usage-page-"));
   const rates = { "house-model": { input_cost_per_token: 0.000_002, output_cost_per_token: 0.000_004 } };
+  const storage = {
+    sql: nodeSqlStorage(),
+    transaction: async <T>(fn: (txn: unknown) => Promise<T>) => fn(undefined),
+  } as unknown as DurableObjectStorage;
   const layer = UsageService.layer.pipe(
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), NodePath.join(home, "t3"))),
     Layer.provideMerge(ServerSettings.layerTest(settings)),
+    Layer.provideMerge(DoSql.layer(storage)),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(Layer.succeed(HostProcess.Hostname, "usage-page-test")),
     Layer.provideMerge(Layer.succeed(HostProcess.Environment, { HOME: home })),

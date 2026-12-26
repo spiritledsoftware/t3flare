@@ -392,9 +392,12 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
     expect(result.worktree).toEqual({ path: `/w/.wt/${PROJECT_ID}/partial-recover`, refName: "t3/partial-recover" });
     expect(runRealGit(dir, ["rev-parse", "--verify", "refs/heads/t3/partial-recover"]).stdout.trim()).toBe(head);
 
-    // Every pre-flight (`show-ref`) and recovery (`rev-parse --verify --quiet`, `worktree list --porcelain`) probe
-    // ran with `startContainer: true` (set by `GIT_START_CONTAINER_ENV: "1"`).
-    const showRef = gitCalls.filter((call) => call.argv[0] === "show-ref");
+    // Every pre-flight (`show-ref` for the new branch) and recovery (`rev-parse --verify --quiet`, `worktree list --porcelain`)
+    // probe ran with `startContainer: true` (set by `GIT_START_CONTAINER_ENV: "1"`). Stock `qualifyBranchName` also
+    // runs `show-ref` on the startPoint (`refs/heads/main`) without `startContainer`.
+    const showRef = gitCalls.filter(
+      (call) => call.argv[0] === "show-ref" && call.argv.includes("refs/heads/t3/partial-recover"),
+    );
     const recoveryRevParse = gitCalls.filter(
       (call) => call.argv[0] === "rev-parse" && call.argv.includes("--verify") && call.argv.includes("--quiet"),
     );
@@ -443,7 +446,9 @@ describe("worktree creation transient retry and idempotent recovery", { timeout:
     let failClosedBranchCalls = 0;
     bindProjectHarness(failClosedDir, failClosedHead, {
       onGit: async (run) => {
-        if (run.argv[0] === "show-ref") throw new Error("Durable Object reset because its code was updated");
+        if (run.argv[0] === "show-ref" && run.argv.includes("refs/heads/feature/fail-closed")) {
+          throw new Error("Durable Object reset because its code was updated");
+        }
         if (run.argv[0] === "branch" && run.argv.includes("--no-track")) {
           failClosedBranchCalls++;
           if (failClosedBranchCalls === 1) throw new Error("Durable Object reset because its code was updated");
