@@ -183,6 +183,7 @@ import {
   withinGuard,
 } from "./gitRepo.ts";
 import { containerPatterns, ContainerOnlyBackend, containerScript, submodulePaths } from "./containerOnly.ts";
+import { cloneFailureStderr } from "./mountLimit.ts";
 import { isomorphicFs } from "./isoFs.ts";
 import { CREDENTIAL_HELPER_VERSION } from "./credentialHelper.ts";
 import {
@@ -2762,7 +2763,13 @@ export class WorkspaceDO extends ContainerHost {
       });
       // In the background: a repo's many refs make a long prime, which the clone's answer does not wait for.
       if (result.exitCode === 0) this.ctx.waitUntil(this.#prime().catch(() => undefined));
-      return { ran: true, exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, ms: result.ms };
+      return {
+        ran: true,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: cloneFailureStderr(result.exitCode, result.stderr),
+        ms: result.ms,
+      };
     } catch (error) {
       return { ran: false, reason: "container_refused", detail: describeFailure(error) };
     }
@@ -2815,7 +2822,8 @@ export class WorkspaceDO extends ContainerHost {
     });
     try {
       const result = await this.exec({ script, cwd: "/workspace", ...cloneLimit(input.timeoutMs) });
-      if (result.exitCode !== 0) return { ok: false, tips: [], error: result.stderr };
+      if (result.exitCode !== 0)
+        return { ok: false, tips: [], error: cloneFailureStderr(result.exitCode, result.stderr) };
       return { ok: true, tips: parseTips(result.stdout) };
     } catch (error) {
       return { ok: false, tips: [], error: describeFailure(error) };
