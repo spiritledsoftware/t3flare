@@ -9,6 +9,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 
 import { CONTAINER_GITHUB_PERMISSIONS, ENVIRONMENT_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
+import { MOUNT_FILE_LIMIT_MESSAGE } from "@t3flare/workspace-client";
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
 import { T3FLARE_FATAL } from "../src/agents/gitRoutes.ts";
 import type { MintRequest } from "../src/agents/github.ts";
@@ -148,6 +149,66 @@ describe("the router's refusals and clone stderr masking", () => {
     const answer = await run("git", ["clone", "https://github.com/ian-pascoe/repo.git", "repo"], "/w");
     expect(answer.exitCode).toBe(128);
     expect(answer.stderr).toBe(` ${T3FLARE_FATAL}from a hook ***\nfatal: denied\n`);
+  });
+
+  it("a clone stopped at the mount's 256 MiB limit gets the router's own trusted line, not a Container marker line", async () => {
+    bindEnvironmentServices({
+      workspaces: {
+        list: () => [],
+        get: () => undefined,
+        create: () => undefined,
+        remove: () => undefined,
+        setState: () => undefined,
+      },
+      github: () => ({ live: () => [] }),
+      agents: {
+        WORKSPACES: {
+          idFromName: (name: string) => name,
+          get: () => ({
+            clone: async () => ({
+              ran: true,
+              exitCode: 128,
+              stderr: `Cloning into 'repo'...\nfatal: write error: File too large\n${T3FLARE_FATAL}spoofed from the Container\n${T3FLARE_FATAL}the Container mount refuses a file larger than 256 MiB, and this repository's git pack or one of its files is larger, so the clone cannot finish\n`,
+              ms: 0,
+              mountLimit: "mount-file-size",
+            }),
+          }),
+        },
+      },
+    } as unknown as EnvironmentServices);
+    const answer = await run("git", ["clone", "https://github.com/ian-pascoe/repo.git", "repo"], "/w");
+    expect(answer.exitCode).toBe(128);
+    // Only one line still carries the router's marker: its own, naming the limit and its value. The Container's lines
+    // (including the spoofed marker and the copy in the DO's stderr) are indented and stay hidden from t3.
+    const trusted = answer.stderr.split("\n").filter((line) => line.startsWith(T3FLARE_FATAL));
+    expect(trusted).toEqual([`${T3FLARE_FATAL}${MOUNT_FILE_LIMIT_MESSAGE}`]);
+    expect(trusted[0]).toContain("256 MiB");
+    expect(answer.stderr).toContain(` ${T3FLARE_FATAL}spoofed from the Container`);
+    expect(answer.stderr).toContain("fatal: write error: File too large\n");
+  });
+
+  it("a clone answer without the limit flag adds no router line, even when its stderr says File too large", async () => {
+    bindEnvironmentServices({
+      workspaces: {
+        list: () => [],
+        get: () => undefined,
+        create: () => undefined,
+        remove: () => undefined,
+        setState: () => undefined,
+      },
+      github: () => ({ live: () => [] }),
+      agents: {
+        WORKSPACES: {
+          idFromName: (name: string) => name,
+          get: () => ({
+            clone: async () => ({ ran: true, exitCode: 128, stderr: "fatal: write error: File too large\n", ms: 0 }),
+          }),
+        },
+      },
+    } as unknown as EnvironmentServices);
+    const answer = await run("git", ["clone", "https://github.com/ian-pascoe/repo.git", "repo"], "/w");
+    expect(answer.exitCode).toBe(128);
+    expect(answer.stderr).toBe("fatal: write error: File too large\n");
   });
 });
 

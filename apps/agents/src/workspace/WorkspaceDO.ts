@@ -183,7 +183,7 @@ import {
   withinGuard,
 } from "./gitRepo.ts";
 import { containerPatterns, ContainerOnlyBackend, containerScript, submodulePaths } from "./containerOnly.ts";
-import { cloneFailureStderr } from "./mountLimit.ts";
+import { cloneFailureStderr, MOUNT_LIMIT, mountLimitHit } from "@t3flare/workspace-client";
 import { isomorphicFs } from "./isoFs.ts";
 import { CREDENTIAL_HELPER_VERSION } from "./credentialHelper.ts";
 import {
@@ -2763,12 +2763,14 @@ export class WorkspaceDO extends ContainerHost {
       });
       // In the background: a repo's many refs make a long prime, which the clone's answer does not wait for.
       if (result.exitCode === 0) this.ctx.waitUntil(this.#prime().catch(() => undefined));
+      const limitHit = mountLimitHit(result.exitCode, result.stderr);
       return {
         ran: true,
         exitCode: result.exitCode,
         stdout: result.stdout,
         stderr: cloneFailureStderr(result.exitCode, result.stderr),
         ms: result.ms,
+        ...(limitHit ? { mountLimit: MOUNT_LIMIT } : {}),
       };
     } catch (error) {
       return { ran: false, reason: "container_refused", detail: describeFailure(error) };

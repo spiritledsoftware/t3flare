@@ -1,6 +1,7 @@
 // The Environment ↔ Workspace contract (ADR-0008, ADR-0009; step 2a plan, section 2). Plain types and the path
 // translation: t3 sees a Workspace's repo at `/w/<id>`; inside the Workspace (its Durable Object's files, the Worker
 // Shell, the Container) the repo is at `/workspace/repo`, because `@cloudflare/computer` fixes `/workspace`.
+import { MOUNT_LIMIT } from "./mountLimit.ts";
 
 /** t3's root of every Workspace. */
 export const W_ROOT = "/w";
@@ -276,6 +277,12 @@ export type GitAnswer =
       readonly stale?: "patched" | "last-answer";
       /** Step 2b: an allow-listed `.git` read with no answer at all started the stopped Container (its name). */
       readonly startedContainer?: string;
+      /**
+       * A clone the Container's mount stopped at its per-file cap (MOUNT_LIMIT): the stderr already names the limit,
+       * and the Environment's router adds its own trusted `fatal: t3flare: ` line from this flag, because the
+       * Container's stderr is passed through with any marker line indented.
+       */
+      readonly mountLimit?: typeof MOUNT_LIMIT;
     }
   | { readonly ran: false; readonly reason: "container_stopped" | "container_refused"; readonly detail: string };
 
@@ -722,4 +729,13 @@ export const CONTAINER_PREVIEW_SOCKET_PATH = "/__t3flare/ws/";
 export const CONTAINER_PREVIEW_HEADER = "x-t3flare-preview";
 
 export { describeFailure, failureMessage, startRefusal } from "./startRefusal.ts";
+export {
+  cloneFailureStderr,
+  MOUNT_FILE_LIMIT_MESSAGE,
+  MOUNT_FILE_TOO_LARGE,
+  MOUNT_LIMIT,
+  MOUNT_MAX_FILE_BYTES,
+  mountLimitHit,
+  pastMountLimit,
+} from "./mountLimit.ts";
 export * from "./skillsLock.ts";
