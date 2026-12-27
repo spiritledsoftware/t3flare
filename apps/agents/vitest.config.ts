@@ -39,6 +39,7 @@ export default defineConfig({
                 WORKSPACE: { className: "WorkspaceDO", useSQLite: true },
                 // WorkspaceDO with storage-op spy and fake clock for T3F-20 storage-churn invariants.
                 WORKSPACE_SPY: { className: "StorageSpyWorkspaceDO", useSQLite: true },
+                MOUNT_EFBIG_WORKSPACE: { className: "MountEfbigWorkspaceDO", useSQLite: true },
               },
             },
           }),
