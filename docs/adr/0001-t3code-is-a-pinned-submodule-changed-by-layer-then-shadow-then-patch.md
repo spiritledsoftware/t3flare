@@ -107,3 +107,9 @@ Shadows 7, Patches 11 (unchanged). Three small leaf-module Shadows eliminate per
 Shadows 8, Patches 10 (patch `0007` was retired earlier; `0003` rebased).
 
 - Shadow `apps/server/src/peer/PeerNameLookup.ts` (`apps/environment/src/shadows/peerNameLookup.ts`): stock `PeerLinks` unconditionally invokes `PeerNameLookup.makeWorkerResolver` (spawning a Node child process) and `PeerNameLookup.makeFetch` (`createRequire("undici")`) at layer construction; the Shadow delegates peer requests directly to workerd's native `globalThis.fetch` (see [U45](../upstream-fragility.md#u45-the-cause-stripping-layer-over-t3s-peerlinks-spi-1061)).
+
+## Counts after raising `maxBatchThreads` to 100
+
+Shadows 8 (unchanged), Patches 11.
+
+- Patch `0012-raise-max-batch-threads-to-100.patch`: raises `create_threads`'s batch cap from 20 to 100 in both `OrchestratorMcpService.ts` (`features.maxBatchThreads`) and `packages/contracts/src/orchestratorMcp.ts` (`OrchestratorMcpCreateThreadsInput`'s `Schema.isMaxLength`); see [U125](../upstream-fragility.md#u125-patch-0012-create_threads-batch-limit-raised-to-100). A Layer cannot reach either literal, and Shadows would copy the 4,878-line service and 1,321-line contracts module.
