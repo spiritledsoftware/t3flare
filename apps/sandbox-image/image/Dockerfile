@@ -11,8 +11,8 @@
 ARG COMPUTERD_VERSION=0.11.2
 # On a mise bump, run apps/environment/test/docker/mise.docker.test.ts (the nightly test:docker does): the Global mise
 # config leans on its layering, its token sources and how it reads an empty variable, which move between versions.
-ARG MISE_VERSION=v2026.11.2
-ARG MISE_SHA256=62cad463c1413f05398ca339168a8f655120b6f0b0b8adce3bc6758bafaf0602
+ARG MISE_VERSION=v2026.12.21
+ARG MISE_SHA256=43f7f3f2176f0cbf5ff69345604c86d55d6dacf062a73c5a4805b952afe406c0
 # The CLI agents (step 4a; apps/sandbox-image/src/clis.ts holds the same values, apps/environment/test/cliManifest.test.ts keeps them equal).
 ARG CODEX_VERSION=0.167.2
 ARG CODEX_SHA256=8246e846c550ea21197fcc4067bc270dca895e94ea42ed6a282e6f4e0125b15f
