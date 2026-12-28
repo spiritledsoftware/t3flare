@@ -1,0 +1,26 @@
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -3532,7 +3532,8 @@
+           threadManagement: true,
+           incrementalThreadRead: true,
+           scheduledTasks: true,
+-          maxBatchThreads: 20,
++          // t3flare: raise batch thread creation cap from 20 to 100 for larger multi-agent swarms.
++          maxBatchThreads: 100,
+         },
+       };
+     }),
+diff --git a/packages/contracts/src/orchestratorMcp.ts b/packages/contracts/src/orchestratorMcp.ts
+--- a/packages/contracts/src/orchestratorMcp.ts
++++ b/packages/contracts/src/orchestratorMcp.ts
+@@ -367,7 +367,8 @@
+ export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
+   threads: Schema.Array(OrchestratorMcpCreateThreadRequest).check(
+     Schema.isMinLength(1),
+-    Schema.isMaxLength(20),
++    // t3flare: match OrchestratorMcpService's raised maxBatchThreads (100).
++    Schema.isMaxLength(100),
+   ),
+   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+ });
