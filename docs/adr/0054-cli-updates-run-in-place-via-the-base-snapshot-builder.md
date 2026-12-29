@@ -131,10 +131,14 @@ Based on this evidence, `#387` completes Track 1 with three rules:
    - Removing or downgrading any CLI override (**Reset to image floor**), changing `envKey`/`imageDigest`, or triggering
      an explicit **Rebuild** (`rebuild_base` / Settings **Rebuild**) always runs a clean **Full rebuild** from the
      Workspace image (re-applying all active CLI overrides, Global mise config, and Image setup).
-   - If an incremental build fails at ANY step (snapshot start throw or `monitor()` refusal, `cli-install.sh` non-zero
-     exit, `snapshotContainer()` failure/timeout, or `proofScript` failure/timeout), the Builder destroys the Container
-     and automatically falls back ONCE (`incrementalFallback: true`) to a clean **Full rebuild** from the Workspace
-     image before failing the build.
+   - If an incremental build fails due to an incremental-base issue (snapshot start throw or `monitor()` refusal,
+     `snapshotContainer()` failure/timeout, or `proofScript` failure/timeout), the Builder destroys the Container and
+     automatically falls back ONCE (`incrementalFallback: true`) to a clean **Full rebuild** from the Workspace image
+     before failing the build.
+   - _Refinement (2026-12-29):_ A `cli-install` non-zero exit or timeout fails fast instead of falling back to a full
+     rebuild, because a download, checksum, npm, or version-check error would repeat identically after wasting a full
+     Image setup. CLI download/extraction staging and npm caches also run under disk-backed `/var/tmp` (off `/run`
+     tmpfs) with an `EXIT` trap so staging files are never baked into the Base snapshot.
 3. **Retirement of automatic `cli-bump.yml` dispatch (`cliUpdate.ts`).**
    - Automatic `cli-bump.yml` workflow dispatch is removed from `EnvironmentDO`'s CLI update path: all five CLI agents
      require a **Builder** for in-place CLI updates and refuse cleanly without dispatching CI when no Builder is

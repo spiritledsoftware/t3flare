@@ -563,7 +563,7 @@ export const panelPreview = async (options: PreviewOptions) => {
         phase: "running",
         exitCode: 1,
         message: "CLI override install exited 1",
-        output: `t3flare: installing antigravity ${targetVersion}\ncurl: (28) Operation timed out after 300000 milliseconds\nt3flare: timed out downloading antigravity ${targetVersion} (curl connect-timeout 30s / max-time 300s)\n`,
+        output: `t3flare: installing antigravity ${targetVersion}\ncurl: (22) The requested URL returned error: 503\nt3flare: failed to download antigravity ${targetVersion} (curl exit 22)\n`,
       });
     }
   };

@@ -948,7 +948,7 @@ const decoder = new TextDecoder();
 const spawnCliUpdate = (name: string, args: ReadonlyArray<string>, cwd: string | undefined) =>
   Effect.gen(function* () {
     const abandoned = yield* Effect.abortSignal;
-    const started = yield* Clock.currentTimeMillis;
+    const started = Date.now();
     const stdoutQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
     const stderrQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
     const allQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
@@ -972,7 +972,8 @@ const spawnCliUpdate = (name: string, args: ReadonlyArray<string>, cwd: string |
     const onAbort = () => {
       if (!controller.signal.aborted) controller.abort();
     };
-    abandoned.addEventListener("abort", onAbort, { once: true });
+    if (abandoned.aborted) onAbort();
+    else abandoned.addEventListener("abort", onAbort, { once: true });
 
     const finish = (code: number, route: Route, stdoutText: string, stderrText: string, detail?: string) => {
       if (!open) return;

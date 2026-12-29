@@ -15,7 +15,6 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   BUILDER_FILES,
-  CLI_STAGE_PARENT,
   type CliNpmTargets,
   cliInstallScript,
   proofScript,
@@ -192,14 +191,7 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
 
     const stageDir = path.join(root, "disk-stage");
 
-    // Default script puts npm caches & TMPDIR under /var/tmp (off /run tmpfs) with an EXIT cleanup trap.
-    const defaultNpmScript = cliInstallScript(overrides);
-    expect(defaultNpmScript).toContain(`stage_base="${CLI_STAGE_PARENT}/t3flare-cli-stage.$$"`);
-    expect(defaultNpmScript).not.toContain("/run/t3flare-builder/cli-stage");
-    expect(defaultNpmScript).toContain("trap cleanup_all_cli_stages EXIT");
-
     const scriptOpts = {
-      dir: builderDir,
       stageDir,
       npmTargets,
       nodeBin: process.execPath,

@@ -77,6 +77,8 @@ export interface CliUpdateView {
   readonly updatedAt: number;
   readonly phase?: BaseBuildPhase;
   readonly waitingForBudget?: boolean;
+  /** True when `state === "ready"` but no updater loop is actively committing it (e.g. after caller abort or DO reset). */
+  readonly awaitingCommit?: boolean;
   readonly mode?: "full" | "incremental";
   readonly message?: string;
   readonly exitCode?: number | null;
@@ -97,6 +99,8 @@ export interface InPlaceCliUpdateAnswer {
 
 export interface InPlaceCliUpdater {
   run(cli: UpdatableCli, options?: InPlaceCliUpdateRunOptions): Promise<InPlaceCliUpdateAnswer>;
+  /** True while an in-place CLI update run is actively executing or committing in this DO. */
+  isActive(): boolean;
 }
 
 export interface InPlaceCliUpdaterDeps {
@@ -153,6 +157,7 @@ const parseLastCliUpdate = (raw: unknown): LastCliUpdate | undefined => {
 const fromStagedRecord = (
   staged: NonNullable<BaseBuildRecord["stagedCliUpdate"]>,
   inFlight?: InFlightCliUpdate,
+  active = false,
 ): CliUpdateView => {
   const cli = staged.cli;
   const from = inFlight?.cli === cli ? inFlight.from : null;
@@ -181,7 +186,10 @@ const fromStagedRecord = (
     return {
       ...base,
       state: "ready",
-      message: "Proved in the Base snapshot Builder; committing override…",
+      ...(active ? {} : { awaitingCommit: true }),
+      message: active
+        ? "Proved in the Base snapshot Builder; committing override…"
+        : "Proved in the Base snapshot Builder; press Update again to commit.",
     };
   }
   if (staged.state === "committed") {
@@ -224,12 +232,27 @@ const fromLastRecord = (last: LastCliUpdate): CliUpdateView => ({
  * Unified read of the active or most recent in-place CLI update across `EnvironmentDO` KV (`IN_FLIGHT_CLI_UPDATE_KEY`,
  * `LAST_CLI_UPDATE_KEY`) and the Builder's reported `BaseBuildRecord.stagedCliUpdate`.
  */
-export const readCliUpdateView = (kv: Pick<KvStorage, "get">, baseBuild?: BaseBuildRecord): CliUpdateView | null => {
+export const readCliUpdateView = (
+  kv: Pick<KvStorage, "get">,
+  baseBuild?: BaseBuildRecord,
+  options?: { readonly active?: boolean },
+): CliUpdateView | null => {
+  const active = options?.active === true;
   const inFlight = parseInFlight(kv.get<unknown>(IN_FLIGHT_CLI_UPDATE_KEY));
+  const last = parseLastCliUpdate(kv.get<unknown>(LAST_CLI_UPDATE_KEY));
   const staged = baseBuild?.stagedCliUpdate;
   if (inFlight !== undefined) {
     if (staged !== undefined && staged.updateId === inFlight.id) {
-      return fromStagedRecord(staged, inFlight);
+      if (staged.state === "failed" || staged.state === "committed") {
+        return fromStagedRecord(staged, inFlight, active);
+      }
+      if (last !== undefined && last.id === inFlight.id && last.status === "failed") {
+        return fromLastRecord(last);
+      }
+      return fromStagedRecord(staged, inFlight, active);
+    }
+    if (last !== undefined && last.id === inFlight.id && last.status === "failed") {
+      return fromLastRecord(last);
     }
     return {
       updateId: inFlight.id,
@@ -244,17 +267,16 @@ export const readCliUpdateView = (kv: Pick<KvStorage, "get">, baseBuild?: BaseBu
     };
   }
   if (staged !== undefined && staged.state === "building") {
-    return fromStagedRecord(staged);
+    return fromStagedRecord(staged, undefined, active);
   }
-  const last = parseLastCliUpdate(kv.get<unknown>(LAST_CLI_UPDATE_KEY));
   if (last !== undefined) {
     if (staged !== undefined && staged.updateId !== last.id && staged.at > last.endedAt) {
-      return fromStagedRecord(staged);
+      return fromStagedRecord(staged, undefined, active);
     }
     return fromLastRecord(last);
   }
   if (staged !== undefined) {
-    return fromStagedRecord(staged);
+    return fromStagedRecord(staged, undefined, active);
   }
   return null;
 };
@@ -279,7 +301,9 @@ export const describeCliUpdate = (view: CliUpdateView): string => {
       return `updating ${subject} since ${iso(view.startedAt)} (${step}${mode})`;
     }
     case "ready":
-      return `proved ${subject} at ${iso(view.updatedAt)}; committing override`;
+      return view.awaitingCommit === true
+        ? `proved ${subject} at ${iso(view.updatedAt)}; press Update again to commit`
+        : `proved ${subject} at ${iso(view.updatedAt)}; committing override`;
     case "committed":
       return `updated ${subject} at ${iso(view.updatedAt)}`;
     case "superseded":
@@ -379,6 +403,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
   const deadlineMs = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
   let activeRun: ActiveRun | undefined;
+  let lastRunPromise: Promise<unknown> | undefined;
 
   const waitStep = (ms: number, signal: AbortSignal): Promise<void> => {
     if (signal.aborted) return Promise.resolve();
@@ -711,6 +736,9 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
       }
       if (status.state === "building") {
         if (persisted.cli === cli) {
+          if (parseLastCliUpdate(deps.kv.get<unknown>(LAST_CLI_UPDATE_KEY))?.id === persisted.id) {
+            deps.kv.delete(LAST_CLI_UPDATE_KEY);
+          }
           emitProgress(run, phaseProgressText(label, persisted.target.version, status));
           return pollUntilDone(persisted, run);
         }
@@ -762,6 +790,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
     // 1. Resolve upstream candidate release metadata fail-closed.
     emitProgress(run, `Resolving latest ${label} release…`);
     const resolved = await resolveRelease(cli);
+    if (run.abortController.signal.aborted) return canceledAnswer(cli);
     if (!resolved.ok) {
       const runningVersion = deps.cliOverrides.effectiveVersion(cli);
       const id = newId();
@@ -905,10 +934,14 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
   };
 
   return {
+    isActive: () => activeRun !== undefined && !activeRun.abortController.signal.aborted,
     run: (cli, options) => {
       const signal = options?.signal;
       if (signal?.aborted === true) {
         return Promise.resolve(canceledAnswer(cli));
+      }
+      if (activeRun !== undefined && activeRun.abortController.signal.aborted) {
+        activeRun = undefined;
       }
       // Check in-memory active run synchronously before any `await` so concurrent presses have zero race window.
       if (activeRun !== undefined && activeRun.cli !== cli) {
@@ -924,6 +957,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
         const abortController = new AbortController();
         const listeners = new Set<(line: string) => void>();
         const callers = new Set<symbol>();
+        const waitForPrevious = lastRunPromise;
         const created: ActiveRun = {
           cli,
           promise: undefined as unknown as Promise<InPlaceCliUpdateAnswer>,
@@ -932,17 +966,49 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
           abortController,
           lastProgress: undefined,
         };
-        const promise = execute(cli, created).finally(() => {
+        const runExecution =
+          waitForPrevious === undefined
+            ? execute(cli, created)
+            : (async (): Promise<InPlaceCliUpdateAnswer> => {
+                await new Promise<void>((resolve) => {
+                  if (abortController.signal.aborted) {
+                    resolve();
+                    return;
+                  }
+                  const onAbort = () => resolve();
+                  abortController.signal.addEventListener("abort", onAbort, { once: true });
+                  void waitForPrevious.finally(() => {
+                    abortController.signal.removeEventListener("abort", onAbort);
+                    resolve();
+                  });
+                });
+                if (abortController.signal.aborted) return canceledAnswer(cli);
+                return execute(cli, created);
+              })();
+        const promise = runExecution.finally(() => {
           releaseHold?.();
           if (activeRun === created) activeRun = undefined;
+          if (lastRunPromise === promise) lastRunPromise = undefined;
         });
         (created as { promise: Promise<InPlaceCliUpdateAnswer> }).promise = promise;
+        lastRunPromise = promise;
         activeRun = created;
         run = created;
       }
 
       const callerId = Symbol("cli-update-caller");
       const listener = options?.onProgress;
+      const detach = () => {
+        run.callers.delete(callerId);
+        if (listener !== undefined) run.listeners.delete(listener);
+      };
+      const abortRunIfOrphaned = () => {
+        if (run.callers.size === 0) {
+          run.abortController.abort();
+          if (activeRun === run) activeRun = undefined;
+        }
+      };
+
       run.callers.add(callerId);
       if (listener !== undefined) {
         run.listeners.add(listener);
@@ -954,13 +1020,14 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
           }
         }
       }
-      const detach = () => {
-        run.callers.delete(callerId);
-        if (listener !== undefined) run.listeners.delete(listener);
-      };
 
       if (signal === undefined) {
         return run.promise.finally(detach);
+      }
+      if (signal.aborted) {
+        detach();
+        abortRunIfOrphaned();
+        return Promise.resolve(canceledAnswer(cli));
       }
 
       return new Promise<InPlaceCliUpdateAnswer>((resolve, reject) => {
@@ -969,7 +1036,7 @@ export const inPlaceCliUpdater = (deps: InPlaceCliUpdaterDeps): InPlaceCliUpdate
           if (settled) return;
           settled = true;
           detach();
-          if (run.callers.size === 0) run.abortController.abort();
+          abortRunIfOrphaned();
           resolve(canceledAnswer(cli));
         };
         signal.addEventListener("abort", onAbort, { once: true });

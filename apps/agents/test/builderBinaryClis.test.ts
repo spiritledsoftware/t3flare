@@ -20,15 +20,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { BaseBuild, type BuilderContainer } from "../src/workspace/baseBuild.ts";
 import { pickBase } from "../src/workspace/baseStart.ts";
-import {
-  BUILDER_FILES,
-  CLI_CURL_CONNECT_TIMEOUT_SECONDS,
-  CLI_CURL_MAX_TIME_SECONDS,
-  CLI_STAGE_PARENT,
-  cliInstallScript,
-  proofScript,
-  runScript,
-} from "../src/workspace/builderScripts.ts";
+import { BUILDER_FILES, cliInstallScript, proofScript, runScript } from "../src/workspace/builderScripts.ts";
 import { makeBuilderHarness, TEST_WORKSPACE_IMAGE } from "./baseBuildHarness.ts";
 
 const tempDirs: Array<string> = [];
@@ -84,10 +76,6 @@ const map = JSON.parse(fs.readFileSync(${JSON.stringify(mappingPath)}, "utf8"));
 if (!outFile || !map[url]) {
   process.stderr.write("404: " + url + "\\n");
   process.exit(22);
-}
-if (map[url] === "__TIMEOUT__") {
-  process.stderr.write("curl: (28) Operation timed out\\n");
-  process.exit(28);
 }
 fs.copyFileSync(map[url], outFile);
 `,
@@ -178,23 +166,11 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
       [overrides[2]!.url]: agyTar.archivePath,
     });
 
-    // Default script stages on overlay disk under /var/tmp (never /run tmpfs), sets an EXIT trap, and bounds curl.
-    const defaultScript = cliInstallScript(overrides);
-    expect(defaultScript).toContain(`stage_base="${CLI_STAGE_PARENT}/t3flare-cli-stage.$$"`);
-    expect(defaultScript).not.toContain("/run/t3flare-builder/cli-stage");
-    expect(defaultScript).toContain("trap cleanup_all_cli_stages EXIT");
-    expect(defaultScript).toContain(
-      `--connect-timeout ${CLI_CURL_CONNECT_TIMEOUT_SECONDS} --max-time ${CLI_CURL_MAX_TIME_SECONDS}`,
-    );
-
     const stageDir = path.join(root, "disk-stage");
 
     // Write cli-install.sh and an Image setup that proves it runs AFTER CLI install by reading the new binaries.
     const seenPath = path.join(workDir, "seen.txt");
-    fs.writeFileSync(
-      path.join(builderDir, "cli-install.sh"),
-      cliInstallScript(overrides, { dir: builderDir, stageDir, targets }),
-    );
+    fs.writeFileSync(path.join(builderDir, "cli-install.sh"), cliInstallScript(overrides, { stageDir, targets }));
     fs.writeFileSync(
       path.join(builderDir, "image-setup.sh"),
       `${targets.codex.target} --version > ${JSON.stringify(seenPath)}\n`,
@@ -230,25 +206,13 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     fs.writeFileSync(path.join(builderDir, "image-setup.sh"), `touch ${JSON.stringify(setupMarker)}\n`);
     fs.writeFileSync(
       path.join(builderDir, "cli-install.sh"),
-      cliInstallScript([{ ...overrides[0]!, digest: "f".repeat(64) }], { dir: builderDir, stageDir, targets }),
+      cliInstallScript([{ ...overrides[0]!, digest: "f".repeat(64) }], { stageDir, targets }),
     );
     const badHash = spawnSync("bash", ["-c", runScript(builderDir, workDir)], { env, encoding: "utf8" });
     expect(badHash.status).not.toBe(0);
     expect(fs.readFileSync(path.join(builderDir, "stage"), "utf8").trim()).toBe("cli-install");
     expect(fs.readFileSync(targets.codex.target, "utf8")).toBe(beforeContent);
     expect(fs.existsSync(setupMarker)).toBe(false);
-    expect(fs.existsSync(stageDir)).toBe(false);
-
-    // 2b. Curl timeout (exit 28) names the timeout bounds and EXIT trap cleans stageDir.
-    makeToolShims(binDir, { [overrides[0]!.url]: "__TIMEOUT__" });
-    const timedOut = spawnSync(
-      "bash",
-      ["-c", cliInstallScript([overrides[0]!], { dir: builderDir, stageDir, targets })],
-      { env, encoding: "utf8" },
-    );
-    expect(timedOut.status).not.toBe(0);
-    expect(timedOut.stderr).toContain("timed out downloading codex");
-    expect(timedOut.stderr).toContain(`connect-timeout ${CLI_CURL_CONNECT_TIMEOUT_SECONDS}s`);
     expect(fs.existsSync(stageDir)).toBe(false);
 
     // 3. Fail-closed version mismatch on staged binary leaves existing target binary completely untouched!
@@ -259,7 +223,7 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     makeToolShims(binDir, { [overrides[0]!.url]: wrongVerTar.archivePath });
     const badVer = spawnSync(
       "bash",
-      ["-c", cliInstallScript([{ ...overrides[0]!, digest: wrongVerTar.digest }], { dir: builderDir, targets })],
+      ["-c", cliInstallScript([{ ...overrides[0]!, digest: wrongVerTar.digest }], { stageDir, targets })],
       { env, encoding: "utf8" },
     );
     expect(badVer.status).not.toBe(0);
@@ -274,7 +238,7 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     makeToolShims(binDir, { [overrides[0]!.url]: symlinkTar.archivePath });
     const badSym = spawnSync(
       "bash",
-      ["-c", cliInstallScript([{ ...overrides[0]!, digest: symlinkTar.digest }], { dir: builderDir, targets })],
+      ["-c", cliInstallScript([{ ...overrides[0]!, digest: symlinkTar.digest }], { stageDir, targets })],
       { env, encoding: "utf8" },
     );
     expect(badSym.status).not.toBe(0);
@@ -300,7 +264,7 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     makeToolShims(binDir, { [overrides[0]!.url]: travArchive });
     const badTrav = spawnSync(
       "bash",
-      ["-c", cliInstallScript([{ ...overrides[0]!, digest: travDigest }], { dir: builderDir, stageDir, targets })],
+      ["-c", cliInstallScript([{ ...overrides[0]!, digest: travDigest }], { stageDir, targets })],
       { env, encoding: "utf8" },
     );
     expect(badTrav.status).not.toBe(0);

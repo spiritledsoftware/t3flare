@@ -872,19 +872,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
    */
   async #readStagedCliUpdate(): Promise<CliUpdateView | null> {
     const store = harnessStore(this.ctx.storage.kv);
-    const initial = readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild());
-    if (
-      this.env.WORKSPACES !== undefined &&
-      (initial?.state === "building" ||
-        initial?.state === "ready" ||
-        store.lastBaseBuild()?.stagedCliUpdate?.state === "building")
-    ) {
+    const active = this.#inPlaceCliUpdates?.isActive() === true;
+    const initial = readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild(), { active });
+    const needsRefresh = initial?.state === "building" || (initial?.state === "ready" && active);
+    if (this.env.WORKSPACES !== undefined && needsRefresh) {
       try {
         store.noteBaseBuild(await this.#builder("base").builderRecord());
       } catch {
         // Keep last stored state when the Builder cannot be reached transiently.
       }
-      return readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild());
+      return readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild(), { active });
     }
     return initial;
   }
@@ -1201,15 +1198,14 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
           store,
           skills,
           cliOverrides: this.#cliOverridesStore(),
-          stagedCliUpdate: readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild()),
+          stagedCliUpdate: readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild(), {
+            active: this.#inPlaceCliUpdates?.isActive() === true,
+          }),
         }),
       // The Base snapshot (SPI-1332): `get_status` reads its record, `rebuild_base` asks the Builder.
       baseBuild: () => store.lastBaseBuild(),
       // Read-only CLI floor vs. active CLI override visibility (ADR-0054, #384).
-      cliOverrides: () => ({
-        ...this.#cliOverridesStore().view(),
-        stagedCliUpdate: readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild()),
-      }),
+      cliOverrides: () => this.#cliOverridesStore().view(),
       stagedCliUpdate: () => this.#readStagedCliUpdate(),
       // A Test base build (SPI-1334): `test_base_build` asks the test Builder, `get_status` reads its last result.
       // Read again from the test Builder while it says building: its reports are not awaited (`refreshedTestRecord`).

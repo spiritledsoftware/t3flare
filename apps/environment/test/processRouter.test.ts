@@ -3,6 +3,8 @@
 import { describe, expect, it } from "vitest";
 
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 
@@ -157,6 +159,7 @@ describe("streaming CLI update spawns and kill cancellation", () => {
     const gate = new Promise<void>((resolve) => void (release = resolve));
 
     const fakeUpdater: InPlaceCliUpdater = {
+      isActive: () => false,
       run: async (_cli, options) => {
         options?.onProgress?.("Builder (Codex 0.180.0): installing CLI override…");
         await new Promise<void>((resolve) => {
@@ -210,5 +213,39 @@ describe("streaming CLI update spawns and kill cancellation", () => {
     expect(aborted).toBe(true);
     expect(streamed.exitCode).toBe(130);
     expect(streamed.runningAtEnd).toBe(false);
+  });
+
+  it("propagates a pre-aborted Effect.abortSignal immediately to runCliUpdate", async () => {
+    const token = cliUpdateToken();
+    let seenAbortedAtCall: boolean | undefined;
+    const fakeUpdater: InPlaceCliUpdater = {
+      isActive: () => false,
+      run: async (_cli, options) => {
+        seenAbortedAtCall = options?.signal?.aborted;
+        return options?.signal?.aborted
+          ? { exitCode: 130, stdout: "", stderr: "canceled\n" }
+          : { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    };
+    bindEnvironmentServices({
+      github: () => ({ live: () => [] }),
+      inPlaceCliUpdates: fakeUpdater,
+    } as unknown as EnvironmentServices);
+
+    const exitCode = await Effect.runPromise(
+      Effect.gen(function* () {
+        const closedScope = yield* Scope.make();
+        yield* Scope.close(closedScope, Exit.void);
+        const handle = yield* spawn(
+          ChildProcess.make(CLI_UPDATE_COMMAND, ["codex"], {
+            env: { [CLI_UPDATE_TOKEN_ENV]: token },
+          }) as ChildProcess.Command,
+        ).pipe(Scope.provide(closedScope));
+        return yield* handle.exitCode;
+      }),
+    );
+
+    expect(seenAbortedAtCall).toBe(true);
+    expect(exitCode).toBe(130);
   });
 });

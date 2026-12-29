@@ -2,9 +2,9 @@
 // agents Worker imports it, and the docker test runs it on the real image.
 //
 // The Image setup runs detached (`setsid`), writing its output to a log and its exit code to a file the Builder's alarm
-// polls, so a deploy that resets the Builder's object loses nothing. Everything the Builder writes is under `/run`, a
-// tmpfs the snapshot does not capture: the Base snapshot holds what the Global mise lay-down and the Image setup wrote,
-// and nothing of the Builder's.
+// polls, so a deploy that resets the Builder's object loses nothing. Builder control files and logs live under `/run`
+// (a tmpfs the snapshot does not capture); CLI override downloads, extraction staging, and npm caches use a disk-backed
+// `/var/tmp` directory cleaned by an `EXIT` trap so no staging files are ever baked into the Base snapshot.
 import {
   type BinaryUpdateCli,
   type BuilderCliOverride,
@@ -24,11 +24,6 @@ export const BUILDER_DIR = "/run/t3flare-builder";
  * on EXIT and after each CLI so no staging files are baked into the Base snapshot.
  */
 export const CLI_STAGE_PARENT = "/var/tmp";
-
-/** Generous per-request connect timeout for CLI tarball downloads (guards against silent TCP hangs). */
-export const CLI_CURL_CONNECT_TIMEOUT_SECONDS = 30;
-/** Generous overall transfer timeout for a single ~130 MiB CLI tarball download (guards against stalled streams). */
-export const CLI_CURL_MAX_TIME_SECONDS = 300;
 
 /** Fixed install paths and archive member names for binary CLI agents in the Workspace image (Dockerfile). */
 export const CLI_BINARY_TARGETS: Readonly<
@@ -228,7 +223,6 @@ verify_npm_claude() {
 export const cliInstallScript = (
   overrides: ReadonlyArray<BuilderCliOverride>,
   options: {
-    readonly dir?: string;
     readonly stageDir?: string;
     readonly targets?: Readonly<Record<BinaryUpdateCli, { readonly target: string; readonly extractedName: string }>>;
     readonly npmTargets?: CliNpmTargets;
@@ -252,8 +246,8 @@ export const cliInstallScript = (
     `stage_base=${stageBaseExpr}`,
     `cli_cleanup_paths=("$stage_base")`,
     `cleanup_all_cli_stages() {
-  rm -rf "\${cli_cleanup_paths[@]}"
-  if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm; fi
+  rm -rf "\${cli_cleanup_paths[@]}" || true
+  if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm || true; fi
 }`,
     `trap 'exit 130' INT`,
     `trap 'exit 143' TERM`,
@@ -299,14 +293,10 @@ install_binary_cli() {
   mkdir -p "$extract_dir" "$target_dir"
   echo "t3flare: installing \${cli} \${version}"
   local curl_rc=0
-  curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout ${CLI_CURL_CONNECT_TIMEOUT_SECONDS} --max-time ${CLI_CURL_MAX_TIME_SECONDS} -o "$archive" "$url" || curl_rc=$?
+  curl -fsSL --proto '=https' --proto-redir '=https' -o "$archive" "$url" || curl_rc=$?
   if [ "$curl_rc" -ne 0 ]; then
     cleanup_cli_stage
-    if [ "$curl_rc" -eq 28 ]; then
-      echo "t3flare: timed out downloading \${cli} \${version} from \${url} (curl connect-timeout ${CLI_CURL_CONNECT_TIMEOUT_SECONDS}s / max-time ${CLI_CURL_MAX_TIME_SECONDS}s)" >&2
-    else
-      echo "t3flare: failed to download \${cli} \${version} from \${url} (curl exit \${curl_rc})" >&2
-    fi
+    echo "t3flare: failed to download \${cli} \${version} from \${url} (curl exit \${curl_rc})" >&2
     return 1
   fi
   if [ "$algo" = "sha512" ]; then

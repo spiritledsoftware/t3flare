@@ -1373,6 +1373,9 @@ const baseBuildBlock = (record: BaseBuildRecord | undefined, canRebuild: boolean
   return `<div class="group" data-base-build><div class="row"><div><div class="row-title"><h3>Base snapshot</h3>${basePill(record)}</div><p class="desc" data-base-status>${line}</p>${edit}${hint}<p class="desc" data-base-result role="status" aria-live="polite"></p></div>${button}</div>${shown}</div>`;
 };
 
+const isCliUpdateActive = (staged: CliUpdateView | null): boolean =>
+  staged !== null && (staged.state === "building" || (staged.state === "ready" && staged.awaitingCommit !== true));
+
 const cliUpdatePill = (
   staged: CliUpdateView | null,
 ): { readonly label: string; readonly tone: "" | "ok" | "warn" | "err" } => {
@@ -1381,7 +1384,9 @@ const cliUpdatePill = (
     case "building":
       return { label: "Updating", tone: "warn" };
     case "ready":
-      return { label: "Committing", tone: "warn" };
+      return staged.awaitingCommit === true
+        ? { label: "Ready to commit", tone: "warn" }
+        : { label: "Committing", tone: "warn" };
     case "committed":
       return { label: "Updated", tone: "ok" };
     case "superseded":
@@ -1421,7 +1426,7 @@ const cliOverridesBlock = (view: CliOverridesView | undefined): string => {
       return `<tr data-cli-row="${escapeHtml(entry.cli)}"><td data-label="CLI"><div><strong>${escapeHtml(entry.label)}</strong><span class="src"><code>${escapeHtml(entry.cli)}</code></span></div></td><td data-label="Image floor"><div><code>${escapeHtml(entry.floor)}</code>${floorDetail}</div></td><td data-label="Active override"><div>${overrideCell}</div></td><td data-label="Effective"><div><code>${escapeHtml(entry.effective)}</code></div></td><td class="actions" data-label="Actions"><div><button type="button" class="btn btn-sm" data-cli-override-reset="${escapeHtml(entry.cli)}"${entry.override === null ? " disabled" : ""}>Reset to image floor</button></div></td></tr>`;
     })
     .join("");
-  return `<div class="group" data-cli-overrides data-cli-update-state="${escapeHtml(staged?.state ?? "idle")}"><div class="row"><div><div class="row-title"><h3>CLI agents</h3>${pill}</div><p class="desc">Each CLI agent runs the newer of the Workspace image's baked-in floor and any active CLI override. Deploying a newer Workspace image automatically supersedes overrides at or below its floor.</p><p class="desc" data-cli-overrides-result role="status" aria-live="polite"></p></div><div class="row-control"><button type="button" class="btn btn-sm" data-cli-overrides-reset-all${view.activeCount === 0 ? " disabled" : ""}>Reset all to image floor</button></div></div>${updateBlock}<div class="table-wrap"><table class="stacked cli-overrides"><thead><tr><th scope="col">CLI</th><th scope="col">Image floor</th><th scope="col">Active override</th><th scope="col">Effective</th><th scope="col"><span class="sr">Actions</span></th></tr></thead><tbody data-cli-overrides-rows>${rows}</tbody></table></div></div>`;
+  return `<div class="group" data-cli-overrides data-cli-update-state="${escapeHtml(staged?.state ?? "idle")}"${isCliUpdateActive(staged) ? ' data-cli-update-active="true"' : ""}><div class="row"><div><div class="row-title"><h3>CLI agents</h3>${pill}</div><p class="desc">Each CLI agent runs the newer of the Workspace image's baked-in floor and any active CLI override. Deploying a newer Workspace image automatically supersedes overrides at or below its floor.</p><p class="desc" data-cli-overrides-result role="status" aria-live="polite"></p></div><div class="row-control"><button type="button" class="btn btn-sm" data-cli-overrides-reset-all${view.activeCount === 0 ? " disabled" : ""}>Reset all to image floor</button></div></div>${updateBlock}<div class="table-wrap"><table class="stacked cli-overrides"><thead><tr><th scope="col">CLI</th><th scope="col">Image floor</th><th scope="col">Active override</th><th scope="col">Effective</th><th scope="col"><span class="sr">Actions</span></th></tr></thead><tbody data-cli-overrides-rows>${rows}</tbody></table></div></div>`;
 };
 
 const statusSection = (

@@ -1820,9 +1820,7 @@ const runRead = async (
         cliOverrides:
           cliOverrides === undefined
             ? null
-            : cliOverrides.stagedCliUpdate !== undefined
-              ? cliOverrides
-              : { ...cliOverrides, stagedCliUpdate },
+            : { ...cliOverrides, stagedCliUpdate: stagedCliUpdate ?? cliOverrides.stagedCliUpdate ?? null },
         // Active or most recent staged in-place CLI update (live Builder phase or persisted outcome/failure).
         stagedCliUpdate,
         access: { enabled: access !== "off", writes: access === "on" },

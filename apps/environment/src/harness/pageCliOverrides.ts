@@ -27,9 +27,11 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
     const dt = new Date(ms);
     return Number.isNaN(dt.getTime()) ? "" : cliWhen.format(dt);
   };
-  const pillSpec = (state) => {
+  const isActiveUpdate = (u) => Boolean(u && (u.state === "building" || (u.state === "ready" && u.awaitingCommit !== true)));
+  const pillSpec = (u) => {
+    const state = u ? u.state : "";
     if (state === "building") return { label: "Updating", tone: "warn" };
-    if (state === "ready") return { label: "Committing", tone: "warn" };
+    if (state === "ready") return u.awaitingCommit === true ? { label: "Ready to commit", tone: "warn" } : { label: "Committing", tone: "warn" };
     if (state === "committed") return { label: "Updated", tone: "ok" };
     if (state === "superseded") return { label: "Up to date", tone: "ok" };
     if (state === "failed") return { label: "Update failed", tone: "err" };
@@ -42,7 +44,11 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
       const mode = u.mode ? ", " + u.mode : "";
       return "updating " + subject + " since " + fmtTime(u.startedAt) + " (" + step + mode + ")";
     }
-    if (u.state === "ready") return "proved " + subject + " at " + fmtTime(u.updatedAt) + "; committing override";
+    if (u.state === "ready") {
+      return u.awaitingCommit === true
+        ? "proved " + subject + " at " + fmtTime(u.updatedAt) + "; press Update again to commit"
+        : "proved " + subject + " at " + fmtTime(u.updatedAt) + "; committing override";
+    }
     if (u.state === "committed") return "updated " + subject + " at " + fmtTime(u.updatedAt);
     if (u.state === "superseded") return subject + " already at or above the deployed Workspace image floor (" + fmtTime(u.updatedAt) + ")";
     const phase = u.phase ? " during " + u.phase : "";
@@ -111,31 +117,36 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
   };
 
   const applyUpdateStatus = (staged) => {
-    const prevState = card.dataset.cliUpdateState || "idle";
     const nextState = staged && typeof staged.state === "string" ? staged.state : "idle";
-    const wasActive = prevState === "building" || prevState === "ready";
-    const isActive = nextState === "building" || nextState === "ready";
+    const wasActive = card.dataset.cliUpdateActive === "true";
+    const isActive = isActiveUpdate(staged);
+    const output = staged && typeof staged.output === "string" ? staged.output : "";
     card.dataset.cliUpdateState = nextState;
+    if (isActive) card.dataset.cliUpdateActive = "true";
+    else delete card.dataset.cliUpdateActive;
     if (wasActive && !isActive && result) {
       result.textContent =
         nextState === "committed"
           ? "CLI update completed."
           : nextState === "failed"
-            ? "CLI update failed; output is below."
+            ? output !== ""
+              ? "CLI update failed; output is below."
+              : "CLI update failed."
             : nextState === "superseded"
               ? "CLI is already at or above the deployed Workspace image floor."
-              : "";
+              : nextState === "ready"
+                ? "CLI update was proved in the Builder; press Update again to commit it."
+                : "";
     }
     if (updateBlock) {
       updateBlock.hidden = staged === null || staged === undefined;
       if (staged !== null && staged !== undefined) {
-        const spec = pillSpec(nextState);
+        const spec = pillSpec(staged);
         if (updatePill) {
           updatePill.className = "pill" + (spec.tone === "" ? "" : " pill-" + spec.tone);
           updatePill.textContent = spec.label;
         }
         if (updateLine) updateLine.textContent = describeUpdate(staged);
-        const output = typeof staged.output === "string" ? staged.output : "";
         if (updateOutput) {
           updateOutput.hidden = output === "";
           updateOutput.open = nextState === "failed" && output !== "";
@@ -202,7 +213,7 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
       void followUpdate();
     });
   }
-  if (card.dataset.cliUpdateState === "building" || card.dataset.cliUpdateState === "ready") {
+  if (card.dataset.cliUpdateActive === "true") {
     polling = setTimeout(followUpdate, ${CLI_UPDATE_POLL_MS});
   }
 
