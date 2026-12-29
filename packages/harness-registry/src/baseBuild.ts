@@ -3,8 +3,8 @@
 // DO on every change, and what the Settings page's Status and the Settings server's `get_status` show. Imported by both
 // Workers: the Builder writes it, the Environment DO keeps the last one it was sent and reads it back through
 // `baseBuildRecord`, which drops a malformed one (another Worker's version).
-import { type BuilderCliOverride, builderCliOverride } from "./cliOverrides.ts";
-import { MAX_SETUP_OUTPUT_KIB } from "./environment.ts";
+import { BINARY_UPDATE_CLIS, type BuilderCliOverride, builderCliOverride, NPM_UPDATE_CLIS } from "./cliOverrides.ts";
+import { MAX_SETUP_OUTPUT_KIB, SETUP_OUTPUT_KIB } from "./environment.ts";
 import { DO_VALUE_BYTES } from "./storedValue.ts";
 import { MAX_VARIABLES_BYTES } from "./variables.ts";
 
@@ -17,6 +17,25 @@ export interface StagedCliBuildStatus {
   readonly snapshot?: BaseSnapshot;
   readonly failure?: BaseBuildFailure;
   readonly key?: string;
+}
+
+/** State of the active or most recent staged in-place CLI update reported on `BaseBuildRecord`. */
+export type StagedCliUpdateState = "building" | "ready" | "committed" | "failed";
+
+/** Live or last staged in-place CLI update summary carried on `BaseBuildRecord` without mutating committed state. */
+export interface StagedCliUpdateRecord {
+  readonly updateId: string;
+  readonly cli: BuilderCliOverride["cli"];
+  readonly version: string;
+  readonly state: StagedCliUpdateState;
+  readonly phase?: BaseBuildPhase;
+  readonly since: number;
+  readonly reason?: string;
+  readonly waitingForBudget?: boolean;
+  readonly mode?: "full" | "incremental";
+  readonly failure?: BaseBuildFailure;
+  readonly tookMs?: number;
+  readonly at: number;
 }
 
 /**
@@ -109,6 +128,8 @@ export interface BaseBuildRecord {
   readonly failure?: BaseBuildFailure;
   /** The last good Base snapshot, for whatever key; one older than 29 days is gone and not shown. */
   readonly good: BaseSnapshot | null;
+  /** Active or most recent staged in-place CLI update in the Builder (kept apart from committed `state` and `good`). */
+  readonly stagedCliUpdate?: StagedCliUpdateRecord;
   /** When the record was made. */
   readonly at: number;
 }
@@ -128,6 +149,13 @@ const MAX_OUTPUT = MAX_SETUP_OUTPUT_KIB * 1024;
 export const BASE_BUILD_TEXT_CHARACTERS = Math.floor(
   (DO_VALUE_BYTES - 2 * MAX_OUTPUT - 2 * MAX_VARIABLES_BYTES - 16 * 1024) / 3 / 2,
 );
+
+/** Generous text bound for `stagedCliUpdate` strings on `BaseBuildRecord` (guards one DO KV value alongside committed state). */
+export const STAGED_CLI_UPDATE_TEXT_CHARACTERS = Math.min(4096, BASE_BUILD_TEXT_CHARACTERS);
+/** Maximum failure output bytes carried on `BaseBuildRecord.stagedCliUpdate` (`SETUP_OUTPUT_KIB`). */
+export const STAGED_CLI_UPDATE_OUTPUT_BYTES = SETUP_OUTPUT_KIB * 1024;
+
+const STAGED_CLI_UPDATE_CLIS: ReadonlySet<string> = new Set([...BINARY_UPDATE_CLIS, ...NPM_UPDATE_CLIS]);
 
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -164,6 +192,30 @@ const isFailure = (value: unknown): value is BaseBuildFailure =>
   isText(value.message, BASE_BUILD_TEXT_CHARACTERS) &&
   isText(value.output, MAX_OUTPUT);
 
+const isStagedCliFailure = (value: unknown): value is BaseBuildFailure =>
+  isObject(value) &&
+  isTime(value.at) &&
+  (BASE_BUILD_PHASES as ReadonlyArray<unknown>).includes(value.phase) &&
+  (value.exitCode === null || (typeof value.exitCode === "number" && Number.isInteger(value.exitCode))) &&
+  isText(value.message, STAGED_CLI_UPDATE_TEXT_CHARACTERS) &&
+  isText(value.output, STAGED_CLI_UPDATE_OUTPUT_BYTES);
+
+const isStagedCliUpdate = (value: unknown): value is StagedCliUpdateRecord =>
+  isObject(value) &&
+  isText(value.updateId, 128) &&
+  typeof value.cli === "string" &&
+  STAGED_CLI_UPDATE_CLIS.has(value.cli) &&
+  isText(value.version, 128) &&
+  ["building", "ready", "committed", "failed"].includes(value.state as string) &&
+  (value.phase === undefined || (BASE_BUILD_PHASES as ReadonlyArray<unknown>).includes(value.phase)) &&
+  isTime(value.since) &&
+  (value.reason === undefined || isText(value.reason, STAGED_CLI_UPDATE_TEXT_CHARACTERS)) &&
+  (value.waitingForBudget === undefined || typeof value.waitingForBudget === "boolean") &&
+  (value.mode === undefined || value.mode === "full" || value.mode === "incremental") &&
+  (value.failure === undefined || isStagedCliFailure(value.failure)) &&
+  (value.tookMs === undefined || isTime(value.tookMs)) &&
+  isTime(value.at);
+
 /** `value` as a record, or undefined when it is not one. */
 export const baseBuildRecord = (value: unknown): BaseBuildRecord | undefined => {
   if (!isObject(value)) return undefined;
@@ -182,6 +234,7 @@ export const baseBuildRecord = (value: unknown): BaseBuildRecord | undefined => 
     (value.waitingForBudget === undefined || typeof value.waitingForBudget === "boolean") &&
     (value.failure === undefined || isFailure(value.failure)) &&
     (value.good === null || isSnapshot(value.good)) &&
+    (value.stagedCliUpdate === undefined || isStagedCliUpdate(value.stagedCliUpdate)) &&
     isTime(value.at);
   // SAFETY: every field was checked above.
   return ok ? (value as unknown as BaseBuildRecord) : undefined;
@@ -241,6 +294,27 @@ export const describeBaseBuild = (record: BaseBuildRecord): string => {
         ? what
         : `${what}; the last good one (built ${iso(record.good.builtAt)}) is for older settings`;
     }
+  }
+};
+
+/** One-line summary of a Builder `StagedCliUpdateRecord`. */
+export const describeStagedCliUpdate = (staged: StagedCliUpdateRecord): string => {
+  const target = `${staged.cli} ${staged.version}`;
+  switch (staged.state) {
+    case "building": {
+      const step =
+        staged.waitingForBudget === true ? "waiting for room under the Container budget" : (staged.phase ?? "starting");
+      const mode = staged.mode === undefined ? "" : `, ${staged.mode}`;
+      return `updating ${target} since ${iso(staged.since)} (${step}${mode})`;
+    }
+    case "ready":
+      return `proved ${target} at ${iso(staged.at)}${staged.tookMs === undefined ? "" : `, took ${buildDurationText(staged.tookMs)}`}`;
+    case "committed":
+      return `updated ${target} at ${iso(staged.at)}${staged.tookMs === undefined ? "" : `, took ${buildDurationText(staged.tookMs)}`}`;
+    case "failed":
+      return staged.failure === undefined
+        ? `${target} update failed at ${iso(staged.at)}`
+        : `${target} update ${failureText(staged.failure)}`;
   }
 };
 

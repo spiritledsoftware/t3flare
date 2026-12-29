@@ -3,6 +3,8 @@
 import { describe, expect, it } from "vitest";
 
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 
@@ -12,6 +14,8 @@ import { T3FLARE_FATAL } from "../src/agents/gitRoutes.ts";
 import type { MintRequest } from "../src/agents/github.ts";
 import { spawn, workspaceGitHubToken } from "../src/agents/processRouter.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
+import { CLI_UPDATE_COMMAND, CLI_UPDATE_TOKEN_ENV, cliUpdateToken } from "../src/updates/cliUpdate.ts";
+import type { InPlaceCliUpdater } from "../src/updates/inPlaceCliUpdate.ts";
 
 const workspace = (owner: string, name: string): WorkspaceRecord =>
   ({
@@ -144,5 +148,104 @@ describe("the router's refusals and clone stderr masking", () => {
     const answer = await run("git", ["clone", "https://github.com/ian-pascoe/repo.git", "repo"], "/w");
     expect(answer.exitCode).toBe(128);
     expect(answer.stderr).toBe(` ${T3FLARE_FATAL}from a hook ***\nfatal: denied\n`);
+  });
+});
+
+describe("streaming CLI update spawns and kill cancellation", () => {
+  it("streams progress chunks on stdout before exit, reports isRunning, and cancels via kill()", async () => {
+    const token = cliUpdateToken();
+    let aborted = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => void (release = resolve));
+
+    const fakeUpdater: InPlaceCliUpdater = {
+      isActive: () => false,
+      run: async (_cli, options) => {
+        options?.onProgress?.("Builder (Codex 0.180.0): installing CLI override…");
+        await new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) {
+            aborted = true;
+            resolve();
+            return;
+          }
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+          void gate.then(resolve);
+        });
+        if (aborted) return { exitCode: 130, stdout: "", stderr: "canceled\n" };
+        return { exitCode: 0, stdout: "Updated Codex.\n", stderr: "" };
+      },
+    };
+    bindEnvironmentServices({
+      github: () => ({ live: () => [] }),
+      inPlaceCliUpdates: fakeUpdater,
+    } as unknown as EnvironmentServices);
+
+    const streamed = await Effect.runPromise(
+      Effect.gen(function* () {
+        const handle = yield* spawn(
+          ChildProcess.make(CLI_UPDATE_COMMAND, ["codex"], {
+            env: { [CLI_UPDATE_TOKEN_ENV]: token },
+          }) as ChildProcess.Command,
+        );
+        const runningAtStart = yield* handle.isRunning;
+        const firstChunk = yield* Stream.runHead(handle.stdout.pipe(Stream.take(1)));
+        yield* handle.kill();
+        const exitCode = yield* handle.exitCode;
+        const runningAtEnd = yield* handle.isRunning;
+        return {
+          runningAtStart,
+          runningAtEnd,
+          firstText: firstChunk._tag === "Some" ? new TextDecoder().decode(firstChunk.value) : "",
+          exitCode,
+        };
+      }).pipe(Effect.scoped),
+    );
+    release();
+    expect(streamed.runningAtStart).toBe(true);
+    expect(streamed.firstText).toBe("Builder (Codex 0.180.0): installing CLI override…\n");
+    expect(aborted).toBe(true);
+    expect(streamed.exitCode).toBe(130);
+    expect(streamed.runningAtEnd).toBe(false);
+  });
+
+  it("propagates a pre-aborted Effect.abortSignal immediately to runCliUpdate", async () => {
+    const token = cliUpdateToken();
+    let seenAbortedAtCall: boolean | undefined;
+    const fakeUpdater: InPlaceCliUpdater = {
+      isActive: () => false,
+      run: async (_cli, options) => {
+        seenAbortedAtCall = options?.signal?.aborted;
+        return options?.signal?.aborted
+          ? { exitCode: 130, stdout: "", stderr: "canceled\n" }
+          : { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    };
+    bindEnvironmentServices({
+      github: () => ({ live: () => [] }),
+      inPlaceCliUpdates: fakeUpdater,
+    } as unknown as EnvironmentServices);
+
+    const exitCode = await Effect.runPromise(
+      Effect.gen(function* () {
+        const closedScope = yield* Scope.make();
+        yield* Scope.close(closedScope, Exit.void);
+        const handle = yield* spawn(
+          ChildProcess.make(CLI_UPDATE_COMMAND, ["codex"], {
+            env: { [CLI_UPDATE_TOKEN_ENV]: token },
+          }) as ChildProcess.Command,
+        ).pipe(Scope.provide(closedScope));
+        return yield* handle.exitCode;
+      }),
+    );
+
+    expect(seenAbortedAtCall).toBe(true);
+    expect(exitCode).toBe(130);
   });
 });

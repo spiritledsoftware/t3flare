@@ -65,6 +65,7 @@ import {
   SETTINGS_SERVER_LIMITS,
 } from "@t3flare/harness-registry";
 import type { CliOverridesView } from "../updates/cliOverrides.ts";
+import type { CliUpdateView } from "../updates/inPlaceCliUpdate.ts";
 
 import { planPurge, purgeNow, type WorkspaceActionsDeps } from "../agents/workspaceActions.ts";
 import { workspacesView } from "../agents/workspaceView.ts";
@@ -167,6 +168,8 @@ export interface SettingsServerDeps {
   readonly baseBuild?: () => BaseBuildRecord | undefined;
   /** Read-only CLI floor vs. active override summary (ADR-0054, #384): `get_status` exposes it without any MCP write tool. */
   readonly cliOverrides?: () => CliOverridesView;
+  /** Live or last staged in-place CLI update status (refreshed from Builder while building). */
+  readonly stagedCliUpdate?: () => CliUpdateView | null | Promise<CliUpdateView | null>;
   /** Asks the Builder to build the saved settings again (`rebuild_base`, ADR-0047 §5). Without it the tool is refused. */
   readonly rebuildBase?: (reason: string) => Promise<BaseBuildRecord>;
   /** The last Test base build's record as the test Builder reported it (SPI-1334): `get_status` shows it beside the Base snapshot's. */
@@ -1805,6 +1808,8 @@ const runRead = async (
     }
     case "get_status": {
       const access = accessSwitchOf(deps);
+      const stagedCliUpdate = (await deps.stagedCliUpdate?.()) ?? null;
+      const cliOverrides = deps.cliOverrides?.();
       return read({
         status: deps.status?.() ?? {},
         // The Base snapshot's record (SPI-1332): its state, the last good one, a failure's output with secret values blanked.
@@ -1812,7 +1817,12 @@ const runRead = async (
         // The last Test base build (SPI-1334): its state, a pass's size and time, a failure's output with secret values blanked.
         testBaseBuild: (await deps.testBaseBuild?.()) ?? null,
         // Read-only CLI floor vs. active CLI override visibility (ADR-0054, #384).
-        cliOverrides: deps.cliOverrides?.() ?? null,
+        cliOverrides:
+          cliOverrides === undefined
+            ? null
+            : { ...cliOverrides, stagedCliUpdate: stagedCliUpdate ?? cliOverrides.stagedCliUpdate ?? null },
+        // Active or most recent staged in-place CLI update (live Builder phase or persisted outcome/failure).
+        stagedCliUpdate,
         access: { enabled: access !== "off", writes: access === "on" },
         // This caller's Open changes (plan D8): its thread's, or its Access identity's.
         openChanges:

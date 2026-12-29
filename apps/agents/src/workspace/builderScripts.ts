@@ -2,9 +2,9 @@
 // agents Worker imports it, and the docker test runs it on the real image.
 //
 // The Image setup runs detached (`setsid`), writing its output to a log and its exit code to a file the Builder's alarm
-// polls, so a deploy that resets the Builder's object loses nothing. Everything the Builder writes is under `/run`, a
-// tmpfs the snapshot does not capture: the Base snapshot holds what the Global mise lay-down and the Image setup wrote,
-// and nothing of the Builder's.
+// polls, so a deploy that resets the Builder's object loses nothing. Builder control files and logs live under `/run`
+// (a tmpfs the snapshot does not capture); CLI override downloads, extraction staging, and npm caches use a disk-backed
+// `/var/tmp` directory cleaned by an `EXIT` trap so no staging files are ever baked into the Base snapshot.
 import {
   type BinaryUpdateCli,
   type BuilderCliOverride,
@@ -17,6 +17,13 @@ import { IMAGE_NODE } from "@t3flare/sandbox-image/leakscan";
 
 /** The Builder's work directory on its Container: on `/run`, which is tmpfs (not captured by a snapshot). */
 export const BUILDER_DIR = "/run/t3flare-builder";
+
+/**
+ * Disk-backed parent directory for CLI tarball downloads, extraction staging, and npm caches.
+ * Kept off `/run` tmpfs (~104 MiB, too small for ~125 MiB binary tarballs and npm caches); deterministically cleaned
+ * on EXIT and after each CLI so no staging files are baked into the Base snapshot.
+ */
+export const CLI_STAGE_PARENT = "/var/tmp";
 
 /** Fixed install paths and archive member names for binary CLI agents in the Workspace image (Dockerfile). */
 export const CLI_BINARY_TARGETS: Readonly<
@@ -204,17 +211,19 @@ verify_npm_claude() {
  * Generates the Builder's CLI override install script (`BUILDER_FILES.cliInstall`, ADR-0054 #385, #386).
  * Runs BEFORE Global mise and Image setup inside the Builder Container:
  * - Binary CLIs (`codex`, `opencode`, `antigravity`): download release tarball, verify exact SHA-256/SHA-512 checksum
- *   fail-closed, extract into `/run` staging dir, atomically swap into the fixed `/opt/t3flare/...` target path via
- *   same-directory rename, and verify executable + `<cli> --version` matches the target version.
+ *   fail-closed, extract into a disk-backed `/var/tmp` staging dir (off `/run` tmpfs), atomically swap into the fixed
+ *   `/opt/t3flare/...` target path via same-directory rename, and verify executable + `<cli> --version` matches the
+ *   target version.
  * - npm CLIs (`pi`, `claude`): install exact versions into a fresh sibling staging directory under `/opt/t3flare` with
- *   `npm install --omit=dev --ignore-scripts --no-audit --no-fund`, verify entrypoints, native binary (Claude),
- *   installed `package.json` versions, and `--version` output BEFORE atomically swapping into `/opt/t3flare/pi` or
- *   `/opt/t3flare/claude`, then remove staging/backup directories and npm caches.
+ *   disk-backed npm cache/TMPDIR under `/var/tmp` and `npm install --omit=dev --ignore-scripts --no-audit --no-fund`,
+ *   verify entrypoints, native binary (Claude), installed `package.json` versions, and `--version` output BEFORE
+ *   atomically swapping into `/opt/t3flare/pi` or `/opt/t3flare/claude`, then remove staging/backup directories and npm
+ *   caches. An `EXIT` trap (plus INT/TERM forwarding) guarantees staging files are never baked into the Base snapshot.
  */
 export const cliInstallScript = (
   overrides: ReadonlyArray<BuilderCliOverride>,
   options: {
-    readonly dir?: string;
+    readonly stageDir?: string;
     readonly targets?: Readonly<Record<BinaryUpdateCli, { readonly target: string; readonly extractedName: string }>>;
     readonly npmTargets?: CliNpmTargets;
     readonly nodeBin?: string;
@@ -222,7 +231,8 @@ export const cliInstallScript = (
   } = {},
 ): string => {
   if (overrides.length === 0) return "";
-  const dir = options.dir ?? BUILDER_DIR;
+  const stageBaseExpr =
+    options.stageDir !== undefined ? sq(options.stageDir) : `"${CLI_STAGE_PARENT}/t3flare-cli-stage.$$"`;
   const targets = options.targets ?? CLI_BINARY_TARGETS;
   const npmTargets = options.npmTargets ?? CLI_NPM_TARGETS;
   const nodeBin = options.nodeBin ?? IMAGE_NODE;
@@ -231,7 +241,18 @@ export const cliInstallScript = (
   const sorted = validateOverridesForBuilder(overrides);
   const hasBinary = sorted.some((entry) => entry.kind === "binary");
   const hasNpm = sorted.some((entry) => entry.kind === "npm");
-  const lines: Array<string> = ["set -euo pipefail", `dir=${sq(dir)}`];
+  const lines: Array<string> = [
+    "set -euo pipefail",
+    `stage_base=${stageBaseExpr}`,
+    `cli_cleanup_paths=("$stage_base")`,
+    `cleanup_all_cli_stages() {
+  rm -rf "\${cli_cleanup_paths[@]}" || true
+  if [ "$(id -u)" = "0" ]; then rm -rf /root/.npm || true; fi
+}`,
+    `trap 'exit 130' INT`,
+    `trap 'exit 143' TERM`,
+    `trap cleanup_all_cli_stages EXIT`,
+  ];
 
   if (hasBinary) {
     lines.push(
@@ -260,19 +281,22 @@ export const cliInstallScript = (
 }
 install_binary_cli() {
   local cli="$1" version="$2" url="$3" algo="$4" digest="$5" extracted_name="$6" target="$7" pattern="$8"
-  local stage_root="\${dir}/cli-stage/\${cli}"
+  local stage_root="\${stage_base}/\${cli}"
   local archive="\${stage_root}/archive.tar.gz"
   local extract_dir="\${stage_root}/extract"
   local target_dir
   target_dir="$(dirname "$target")"
   local staged_bin="\${target_dir}/.\${cli}.t3flare-stage.$$"
+  cli_cleanup_paths+=("$staged_bin")
   cleanup_cli_stage() { rm -rf "$stage_root" "$staged_bin"; }
   cleanup_cli_stage
   mkdir -p "$extract_dir" "$target_dir"
   echo "t3flare: installing \${cli} \${version}"
-  if ! curl -fsSL --proto '=https' --proto-redir '=https' -o "$archive" "$url"; then
+  local curl_rc=0
+  curl -fsSL --proto '=https' --proto-redir '=https' -o "$archive" "$url" || curl_rc=$?
+  if [ "$curl_rc" -ne 0 ]; then
     cleanup_cli_stage
-    echo "t3flare: failed to download \${cli} \${version} from \${url}" >&2
+    echo "t3flare: failed to download \${cli} \${version} from \${url} (curl exit \${curl_rc})" >&2
     return 1
   fi
   if [ "$algo" = "sha512" ]; then
@@ -414,9 +438,9 @@ stage_npm_install() {
   local parent_dir
   parent_dir="$(dirname "$target_dir")"
   rm -rf "$stage_dir" "$npm_cache"
-  mkdir -p "$stage_dir" "$npm_cache" "$parent_dir"
+  mkdir -p "$stage_dir" "\${npm_cache}/tmp" "$parent_dir"
   printf '%s\\n' "$pkg_json_content" > "\${stage_dir}/package.json"
-  if ! (scrub_npm_node_env; cd "$stage_dir" && PATH="\${node_bin_dir}:\${PATH}" "$npm_bin" install --registry=https://registry.npmjs.org --userconfig="\${npm_cache}/userconfig" --globalconfig="\${npm_cache}/globalconfig" --cache "$npm_cache" --omit=dev --ignore-scripts --no-audit --no-fund); then
+  if ! (scrub_npm_node_env; cd "$stage_dir" && TMPDIR="\${npm_cache}/tmp" PATH="\${node_bin_dir}:\${PATH}" "$npm_bin" install --registry=https://registry.npmjs.org --userconfig="\${npm_cache}/userconfig" --globalconfig="\${npm_cache}/globalconfig" --cache "$npm_cache" --omit=dev --ignore-scripts --no-audit --no-fund); then
     cleanup_npm_stage "$stage_dir" "$npm_cache"
     echo "t3flare: npm install failed for \${cli}" >&2
     return 1
@@ -447,7 +471,8 @@ stage_npm_install() {
         `echo ${sq(`t3flare: installing pi ${entry.version}`)}`,
         `pi_parent="$(dirname ${sq(spec.targetDir)})"`,
         `pi_stage="\${pi_parent}/.pi.t3flare-stage.$$"`,
-        `pi_cache="\${dir}/cli-stage/npm-cache-pi"`,
+        `cli_cleanup_paths+=("$pi_stage")`,
+        `pi_cache="\${stage_base}/npm-cache-pi"`,
         `stage_npm_install 'pi' ${sq(spec.targetDir)} ${sq(pkgJson)} "$pi_stage" "$pi_cache"`,
         `if ! verify_npm_pi "$pi_stage" ${sq(spec.packageName)} ${sq(spec.entrypoint)} ${sq(entry.version)} ${sq(versionMatchRegex("pi", entry.version))}; then cleanup_npm_stage "$pi_stage" "$pi_cache"; exit 1; fi`,
         `swap_npm_stage 'pi' "$pi_stage" ${sq(spec.targetDir)} "$pi_cache"`,
@@ -463,14 +488,15 @@ stage_npm_install() {
         `echo ${sq(`t3flare: installing claude ${entry.version} (${spec.packageName}@${entry.packageVersion}, ${spec.sdkPackage}@${entry.sdkVersion})`)}`,
         `claude_parent="$(dirname ${sq(spec.targetDir)})"`,
         `claude_stage="\${claude_parent}/.claude.t3flare-stage.$$"`,
-        `claude_cache="\${dir}/cli-stage/npm-cache-claude"`,
+        `cli_cleanup_paths+=("$claude_stage")`,
+        `claude_cache="\${stage_base}/npm-cache-claude"`,
         `stage_npm_install 'claude' ${sq(spec.targetDir)} ${sq(pkgJson)} "$claude_stage" "$claude_cache"`,
         `if ! verify_npm_claude "$claude_stage" ${sq(spec.packageName)} ${sq(spec.entrypoint)} ${sq(spec.sdkPackage)} ${sq(spec.sdkLinuxPackage)} ${sq(spec.nativeBinary)} ${sq(entry.version)} ${sq(entry.packageVersion)} ${sq(entry.sdkVersion)} ${sq(versionMatchRegex("claude", entry.version))}; then cleanup_npm_stage "$claude_stage" "$claude_cache"; exit 1; fi`,
         `swap_npm_stage 'claude' "$claude_stage" ${sq(spec.targetDir)} "$claude_cache"`,
       );
     }
   }
-  lines.push(`rm -rf "\${dir}/cli-stage"`);
+  lines.push(`rm -rf "$stage_base"`);
   return `${lines.join("\n")}\n`;
 };
 

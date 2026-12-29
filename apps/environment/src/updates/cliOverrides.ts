@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
 import type { KvStorage } from "../harness/keys.ts";
+import type { CliUpdateView } from "./inPlaceCliUpdate.ts";
 import { compareVersions, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 
 export const CLI_OVERRIDES_KEY = "t3flare:cli:overrides";
@@ -89,6 +90,8 @@ export interface CliVersionStatus {
 export interface CliOverridesView {
   readonly clis: ReadonlyArray<CliVersionStatus>;
   readonly activeCount: number;
+  /** Active or most recent in-place CLI update status (live Builder phase or persisted outcome). */
+  readonly stagedCliUpdate?: CliUpdateView | null;
 }
 
 export type SetCliOverrideInput<C extends UpdatableCli> = C extends "claude"

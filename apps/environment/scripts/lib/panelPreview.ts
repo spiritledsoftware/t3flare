@@ -47,6 +47,12 @@ import {
 } from "../../src/settings/redirectUris.ts";
 import type { WorkflowRun } from "../../src/updates/actions.ts";
 import { CLI_OVERRIDES_KEY, cliOverridesStore } from "../../src/updates/cliOverrides.ts";
+import {
+  type CliUpdateView,
+  IN_FLIGHT_CLI_UPDATE_KEY,
+  LAST_CLI_UPDATE_KEY,
+  readCliUpdateView,
+} from "../../src/updates/inPlaceCliUpdate.ts";
 import { FIXTURE_AUDIT, FIXTURE_HARNESS, FIXTURE_T3_TOOLS } from "../../test/fixtures/harnessPage.ts";
 import { DAY, record, t3Tables, viewDeps } from "../../test/fixtures/workspaces.ts";
 import { CREDENTIALS_KEY, settingsFixture } from "../../test/settingsFixture.ts";
@@ -159,7 +165,7 @@ export type PreviewRedirectUrisState = (typeof PREVIEW_REDIRECT_URIS_STATES)[num
 export const isPreviewRedirectUrisState = (value: string | undefined): value is PreviewRedirectUrisState =>
   value !== undefined && (PREVIEW_REDIRECT_URIS_STATES as ReadonlyArray<string>).includes(value);
 
-export const PREVIEW_CLI_OVERRIDES_STATES = ["floor", "overridden"] as const;
+export const PREVIEW_CLI_OVERRIDES_STATES = ["floor", "overridden", "updating", "failed"] as const;
 export type PreviewCliOverridesState = (typeof PREVIEW_CLI_OVERRIDES_STATES)[number];
 export const isPreviewCliOverridesState = (value: string | undefined): value is PreviewCliOverridesState =>
   value !== undefined && (PREVIEW_CLI_OVERRIDES_STATES as ReadonlyArray<string>).includes(value);
@@ -521,8 +527,14 @@ export const panelPreview = async (options: PreviewOptions) => {
     const parts = version.split(".").map(Number);
     return `${parts[0] ?? 0}.${parts[1] ?? 0}.${(parts[2] ?? 0) + delta}`;
   };
+  let previewCliUpdate:
+    | { readonly from: string; readonly to: string; readonly since: number; committed: boolean }
+    | undefined;
   const seedCliOverridesState = (mode: PreviewCliOverridesState) => {
     fixture.kv.delete(CLI_OVERRIDES_KEY);
+    fixture.kv.delete(IN_FLIGHT_CLI_UPDATE_KEY);
+    fixture.kv.delete(LAST_CLI_UPDATE_KEY);
+    previewCliUpdate = undefined;
     if (mode === "overridden") {
       cliOverrides.set("codex", { version: bumpPatch(CLIS.codex.version, 2), updatedAt: now() - 15 * 60_000 });
       cliOverrides.set("claude", {
@@ -531,7 +543,66 @@ export const panelPreview = async (options: PreviewOptions) => {
         sdkVersion: bumpPatch(CLIS.claude.sdkVersion, 4),
         updatedAt: now() - 5 * 60_000,
       });
+    } else if (mode === "updating") {
+      previewCliUpdate = {
+        from: CLIS.codex.version,
+        to: bumpPatch(CLIS.codex.version, 3),
+        since: now(),
+        committed: false,
+      };
+    } else if (mode === "failed") {
+      const targetVersion = bumpPatch(CLIS.antigravity.version, 2);
+      fixture.kv.put(LAST_CLI_UPDATE_KEY, {
+        id: "preview-cli-fail",
+        cli: "antigravity",
+        from: CLIS.antigravity.version,
+        to: targetVersion,
+        status: "failed",
+        startedAt: now() - 45_000,
+        endedAt: now() - 12_000,
+        phase: "running",
+        exitCode: 1,
+        message: "CLI override install exited 1",
+        output: `t3flare: installing antigravity ${targetVersion}\ncurl: (22) The requested URL returned error: 503\nt3flare: failed to download antigravity ${targetVersion} (curl exit 22)\n`,
+      });
     }
+  };
+  const readPreviewStagedCliUpdate = (): CliUpdateView | null => {
+    if (previewCliUpdate !== undefined) {
+      const elapsed = now() - previewCliUpdate.since;
+      if (elapsed >= TEST_TAKES_MS) {
+        if (!previewCliUpdate.committed) {
+          previewCliUpdate.committed = true;
+          cliOverrides.set("codex", { version: previewCliUpdate.to, updatedAt: now() });
+        }
+        return {
+          updateId: "preview-cli-update",
+          cli: "codex",
+          label: "Codex",
+          from: previewCliUpdate.from,
+          to: previewCliUpdate.to,
+          state: "committed",
+          startedAt: previewCliUpdate.since,
+          updatedAt: previewCliUpdate.since + TEST_TAKES_MS,
+          message: `Codex ${previewCliUpdate.from} -> ${previewCliUpdate.to}`,
+        };
+      }
+      const phase =
+        elapsed < TEST_TAKES_MS / 3 ? "running" : elapsed < (2 * TEST_TAKES_MS) / 3 ? "snapshotting" : "proving";
+      return {
+        updateId: "preview-cli-update",
+        cli: "codex",
+        label: "Codex",
+        from: previewCliUpdate.from,
+        to: previewCliUpdate.to,
+        state: "building",
+        phase,
+        mode: "incremental",
+        startedAt: previewCliUpdate.since,
+        updatedAt: now(),
+      };
+    }
+    return readCliUpdateView(fixture.kv, fixture.store.lastBaseBuild());
   };
   if (options.cliOverridesState !== undefined) seedCliOverridesState(options.cliOverridesState);
   const deps: HarnessDeps = {
@@ -540,6 +611,7 @@ export const panelPreview = async (options: PreviewOptions) => {
     now,
     ownerEndpoint: `http://${host}/_t3flare/mcp`,
     cliOverrides,
+    stagedCliUpdate: () => readPreviewStagedCliUpdate(),
     get redirectUris() {
       return makeRedirectUrisApi();
     },

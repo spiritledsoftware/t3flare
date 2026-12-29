@@ -321,6 +321,11 @@ pre.status-output{margin:0;padding:.5rem .75rem;border-radius:var(--radius);back
 .save-note:empty{display:none}
 .muted{color:var(--muted-fg)}
 table.cli-overrides td.actions{white-space:nowrap}
+.cli-update-status{padding:.75rem 1rem;border-top:1px solid var(--row-border);display:flex;flex-direction:column;gap:.375rem}
+.cli-update-status[hidden]{display:none}
+.cli-update-status .row-title h4{font-size:.8125rem;font-weight:550;margin:0}
+.cli-update-status details.tools{margin:0;border:1px solid var(--row-border);border-radius:var(--radius)}
+.cli-update-status [data-cli-update-follow]{align-self:flex-start}
 @media (max-width:640px){table.cli-overrides td.actions{white-space:normal;text-align:left}}
 @media (max-width:860px){
 .shell{grid-template-columns:minmax(0,1fr);background:none}

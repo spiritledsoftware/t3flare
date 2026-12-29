@@ -33,7 +33,10 @@ import {
   FAILURE_OUTPUT_TAIL_CHARS,
   IN_FLIGHT_CLI_UPDATE_KEY,
   inPlaceCliUpdater,
+  LAST_CLI_UPDATE_KEY,
+  readCliUpdateView,
 } from "../src/updates/inPlaceCliUpdate.ts";
+import type { AuditEntry } from "../src/harness/store.ts";
 import { settingsFixture } from "./settingsFixture.ts";
 
 const FLOORS: CliFloors = {
@@ -213,10 +216,12 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
     let releaseBuilderGate!: () => void;
     let builderGate = new Promise<void>((resolve) => void (releaseBuilderGate = resolve));
     let builderOutcome: StagedCliBuildStatus["state"] = "ready";
+    const auditEntries: Array<AuditEntry> = [];
 
     const updater = inPlaceCliUpdater({
       kv,
       cliOverrides: store,
+      audit: (entry) => void auditEntries.push(entry),
       holdIdle: () => {
         activeIdleHolds++;
         maxIdleHolds = Math.max(maxIdleHolds, activeIdleHolds);
@@ -319,8 +324,9 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(compatRes.exitCode).toBe(1);
       expect(compatRes.stderr).toContain("compatibility manifest");
 
-      // 2. Staged atomic commit + concurrency: same-CLI re-attaches (1 idle hold), different-CLI refuses cleanly.
-      const run1 = runCliUpdate(["codex"], { inPlace: updater });
+      // 2. Staged atomic commit + concurrency: same-CLI re-attaches (1 idle hold), different-CLI refuses cleanly, live progress streams.
+      const progressLines: Array<string> = [];
+      const run1 = runCliUpdate(["codex"], { inPlace: updater, onProgress: (line) => void progressLines.push(line) });
       const run2Same = runCliUpdate(["codex"], { inPlace: updater });
       const run3Diff = await runCliUpdate(["opencode"], { inPlace: updater });
       expect(run3Diff.exitCode).toBe(1);
@@ -328,14 +334,19 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(activeIdleHolds).toBe(1);
       expect(maxIdleHolds).toBe(1);
 
-      // While Builder is running, committed overrides and notifications are completely untouched.
+      // While Builder is running, committed overrides and notifications are completely untouched, while readCliUpdateView exposes the in-flight update.
       expect(store.load()).toEqual({});
       expect(changeNotifications).toBe(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(readCliUpdateView(kv)).toMatchObject({ cli: "codex", state: "building", from: "0.167.2", to: "0.180.0" });
 
       releaseBuilderGate();
       const [ans1, ans2] = await Promise.all([run1, run2Same]);
       expect(ans1.exitCode).toBe(0);
       expect(ans2).toEqual(ans1);
+      expect(progressLines.some((line) => line.includes("Resolving latest Codex"))).toBe(true);
+      expect(progressLines.some((line) => line.includes("installing CLI override"))).toBe(true);
       expect(activeIdleHolds).toBe(0);
       expect(stageCalls).toBe(1);
       expect(commitCalls).toBe(1);
@@ -343,8 +354,10 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(store.builderOverrides()).toHaveLength(1);
       expect(changeNotifications).toBe(1);
       expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+      expect(readCliUpdateView(kv)).toMatchObject({ cli: "codex", state: "committed", from: "0.167.2", to: "0.180.0" });
+      expect(auditEntries.map((e) => e.action)).toEqual(["cli-update.started", "cli-update.committed"]);
 
-      // 3. Builder failure leaves committed overrides & notifications untouched and names truncation limit.
+      // 3. Builder failure leaves committed overrides & notifications untouched, persists LAST_CLI_UPDATE_KEY, audits failure, and names truncation limit.
       builderOutcome = "failed";
       builderGate = Promise.resolve();
       const failAns = await runCliUpdate(["opencode"], { inPlace: updater });
@@ -357,6 +370,21 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(store.effectiveVersion("codex")).toBe("0.180.0");
       expect(changeNotifications).toBe(1);
       expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+      expect(kv.has(LAST_CLI_UPDATE_KEY)).toBe(true);
+      expect(readCliUpdateView(kv)).toMatchObject({
+        cli: "opencode",
+        state: "failed",
+        phase: "running",
+        exitCode: 1,
+        message: "CLI override install exited 1",
+      });
+      expect(readCliUpdateView(kv)?.output).toContain("sha256 checksum mismatch");
+      expect(auditEntries.map((e) => e.action)).toEqual([
+        "cli-update.started",
+        "cli-update.committed",
+        "cli-update.started",
+        "cli-update.failed",
+      ]);
 
       // 4. Reset to image floor pokes the Builder via `baseInputsChanged`.
       const fixture = settingsFixture();
@@ -434,9 +462,11 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
     //    and `commitProved` MUST NOT promote the superseded staged snapshot via `builderCommitCliUpdate`.
     let commitCalled = false;
     const raisedFloorStore = cliOverridesStore(kv, { floors: { ...FLOORS, codex: { version: "0.180.0" } } });
+    const prunedAudit: Array<AuditEntry> = [];
     const prunedUpdater = inPlaceCliUpdater({
       kv,
       cliOverrides: raisedFloorStore,
+      audit: (entry) => void prunedAudit.push(entry),
       builder: () => ({
         builderStageCliUpdate: async () => {
           throw new Error("unused");
@@ -464,5 +494,269 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
     expect(prunedRes.stdout).toContain("Workspace image floor");
     expect(commitCalled).toBe(false);
     expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+    expect(readCliUpdateView(kv)).toMatchObject({ cli: "codex", state: "superseded" });
+    expect(prunedAudit.map((e) => e.action)).toEqual(["cli-update.pruned"]);
+  });
+
+  it("cancels polling and releases idle hold when caller signal aborts while keeping IN_FLIGHT_CLI_UPDATE_KEY intact", async () => {
+    const kv = memoryKv();
+    let idleHolds = 0;
+    const store = cliOverridesStore(kv, { floors: FLOORS, now: () => 1_700_000_000_000 });
+    const updater = inPlaceCliUpdater({
+      kv,
+      cliOverrides: store,
+      holdIdle: () => {
+        idleHolds++;
+        return () => {
+          idleHolds--;
+        };
+      },
+      builder: () => ({
+        builderStageCliUpdate: async ({ updateId }) => ({ updateId, state: "building", phase: "running" }),
+        builderStagedCliStatus: async ({ updateId }) => ({ updateId, state: "building", phase: "running" }),
+        builderCommitCliUpdate: async () => {
+          throw new Error("unused");
+        },
+      }),
+      resolveRelease: async () => ({
+        ok: true,
+        release: {
+          kind: "binary",
+          cli: "codex",
+          version: "0.180.0",
+          url: binaryCliArtifactUrl("codex", "0.180.0"),
+          algorithm: "sha256",
+          digest: "a".repeat(64),
+        },
+      }),
+      checkCompatibility: (cli, version) => ({
+        ok: true,
+        cli,
+        driver: ProviderDriverKind.make(cli),
+        version,
+        status: "supported",
+        message: null,
+        recommendedRange: null,
+        recommendedVersion: null,
+      }),
+      pollMs: 60_000,
+      now: () => 1_700_000_000_000,
+      newId: () => "upd-abort",
+    });
+
+    const controller = new AbortController();
+    const seen: Array<string> = [];
+    const runPromise = updater.run("codex", {
+      signal: controller.signal,
+      onProgress: (line) => {
+        seen.push(line);
+        if (line.includes("installing CLI override")) controller.abort();
+      },
+    });
+    const ans = await runPromise;
+    expect(ans.exitCode).toBe(130);
+    expect(ans.stderr).toContain("canceled");
+    // Allow background execute() microtask to finish and release idle hold.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(idleHolds).toBe(0);
+    expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(true);
+    expect(seen.some((line) => line.includes("installing CLI override"))).toBe(true);
+  });
+
+  it("does not attach a second caller to an aborting run while unwinding and handles synchronous abort inside replayed onProgress", async () => {
+    const kv = memoryKv();
+    const store = cliOverridesStore(kv, { floors: FLOORS, now: () => 1_700_000_000_000 });
+    let releaseFirstResolve!: () => void;
+    let resolveCount = 0;
+    const updater = inPlaceCliUpdater({
+      kv,
+      cliOverrides: store,
+      builder: () => ({
+        builderStageCliUpdate: async ({ updateId }) => ({
+          updateId,
+          state: "ready",
+          snapshot: {
+            id: "snap-fresh",
+            size: 100,
+            key: "a".repeat(64),
+            imageDigest: "img@sha256:v1",
+            builtAt: 1_700_000_000_000,
+            tookMs: 500,
+          },
+        }),
+        builderStagedCliStatus: async ({ updateId }) => ({
+          updateId,
+          state: "ready",
+          snapshot: {
+            id: "snap-fresh",
+            size: 100,
+            key: "a".repeat(64),
+            imageDigest: "img@sha256:v1",
+            builtAt: 1_700_000_000_000,
+            tookMs: 500,
+          },
+        }),
+        builderCommitCliUpdate: async () => ({
+          key: "a".repeat(64),
+          state: "ready",
+          good: null,
+          at: 1_700_000_000_000,
+        }),
+      }),
+      resolveRelease: async () => {
+        resolveCount++;
+        if (resolveCount === 1) {
+          await new Promise<void>((resolve) => void (releaseFirstResolve = resolve));
+        }
+        return {
+          ok: true,
+          release: {
+            kind: "binary",
+            cli: "codex",
+            version: "0.180.0",
+            url: binaryCliArtifactUrl("codex", "0.180.0"),
+            algorithm: "sha256",
+            digest: "a".repeat(64),
+          },
+        };
+      },
+      checkCompatibility: (cli, version) => ({
+        ok: true,
+        cli,
+        driver: ProviderDriverKind.make(cli),
+        version,
+        status: "supported",
+        message: null,
+        recommendedRange: null,
+        recommendedVersion: null,
+      }),
+      now: () => 1_700_000_000_000,
+      newId: () => `upd-${resolveCount}`,
+    });
+
+    // 1. Caller 1 starts and blocks inside resolveRelease, then Caller 2 attaches and aborts synchronously during replayed onProgress.
+    const c1 = new AbortController();
+    const run1 = updater.run("codex", { signal: c1.signal });
+    const c2 = new AbortController();
+    const run2 = updater.run("codex", {
+      signal: c2.signal,
+      onProgress: () => c2.abort(),
+    });
+    const ans2 = await run2;
+    expect(ans2.exitCode).toBe(130);
+    // Caller 1 is still active because Caller 2 aborted only itself.
+    expect(updater.isActive()).toBe(true);
+
+    // 2. Now Caller 1 (last caller) aborts while resolveRelease is STILL unwinding; Caller 3 immediately arrives.
+    c1.abort();
+    const ans1 = await run1;
+    expect(ans1.exitCode).toBe(130);
+    expect(updater.isActive()).toBe(false);
+
+    const run3 = updater.run("codex");
+    expect(updater.isActive()).toBe(true);
+    // Release Caller 1's unwinding resolveRelease; Caller 3 runs cleanly after unwind and commits.
+    releaseFirstResolve();
+    const ans3 = await run3;
+    expect(ans3.exitCode).toBe(0);
+    expect(store.effectiveVersion("codex")).toBe("0.180.0");
+    expect(updater.isActive()).toBe(false);
+  });
+
+  it("surfaces shadowed deadline failures and marks orphaned ready builds awaitingCommit instead of polling forever", () => {
+    const kv = memoryKv();
+    const target = {
+      kind: "binary" as const,
+      cli: "codex" as const,
+      version: "0.180.0",
+      url: binaryCliArtifactUrl("codex", "0.180.0"),
+      algorithm: "sha256" as const,
+      digest: "a".repeat(64),
+    };
+    kv.put(IN_FLIGHT_CLI_UPDATE_KEY, {
+      id: "upd-1",
+      cli: "codex",
+      from: "0.167.2",
+      target,
+      startedAt: 1_700_000_000_000,
+    });
+    const buildingRecord: BaseBuildRecord = {
+      key: "a".repeat(64),
+      state: "ready",
+      good: null,
+      stagedCliUpdate: {
+        updateId: "upd-1",
+        cli: "codex",
+        version: "0.180.0",
+        state: "building",
+        phase: "running",
+        since: 1_700_000_000_000,
+        at: 1_700_000_010_000,
+      },
+      at: 1_700_000_010_000,
+    };
+
+    // 1. Deadline timeout persisted in LAST_CLI_UPDATE_KEY for the same updateId is NOT shadowed by IN_FLIGHT_CLI_UPDATE_KEY.
+    kv.put(LAST_CLI_UPDATE_KEY, {
+      id: "upd-1",
+      cli: "codex",
+      from: "0.167.2",
+      to: "0.180.0",
+      status: "failed",
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_001_900_000,
+      phase: "running",
+      message: "Exceeded the 31-minute CLI update wait limit while still building (running).",
+    });
+    expect(readCliUpdateView(kv, buildingRecord)).toMatchObject({
+      updateId: "upd-1",
+      state: "failed",
+      message: expect.stringContaining("31-minute"),
+    });
+
+    // 2. If the Builder subsequently fails after caller abort, staged failure wins even while IN_FLIGHT_CLI_UPDATE_KEY exists.
+    kv.delete(LAST_CLI_UPDATE_KEY);
+    const failedRecord: BaseBuildRecord = {
+      ...buildingRecord,
+      stagedCliUpdate: {
+        updateId: "upd-1",
+        cli: "codex",
+        version: "0.180.0",
+        state: "failed",
+        since: 1_700_000_000_000,
+        failure: {
+          at: 1_700_000_020_000,
+          phase: "running",
+          exitCode: 1,
+          message: "CLI override install exited 1",
+          output: "checksum mismatch\n",
+        },
+        at: 1_700_000_020_000,
+      },
+    };
+    expect(readCliUpdateView(kv, failedRecord)).toMatchObject({
+      updateId: "upd-1",
+      state: "failed",
+      exitCode: 1,
+    });
+
+    // 3. Orphaned `ready` (no active updater loop) sets `awaitingCommit: true`; active loop leaves it unset.
+    const readyRecord: BaseBuildRecord = {
+      ...buildingRecord,
+      stagedCliUpdate: {
+        updateId: "upd-1",
+        cli: "codex",
+        version: "0.180.0",
+        state: "ready",
+        since: 1_700_000_000_000,
+        at: 1_700_000_030_000,
+      },
+    };
+    expect(readCliUpdateView(kv, readyRecord, { active: false })).toMatchObject({
+      updateId: "upd-1",
+      state: "ready",
+      awaitingCommit: true,
+    });
+    expect(readCliUpdateView(kv, readyRecord, { active: true })?.awaitingCommit).toBeUndefined();
   });
 });

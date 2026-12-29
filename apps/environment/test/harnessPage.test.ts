@@ -17,7 +17,7 @@ import {
 import { SCRIPT } from "../src/harness/pageScript.ts";
 import { SETTINGS_SLUGS, settingsPagePath } from "../src/harness/paths.ts";
 import { WORKSPACES_SCRIPT } from "../src/harness/pageWorkspaces.ts";
-import { FIXTURE_NOW, FIXTURE_WORKSPACES, fixturePage } from "./fixtures/harnessPage.ts";
+import { FIXTURE_CLI_OVERRIDES, FIXTURE_NOW, FIXTURE_WORKSPACES, fixturePage } from "./fixtures/harnessPage.ts";
 
 const NO_SKILLS: SkillsView = {
   skills: [],
@@ -175,6 +175,23 @@ describe("harness page security", () => {
         },
       ],
       status: { [HOSTILE]: HOSTILE },
+      cliOverrides: {
+        ...FIXTURE_CLI_OVERRIDES,
+        stagedCliUpdate: {
+          updateId: HOSTILE,
+          cli: "codex" as const,
+          label: HOSTILE,
+          from: HOSTILE,
+          to: HOSTILE,
+          state: "failed" as const,
+          startedAt: FIXTURE_NOW,
+          updatedAt: FIXTURE_NOW,
+          phase: "running" as const,
+          exitCode: 1,
+          message: HOSTILE,
+          output: HOSTILE,
+        },
+      },
       skills: {
         ...NO_SKILLS,
         skills: [

@@ -30,6 +30,7 @@ import {
   describeBaseBuild,
   describeContainerSetup,
   describeGlobalMise,
+  describeStagedCliUpdate,
   ENVIRONMENT_SETTINGS,
   EXTENSIONS,
   mcpServersOf,
@@ -92,6 +93,7 @@ import {
   validateRedirectUris,
 } from "../settings/redirectUris.ts";
 import { CLI_OVERRIDE_LABELS, type CliOverridesStore, describeCliOverrides } from "../updates/cliOverrides.ts";
+import { type CliUpdateView, describeCliUpdate } from "../updates/inPlaceCliUpdate.ts";
 import { isUpdatableCli, UPDATABLE_CLIS } from "../updates/pins.ts";
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
 import type { OutOfBandConflict } from "../settings/scope.ts";
@@ -163,6 +165,8 @@ export interface HarnessDeps {
   readonly redirectUris?: RedirectUrisApi;
   /** Sparse per-CLI version overrides in DO KV (ADR-0054, #384): displayed and reset on the Status page. */
   readonly cliOverrides?: CliOverridesStore;
+  /** Active or most recent staged in-place CLI update status (live Builder phase or persisted outcome). */
+  readonly stagedCliUpdate?: () => CliUpdateView | null | Promise<CliUpdateView | null>;
   /** A change moved the Grace (ADR-0043 §5): the Environment DO brings the Sweep forward. */
   readonly sweepSettingsChanged?: () => void;
   /** A change moved what a Base build is made from (ADR-0047 §5): the Environment DO pokes the Builder. */
@@ -270,7 +274,11 @@ const refused = (status: number, reason: string) =>
 const callerName = (caller: AccessCaller) => (caller.kind === "owner" ? `owner:${caller.subject}` : "service-token");
 
 /** The panel's Status (the Settings server's `get_status` reads it too). */
-export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills" | "cliOverrides">) => {
+export const harnessStatus = (
+  deps: Pick<HarnessDeps, "store" | "skills" | "cliOverrides"> & {
+    readonly stagedCliUpdate?: CliUpdateView | null;
+  },
+) => {
   const stored = deps.store.load();
   const read = deps.store.lastRead();
   const environmentRead = deps.store.lastEnvironmentRead();
@@ -278,6 +286,14 @@ export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills" | "cliO
   const containerSetup = deps.store.lastContainerSetup();
   const baseBuild = deps.store.lastBaseBuild();
   const cliOverrides = deps.cliOverrides?.view();
+  const cliUpdateText =
+    deps.stagedCliUpdate !== undefined
+      ? deps.stagedCliUpdate === null
+        ? null
+        : describeCliUpdate(deps.stagedCliUpdate)
+      : baseBuild?.stagedCliUpdate === undefined
+        ? null
+        : describeStagedCliUpdate(baseBuild.stagedCliUpdate);
   return {
     "settings revision": stored.revision,
     "last taken by a Session (revision)": read?.revision ?? null,
@@ -294,6 +310,7 @@ export const harnessStatus = (deps: Pick<HarnessDeps, "store" | "skills" | "cliO
     // The Builder's record (SPI-1332, ADR-0047 §4); a failed build's output is the page's block and `get_status`'s own field.
     "Base snapshot": baseBuild === undefined ? null : describeBaseBuild(baseBuild),
     ...(cliOverrides === undefined ? {} : { "CLI overrides": describeCliOverrides(cliOverrides) }),
+    ...(cliUpdateText !== null || cliOverrides !== undefined ? { "CLI update": cliUpdateText } : {}),
     Skills: skillsStatus(deps),
     "last Environment skill set refused": latestRefusal(deps) ?? null,
   };
@@ -389,13 +406,28 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
     },
   };
   switch (slug) {
-    case "status":
+    case "status": {
+      const stagedCliUpdate = await deps.stagedCliUpdate?.();
+      const baseBuild = deps.store.lastBaseBuild();
       return renderStatusPage(meta, {
-        status: harnessStatus(deps),
-        ...(deps.store.lastBaseBuild() === undefined ? {} : { baseBuild: deps.store.lastBaseBuild()! }),
+        status: harnessStatus({
+          store: deps.store,
+          ...(deps.skills === undefined ? {} : { skills: deps.skills }),
+          ...(deps.cliOverrides === undefined ? {} : { cliOverrides: deps.cliOverrides }),
+          ...(stagedCliUpdate === undefined ? {} : { stagedCliUpdate }),
+        }),
+        ...(baseBuild === undefined ? {} : { baseBuild }),
         ...(deps.rebuildBase === undefined ? {} : { canRebuild: true }),
-        ...(deps.cliOverrides === undefined ? {} : { cliOverrides: deps.cliOverrides.view() }),
+        ...(deps.cliOverrides === undefined
+          ? {}
+          : {
+              cliOverrides: {
+                ...deps.cliOverrides.view(),
+                stagedCliUpdate: stagedCliUpdate ?? null,
+              },
+            }),
       });
+    }
     case "changes": {
       const changes = deps.changes;
       return renderChangesPage(
@@ -558,7 +590,17 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
         stored: readStoredEnvironment(stored),
       });
     }
-    if (path === `${SETTINGS_PAGE_PATH}/api/status`) return json(harnessStatus(deps));
+    if (path === `${SETTINGS_PAGE_PATH}/api/status`) {
+      const stagedCliUpdate = await deps.stagedCliUpdate?.();
+      return json(
+        harnessStatus({
+          store: deps.store,
+          ...(deps.skills === undefined ? {} : { skills: deps.skills }),
+          ...(deps.cliOverrides === undefined ? {} : { cliOverrides: deps.cliOverrides }),
+          ...(stagedCliUpdate === undefined ? {} : { stagedCliUpdate }),
+        }),
+      );
+    }
     // The last Test base build (SPI-1334): the page polls it while a test runs. A read: it starts nothing.
     if (path === TEST_BASE_PATH) return json(testAnswer(await refreshedTestRecord(deps.store, deps.readTestBase)));
     if (path === `${SETTINGS_PAGE_PATH}/api/mcp`) return json({ servers: await mcpOverview(deps) });
@@ -583,7 +625,10 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     if (path === CLIENTS_API_PATH && deps.clients !== undefined) return json({ clients: deps.clients.list() });
     if (path === REDIRECT_URIS_API_PATH && deps.redirectUris !== undefined)
       return json(await redirectUrisViewOf(deps.redirectUris, { settle: deps.caller.kind !== "service-token" }));
-    if (path === CLI_OVERRIDES_API_PATH && deps.cliOverrides !== undefined) return json(deps.cliOverrides.view());
+    if (path === CLI_OVERRIDES_API_PATH && deps.cliOverrides !== undefined) {
+      const stagedCliUpdate = (await deps.stagedCliUpdate?.()) ?? null;
+      return json({ ...deps.cliOverrides.view(), stagedCliUpdate });
+    }
     if (path.startsWith(WORKSPACES_API_PATH) && deps.workspaces !== undefined) {
       const workspaces = deps.workspaces;
       try {
@@ -667,7 +712,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
   if (redirectUrisAppliedRoute && deps.redirectUris !== undefined)
     return markRedirectUrisApplied(deps, deps.redirectUris, await bodyOf(request));
   if (cliOverridesResetRoute && deps.cliOverrides !== undefined)
-    return resetCliOverrides(deps, deps.cliOverrides, await optionalBodyOf(request));
+    return await resetCliOverrides(deps, deps.cliOverrides, await optionalBodyOf(request));
   if (rebuildRoute && deps.rebuildBase !== undefined) {
     // Free (ADR-0047 §5): it builds the settings already saved, a build under way goes on.
     try {
@@ -1073,13 +1118,13 @@ const markRedirectUrisApplied = (
  * Reset one or all CLI overrides back to the deployed Workspace image floor (ADR-0054, #384).
  * Owner-only Settings page / admin API route (never exposed on the Settings MCP server).
  */
-const resetCliOverrides = (
+const resetCliOverrides = async (
   deps: HarnessDeps,
   store: CliOverridesStore,
   parsed:
     | { readonly ok: true; readonly body: Record<string, unknown> }
     | { readonly ok: false; readonly error: string },
-): Response => {
+): Promise<Response> => {
   if (!parsed.ok) return refused(400, parsed.error);
   const { cli } = parsed.body;
   if (cli !== undefined && !isUpdatableCli(cli)) {
@@ -1102,7 +1147,8 @@ const resetCliOverrides = (
         : `${CLI_OVERRIDE_LABELS[cli]} CLI override reset to Workspace image floor`,
     );
   }
-  return json({ ok: true, changed: outcome.changed, removed: outcome.removed, ...store.view() });
+  const stagedCliUpdate = (await deps.stagedCliUpdate?.()) ?? null;
+  return json({ ok: true, changed: outcome.changed, removed: outcome.removed, ...store.view(), stagedCliUpdate });
 };
 
 /**

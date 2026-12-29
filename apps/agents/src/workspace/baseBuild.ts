@@ -45,7 +45,10 @@ import {
   MAX_REBUILD_DAYS,
   type ResolvedEnvironment,
   SETUP_OUTPUT_KIB,
+  STAGED_CLI_UPDATE_OUTPUT_BYTES,
+  STAGED_CLI_UPDATE_TEXT_CHARACTERS,
   type StagedCliBuildStatus,
+  type StagedCliUpdateRecord,
   timeLimitHit,
   variableEnv,
 } from "@t3flare/harness-registry";
@@ -196,6 +199,8 @@ export interface Build {
   readonly stagedRebuildEveryDays?: number;
   readonly stagedExpiryMarginMs?: number;
   readonly stagedRetryMs?: number;
+  /** When `commitCliUpdate` (or crash-recovery `#poke` adoption) promoted this staged build into `good`/`current`. */
+  readonly stagedCommittedAt?: number;
 }
 
 /** The settings the Builder last read, by their key. */
@@ -524,18 +529,108 @@ export class BaseBuild {
     return Math.max(good.builtAt, restoredAt ?? good.builtAt);
   }
 
+  #stagedRecord(): StagedCliUpdateRecord | undefined {
+    const { storage } = this.#deps;
+    const stagedBuild = storage.get<Build>(BUILDER_KEYS.stagedBuild);
+    const stagedResult = storage.get<StagedCliResult>(BUILDER_KEYS.stagedResult);
+    const clipText = (text: string): string => text.slice(0, STAGED_CLI_UPDATE_TEXT_CHARACTERS);
+    const clipFailure = (failure: BaseBuildFailure): BaseBuildFailure => ({
+      ...failure,
+      message: clipText(failure.message),
+      output:
+        failure.output.length <= STAGED_CLI_UPDATE_OUTPUT_BYTES
+          ? failure.output
+          : failure.output.slice(-STAGED_CLI_UPDATE_OUTPUT_BYTES),
+    });
+    if (
+      isRunning(stagedBuild) &&
+      stagedBuild.stagedUpdateId !== undefined &&
+      stagedBuild.stagedOverride !== undefined
+    ) {
+      return {
+        updateId: stagedBuild.stagedUpdateId,
+        cli: stagedBuild.stagedOverride.cli,
+        version: stagedBuild.stagedOverride.version,
+        state: "building",
+        phase: stagedBuild.phase,
+        since: stagedBuild.startedAt,
+        reason: clipText(stagedBuild.reason),
+        ...(stagedBuild.waitingForBudget === true ? { waitingForBudget: true } : {}),
+        ...(stagedBuild.mode === undefined ? {} : { mode: stagedBuild.mode }),
+        at: stagedBuild.phaseAt,
+      };
+    }
+    if (
+      stagedResult !== undefined &&
+      stagedBuild?.stagedUpdateId === stagedResult.updateId &&
+      stagedBuild.stagedOverride !== undefined
+    ) {
+      return stagedResult.status === "ready"
+        ? {
+            updateId: stagedResult.updateId,
+            cli: stagedBuild.stagedOverride.cli,
+            version: stagedBuild.stagedOverride.version,
+            state: "ready",
+            since: stagedBuild.startedAt,
+            reason: clipText(stagedBuild.reason),
+            ...(stagedResult.snapshot === undefined ? {} : { tookMs: stagedResult.snapshot.tookMs }),
+            at: stagedResult.at,
+          }
+        : {
+            updateId: stagedResult.updateId,
+            cli: stagedBuild.stagedOverride.cli,
+            version: stagedBuild.stagedOverride.version,
+            state: "failed",
+            since: stagedBuild.startedAt,
+            reason: clipText(stagedBuild.reason),
+            ...(stagedResult.failure === undefined ? {} : { failure: clipFailure(stagedResult.failure) }),
+            at: stagedResult.at,
+          };
+    }
+    if (stagedBuild?.stagedUpdateId !== undefined && stagedBuild.stagedOverride !== undefined) {
+      if (stagedBuild.phase === "ready") {
+        const endedAt = stagedBuild.endedAt ?? stagedBuild.phaseAt;
+        return {
+          updateId: stagedBuild.stagedUpdateId,
+          cli: stagedBuild.stagedOverride.cli,
+          version: stagedBuild.stagedOverride.version,
+          state: stagedBuild.stagedCommittedAt !== undefined ? "committed" : "ready",
+          since: stagedBuild.startedAt,
+          reason: clipText(stagedBuild.reason),
+          tookMs: Math.max(0, endedAt - stagedBuild.startedAt),
+          at: stagedBuild.stagedCommittedAt ?? endedAt,
+        };
+      }
+      if (stagedBuild.phase === "failed") {
+        return {
+          updateId: stagedBuild.stagedUpdateId,
+          cli: stagedBuild.stagedOverride.cli,
+          version: stagedBuild.stagedOverride.version,
+          state: "failed",
+          since: stagedBuild.startedAt,
+          reason: clipText(stagedBuild.reason),
+          ...(stagedBuild.failure === undefined ? {} : { failure: clipFailure(stagedBuild.failure) }),
+          at: stagedBuild.failure?.at ?? stagedBuild.endedAt ?? stagedBuild.phaseAt,
+        };
+      }
+    }
+    return undefined;
+  }
+
   record(): BaseBuildRecord {
     if (this.#test) return this.#testRecord();
     const { storage, now } = this.#deps;
     const current = storage.get<Current>(BUILDER_KEYS.current);
     const build = storage.get<Build>(BUILDER_KEYS.build);
     const good = this.#good();
+    const stagedCliUpdate = this.#stagedRecord();
     const base = {
       key: current?.key ?? null,
       ...(current?.revision === undefined ? {} : { revision: current.revision }),
       ...(current?.image === undefined ? {} : { imageDigest: current.image }),
       ...(current?.cliOverridesKey ? { cliOverridesKey: current.cliOverridesKey } : {}),
       good,
+      ...(stagedCliUpdate === undefined ? {} : { stagedCliUpdate }),
       at: now(),
     };
     // Staged CLI updates run outside committed Base state so Workspaces' `lastGood` and status stay untouched until commit.
@@ -760,6 +855,7 @@ export class BaseBuild {
       if (result?.updateId !== updateId || result.status !== "ready" || result.snapshot === undefined) {
         throw new Error(`t3flare: staged CLI update ${updateId} is not ready to commit`);
       }
+      const committedAt = now();
       storage.put<KeptSnapshot>(BUILDER_KEYS.good, result.snapshot);
       const nextCurrent: Current = {
         key: result.key,
@@ -770,11 +866,15 @@ export class BaseBuild {
         rebuildEveryDays: result.rebuildEveryDays ?? 0,
         ...(result.expiryMarginMs === undefined ? {} : { expiryMarginMs: result.expiryMarginMs }),
         ...(result.retryMs === undefined ? {} : { retryMs: result.retryMs }),
-        at: now(),
+        at: committedAt,
       };
       storage.put(BUILDER_KEYS.current, nextCurrent);
       storage.delete(BUILDER_KEYS.stagedResult);
       storage.delete(BUILDER_KEYS.failures);
+      const stagedBuild = storage.get<Build>(BUILDER_KEYS.stagedBuild);
+      if (stagedBuild?.stagedUpdateId === updateId) {
+        storage.put(BUILDER_KEYS.stagedBuild, { ...stagedBuild, stagedCommittedAt: committedAt });
+      }
       this.#report();
       const pending = this.#takePendingPoke();
       if (pending !== undefined) {
@@ -948,6 +1048,10 @@ export class BaseBuild {
       storage.put<KeptSnapshot>(BUILDER_KEYS.good, stagedResult.snapshot);
       storage.delete(BUILDER_KEYS.stagedResult);
       storage.delete(BUILDER_KEYS.failures);
+      const stagedBuild = storage.get<Build>(BUILDER_KEYS.stagedBuild);
+      if (stagedBuild?.stagedUpdateId === stagedResult.updateId) {
+        storage.put(BUILDER_KEYS.stagedBuild, { ...stagedBuild, stagedCommittedAt: this.#deps.now() });
+      }
       if (!force) return this.#report();
     }
     const build = storage.get<Build>(BUILDER_KEYS.build);
@@ -1099,6 +1203,7 @@ export class BaseBuild {
       key: stagedCurrent.key.slice(0, 12),
       stagedUpdateId: updateId,
     });
+    this.#report();
   }
 
   // ── The machine ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -1281,7 +1386,7 @@ export class BaseBuild {
       phase,
       ...(build.stagedUpdateId === undefined ? {} : { stagedUpdateId: build.stagedUpdateId }),
     });
-    if (build.stagedUpdateId === undefined) this.#report();
+    this.#report();
     return next;
   }
 
@@ -1407,7 +1512,7 @@ export class BaseBuild {
     };
     const key = next.stagedUpdateId !== undefined ? BUILDER_KEYS.stagedBuild : BUILDER_KEYS.build;
     storage.put(key, next);
-    if (next.stagedUpdateId === undefined) this.#report();
+    this.#report();
     await setAlarm(snapshotting ? at + POLL_MS.snapshotting : at);
   }
 
@@ -1418,6 +1523,12 @@ export class BaseBuild {
       await this.#renewLease(build);
       return setAlarm(now() + POLL_MS.snapshotting);
     }
+    // Clear any completed or reset-orphaned snapshot record from an earlier build (for example, an incremental snapshot
+    // timeout that fell back to a full rebuild) now that no snapshot is in flight.
+    const staleSnapshot = storage.get<SnapshotCall>(BUILDER_KEYS.snapshot);
+    if (staleSnapshot !== undefined && staleSnapshot.build !== build.id) {
+      storage.delete(BUILDER_KEYS.snapshot);
+    }
     if (build.inBudget && build.leased !== true) {
       const lease = await this.#deps.lease
         .acquire(build.budget)
@@ -1425,12 +1536,12 @@ export class BaseBuild {
       if (!lease.ok) {
         if (build.waitingForBudget !== true) {
           this.#save(build, { waitingForBudget: true });
-          if (build.stagedUpdateId === undefined) this.#report();
+          this.#report();
         }
         return setAlarm(now() + BUDGET_RETRY_MS);
       }
       build = this.#save(build, { leased: true, leaseAt: now(), waitingForBudget: false });
-      if (build.stagedUpdateId === undefined) this.#report();
+      this.#report();
     }
     build = await this.#renewLease(build);
     if (build.mode === "incremental") {
@@ -1610,6 +1721,15 @@ export class BaseBuild {
     return `the Builder's Container did not start within ${timeLimitHit(Math.round(build.setupMs / 60_000), "minute", { environment: "imageSetupMinutes" }, build.lastError === undefined ? "" : `: ${build.lastError}`)}`;
   }
 
+  async #runningStage(build: Build): Promise<"cli-install" | "image-setup"> {
+    if (build.mode === "incremental") return "cli-install";
+    const stage = await this.#deps.container
+      .exec(["bash", "-c", STAGE_SCRIPT], { timeoutMs: PROBE_MS })
+      .then((res) => res.stdout.trim())
+      .catch(() => "");
+    return stage === "cli-install" ? "cli-install" : "image-setup";
+  }
+
   async #running(build: Build): Promise<void> {
     const { container, now, setAlarm } = this.#deps;
     build = await this.#renewLease(build);
@@ -1617,24 +1737,37 @@ export class BaseBuild {
     const code = answer === undefined ? Number.NaN : Number.parseInt(answer.stdout.trim(), 10);
     if (Number.isInteger(code)) {
       if (code !== 0) {
-        const stage = await container
-          .exec(["bash", "-c", STAGE_SCRIPT], { timeoutMs: PROBE_MS })
-          .then((res) => res.stdout.trim())
-          .catch(() => "");
+        const stage = await this.#runningStage(build);
         const what = stage === "cli-install" ? "CLI override install" : "the Image setup";
-        return this.#fail(build, code, `${what} exited ${code}`);
+        // A cli-install failure (download/checksum/npm/version error) would hit the same error in a full rebuild; fail fast.
+        return this.#fail(
+          build,
+          code,
+          `${what} exited ${code}`,
+          {},
+          { skipIncrementalFallback: stage === "cli-install" },
+        );
       }
       this.#snapshot(this.#phase(build, "snapshotting"));
       return setAlarm(now() + POLL_MS.snapshotting);
     }
     if (answer === undefined && !container.running())
-      return this.#fail(build, null, "the Builder's Container stopped while the Image setup ran");
-    if (build.setupDeadline !== undefined && now() > build.setupDeadline)
       return this.#fail(
         build,
         null,
-        `the Image setup ran past ${timeLimitHit(Math.round(build.setupMs / 60_000), "minute", { environment: "imageSetupMinutes" })}`,
+        `the Builder's Container stopped while ${build.mode === "incremental" ? "CLI override install" : "the Image setup"} ran`,
       );
+    if (build.setupDeadline !== undefined && now() > build.setupDeadline) {
+      const stage = await this.#runningStage(build);
+      const what = stage === "cli-install" ? "CLI override install" : "the Image setup";
+      return this.#fail(
+        build,
+        null,
+        `${what} ran past ${timeLimitHit(Math.round(build.setupMs / 60_000), "minute", { environment: "imageSetupMinutes" })}`,
+        {},
+        { skipIncrementalFallback: stage === "cli-install" },
+      );
+    }
     await setAlarm(now() + POLL_MS.running);
   }
 
@@ -1719,6 +1852,13 @@ export class BaseBuild {
     this.#save(build, { awaitingSnapshot: false, secrets: [], secretsCleared: true });
     if (!someoneElse && container.running()) await container.destroy().catch(() => undefined);
     if (!someoneElse) await this.#release(build);
+    if (!someoneElse && build.stagedUpdateId !== undefined) {
+      const pending = this.#takePendingPoke();
+      if (pending !== undefined) {
+        await this.#poke(pending.reason, pending.trigger);
+        if (isRunning(storage.get<Build>(BUILDER_KEYS.build))) await this.#deps.setAlarm(this.#deps.now());
+      }
+    }
   }
 
   /** The candidate is taken: the proof starts from it (`#proving`). */
@@ -1786,10 +1926,20 @@ export class BaseBuild {
     await setAlarm(now() + POLL_MS.proving);
   }
 
-  async #fail(build: Build, exitCode: number | null, message: string, change: Partial<Build> = {}): Promise<void> {
-    // Automatic once-only fallback: any failure during an incremental build destroys the Container and retries once as
-    // a clean Full rebuild from the Workspace image before failing the build (ADR-0054 #387).
-    if (build.mode === "incremental" && build.incrementalFallback !== true) {
+  async #fail(
+    build: Build,
+    exitCode: number | null,
+    message: string,
+    change: Partial<Build> = {},
+    options: { readonly skipIncrementalFallback?: boolean } = {},
+  ): Promise<void> {
+    // Automatic once-only fallback for incremental-base issues (start refusal, snapshot, or proof); skip for
+    // cli-install failures where retrying as a full rebuild wastes minutes hitting the same install error.
+    if (
+      build.mode === "incremental" &&
+      build.incrementalFallback !== true &&
+      options.skipIncrementalFallback !== true
+    ) {
       return this.#fallbackToFull(build, `${build.phase}: ${message}`);
     }
     const { container, storage, now } = this.#deps;
@@ -1856,7 +2006,7 @@ export class BaseBuild {
       await this.#release(ended);
     }
     this.#deps.log?.({ t3flare: "base-build", build: build.id, phase });
-    if (build.stagedUpdateId === undefined) this.#report();
+    this.#report();
     if (snapshotting) await setAlarm(now() + POLL_MS.snapshotting);
     else if (build.stagedUpdateId !== undefined && phase !== "ready") {
       // If a poke or preempted build was deferred while this staged CLI update failed/canceled, replay it with its original trigger.

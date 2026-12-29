@@ -68,6 +68,7 @@ import { OWNER_MODES, type OwnerMode } from "../settings/changes.ts";
 import type { OwnerClientEntry } from "../settings/clients.ts";
 import { REDIRECT_URIS_EMPTY_COPY, type RedirectUrisView } from "../settings/redirectUris.ts";
 import type { CliOverridesView } from "../updates/cliOverrides.ts";
+import { type CliUpdateView, describeCliUpdate } from "../updates/inPlaceCliUpdate.ts";
 import { sizeText } from "../settings/render.ts";
 import type { AuditEntry } from "./store.ts";
 
@@ -1372,8 +1373,35 @@ const baseBuildBlock = (record: BaseBuildRecord | undefined, canRebuild: boolean
   return `<div class="group" data-base-build><div class="row"><div><div class="row-title"><h3>Base snapshot</h3>${basePill(record)}</div><p class="desc" data-base-status>${line}</p>${edit}${hint}<p class="desc" data-base-result role="status" aria-live="polite"></p></div>${button}</div>${shown}</div>`;
 };
 
+const isCliUpdateActive = (staged: CliUpdateView | null): boolean =>
+  staged !== null && (staged.state === "building" || (staged.state === "ready" && staged.awaitingCommit !== true));
+
+const cliUpdatePill = (
+  staged: CliUpdateView | null,
+): { readonly label: string; readonly tone: "" | "ok" | "warn" | "err" } => {
+  if (staged === null) return { label: "", tone: "" };
+  switch (staged.state) {
+    case "building":
+      return { label: "Updating", tone: "warn" };
+    case "ready":
+      return staged.awaitingCommit === true
+        ? { label: "Ready to commit", tone: "warn" }
+        : { label: "Committing", tone: "warn" };
+    case "committed":
+      return { label: "Updated", tone: "ok" };
+    case "superseded":
+      return { label: "Up to date", tone: "ok" };
+    case "failed":
+      return { label: "Update failed", tone: "err" };
+  }
+};
+
 const cliOverridesBlock = (view: CliOverridesView | undefined): string => {
   if (view === undefined) return "";
+  const staged = view.stagedCliUpdate ?? null;
+  const updatePill = cliUpdatePill(staged);
+  const updateOutput = staged?.output ?? "";
+  const updateBlock = `<div class="cli-update-status" data-cli-update-block${staged === null ? " hidden" : ""}><div class="row-title"><h4>Latest CLI update</h4><span class="pill${updatePill.tone === "" ? "" : ` pill-${updatePill.tone}`}" data-cli-update-pill>${escapeHtml(updatePill.label)}</span></div><p class="desc" data-cli-update-line>${staged === null ? "" : timedLine(describeCliUpdate(staged))}</p><button type="button" class="btn btn-sm" data-cli-update-follow hidden>Follow again</button><details class="tools" data-cli-update-output${updateOutput === "" ? " hidden" : ""}${staged?.state === "failed" && updateOutput !== "" ? " open" : ""}><summary>${icon("chevron")}Output<span data-cli-update-output-summary>${escapeHtml(outputSummary(updateOutput))}</span></summary><pre class="text" tabindex="0" role="region" aria-label="The failed CLI update's output" data-cli-update-output-text${updateOutput === "" ? " hidden" : ""}>${escapeHtml(updateOutput)}</pre></details></div>`;
   const pill =
     view.activeCount === 0
       ? `<span class="pill pill-ok" data-cli-overrides-pill>All at image floor</span>`
@@ -1398,7 +1426,7 @@ const cliOverridesBlock = (view: CliOverridesView | undefined): string => {
       return `<tr data-cli-row="${escapeHtml(entry.cli)}"><td data-label="CLI"><div><strong>${escapeHtml(entry.label)}</strong><span class="src"><code>${escapeHtml(entry.cli)}</code></span></div></td><td data-label="Image floor"><div><code>${escapeHtml(entry.floor)}</code>${floorDetail}</div></td><td data-label="Active override"><div>${overrideCell}</div></td><td data-label="Effective"><div><code>${escapeHtml(entry.effective)}</code></div></td><td class="actions" data-label="Actions"><div><button type="button" class="btn btn-sm" data-cli-override-reset="${escapeHtml(entry.cli)}"${entry.override === null ? " disabled" : ""}>Reset to image floor</button></div></td></tr>`;
     })
     .join("");
-  return `<div class="group" data-cli-overrides><div class="row"><div><div class="row-title"><h3>CLI agents</h3>${pill}</div><p class="desc">Each CLI agent runs the newer of the Workspace image's baked-in floor and any active CLI override. Deploying a newer Workspace image automatically supersedes overrides at or below its floor.</p><p class="desc" data-cli-overrides-result role="status" aria-live="polite"></p></div><div class="row-control"><button type="button" class="btn btn-sm" data-cli-overrides-reset-all${view.activeCount === 0 ? " disabled" : ""}>Reset all to image floor</button></div></div><div class="table-wrap"><table class="stacked cli-overrides"><thead><tr><th scope="col">CLI</th><th scope="col">Image floor</th><th scope="col">Active override</th><th scope="col">Effective</th><th scope="col"><span class="sr">Actions</span></th></tr></thead><tbody data-cli-overrides-rows>${rows}</tbody></table></div></div>`;
+  return `<div class="group" data-cli-overrides data-cli-update-state="${escapeHtml(staged?.state ?? "idle")}"${isCliUpdateActive(staged) ? ' data-cli-update-active="true"' : ""}><div class="row"><div><div class="row-title"><h3>CLI agents</h3>${pill}</div><p class="desc">Each CLI agent runs the newer of the Workspace image's baked-in floor and any active CLI override. Deploying a newer Workspace image automatically supersedes overrides at or below its floor.</p><p class="desc" data-cli-overrides-result role="status" aria-live="polite"></p></div><div class="row-control"><button type="button" class="btn btn-sm" data-cli-overrides-reset-all${view.activeCount === 0 ? " disabled" : ""}>Reset all to image floor</button></div></div>${updateBlock}<div class="table-wrap"><table class="stacked cli-overrides"><thead><tr><th scope="col">CLI</th><th scope="col">Image floor</th><th scope="col">Active override</th><th scope="col">Effective</th><th scope="col"><span class="sr">Actions</span></th></tr></thead><tbody data-cli-overrides-rows>${rows}</tbody></table></div></div>`;
 };
 
 const statusSection = (
@@ -1409,7 +1437,10 @@ const statusSection = (
 ): string => {
   const rows = Object.entries(status)
     // The Base snapshot and CLI agents cards have their own blocks above the list.
-    .filter(([key]) => key !== "Base snapshot" && (cliOverrides === undefined || key !== "CLI overrides"))
+    .filter(
+      ([key]) =>
+        key !== "Base snapshot" && (cliOverrides === undefined || (key !== "CLI overrides" && key !== "CLI update")),
+    )
     .map(([key, value]) =>
       BLOCK_STATUS_KEYS.has(key) && typeof value === "string"
         ? blockRow(key, value)

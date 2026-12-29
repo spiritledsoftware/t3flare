@@ -38,7 +38,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/src/provider/antigravityCliRelease.ts";
 
 import { environmentServices } from "../agents/bindings.ts";
-import type { InPlaceCliUpdater } from "./inPlaceCliUpdate.ts";
+import type { InPlaceCliUpdater, InPlaceCliUpdateRunOptions } from "./inPlaceCliUpdate.ts";
 import { parseClaudeAcpReleaseDocument } from "./npmRelease.ts";
 import { isUpdatableCli, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 
@@ -377,6 +377,8 @@ export const runCliUpdate = async (
   argv: ReadonlyArray<string>,
   options: {
     readonly inPlace?: InPlaceCliUpdater | undefined;
+    readonly onProgress?: InPlaceCliUpdateRunOptions["onProgress"];
+    readonly signal?: InPlaceCliUpdateRunOptions["signal"];
   } = {},
 ): Promise<CommandAnswer> => {
   const cli = argv[0];
@@ -390,7 +392,11 @@ export const runCliUpdate = async (
       stderr: "This Environment has no Builder configured for in-place CLI updates.\n",
     };
   }
-  return inPlace.run(cli);
+  const runOptions: InPlaceCliUpdateRunOptions = {
+    ...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
+  return inPlace.run(cli, runOptions);
 };
 
 /**

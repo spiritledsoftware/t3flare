@@ -16,11 +16,13 @@ import {
   utf8AtLeast,
 } from "@t3flare/workspace-client";
 import { containerGitHubPermissions, ENVIRONMENT_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -938,6 +940,93 @@ const notFound = (name: string) =>
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/**
+ * Streams an in-place CLI update (`t3flare-cli-update <cli>`) so t3's `ProviderMaintenanceRunner` receives live phase
+ * progress lines on stdout instead of buffering silently for up to 31 minutes, and wires `isRunning`, `kill`, and
+ * scope/abort cancellation cleanly.
+ */
+const spawnCliUpdate = (name: string, args: ReadonlyArray<string>, cwd: string | undefined) =>
+  Effect.gen(function* () {
+    const abandoned = yield* Effect.abortSignal;
+    const started = Date.now();
+    const stdoutQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+    const stderrQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+    const allQueue = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+    const exited = yield* Deferred.make<number>();
+    const controller = new AbortController();
+    let open = true;
+
+    const pushStdout = (text: string) => {
+      if (!open || text === "") return;
+      const bytes = encoder.encode(text);
+      Queue.offerUnsafe(stdoutQueue, bytes);
+      Queue.offerUnsafe(allQueue, bytes);
+    };
+    const pushStderr = (text: string) => {
+      if (!open || text === "") return;
+      const bytes = encoder.encode(text);
+      Queue.offerUnsafe(stderrQueue, bytes);
+      Queue.offerUnsafe(allQueue, bytes);
+    };
+
+    const onAbort = () => {
+      if (!controller.signal.aborted) controller.abort();
+    };
+    if (abandoned.aborted) onAbort();
+    else abandoned.addEventListener("abort", onAbort, { once: true });
+
+    const finish = (code: number, route: Route, stdoutText: string, stderrText: string, detail?: string) => {
+      if (!open) return;
+      pushStdout(stdoutText);
+      pushStderr(stderrText);
+      open = false;
+      abandoned.removeEventListener("abort", onAbort);
+      Queue.endUnsafe(stdoutQueue);
+      Queue.endUnsafe(stderrQueue);
+      Queue.endUnsafe(allQueue);
+      try {
+        record({
+          at: started,
+          command: name,
+          argv: traceArgv(args),
+          cwd: cwd ?? null,
+          route,
+          exitCode: code,
+          ms: Date.now() - started,
+          ...(detail === undefined ? {} : { detail: redactTokens(detail) }),
+        });
+      } catch {
+        // Trace recording must never prevent the handle from settling.
+      }
+      Deferred.doneUnsafe(exited, Effect.succeed(code));
+    };
+
+    void runCliUpdate(args, {
+      onProgress: (line) => pushStdout(`${line}\n`),
+      signal: controller.signal,
+    }).then(
+      (result) => finish(result.exitCode, "update", result.stdout, result.stderr, result.detail),
+      (error: unknown) =>
+        finish(1, "error", "", `t3flare: ${name}: ${describeFailure(error)}\n`, describeFailure(error)),
+    );
+
+    yield* Effect.addFinalizer(() => Effect.sync(onAbort));
+
+    return ChildProcessSpawner.makeHandle({
+      pid: ChildProcessSpawner.ProcessId(1),
+      ...exitedFields(Effect.map(Deferred.await(exited), ChildProcessSpawner.ExitCode)),
+      isRunning: Effect.sync(() => open),
+      kill: () => Effect.sync(onAbort),
+      stdin: Sink.drain,
+      stdout: Stream.fromQueue(stdoutQueue),
+      stderr: Stream.fromQueue(stderrQueue),
+      all: Stream.fromQueue(allQueue),
+      getInputFd: () => Sink.drain,
+      getOutputFd: () => Stream.empty,
+      unref: Effect.succeed(Effect.void),
+    });
+  });
+
 export const spawn = (command: ChildProcess.Command) =>
   Effect.gen(function* () {
     if (command._tag !== "StandardCommand") {
@@ -989,15 +1078,12 @@ export const spawn = (command: ChildProcess.Command) =>
         ),
       );
     }
-    // In-app updates (ADR-0037, plan D21): t3's provider-update runner's command dispatches a CLI bump and follows its
-    // run; only with this isolate's token in its environment and exactly its argv (review A4), else a missing binary.
-    const route = isCliUpdateSpawn(
-      command.command,
-      args,
-      command.options.env as Readonly<Record<string, unknown>> | undefined,
-    )
-      ? async () => ({ ...(await runCliUpdate(args)), route: "update" as const })
-      : routeOf(name, args, cwd);
+    // In-app updates (ADR-0054): t3's provider-update runner's command runs an in-place CLI update in the Builder and
+    // streams live progress lines; only with this isolate's token in its environment and exactly its argv (review A4).
+    if (isCliUpdateSpawn(command.command, args, command.options.env as Readonly<Record<string, unknown>> | undefined)) {
+      return yield* spawnCliUpdate(name, args, cwd);
+    }
+    const route = routeOf(name, args, cwd);
     if (route === null) {
       spawnAttempts.set(name, (spawnAttempts.get(name) ?? 0) + 1);
       record({
