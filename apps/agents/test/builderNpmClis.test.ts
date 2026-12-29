@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   BUILDER_FILES,
+  CLI_STAGE_PARENT,
   type CliNpmTargets,
   cliInstallScript,
   proofScript,
@@ -74,6 +75,7 @@ fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
   dependencies: pkg.dependencies,
   leakedEnv,
   httpProxy: process.env.HTTP_PROXY ?? null,
+  tmpDir: process.env.TMPDIR ?? null,
 }) + "\\n");
 if (cfg.failInstall) {
   process.stderr.write("npm ERR! simulated install failure\\n");
@@ -132,6 +134,7 @@ if (pkg.dependencies && pkg.dependencies["@agentclientprotocol/claude-agent-acp"
                 dependencies: Record<string, string>;
                 leakedEnv: ReadonlyArray<string>;
                 httpProxy: string | null;
+                tmpDir: string | null;
               },
           )
       : [];
@@ -187,8 +190,17 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       probeLogPath,
     });
 
+    const stageDir = path.join(root, "disk-stage");
+
+    // Default script puts npm caches & TMPDIR under /var/tmp (off /run tmpfs) with an EXIT cleanup trap.
+    const defaultNpmScript = cliInstallScript(overrides);
+    expect(defaultNpmScript).toContain(`stage_base="${CLI_STAGE_PARENT}/t3flare-cli-stage.$$"`);
+    expect(defaultNpmScript).not.toContain("/run/t3flare-builder/cli-stage");
+    expect(defaultNpmScript).toContain("trap cleanup_all_cli_stages EXIT");
+
     const scriptOpts = {
       dir: builderDir,
+      stageDir,
       npmTargets,
       nodeBin: process.execPath,
       npmBin: fakeNpm.npmBin,
@@ -220,9 +232,10 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
     expect(fs.existsSync(path.join(npmTargets.pi.targetDir, "marker.txt"))).toBe(false);
     expect(fs.existsSync(path.join(npmTargets.claude.targetDir, "marker.txt"))).toBe(false);
     expect(fs.readdirSync(optDir).sort()).toEqual(["claude", "pi"]);
+    expect(fs.existsSync(stageDir)).toBe(false);
     expect(fs.existsSync(path.join(builderDir, "cli-stage"))).toBe(false);
 
-    // Every npm install ran in a sibling staging directory with mandatory flags, scrubbed env, and proxy preserved.
+    // Every npm install ran in a sibling staging directory with mandatory flags, disk-backed cache/TMPDIR, scrubbed env, and proxy preserved.
     const invocations = fakeNpm.readLog();
     expect(invocations).toHaveLength(2);
     for (const inv of invocations) {
@@ -232,6 +245,9 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       expect(inv.hasLock).toBe(false);
       expect(inv.leakedEnv).toEqual([]);
       expect(inv.httpProxy).toBe("http://proxy.example:8080");
+      expect(inv.tmpDir).toMatch(
+        new RegExp(`^${stageDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/npm-cache-(pi|claude)/tmp$`),
+      );
       expect(inv.args).toContain("install");
       expect(inv.args).toContain("--registry=https://registry.npmjs.org");
       const userconfigArg = inv.args.find((a) => a.startsWith("--userconfig="));
@@ -243,7 +259,11 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       expect(inv.args).toContain("--ignore-scripts");
       expect(inv.args).toContain("--no-audit");
       expect(inv.args).toContain("--no-fund");
-      expect(inv.args).toContain("--cache");
+      const cacheIdx = inv.args.indexOf("--cache");
+      expect(cacheIdx).toBeGreaterThanOrEqual(0);
+      expect(inv.args[cacheIdx + 1]).toMatch(
+        new RegExp(`^${stageDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/npm-cache-(pi|claude)$`),
+      );
     }
 
     // Both --version probes ran with scrubbed NODE_OPTIONS and isolated temporary HOME (not process.env.HOME).
@@ -296,7 +316,7 @@ describe("cliInstallScript, runScript, and proofScript for npm CLIs (real bash)"
       ),
     ).toBe(piPkgBefore);
     expect(fs.readdirSync(optDir).sort()).toEqual(["claude", "pi"]);
-    expect(fs.existsSync(path.join(builderDir, "cli-stage/npm-cache-pi"))).toBe(false);
+    expect(fs.existsSync(stageDir)).toBe(false);
 
     // 4. Fail-closed: missing Claude native binary & mismatched SDK version leave previous /opt/t3flare/claude untouched.
     const claudePkgBefore = fs.readFileSync(

@@ -11,7 +11,7 @@ import {
 } from "@t3flare/harness-registry";
 import { describe, expect, it } from "vitest";
 
-import { BaseBuild, type BuilderContainer, planIncrementalBase } from "../src/workspace/baseBuild.ts";
+import { BaseBuild, BUILDER_KEYS, type BuilderContainer, planIncrementalBase } from "../src/workspace/baseBuild.ts";
 import { BUILDER_FORMAT, baseKeys, type BaseKeyInputs } from "../src/workspace/baseKey.ts";
 import { BUILDER_FILES, INCREMENTAL_RUN_SCRIPT, RUN_SCRIPT } from "../src/workspace/builderScripts.ts";
 
@@ -108,8 +108,8 @@ const makeIncrementalHarness = (initialSettings: {
   let startMonitorRejection: Error | undefined;
   let onProbe: (() => void) | undefined;
   let snapshotGate: Promise<void> | undefined;
-  let runExitCodes: Array<number> = [];
-  let defaultExitCode = 0;
+  let runExitCodes: Array<number | null> = [];
+  let defaultExitCode: number | null = 0;
   let snapshotFailures: Array<Error | null> = [];
   let proofResults: Array<boolean> = [];
   let defaultProofPass = true;
@@ -147,7 +147,7 @@ const makeIncrementalHarness = (initialSettings: {
       if (script.includes("setsid")) return { exitCode: 0, stdout: "launched\n" };
       if (script.includes("/exit")) {
         const code = runExitCodes.length > 0 ? runExitCodes.shift()! : defaultExitCode;
-        return { exitCode: 0, stdout: `${code}\n` };
+        return { exitCode: 0, stdout: code === null ? "" : `${code}\n` };
       }
       if (script.includes("/stage")) return { exitCode: 0, stdout: "cli-install\n" };
       if (script.includes("tail -c")) return { exitCode: 0, stdout: "install failure tail\n" };
@@ -213,15 +213,17 @@ const makeIncrementalHarness = (initialSettings: {
   };
 
   return {
+    kv,
     builder,
     starts,
     runWrites,
     proofCommands,
+    advance: (ms: number) => void (nowMs += ms),
     setSettings: (next: typeof settings) => void (settings = next),
     setOnProbe: (fn: (() => void) | undefined) => void (onProbe = fn),
     setSnapshotGate: (gate: Promise<void> | undefined) => void (snapshotGate = gate),
     setStartMonitorRejection: (err: Error | undefined) => void (startMonitorRejection = err),
-    setRunExitCodes: (codes: Array<number>, fallback = 0) => {
+    setRunExitCodes: (codes: Array<number | null>, fallback: number | null = 0) => {
       runExitCodes = [...codes];
       defaultExitCode = fallback;
     },
@@ -537,7 +539,7 @@ describe("BaseBuild incremental A -> B -> C chaining, reset/Rebuild escape hatch
     expect(h.runWrites[4]!.get(BUILDER_FILES.cliInstall)).not.toContain("install_binary_cli 'codex'");
   });
 
-  it("automatically falls back ONCE to a clean Full rebuild when incremental fails at start refusal, cli-install, snapshot, or proof — and never loops infinitely", async () => {
+  it("fails fast on incremental cli-install errors/timeouts and falls back ONCE to Full rebuild on start refusal, snapshot, or proof failures without orphaning snapshots", async () => {
     // 1. Refused snapshot on incremental start (`monitor()` rejects) -> destroys Container & succeeds via Full rebuild.
     const hStart = makeIncrementalHarness({ imageSetup: "echo setup\n" });
     await hStart.builder.poke("base");
@@ -557,31 +559,44 @@ describe("BaseBuild incremental A -> B -> C chaining, reset/Rebuild escape hatch
     // Refused `snap-1` is marked gone so it is no longer advertised as `lastGood`.
     expect(hStart.builder.record().good).toBeNull();
 
-    // 2. Non-zero cli-install exit on incremental -> falls back ONCE to Full rebuild (and fails cleanly without looping if full also fails).
+    // 2. Non-zero cli-install exit on incremental -> FAILS FAST with ZERO full-rebuild fallback and surfaces real error!
     const hRun = makeIncrementalHarness({ imageSetup: "echo setup\n" });
     await hRun.builder.poke("base");
     await hRun.drive();
-    // Incremental fails (exit 1), fallback full rebuild succeeds (exit 0).
-    hRun.setRunExitCodes([1, 0]);
-    await hRun.builder.stageCliUpdate({ updateId: "upd-run-recover", override: CODEX_V1, reason: "codex" });
+    const startsBeforeCliFail = hRun.starts.length;
+    hRun.setRunExitCodes([23], 23);
+    await hRun.builder.stageCliUpdate({ updateId: "upd-cli-exit", override: CODEX_V1, reason: "codex" });
     await hRun.drive();
-    expect((await hRun.builder.stagedCliStatus("upd-run-recover")).state).toBe("ready");
-    expect(hRun.starts[2]).toEqual({ from: { snapshot: "snap-1" }, entrypoint: ["sleep", "infinity"] });
-    expect(hRun.starts[3]).toEqual({ from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] });
-
-    // Both incremental (exit 1) AND fallback full rebuild (exit 1) fail -> fails cleanly after exactly 1 fallback (no loop).
-    const startsBeforeDoubleFail = hRun.starts.length;
-    hRun.setRunExitCodes([1, 1], 1);
-    await hRun.builder.stageCliUpdate({ updateId: "upd-double-fail", override: PI_V1, reason: "pi" });
-    await hRun.drive();
-    expect((await hRun.builder.stagedCliStatus("upd-double-fail")).state).toBe("failed");
-    // Exactly 2 build starts: 1 incremental + 1 full fallback (no 3rd attempt).
-    expect(hRun.starts.slice(startsBeforeDoubleFail)).toEqual([
+    const cliFailStatus = await hRun.builder.stagedCliStatus("upd-cli-exit");
+    expect(cliFailStatus.state).toBe("failed");
+    expect(cliFailStatus.failure?.exitCode).toBe(23);
+    expect(cliFailStatus.failure?.message).toContain("CLI override install exited 23");
+    // Exactly 1 incremental start — NO full-rebuild fallback start!
+    expect(hRun.starts.slice(startsBeforeCliFail)).toEqual([
       { from: { snapshot: "snap-1" }, entrypoint: ["sleep", "infinity"] },
-      { from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] },
+    ]);
+    // Builder record exposes the failure via stagedCliUpdate without corrupting committed `good` (`snap-1`).
+    expect(hRun.builder.record().good?.id).toBe("snap-1");
+    expect(hRun.builder.record().stagedCliUpdate).toMatchObject({
+      updateId: "upd-cli-exit",
+      state: "failed",
+      failure: { exitCode: 23, phase: "running" },
+    });
+
+    // 2b. Timeout during incremental cli-install -> FAILS FAST attributing timeout to CLI override install (not Image setup), ZERO fallback!
+    const startsBeforeTimeout = hRun.starts.length;
+    hRun.setRunExitCodes([], null);
+    await hRun.builder.stageCliUpdate({ updateId: "upd-cli-timeout", override: PI_V1, reason: "pi" });
+    await hRun.drive(10, 5 * 60_000);
+    const timeoutStatus = await hRun.builder.stagedCliStatus("upd-cli-timeout");
+    expect(timeoutStatus.state).toBe("failed");
+    expect(timeoutStatus.failure?.message).toContain("CLI override install ran past");
+    expect(timeoutStatus.failure?.message).not.toContain("Image setup ran past");
+    expect(hRun.starts.slice(startsBeforeTimeout)).toEqual([
+      { from: { snapshot: "snap-1" }, entrypoint: ["sleep", "infinity"] },
     ]);
 
-    // 3. Snapshot failure during incremental `#snapshotting` -> falls back ONCE to Full rebuild and succeeds.
+    // 3. Snapshot failure during incremental `#snapshotting` -> falls back ONCE to Full rebuild and succeeds (and never loops if full also fails).
     const hSnap = makeIncrementalHarness({ imageSetup: "echo setup\n" });
     await hSnap.builder.poke("base");
     await hSnap.drive();
@@ -591,6 +606,34 @@ describe("BaseBuild incremental A -> B -> C chaining, reset/Rebuild escape hatch
     expect((await hSnap.builder.stagedCliStatus("upd-snap-recover")).state).toBe("ready");
     expect(hSnap.starts[2]).toEqual({ from: { snapshot: "snap-1" }, entrypoint: ["sleep", "infinity"] });
     expect(hSnap.starts[3]).toEqual({ from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] });
+
+    // Both incremental AND full fallback snapshot fail -> fails cleanly after exactly 1 fallback (no loop).
+    const startsBeforeDoubleSnap = hSnap.starts.length;
+    hSnap.setSnapshotFailures([new Error("inc snap fail"), new Error("full snap fail")]);
+    await hSnap.builder.stageCliUpdate({ updateId: "upd-snap-double-fail", override: PI_V1, reason: "pi" });
+    await hSnap.drive();
+    expect((await hSnap.builder.stagedCliStatus("upd-snap-double-fail")).state).toBe("failed");
+    expect(hSnap.starts.slice(startsBeforeDoubleSnap)).toEqual([
+      { from: { snapshot: "snap-1" }, entrypoint: ["sleep", "infinity"] },
+      { from: { image: IMAGE_V1 }, entrypoint: ["sleep", "infinity"] },
+    ]);
+
+    // 3b. Snapshot timeout during incremental `#snapshotting` waits for the in-flight snapshot before starting Full fallback and clears stale snapshot state (no orphan).
+    const hSnapTimeout = makeIncrementalHarness({ imageSetup: "echo setup\n" });
+    await hSnapTimeout.builder.poke("base");
+    await hSnapTimeout.drive();
+    let releaseSlowSnap!: () => void;
+    hSnapTimeout.setSnapshotGate(new Promise<void>((resolve) => void (releaseSlowSnap = resolve)));
+    await hSnapTimeout.builder.stageCliUpdate({ updateId: "upd-snap-timeout", override: CODEX_V1, reason: "codex" });
+    await hSnapTimeout.builder.alarm(); // running -> snapshotting (blocked on slowSnap)
+    hSnapTimeout.advance(10 * 60_000);
+    await hSnapTimeout.builder.alarm(); // snapshot timeout -> fallback to full (waiting for slowSnap in #starting)
+    // While slowSnap is still in flight, fallback must NOT have started a new container yet.
+    expect(hSnapTimeout.starts.filter((s) => "image" in s.from && s.entrypoint !== undefined)).toHaveLength(1);
+    releaseSlowSnap();
+    await hSnapTimeout.drive();
+    expect((await hSnapTimeout.builder.stagedCliStatus("upd-snap-timeout")).state).toBe("ready");
+    expect(hSnapTimeout.kv.get(BUILDER_KEYS.snapshot)).toBeUndefined();
 
     // 4. Proof failure during incremental `#proving` -> falls back ONCE to Full rebuild and succeeds.
     const hProve = makeIncrementalHarness({ imageSetup: "echo setup\n" });

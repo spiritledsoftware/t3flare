@@ -1,6 +1,13 @@
 // Client script for the CLI agents card on `/_t3flare/settings/status` (ADR-0054, #384).
-// Concatenated into `SCRIPT` in `pageScript.ts` (shares `post`, `busy`, `el`, `notify`).
+// Concatenated into `SCRIPT` in `pageScript.ts` (shares `post`, `busy`, `el`, `notify`, `formatBytes`).
 // Writes server answers via `textContent` only (CSP- and XSS-safe).
+
+/** How often the CLI agents card polls `/api/cli-overrides` while a staged CLI update runs (matches `TEST_POLL_MS`). */
+export const CLI_UPDATE_POLL_MS = 5_000;
+/** Backoff after a failed status poll before retrying (matches `TEST_POLL_RETRY_MS`). */
+export const CLI_UPDATE_POLL_RETRY_MS = 15_000;
+/** Consecutive failed polls after which polling pauses with a Follow again button (matches `TEST_POLL_FAILURES`). */
+export const CLI_UPDATE_POLL_FAILURES = 3;
 
 export const CLI_OVERRIDES_SCRIPT = `
 for (const card of document.querySelectorAll("[data-cli-overrides]")) {
@@ -8,6 +15,43 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
   const result = card.querySelector("[data-cli-overrides-result]");
   const resetAllBtn = card.querySelector("[data-cli-overrides-reset-all]");
   const rowsBody = card.querySelector("[data-cli-overrides-rows]");
+  const updateBlock = card.querySelector("[data-cli-update-block]");
+  const updatePill = card.querySelector("[data-cli-update-pill]");
+  const updateLine = card.querySelector("[data-cli-update-line]");
+  const updateFollow = card.querySelector("[data-cli-update-follow]");
+  const updateOutput = card.querySelector("[data-cli-update-output]");
+  const updateOutputSummary = card.querySelector("[data-cli-update-output-summary]");
+  const updateOutputText = card.querySelector("[data-cli-update-output-text]");
+  const cliWhen = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const fmtTime = (ms) => {
+    const dt = new Date(ms);
+    return Number.isNaN(dt.getTime()) ? "" : cliWhen.format(dt);
+  };
+  const pillSpec = (state) => {
+    if (state === "building") return { label: "Updating", tone: "warn" };
+    if (state === "ready") return { label: "Committing", tone: "warn" };
+    if (state === "committed") return { label: "Updated", tone: "ok" };
+    if (state === "superseded") return { label: "Up to date", tone: "ok" };
+    if (state === "failed") return { label: "Update failed", tone: "err" };
+    return { label: "", tone: "" };
+  };
+  const describeUpdate = (u) => {
+    const subject = u.from && u.to && u.from !== u.to ? u.label + " " + u.from + " -> " + u.to : u.to ? u.label + " " + u.to : u.label;
+    if (u.state === "building") {
+      const step = u.waitingForBudget === true ? "waiting for room under the Container budget" : (u.phase || "starting");
+      const mode = u.mode ? ", " + u.mode : "";
+      return "updating " + subject + " since " + fmtTime(u.startedAt) + " (" + step + mode + ")";
+    }
+    if (u.state === "ready") return "proved " + subject + " at " + fmtTime(u.updatedAt) + "; committing override";
+    if (u.state === "committed") return "updated " + subject + " at " + fmtTime(u.updatedAt);
+    if (u.state === "superseded") return subject + " already at or above the deployed Workspace image floor (" + fmtTime(u.updatedAt) + ")";
+    const phase = u.phase ? " during " + u.phase : "";
+    const exit = typeof u.exitCode === "number" ? " (exit " + u.exitCode + ")" : "";
+    const detail = u.message ? ": " + u.message : "";
+    return subject + " failed " + fmtTime(u.updatedAt) + phase + exit + detail;
+  };
+  let polling;
+  let pollFailures = 0;
 
   const renderRow = (entry) => {
     const tr = el("tr");
@@ -66,6 +110,52 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
     return tr;
   };
 
+  const applyUpdateStatus = (staged) => {
+    const prevState = card.dataset.cliUpdateState || "idle";
+    const nextState = staged && typeof staged.state === "string" ? staged.state : "idle";
+    const wasActive = prevState === "building" || prevState === "ready";
+    const isActive = nextState === "building" || nextState === "ready";
+    card.dataset.cliUpdateState = nextState;
+    if (wasActive && !isActive && result) {
+      result.textContent =
+        nextState === "committed"
+          ? "CLI update completed."
+          : nextState === "failed"
+            ? "CLI update failed; output is below."
+            : nextState === "superseded"
+              ? "CLI is already at or above the deployed Workspace image floor."
+              : "";
+    }
+    if (updateBlock) {
+      updateBlock.hidden = staged === null || staged === undefined;
+      if (staged !== null && staged !== undefined) {
+        const spec = pillSpec(nextState);
+        if (updatePill) {
+          updatePill.className = "pill" + (spec.tone === "" ? "" : " pill-" + spec.tone);
+          updatePill.textContent = spec.label;
+        }
+        if (updateLine) updateLine.textContent = describeUpdate(staged);
+        const output = typeof staged.output === "string" ? staged.output : "";
+        if (updateOutput) {
+          updateOutput.hidden = output === "";
+          updateOutput.open = nextState === "failed" && output !== "";
+        }
+        if (updateOutputSummary) {
+          updateOutputSummary.textContent =
+            output === ""
+              ? "none"
+              : "the last " + formatBytes(new TextEncoder().encode(output).length) + ", secret values blanked";
+        }
+        if (updateOutputText) {
+          updateOutputText.textContent = output;
+          updateOutputText.hidden = output === "";
+        }
+      }
+    }
+    clearTimeout(polling);
+    if (isActive) polling = setTimeout(followUpdate, ${CLI_UPDATE_POLL_MS});
+  };
+
   const applyView = (data) => {
     const active = typeof data.activeCount === "number" ? data.activeCount : 0;
     if (pill) {
@@ -76,7 +166,45 @@ for (const card of document.querySelectorAll("[data-cli-overrides]")) {
     if (rowsBody && Array.isArray(data.clis)) {
       rowsBody.replaceChildren(...data.clis.map(renderRow));
     }
+    if (Object.prototype.hasOwnProperty.call(data, "stagedCliUpdate")) {
+      applyUpdateStatus(data.stagedCliUpdate);
+    }
   };
+
+  const followUpdate = async () => {
+    let why;
+    try {
+      const response = await fetch("/_t3flare/settings/api/cli-overrides", { credentials: "same-origin" });
+      if (response.ok) {
+        pollFailures = 0;
+        if (updateFollow) updateFollow.hidden = true;
+        applyView(await response.json());
+        return;
+      }
+      why = "the panel answered " + response.status + (response.status === 401 || response.status === 403 ? "; the sign-in may have expired" : "");
+    } catch {
+      why = "the panel could not be reached";
+    }
+    pollFailures += 1;
+    if (pollFailures < ${CLI_UPDATE_POLL_FAILURES}) {
+      polling = setTimeout(followUpdate, ${CLI_UPDATE_POLL_RETRY_MS});
+      return;
+    }
+    if (result) result.textContent = "Stopped following the CLI update (" + why + "). It goes on in the Builder; Follow again reads it.";
+    if (updateFollow) updateFollow.hidden = false;
+  };
+
+  if (updateFollow) {
+    updateFollow.addEventListener("click", () => {
+      updateFollow.hidden = true;
+      pollFailures = 0;
+      if (result) result.textContent = "Following the CLI update again\\u2026";
+      void followUpdate();
+    });
+  }
+  if (card.dataset.cliUpdateState === "building" || card.dataset.cliUpdateState === "ready") {
+    polling = setTimeout(followUpdate, ${CLI_UPDATE_POLL_MS});
+  }
 
   const resetOverrides = async (cli, control) => {
     if (result) result.textContent = cli === undefined ? "Resetting all CLI overrides\\u2026" : "Resetting " + cli + " to image floor\\u2026";

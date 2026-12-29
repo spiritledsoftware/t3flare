@@ -329,8 +329,50 @@ describe("Settings API read/reset authorization and read-only get_status", () =>
     // Zero Settings MCP write tools exist for CLI overrides.
     expect(SETTINGS_TOOLS.some((tool) => /cli[_-]?override/i.test(tool.name))).toBe(false);
 
-    // `get_status` exposes read-only `cliOverrides` alongside `status` and `baseSnapshot`.
+    // `get_status`, `/api/cli-overrides`, `/api/status`, and the Status page expose live/failed `stagedCliUpdate`.
     overrides.set("opencode", { version: "2.7.0" });
+    const failedUpdate = {
+      updateId: "upd-fail-1",
+      cli: "antigravity" as const,
+      label: "Antigravity",
+      from: "1.6.4",
+      to: "1.7.0",
+      state: "failed" as const,
+      startedAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_010_000,
+      phase: "running" as const,
+      exitCode: 23,
+      message: "CLI override install exited 23",
+      output: "curl: (23) Failure writing output to destination\n",
+    };
+    const panelWithUpdate = {
+      ...ownerPanel,
+      stagedCliUpdate: () => failedUpdate,
+    };
+    const apiOverridesRes = await handleHarness(
+      new Request(`https://${host}${CLI_OVERRIDES_API_PATH}`),
+      panelWithUpdate,
+    );
+    expect(apiOverridesRes.status).toBe(200);
+    expect((await apiOverridesRes.json()) as Record<string, unknown>).toMatchObject({
+      activeCount: 1,
+      stagedCliUpdate: { updateId: "upd-fail-1", state: "failed", exitCode: 23 },
+    });
+    const apiStatusRes = await handleHarness(
+      new Request(`https://${host}/_t3flare/settings/api/status`),
+      panelWithUpdate,
+    );
+    expect(apiStatusRes.status).toBe(200);
+    expect(((await apiStatusRes.json()) as Record<string, unknown>)["CLI update"]).toContain(
+      "Antigravity 1.6.4 -> 1.7.0 failed",
+    );
+    const htmlStatusRes = await handleHarness(new Request(`https://${host}/_t3flare/settings/status`), panelWithUpdate);
+    expect(htmlStatusRes.status).toBe(200);
+    const statusHtml = await htmlStatusRes.text();
+    expect(statusHtml).toContain('data-cli-update-state="failed"');
+    expect(statusHtml).toContain("Update failed");
+    expect(statusHtml).toContain("curl: (23) Failure writing output to destination");
+
     const mcpDeps = {
       ...fixture.deps,
       status: () =>
@@ -338,8 +380,10 @@ describe("Settings API read/reset authorization and read-only get_status", () =>
           store: fixture.store,
           ...(fixture.deps.ops.skills === undefined ? {} : { skills: fixture.deps.ops.skills }),
           cliOverrides: overrides,
+          stagedCliUpdate: failedUpdate,
         }),
       cliOverrides: () => overrides.view(),
+      stagedCliUpdate: () => failedUpdate,
     };
     const mcpAnswer = await settingsOwnerCall(mcpDeps, {
       caller: {
@@ -355,8 +399,10 @@ describe("Settings API read/reset authorization and read-only get_status", () =>
     expect(mcpAnswer.kind).toBe("result");
     const payload = (mcpAnswer.kind === "result" ? structured(mcpAnswer.answer) : {}) as {
       cliOverrides: { activeCount: number; clis: Array<{ cli: string; override: string | null }> };
+      stagedCliUpdate: { updateId: string; state: string; exitCode: number };
     };
     expect(payload.cliOverrides.activeCount).toBe(1);
     expect(payload.cliOverrides.clis.find((c) => c.cli === "opencode")?.override).toBe("2.7.0");
+    expect(payload.stagedCliUpdate).toMatchObject({ updateId: "upd-fail-1", state: "failed", exitCode: 23 });
   });
 });

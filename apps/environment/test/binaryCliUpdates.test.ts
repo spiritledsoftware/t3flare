@@ -33,7 +33,10 @@ import {
   FAILURE_OUTPUT_TAIL_CHARS,
   IN_FLIGHT_CLI_UPDATE_KEY,
   inPlaceCliUpdater,
+  LAST_CLI_UPDATE_KEY,
+  readCliUpdateView,
 } from "../src/updates/inPlaceCliUpdate.ts";
+import type { AuditEntry } from "../src/harness/store.ts";
 import { settingsFixture } from "./settingsFixture.ts";
 
 const FLOORS: CliFloors = {
@@ -213,10 +216,12 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
     let releaseBuilderGate!: () => void;
     let builderGate = new Promise<void>((resolve) => void (releaseBuilderGate = resolve));
     let builderOutcome: StagedCliBuildStatus["state"] = "ready";
+    const auditEntries: Array<AuditEntry> = [];
 
     const updater = inPlaceCliUpdater({
       kv,
       cliOverrides: store,
+      audit: (entry) => void auditEntries.push(entry),
       holdIdle: () => {
         activeIdleHolds++;
         maxIdleHolds = Math.max(maxIdleHolds, activeIdleHolds);
@@ -319,8 +324,9 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(compatRes.exitCode).toBe(1);
       expect(compatRes.stderr).toContain("compatibility manifest");
 
-      // 2. Staged atomic commit + concurrency: same-CLI re-attaches (1 idle hold), different-CLI refuses cleanly.
-      const run1 = runCliUpdate(["codex"], { inPlace: updater });
+      // 2. Staged atomic commit + concurrency: same-CLI re-attaches (1 idle hold), different-CLI refuses cleanly, live progress streams.
+      const progressLines: Array<string> = [];
+      const run1 = runCliUpdate(["codex"], { inPlace: updater, onProgress: (line) => void progressLines.push(line) });
       const run2Same = runCliUpdate(["codex"], { inPlace: updater });
       const run3Diff = await runCliUpdate(["opencode"], { inPlace: updater });
       expect(run3Diff.exitCode).toBe(1);
@@ -328,14 +334,19 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(activeIdleHolds).toBe(1);
       expect(maxIdleHolds).toBe(1);
 
-      // While Builder is running, committed overrides and notifications are completely untouched.
+      // While Builder is running, committed overrides and notifications are completely untouched, while readCliUpdateView exposes the in-flight update.
       expect(store.load()).toEqual({});
       expect(changeNotifications).toBe(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(readCliUpdateView(kv)).toMatchObject({ cli: "codex", state: "building", from: "0.167.2", to: "0.180.0" });
 
       releaseBuilderGate();
       const [ans1, ans2] = await Promise.all([run1, run2Same]);
       expect(ans1.exitCode).toBe(0);
       expect(ans2).toEqual(ans1);
+      expect(progressLines.some((line) => line.includes("Resolving latest Codex"))).toBe(true);
+      expect(progressLines.some((line) => line.includes("installing CLI override"))).toBe(true);
       expect(activeIdleHolds).toBe(0);
       expect(stageCalls).toBe(1);
       expect(commitCalls).toBe(1);
@@ -343,8 +354,10 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(store.builderOverrides()).toHaveLength(1);
       expect(changeNotifications).toBe(1);
       expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+      expect(readCliUpdateView(kv)).toMatchObject({ cli: "codex", state: "committed", from: "0.167.2", to: "0.180.0" });
+      expect(auditEntries.map((e) => e.action)).toEqual(["cli-update.started", "cli-update.committed"]);
 
-      // 3. Builder failure leaves committed overrides & notifications untouched and names truncation limit.
+      // 3. Builder failure leaves committed overrides & notifications untouched, persists LAST_CLI_UPDATE_KEY, audits failure, and names truncation limit.
       builderOutcome = "failed";
       builderGate = Promise.resolve();
       const failAns = await runCliUpdate(["opencode"], { inPlace: updater });
@@ -357,6 +370,21 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
       expect(store.effectiveVersion("codex")).toBe("0.180.0");
       expect(changeNotifications).toBe(1);
       expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+      expect(kv.has(LAST_CLI_UPDATE_KEY)).toBe(true);
+      expect(readCliUpdateView(kv)).toMatchObject({
+        cli: "opencode",
+        state: "failed",
+        phase: "running",
+        exitCode: 1,
+        message: "CLI override install exited 1",
+      });
+      expect(readCliUpdateView(kv)?.output).toContain("sha256 checksum mismatch");
+      expect(auditEntries.map((e) => e.action)).toEqual([
+        "cli-update.started",
+        "cli-update.committed",
+        "cli-update.started",
+        "cli-update.failed",
+      ]);
 
       // 4. Reset to image floor pokes the Builder via `baseInputsChanged`.
       const fixture = settingsFixture();
@@ -434,9 +462,11 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
     //    and `commitProved` MUST NOT promote the superseded staged snapshot via `builderCommitCliUpdate`.
     let commitCalled = false;
     const raisedFloorStore = cliOverridesStore(kv, { floors: { ...FLOORS, codex: { version: "0.180.0" } } });
+    const prunedAudit: Array<AuditEntry> = [];
     const prunedUpdater = inPlaceCliUpdater({
       kv,
       cliOverrides: raisedFloorStore,
+      audit: (entry) => void prunedAudit.push(entry),
       builder: () => ({
         builderStageCliUpdate: async () => {
           throw new Error("unused");
@@ -464,5 +494,72 @@ describe("compatibility gate, staged commit, concurrency, idle hold, transient R
     expect(prunedRes.stdout).toContain("Workspace image floor");
     expect(commitCalled).toBe(false);
     expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(false);
+    expect(readCliUpdateView(kv)).toMatchObject({ cli: "codex", state: "superseded" });
+    expect(prunedAudit.map((e) => e.action)).toEqual(["cli-update.pruned"]);
+  });
+
+  it("cancels polling and releases idle hold when caller signal aborts while keeping IN_FLIGHT_CLI_UPDATE_KEY intact", async () => {
+    const kv = memoryKv();
+    let idleHolds = 0;
+    const store = cliOverridesStore(kv, { floors: FLOORS, now: () => 1_700_000_000_000 });
+    const updater = inPlaceCliUpdater({
+      kv,
+      cliOverrides: store,
+      holdIdle: () => {
+        idleHolds++;
+        return () => {
+          idleHolds--;
+        };
+      },
+      builder: () => ({
+        builderStageCliUpdate: async ({ updateId }) => ({ updateId, state: "building", phase: "running" }),
+        builderStagedCliStatus: async ({ updateId }) => ({ updateId, state: "building", phase: "running" }),
+        builderCommitCliUpdate: async () => {
+          throw new Error("unused");
+        },
+      }),
+      resolveRelease: async () => ({
+        ok: true,
+        release: {
+          kind: "binary",
+          cli: "codex",
+          version: "0.180.0",
+          url: binaryCliArtifactUrl("codex", "0.180.0"),
+          algorithm: "sha256",
+          digest: "a".repeat(64),
+        },
+      }),
+      checkCompatibility: (cli, version) => ({
+        ok: true,
+        cli,
+        driver: ProviderDriverKind.make(cli),
+        version,
+        status: "supported",
+        message: null,
+        recommendedRange: null,
+        recommendedVersion: null,
+      }),
+      pollMs: 60_000,
+      now: () => 1_700_000_000_000,
+      newId: () => "upd-abort",
+    });
+
+    const controller = new AbortController();
+    const seen: Array<string> = [];
+    const runPromise = updater.run("codex", {
+      signal: controller.signal,
+      onProgress: (line) => {
+        seen.push(line);
+        if (line.includes("installing CLI override")) controller.abort();
+      },
+    });
+    const ans = await runPromise;
+    expect(ans.exitCode).toBe(130);
+    expect(ans.stderr).toContain("canceled");
+    // Allow background execute() microtask to finish and release idle hold.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(idleHolds).toBe(0);
+    expect(kv.has(IN_FLIGHT_CLI_UPDATE_KEY)).toBe(true);
+    expect(seen.some((line) => line.includes("installing CLI override"))).toBe(true);
   });
 });

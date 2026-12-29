@@ -62,7 +62,12 @@ import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
 import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
-import { inPlaceCliUpdater, type InPlaceCliUpdater } from "./updates/inPlaceCliUpdate.ts";
+import {
+  type CliUpdateView,
+  inPlaceCliUpdater,
+  type InPlaceCliUpdater,
+  readCliUpdateView,
+} from "./updates/inPlaceCliUpdate.ts";
 import { resolveCliRelease } from "./updates/npmRelease.ts";
 import { updateRepoOf } from "./updates/actions.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
@@ -752,6 +757,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // The Owner clients' modes (ADR-0035's 2026-11-15 refinement): set here alone, read by the endpoint.
       clients,
       cliOverrides: this.#cliOverridesStore(),
+      stagedCliUpdate: () => this.#readStagedCliUpdate(),
       ...(this.env.T3FLARE_ACCESS_SETTINGS_AUD === undefined
         ? {}
         : (() => {
@@ -840,6 +846,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       cliOverrides: this.#cliOverridesStore(),
       builder: () => this.#builder("base"),
       noteBaseBuild: (record) => void harnessStore(this.ctx.storage.kv).noteBaseBuild(record),
+      audit: (entry) => harnessStore(this.ctx.storage.kv).audit(entry),
       holdIdle: () => {
         Idle.activity.adminInFlight++;
         let released = false;
@@ -857,6 +864,29 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         }),
     });
     return this.#inPlaceCliUpdates;
+  }
+
+  /**
+   * Reads the active or most recent staged CLI update, refreshing the Builder's record while an update is in flight so
+   * Settings and `get_status` stay live even if an async Builder report was dropped.
+   */
+  async #readStagedCliUpdate(): Promise<CliUpdateView | null> {
+    const store = harnessStore(this.ctx.storage.kv);
+    const initial = readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild());
+    if (
+      this.env.WORKSPACES !== undefined &&
+      (initial?.state === "building" ||
+        initial?.state === "ready" ||
+        store.lastBaseBuild()?.stagedCliUpdate?.state === "building")
+    ) {
+      try {
+        store.noteBaseBuild(await this.#builder("base").builderRecord());
+      } catch {
+        // Keep last stored state when the Builder cannot be reached transiently.
+      }
+      return readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild());
+    }
+    return initial;
   }
 
   /** Sealed CLI sign-in store (ADR-0051 §2, SPI-1461): opaque vendor auth files sealed under T3FLARE_CREDENTIALS_KEY. */
@@ -1166,11 +1196,21 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         this.env.T3FLARE_HOST === undefined && this.#host === undefined
           ? undefined
           : `https://${this.#configuredHost()}`,
-      status: () => harnessStatus({ store, skills, cliOverrides: this.#cliOverridesStore() }),
+      status: () =>
+        harnessStatus({
+          store,
+          skills,
+          cliOverrides: this.#cliOverridesStore(),
+          stagedCliUpdate: readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild()),
+        }),
       // The Base snapshot (SPI-1332): `get_status` reads its record, `rebuild_base` asks the Builder.
       baseBuild: () => store.lastBaseBuild(),
       // Read-only CLI floor vs. active CLI override visibility (ADR-0054, #384).
-      cliOverrides: () => this.#cliOverridesStore().view(),
+      cliOverrides: () => ({
+        ...this.#cliOverridesStore().view(),
+        stagedCliUpdate: readCliUpdateView(this.ctx.storage.kv, store.lastBaseBuild()),
+      }),
+      stagedCliUpdate: () => this.#readStagedCliUpdate(),
       // A Test base build (SPI-1334): `test_base_build` asks the test Builder, `get_status` reads its last result.
       // Read again from the test Builder while it says building: its reports are not awaited (`refreshedTestRecord`).
       testBaseBuild: () =>

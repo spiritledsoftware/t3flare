@@ -20,7 +20,15 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { BaseBuild, type BuilderContainer } from "../src/workspace/baseBuild.ts";
 import { pickBase } from "../src/workspace/baseStart.ts";
-import { BUILDER_FILES, cliInstallScript, proofScript, runScript } from "../src/workspace/builderScripts.ts";
+import {
+  BUILDER_FILES,
+  CLI_CURL_CONNECT_TIMEOUT_SECONDS,
+  CLI_CURL_MAX_TIME_SECONDS,
+  CLI_STAGE_PARENT,
+  cliInstallScript,
+  proofScript,
+  runScript,
+} from "../src/workspace/builderScripts.ts";
 import { makeBuilderHarness, TEST_WORKSPACE_IMAGE } from "./baseBuildHarness.ts";
 
 const tempDirs: Array<string> = [];
@@ -76,6 +84,10 @@ const map = JSON.parse(fs.readFileSync(${JSON.stringify(mappingPath)}, "utf8"));
 if (!outFile || !map[url]) {
   process.stderr.write("404: " + url + "\\n");
   process.exit(22);
+}
+if (map[url] === "__TIMEOUT__") {
+  process.stderr.write("curl: (28) Operation timed out\\n");
+  process.exit(28);
 }
 fs.copyFileSync(map[url], outFile);
 `,
@@ -166,11 +178,22 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
       [overrides[2]!.url]: agyTar.archivePath,
     });
 
+    // Default script stages on overlay disk under /var/tmp (never /run tmpfs), sets an EXIT trap, and bounds curl.
+    const defaultScript = cliInstallScript(overrides);
+    expect(defaultScript).toContain(`stage_base="${CLI_STAGE_PARENT}/t3flare-cli-stage.$$"`);
+    expect(defaultScript).not.toContain("/run/t3flare-builder/cli-stage");
+    expect(defaultScript).toContain("trap cleanup_all_cli_stages EXIT");
+    expect(defaultScript).toContain(
+      `--connect-timeout ${CLI_CURL_CONNECT_TIMEOUT_SECONDS} --max-time ${CLI_CURL_MAX_TIME_SECONDS}`,
+    );
+
+    const stageDir = path.join(root, "disk-stage");
+
     // Write cli-install.sh and an Image setup that proves it runs AFTER CLI install by reading the new binaries.
     const seenPath = path.join(workDir, "seen.txt");
     fs.writeFileSync(
       path.join(builderDir, "cli-install.sh"),
-      cliInstallScript(overrides, { dir: builderDir, targets }),
+      cliInstallScript(overrides, { dir: builderDir, stageDir, targets }),
     );
     fs.writeFileSync(
       path.join(builderDir, "image-setup.sh"),
@@ -182,6 +205,7 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     expect(okRun.status).toBe(0);
     expect(fs.readFileSync(path.join(builderDir, "exit"), "utf8").trim()).toBe("0");
     expect(fs.readFileSync(seenPath, "utf8").trim()).toBe("codex-cli 0.180.0");
+    expect(fs.existsSync(stageDir)).toBe(false);
     expect(fs.existsSync(path.join(builderDir, "cli-stage"))).toBe(false);
 
     // Proof script checks every overridden binary version (swap `grep -qx computerd ...` for `true` outside Linux container).
@@ -200,19 +224,32 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     }).replace("grep -qx computerd /proc/[0-9]*/comm 2>/dev/null", "true");
     expect(spawnSync("bash", ["-c", nonZeroProof], { env, encoding: "utf8" }).status).not.toBe(0);
 
-    // 2. Fail-closed checksum mismatch: leaves existing binary untouched, sets stage=cli-install, skips Image setup.
+    // 2. Fail-closed checksum mismatch: leaves existing binary untouched, sets stage=cli-install, skips Image setup, cleans stageDir.
     const beforeContent = fs.readFileSync(targets.codex.target, "utf8");
     const setupMarker = path.join(workDir, "should-not-run");
     fs.writeFileSync(path.join(builderDir, "image-setup.sh"), `touch ${JSON.stringify(setupMarker)}\n`);
     fs.writeFileSync(
       path.join(builderDir, "cli-install.sh"),
-      cliInstallScript([{ ...overrides[0]!, digest: "f".repeat(64) }], { dir: builderDir, targets }),
+      cliInstallScript([{ ...overrides[0]!, digest: "f".repeat(64) }], { dir: builderDir, stageDir, targets }),
     );
     const badHash = spawnSync("bash", ["-c", runScript(builderDir, workDir)], { env, encoding: "utf8" });
     expect(badHash.status).not.toBe(0);
     expect(fs.readFileSync(path.join(builderDir, "stage"), "utf8").trim()).toBe("cli-install");
     expect(fs.readFileSync(targets.codex.target, "utf8")).toBe(beforeContent);
     expect(fs.existsSync(setupMarker)).toBe(false);
+    expect(fs.existsSync(stageDir)).toBe(false);
+
+    // 2b. Curl timeout (exit 28) names the timeout bounds and EXIT trap cleans stageDir.
+    makeToolShims(binDir, { [overrides[0]!.url]: "__TIMEOUT__" });
+    const timedOut = spawnSync(
+      "bash",
+      ["-c", cliInstallScript([overrides[0]!], { dir: builderDir, stageDir, targets })],
+      { env, encoding: "utf8" },
+    );
+    expect(timedOut.status).not.toBe(0);
+    expect(timedOut.stderr).toContain("timed out downloading codex");
+    expect(timedOut.stderr).toContain(`connect-timeout ${CLI_CURL_CONNECT_TIMEOUT_SECONDS}s`);
+    expect(fs.existsSync(stageDir)).toBe(false);
 
     // 3. Fail-closed version mismatch on staged binary leaves existing target binary completely untouched!
     const wrongVerTar = makeFakeTarball(root, "codex-wrong-ver", targets.codex.extractedName, {
@@ -263,12 +300,12 @@ describe("cliInstallScript, runScript, and proofScript (real bash)", () => {
     makeToolShims(binDir, { [overrides[0]!.url]: travArchive });
     const badTrav = spawnSync(
       "bash",
-      ["-c", cliInstallScript([{ ...overrides[0]!, digest: travDigest }], { dir: builderDir, targets })],
+      ["-c", cliInstallScript([{ ...overrides[0]!, digest: travDigest }], { dir: builderDir, stageDir, targets })],
       { env, encoding: "utf8" },
     );
     expect(badTrav.status).not.toBe(0);
     expect(badTrav.stderr).toContain("unsafe path");
-    expect(fs.existsSync(path.join(builderDir, "cli-stage/codex/pwned"))).toBe(false);
+    expect(fs.existsSync(stageDir)).toBe(false);
     expect(fs.readFileSync(targets.codex.target, "utf8")).toBe(beforeContent);
   });
 });
@@ -309,9 +346,20 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
       reason: "CLI update: Codex 0.167.2 -> 0.180.0",
     });
     expect(failedStart.state).toBe("building");
-    // While staged build is running, committed record still points to `snap-1` (untouched) and rejects a concurrent staged update.
+    // While staged build is running, committed record still points to `snap-1` (untouched), exposes stagedCliUpdate, and rejects a concurrent staged update.
     expect(h.builder.record().state).toBe("ready");
     expect(h.builder.record().good?.id).toBe("snap-1");
+    expect(h.builder.record().stagedCliUpdate).toMatchObject({
+      updateId: "upd-fail",
+      cli: "codex",
+      version: "0.180.0",
+      state: "building",
+      phase: "running",
+    });
+    expect(h.reports.at(-1)).toMatchObject({
+      state: "ready",
+      stagedCliUpdate: { updateId: "upd-fail", state: "building", phase: "running" },
+    });
     await expect(
       h.builder.stageCliUpdate({ updateId: "upd-other", override: CODEX_OVERRIDE, reason: "conflict" }),
     ).rejects.toThrow(/already in progress/);
@@ -321,9 +369,16 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
     expect(failedStatus.state).toBe("failed");
     expect(failedStatus.failure?.message).toContain("CLI override install exited 1");
     expect(failedStatus.failure?.output).not.toContain("top-secret-token-123");
-    // Committed record & lastGood snapshot remain untouched.
+    // Committed record & lastGood snapshot remain untouched while stagedCliUpdate exposes the secret-blanked failure.
     expect(h.builder.record().state).toBe("ready");
     expect(h.builder.record().good?.id).toBe("snap-1");
+    expect(h.builder.record().stagedCliUpdate).toMatchObject({
+      updateId: "upd-fail",
+      cli: "codex",
+      state: "failed",
+      failure: { exitCode: 1, phase: "running" },
+    });
+    expect(h.builder.record().stagedCliUpdate?.failure?.output).not.toContain("top-secret-token-123");
 
     // 2. Passing staged CLI update proves binary version, holds snapshot outside `good` until `commitCliUpdate`.
     h.setOutcome({ exitCode: 0, stage: "image-setup", logTail: "", proofPasses: true });
@@ -339,14 +394,16 @@ describe("BaseBuild staged atomic commit, rollback, and baseStart cliOverridesKe
     expect(readyStatus.state).toBe("ready");
     expect(readyStatus.snapshot?.id).toBe("snap-2");
     expect(h.proofCommands.at(-1)).toContain("/opt/t3flare/bin/codex");
-    // Still untouched BEFORE commitCliUpdate!
+    // Still untouched BEFORE commitCliUpdate, while stagedCliUpdate reports `ready`!
     expect(h.builder.record().good?.id).toBe("snap-1");
+    expect(h.builder.record().stagedCliUpdate).toMatchObject({ updateId: "upd-ok", state: "ready" });
 
-    // Commit promotes `snap-2` and records `cliOverridesKey`.
+    // Commit promotes `snap-2`, records `cliOverridesKey`, and marks stagedCliUpdate `committed`.
     const committed = await h.builder.commitCliUpdate("upd-ok");
     expect(committed.state).toBe("ready");
     expect(committed.good?.id).toBe("snap-2");
     expect(committed.cliOverridesKey).toBe(cliOverridesSignature([CODEX_OVERRIDE]));
+    expect(committed.stagedCliUpdate).toMatchObject({ updateId: "upd-ok", state: "committed" });
   });
 
   it("treats active CLI overrides as something to build even with empty Image setup & Global mise, and returns to nothingToBuild when reset", async () => {
