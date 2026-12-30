@@ -1,7 +1,7 @@
 // @effect-diagnostics globalConsole:off nodeBuiltinImport:off
 // Deploys, tests and destroys a stage of the environment Worker, with secrets made for that stage alone.
 //
-//   node scripts/stage.ts deploy <stage> [--web]
+//   node scripts/stage.ts deploy <stage> [--web] [--allow-host-change]
 //                                                      build (and the web client with --web or when missing), alchemy deploy,
 //                                                      then the stage's Model endpoint through the panel's API (SPI-1175)
 //   node scripts/stage.ts run <stage> <script> [args]  run scripts/<script>.ts against the stage, with its secrets; a
@@ -39,7 +39,15 @@ import { t3ServerVersion, t3TrackSetting } from "../serverVersion.ts";
 import { buildAgentsWorker } from "../../agents/build.ts";
 import { isDurableObjectClassNotFound } from "./deploy-retry.ts";
 import { adminClient, ensureModelEndpoint } from "./lib/modelEndpoint.ts";
-import { allDeploySettings, deployPlan, devEnvNames, OPTIONAL_DEPLOY_SETTINGS } from "./lib/deployPlan.ts";
+import {
+  allDeploySettings,
+  deployPlan,
+  devEnvNames,
+  hostFromAccessFileContent,
+  prodCheckoutProblem,
+  prodServerVersionProblem,
+  stageOptionalDeploySettings,
+} from "./lib/deployPlan.ts";
 import { isDockerUnavailableError } from "./lib/dockerPreflight.ts";
 import { ANTIGRAVITY_API_KEY_VAR, MODEL_ENDPOINT_VAR, type ModelEndpointSpecResult } from "./lib/modelEndpointSpec.ts";
 import { stageScript } from "./lib/stageScript.ts";
@@ -257,13 +265,9 @@ switch (command) {
       const git = (...args: Array<string>) => spawnSync("git", args, { cwd: here, encoding: "utf8" }).stdout.trim();
       // CI checks out a detached HEAD; the pushed ref says which branch it is.
       const branch = inCI ? process.env.GITHUB_REF : `refs/heads/${git("branch", "--show-current")}`;
-      if (branch !== "refs/heads/main" || git("status", "--porcelain") !== "") {
-        console.error("t3flare: prod deploys only from a clean checkout of main");
-        process.exit(2);
-      }
-      // prod is served at its custom domain (alchemy.run.ts); a deploy without it would drop that host from Access.
-      if (!process.env.T3FLARE_DOMAIN) {
-        console.error("t3flare: set T3FLARE_DOMAIN (prod's custom domain) to deploy prod");
+      const checkoutProblem = prodCheckoutProblem({ branch, dirty: git("status", "--porcelain") !== "" });
+      if (checkoutProblem !== undefined) {
+        console.error(checkoutProblem);
         process.exit(2);
       }
     }
@@ -284,11 +288,15 @@ switch (command) {
     }
     // SPI-1175: what is bound and set up, decided before anything is built (lib/deployPlan.ts): the stage's Model endpoints
     // come from T3FLARE_MODEL_ENDPOINT, else a logged skip (the stage then starts in the setup state).
+    const priorHost = fs.existsSync(credentialsFile(stage))
+      ? hostFromAccessFileContent(fs.readFileSync(credentialsFile(stage), "utf8"))
+      : undefined;
     const plan = deployPlan({
       stage,
       args: rest,
-      read: deploySecrets([MODEL_ENDPOINT_VAR, ...OPTIONAL_DEPLOY_SETTINGS]),
+      read: deploySecrets([MODEL_ENDPOINT_VAR, ...stageOptionalDeploySettings(stage)]),
       env: process.env,
+      priorHost,
     });
     if (!plan.ok) {
       console.error(plan.error);
@@ -300,10 +308,10 @@ switch (command) {
     // The Deployment's t3 track (ADR-0041) names the pin when its commit carries a tag on each track.
     const track = t3TrackSetting(plan.alchemyEnv);
     const serverVersion = t3ServerVersion(track);
-    if (stage === "prod" && !serverVersion.exact) {
-      console.error(
-        "t3flare: t3code is not at a t3 release tag (git -C t3code tag --points-at HEAD); prod deploys only a tagged pin",
-      );
+    const versionProblem =
+      stage === "prod" ? prodServerVersionProblem({ track, exact: serverVersion.exact }) : undefined;
+    if (versionProblem !== undefined) {
+      console.error(versionProblem);
       process.exit(2);
     }
     const needsWeb = rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"));
@@ -401,7 +409,7 @@ switch (command) {
           ...stageSecrets(),
           // The Model endpoint's setting too (SPI-1175): acceptance.ts sets it up before its turns. And the Deployment
           // settings, the fixture repository among them, which the scripts read through lib/scriptSettings.ts.
-          ...deploySecrets([MODEL_ENDPOINT_VAR, ANTIGRAVITY_API_KEY_VAR, ...OPTIONAL_DEPLOY_SETTINGS]),
+          ...deploySecrets([MODEL_ENDPOINT_VAR, ANTIGRAVITY_API_KEY_VAR, ...stageOptionalDeploySettings(stage)]),
           T3_URL: access.url,
           T3FLARE_HARNESS_URL: access.url,
           // The Settings server's Owner-client endpoint (ADR-0035, plan D13), for the stage's MCP clients.
@@ -425,7 +433,10 @@ switch (command) {
         `to destroy a Stage deployed from another checkout, set its ${STAGE_SECRETS.join(" and ")} in the environment`,
       );
     }
-    const { status } = await alchemy(["destroy"], { ...stageSecrets(), ...deploySecrets(OPTIONAL_DEPLOY_SETTINGS) });
+    const { status } = await alchemy(["destroy"], {
+      ...stageSecrets(),
+      ...deploySecrets(stageOptionalDeploySettings(stage)),
+    });
     if (status === 0) {
       fs.rmSync(secretsFile, { force: true });
       fs.rmSync(credentialsFile(stage), { force: true });

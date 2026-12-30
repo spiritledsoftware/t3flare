@@ -283,3 +283,39 @@ describe("the Settings page's old path (worker.ts)", () => {
     ).toEqual([{ method: "fetch" }]);
   });
 });
+
+describe("POST /_t3flare/pairing-token auth boundary (worker.ts)", () => {
+  it("requires both panel Access assertion and admin token (or local-mode loopback admin token)", async () => {
+    const w = world();
+    expect(await w.call("/_t3flare/pairing-token")).toEqual({ status: 404, seen: [] });
+    expect(await w.call("/_t3flare/pairing-token", { authorization: `Bearer ${ADMIN}` })).toEqual({
+      status: 404,
+      seen: [],
+    });
+    expect(await w.call("/_t3flare/pairing-token", { "cf-access-jwt-assertion": await assertion(PANEL_AUD) })).toEqual({
+      status: 404,
+      seen: [],
+    });
+    expect(
+      await w.call("/_t3flare/pairing-token", {
+        "cf-access-jwt-assertion": await assertion(SETTINGS_AUD),
+        authorization: `Bearer ${ADMIN}`,
+      }),
+    ).toEqual({ status: 404, seen: [] });
+
+    expect(
+      await w.call("/_t3flare/pairing-token", {
+        "cf-access-jwt-assertion": await assertion(PANEL_AUD, { common_name: SERVICE_CLIENT }),
+        authorization: `Bearer ${ADMIN}`,
+      }),
+    ).toEqual({ status: 200, seen: [{ method: "fetch" }] });
+
+    expect(
+      await world({ T3FLARE_LOCAL_MODE: "true" }).call(
+        "/_t3flare/pairing-token",
+        { authorization: `Bearer ${ADMIN}` },
+        "localhost:8791",
+      ),
+    ).toEqual({ status: 200, seen: [{ method: "fetch" }] });
+  });
+});

@@ -1551,6 +1551,13 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     return this.env.T3FLARE_HOST ?? this.#host ?? "t3flare.invalid";
   }
 
+  /** The public origin for pairing links: `https://<T3FLARE_HOST>` when deployed, else the request's origin (local workerd). */
+  publicOrigin(request?: Request): string {
+    if (this.env.T3FLARE_HOST !== undefined) return `https://${this.env.T3FLARE_HOST}`;
+    if (request !== undefined) return new URL(request.url).origin;
+    return `https://${this.#configuredHost()}`;
+  }
+
   async #publicHost(request?: Request): Promise<string> {
     if (request !== undefined) {
       const host = new URL(request.url).host;

@@ -64,6 +64,31 @@ export const pair = async (): Promise<string> => {
     .join("; ");
 };
 
+/** Mints a one-time pairing credential via `POST /_t3flare/pairing-token` without arming bootstrap or disturbing sessions. */
+export const mintAdminPairingToken = async (
+  options: {
+    readonly label?: string;
+    readonly access?: string;
+    readonly scopes?: ReadonlyArray<string>;
+    readonly purpose?: "peer-link";
+  } = {},
+): Promise<{
+  readonly id: string;
+  readonly credential: string;
+  readonly expiresAt: string;
+  readonly scopes: ReadonlyArray<string>;
+  readonly label?: string;
+  readonly access?: string;
+  readonly purpose?: "peer-link";
+  readonly pairUrl?: string;
+}> => {
+  const result = await admin("POST", "/_t3flare/pairing-token", options);
+  if (result.status !== 200 || typeof result.json?.credential !== "string") {
+    throw new Error(`admin pairing-token failed: HTTP ${result.status}`);
+  }
+  return result.json;
+};
+
 /** The WebSocket and HTTP helpers against one t3 server: the stage's, or the laptop's (step 3). */
 export const clientAt = (base: URL) => {
   const protocol = (cookie: string) => {
