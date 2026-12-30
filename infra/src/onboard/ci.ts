@@ -81,6 +81,7 @@ export interface RunCiOptions {
   readonly profile?: string | undefined;
   readonly skipActionsEnable?: boolean | undefined;
   readonly skipPrPermissions?: boolean | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly devEnvPath?: string | undefined;
   readonly repoRoot?: string | undefined;
 }
@@ -154,10 +155,34 @@ export const runCi = async (io: OnboardIO, options: RunCiOptions = {}): Promise<
   const childEnv: Record<string, string | undefined> = {
     ...devEnv,
     ...process.env,
+    ...options.env,
     GITHUB_REPOSITORY: repository,
     ...(options.autoBump ? { [AUTO_BUMP_ENV_VAR]: "1" } : {}),
     ...(fallbackToken ? { [CI_TOKEN_ENV_VAR]: fallbackToken } : {}),
   };
+
+  // Preserve an existing `T3FLARE_UPDATE_REPO` configured on the `prod` GitHub environment
+  // across re-runs (such as `domain` updates) even if it wasn't persisted to `dev.env` yet.
+  if (!options.autoBump && !childEnv.T3FLARE_UPDATE_REPO?.trim()) {
+    const existingUpdateRepo = await spawnCapture(
+      "gh",
+      ["api", `repos/${repository}/environments/prod/variables/T3FLARE_UPDATE_REPO`, "--jq", ".value"],
+      { cwd: repoRoot },
+    );
+    const value = existingUpdateRepo.status === 0 ? existingUpdateRepo.stdout.trim() : "";
+    if (value) {
+      childEnv.T3FLARE_UPDATE_REPO = value;
+    }
+  }
+
+  // Populate GITHUB_TOKEN from `gh auth token` when neither GitHub token env var is set,
+  // preventing Alchemy's CredentialsRequired error when `github.json` isn't in the profile.
+  if (!childEnv.GITHUB_ACCESS_TOKEN?.trim() && !childEnv.GITHUB_TOKEN?.trim()) {
+    const ghToken = await spawnCapture("gh", ["auth", "token"], { cwd: repoRoot });
+    if (ghToken.status === 0 && ghToken.stdout.trim()) {
+      childEnv.GITHUB_TOKEN = ghToken.stdout.trim();
+    }
+  }
 
   const alchemyBin = join(INFRA_DIR, "node_modules/.bin/alchemy");
   const alchemyArgs = [
@@ -181,7 +206,7 @@ export const runCi = async (io: OnboardIO, options: RunCiOptions = {}): Promise<
   if (deployed.status !== 0) {
     if (!fallbackToken && isTokenMintPermissionError(deployed.output)) {
       const fallback = formatTokenMintFallbackMessage({
-        prodDomain: devEnv.T3FLARE_DOMAIN || process.env.T3FLARE_DOMAIN,
+        prodDomain: childEnv.T3FLARE_DOMAIN || undefined,
       });
       io.error("");
       io.error(fallback);
@@ -190,6 +215,14 @@ export const runCi = async (io: OnboardIO, options: RunCiOptions = {}): Promise<
       );
     }
     throw new Error(`CI setup failed (alchemy exit ${deployed.status}).`);
+  }
+
+  // Persist T3FLARE_UPDATE_REPO in dev.env when `--auto-bump` is used so future `domain` / `ci` re-runs preserve it.
+  if (options.autoBump) {
+    const updateRepo = childEnv.T3FLARE_UPDATE_REPO?.trim() || repository;
+    if (devEnv.T3FLARE_UPDATE_REPO !== updateRepo) {
+      await updateDevEnvFile({ devEnvPath, set: { T3FLARE_UPDATE_REPO: updateRepo } });
+    }
   }
 
   let prPermissionsApplied = false;

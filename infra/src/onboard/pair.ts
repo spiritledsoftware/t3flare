@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- local CLI one-time pairing helper, not a Worker.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalTimers:off globalDate:off -- local CLI one-time pairing helper, not a Worker.
 import { parseArgs } from "node:util";
 import {
+  type AdminResponse,
   isCiEnvironment,
   type OnboardIO,
   openUrlInBrowser,
@@ -8,6 +9,14 @@ import {
   readProdCredentials,
   REPO_ROOT,
 } from "./shared.ts";
+
+const DEFAULT_PAIR_RETRY_INTERVAL_MS = 3_000;
+const DEFAULT_PAIR_RETRY_TIMEOUT_MS = 90_000;
+
+const isRetryablePairStatus = (status: number): boolean =>
+  status === 302 || status === 401 || status === 404 || status === 429 || (status >= 500 && status <= 599);
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface PairRequestBody {
   readonly label?: string | undefined;
@@ -81,6 +90,10 @@ export interface RunPairOptions {
   readonly repoRoot?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetch?: typeof globalThis.fetch | undefined;
+  readonly retryIntervalMs?: number | undefined;
+  readonly retryTimeoutMs?: number | undefined;
+  readonly sleep?: ((ms: number) => Promise<void>) | undefined;
+  readonly now?: (() => number) | undefined;
 }
 
 export const runPair = async (io: OnboardIO, options: RunPairOptions = {}): Promise<PairResult> => {
@@ -95,7 +108,46 @@ export const runPair = async (io: OnboardIO, options: RunPairOptions = {}): Prom
     scopes: options.scopes,
   });
 
-  const response = await prodAdminRequest(creds, "POST", "/_t3flare/pairing-token", body, options.fetch ?? fetch);
+  const fetchImpl = options.fetch ?? fetch;
+  const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_PAIR_RETRY_INTERVAL_MS;
+  const retryTimeoutMs = options.retryTimeoutMs ?? DEFAULT_PAIR_RETRY_TIMEOUT_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
+  const deadline = now() + retryTimeoutMs;
+
+  let response: AdminResponse | undefined;
+  let lastError: unknown;
+  for (;;) {
+    try {
+      response = await prodAdminRequest(creds, "POST", "/_t3flare/pairing-token", body, fetchImpl);
+      if (response.status === 200 || !isRetryablePairStatus(response.status)) {
+        break;
+      }
+      if (now() >= deadline) {
+        break;
+      }
+      io.warn(
+        `Waiting for Cloudflare Access propagation on ${creds.host} (HTTP ${response.status}); retrying in ${Math.max(1, Math.round(retryIntervalMs / 1000))}s...`,
+      );
+    } catch (error) {
+      lastError = error;
+      if (now() >= deadline) {
+        throw new Error(
+          `POST /_t3flare/pairing-token failed after network retries: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      io.warn(
+        `Waiting for Cloudflare Access propagation on ${creds.host} (${error instanceof Error ? error.message : String(error)}); retrying in ${Math.max(1, Math.round(retryIntervalMs / 1000))}s...`,
+      );
+    }
+    await sleep(retryIntervalMs);
+  }
+
+  if (!response) {
+    throw new Error(
+      `POST /_t3flare/pairing-token failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+    );
+  }
   const payload = response.json as
     | {
         readonly id?: string;

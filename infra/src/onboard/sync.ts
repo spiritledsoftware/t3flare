@@ -10,6 +10,7 @@ import {
   promptConfirm,
   REPO_ROOT,
   spawnCapture,
+  spawnStreaming,
 } from "./shared.ts";
 
 export interface SyncResult {
@@ -124,20 +125,33 @@ export const runSync = async (io: OnboardIO, options: RunSyncOptions = {}): Prom
   if (ciConfigured && pushed) {
     if (!io.json) {
       io.info("[ok] CI is configured on your fork: deploy-prod.yml will deploy prod from this push automatically.");
+      if (strategy !== "up-to-date") {
+        io.info("     If you run local commands from this checkout, run `pnpm install --frozen-lockfile` first.");
+      }
     }
   } else if (strategy !== "up-to-date") {
     const shouldDeploy =
       options.deploy === true ||
       (io.isInteractive &&
         (await promptConfirm(
-          "CI is not configured on origin. Deploy prod locally now (`pnpm onboard deploy`)?",
+          "CI is not configured on origin. Install dependencies and deploy prod locally now (`pnpm install --frozen-lockfile && pnpm onboard deploy`)?",
           true,
         )));
     if (shouldDeploy) {
+      io.warn("Installing dependencies (`pnpm install --frozen-lockfile`) before local deploy...");
+      const installed = await spawnStreaming("pnpm", ["install", "--frozen-lockfile"], {
+        cwd: repoRoot,
+        json: io.json,
+      });
+      if (installed.status !== 0) {
+        throw new Error(`pnpm install --frozen-lockfile failed (exit ${installed.status}).`);
+      }
       await runDeploy(io, { noPair: true, repoRoot });
       deployedLocally = true;
     } else if (!io.json) {
-      io.info("Next: run `pnpm onboard deploy` locally to deploy the synced commits to prod.");
+      io.info(
+        "Next: run `pnpm install --frozen-lockfile && pnpm onboard deploy` locally to deploy the synced commits to prod.",
+      );
     }
   }
 

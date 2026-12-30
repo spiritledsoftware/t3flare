@@ -53,10 +53,7 @@ export const runDomain = async (io: OnboardIO, options: RunDomainOptions): Promi
   let zone: { readonly id: string; readonly name: string } | undefined;
   let newDomain: string | null = null;
 
-  if (options.remove) {
-    await updateDevEnvFile({ devEnvPath, unset: ["T3FLARE_DOMAIN"] });
-    io.warn(`[ok] Removed T3FLARE_DOMAIN from ${devEnvPath}.`);
-  } else {
+  if (!options.remove) {
     const hostname = options.hostname!.trim().toLowerCase().replace(/\.$/, "");
     const valid = optionalSetting({ T3FLARE_DOMAIN: hostname }, "T3FLARE_DOMAIN");
     if (!valid.ok || !valid.value) {
@@ -74,18 +71,26 @@ export const runDomain = async (io: OnboardIO, options: RunDomainOptions): Promi
       token: cf.token,
     });
     io.warn(`[ok] Verified Cloudflare zone "${zone.name}" (${zone.id}) owns ${valid.value}.`);
-
-    await updateDevEnvFile({ devEnvPath, set: { T3FLARE_DOMAIN: valid.value } });
     newDomain = valid.value;
-    io.warn(`[ok] Set T3FLARE_DOMAIN=${valid.value} in ${devEnvPath}.`);
   }
 
+  const domainEnvOverride = { T3FLARE_DOMAIN: newDomain ?? "" };
   const deployed = await runDeploy(io, {
     allowHostChange: true,
     noPair: true,
+    profile: options.profile,
     repoRoot,
-    ...(options.remove ? { env: { T3FLARE_DOMAIN: "" } } : {}),
+    env: domainEnvOverride,
   });
+
+  // Persist T3FLARE_DOMAIN to dev.env only after prod deploy succeeds so a failed deploy never drifts dev.env.
+  if (options.remove) {
+    await updateDevEnvFile({ devEnvPath, unset: ["T3FLARE_DOMAIN"] });
+    io.warn(`[ok] Removed T3FLARE_DOMAIN from ${devEnvPath}.`);
+  } else if (newDomain) {
+    await updateDevEnvFile({ devEnvPath, set: { T3FLARE_DOMAIN: newDomain } });
+    io.warn(`[ok] Set T3FLARE_DOMAIN=${newDomain} in ${devEnvPath}.`);
+  }
 
   const host = deployed.host ?? newDomain ?? "";
   if (!host) {
@@ -105,6 +110,7 @@ export const runDomain = async (io: OnboardIO, options: RunDomainOptions): Promi
       repo,
       allowCanonical: options.allowCanonical,
       profile: options.profile,
+      env: domainEnvOverride,
       devEnvPath,
       repoRoot,
     });

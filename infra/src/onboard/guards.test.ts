@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { assertCiRepositoryAllowed } from "./ci.ts";
 import { buildEndpointDraft, buildSaveEndpointPayload, runEndpoint, selectEndpointModels } from "./endpoint.ts";
 import { assertPairAllowedInEnv, buildPairRequestBody, runPair } from "./pair.ts";
+import { runPersonalize } from "./personalize.ts";
 import { createOnboardIO, parseGitHubRepoFromRemote } from "./shared.ts";
 
 describe("ci.ts Canonical repository safety guard", () => {
@@ -41,6 +42,147 @@ describe("pair.ts strict CI refusal and payload construction", () => {
       purpose: "peer-link",
       access: "full-access",
     });
+  });
+
+  it("retries transient 302/401 Access propagation responses and fails fast on 403", async () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "onboard-pair-"));
+    const stagesDir = join(repoRoot, "apps/environment/.alchemy/stages");
+    mkdirSync(stagesDir, { recursive: true });
+    writeFileSync(
+      join(stagesDir, "prod.access.json"),
+      JSON.stringify({ url: "https://prod.example.workers.dev", clientId: "cid", clientSecret: "csec" }),
+    );
+    writeFileSync(join(stagesDir, "prod.env.json"), JSON.stringify({ T3FLARE_ADMIN_TOKEN: "adm" }));
+
+    let stderr = "";
+    const io = createOnboardIO({
+      json: true,
+      nonInteractive: true,
+      stdout: () => {},
+      stderr: (c) => {
+        stderr += c;
+      },
+    });
+
+    let clock = 0;
+    let attempts = 0;
+    const statuses = [302, 401, 200];
+    const retryResult = await runPair(io, {
+      repoRoot,
+      env: {},
+      noBrowser: true,
+      retryIntervalMs: 3_000,
+      retryTimeoutMs: 90_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      fetch: async () => {
+        const status = statuses[attempts++] ?? 200;
+        if (status === 200) {
+          return new Response(
+            JSON.stringify({
+              id: "pair-1",
+              credential: "cred-1",
+              expiresAt: "2026-12-30T13:00:00Z",
+              scopes: ["admin"],
+              pairUrl: "https://prod.example.workers.dev/pair#token=cred-1",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("Access propagating", { status });
+      },
+    });
+
+    expect(attempts).toBe(3);
+    expect(retryResult.credential).toBe("cred-1");
+    expect(stderr).toContain("Waiting for Cloudflare Access propagation");
+
+    let failFastAttempts = 0;
+    await expect(
+      runPair(io, {
+        repoRoot,
+        env: {},
+        noBrowser: true,
+        retryIntervalMs: 3_000,
+        retryTimeoutMs: 90_000,
+        sleep: async () => {
+          throw new Error("should not sleep on 403");
+        },
+        fetch: async () => {
+          failFastAttempts++;
+          return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+        },
+      }),
+    ).rejects.toThrow(/HTTP 403/);
+    expect(failFastAttempts).toBe(1);
+  });
+});
+
+describe("personalize.ts per-skill refusal handling on HTTP 200", () => {
+  it("throws listing refused skills on partial or full refusal without silently reporting them installed", async () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "onboard-personalize-"));
+    const stagesDir = join(repoRoot, "apps/environment/.alchemy/stages");
+    mkdirSync(stagesDir, { recursive: true });
+    writeFileSync(
+      join(stagesDir, "prod.access.json"),
+      JSON.stringify({ url: "https://prod.example.workers.dev", clientId: "cid", clientSecret: "csec" }),
+    );
+    writeFileSync(join(stagesDir, "prod.env.json"), JSON.stringify({ T3FLARE_ADMIN_TOKEN: "adm" }));
+
+    const runWithResults = async (
+      results: ReadonlyArray<{
+        readonly name: string;
+        readonly path: string;
+        readonly action?: string;
+        readonly error?: string;
+      }>,
+    ) => {
+      let stderr = "";
+      const io = createOnboardIO({
+        json: true,
+        nonInteractive: true,
+        stdout: () => {},
+        stderr: (c) => {
+          stderr += c;
+        },
+      });
+      const mockFetch: typeof globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/_t3flare/settings/api/skills/preview")) {
+          return new Response(
+            JSON.stringify({
+              commit: "0123456789abcdef0123456789abcdef01234567",
+              skills: results.map((r) => ({ name: r.name, path: r.path })),
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/_t3flare/settings/api/skills/install")) {
+          return new Response(JSON.stringify({ results }), { status: 200 });
+        }
+        return new Response("unexpected", { status: 404 });
+      };
+      try {
+        await runPersonalize(io, { skills: ["octocat/skills"], repoRoot, fetch: mockFetch });
+        return { error: undefined, stderr };
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error), stderr };
+      }
+    };
+
+    const partial = await runWithResults([
+      { name: "good-skill", path: "skills/good-skill", action: "installed" },
+      { name: "bad-skill", path: "skills/bad-skill", error: "invalid frontmatter" },
+    ]);
+    expect(partial.error).toMatch(/refused 1 skill\(s\): bad-skill: invalid frontmatter/);
+    expect(partial.stderr).toContain("Installed skills from octocat/skills: good-skill");
+    expect(partial.stderr).not.toContain("Installed skills from octocat/skills: good-skill, bad-skill");
+
+    const full = await runWithResults([{ name: "bad-skill", path: "skills/bad-skill", error: "disallowed file" }]);
+    expect(full.error).toMatch(/refused 1 skill\(s\): bad-skill: disallowed file/);
+    expect(full.stderr).not.toContain("Installed skills from octocat/skills");
   });
 });
 

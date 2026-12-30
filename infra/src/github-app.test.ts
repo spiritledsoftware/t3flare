@@ -92,7 +92,7 @@ describe("the registration's code the setup exchanges for the app", () => {
 
 describe("default app naming and collision fallback", () => {
   it("defaults to t3flare-<login> bounded to GitHub's 34-char limit", () => {
-    expect(defaultGitHubAppName("IanPascoe")).toBe("t3flare-ianpascoe");
+    expect(defaultGitHubAppName("OctoCat")).toBe("t3flare-octocat");
     const longName = defaultGitHubAppName("a-very-long-github-username-exceeding-limit", "ab12");
     expect(longName.length).toBeLessThanOrEqual(GITHUB_APP_NAME_MAX_LENGTH);
     expect(longName.endsWith("-ab12")).toBe(true);

@@ -14,7 +14,11 @@
 import { parseArgs } from "node:util";
 import { runGitHubAppSetup } from "./src/github-app.ts";
 
+const rawArgs = process.argv.slice(2);
+const argv = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+
 const { values: args } = parseArgs({
+  args: argv,
   options: {
     name: { type: "string" },
     force: { type: "boolean", default: false },

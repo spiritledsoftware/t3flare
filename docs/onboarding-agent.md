@@ -32,6 +32,7 @@ pnpm onboard auth --non-interactive --json
 
 - If a valid Alchemy `default` profile already exists, this skips login and runs account probes directly.
 - Otherwise, `auth` starts Cloudflare's RFC 8628 OAuth device flow and emits a clickable verification URL and code. Present the URL and code to the Owner so they can approve in one browser click while the command polls.
+- **Non-TTY agent shells:** `auth` blocks while polling for browser approval without auto-opening a browser; stream or read stderr immediately to surface the clickable URL and code.
 - **Fallback (headless / restricted OAuth):** collect a Cloudflare API token via `request_secret({ delivery: "file" })` and run `pnpm onboard auth --token-file <path> --non-interactive --json`.
 - **Account probes:** confirm Workers Paid / Containers (`/containers/me`), Zero Trust Access (`/access/organizations` — if uninitialized, share `https://one.dash.cloudflare.com/` for one-time team creation), and a `workers.dev` subdomain (allow registration on `404`).
 - **Done when:** `auth` exits 0 with a valid `default` profile and all required account capabilities ready.
@@ -45,7 +46,7 @@ pnpm onboard config
 Auto-discovers `T3FLARE_WORKERS_DEV_SUBDOMAIN`, `T3FLARE_ACCESS_TEAM_DOMAIN`, and a suggested `T3FLARE_OWNER_EMAIL`; defaults `T3FLARE_T3_TRACK=stable` (`--track nightly` optional).
 
 - Ask whether the Owner wants the default `workers.dev` host (fastest, zero DNS setup; upgradable anytime via `pnpm onboard domain <hostname>`) or a custom domain (`T3FLARE_DOMAIN`) in one of their Cloudflare zones.
-- Pass `--non-interactive --json` with explicit flags once confirmed, writing `~/.config/t3flare/dev.env` (`0600`).
+- Pass `--non-interactive --json` with explicit flags (`--workers-dev-subdomain`, `--access-team-domain`, `--owner-email`, and `--domain <hostname>` or `--no-domain`) once confirmed, writing `~/.config/t3flare/dev.env` (`0600`).
 - **Done when:** `~/.config/t3flare/dev.env` has all required Deployment settings.
 
 ### 4. GitHub App
@@ -56,6 +57,7 @@ pnpm onboard github-app
 
 - Short-circuits immediately if valid app credentials and an active installation already exist.
 - Otherwise, registers a GitHub App via the Manifest flow (default name `t3flare-<github-login>`), writes `T3FLARE_GITHUB_APP_ID` and `T3FLARE_GITHUB_APP_PRIVATE_KEY` to `~/.config/t3flare/dev.env` (`0600`), opens/prints the install URL, and polls automatically until any personal or org installation is active.
+- **Non-TTY agent shells:** like `auth`, `github-app` blocks while polling for browser approval/installation without auto-opening a browser; stream or read stderr immediately to surface the clickable URL.
 - **Done when:** the GitHub App is registered and installed on at least one account or organization.
 
 ### 5. Deploy `prod`
@@ -112,8 +114,9 @@ Ask the Owner which model access path(s) they want to configure:
 1. **API key (Anthropic, OpenAI, Google, OpenRouter, or custom OpenAI-compatible):**
    - Collect the key via `request_secret({ delivery: "file" })` (never in chat), then run:
      ```sh
-     pnpm onboard endpoint --api-key-file <path>
+     pnpm onboard endpoint --preset <anthropic|openai|google|openrouter|custom> --api-key-file <path>
      ```
+     (For `--preset custom`, also pass `--id <slug>` and `--base-url <url>`.)
    - This writes the Model endpoint directly to the live `prod` Environment DO via `/_t3flare/settings/api/endpoints` (sealed, survives redeploys) and does **not** duplicate the key into `dev.env` or CI secrets.
 2. **Claude Pro/Max or Antigravity direct CLI sign-in:**
    - Direct the Owner to **Settings → Providers** in their paired T3 client ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)).
@@ -131,7 +134,7 @@ Offer a **read-only** scan of the Owner's laptop toolchain and skills to mirror 
 - Present the proposed `globalMiseConfig`, `imageSetup`, and Environment skills for single-step Owner approval.
 - Apply the approved changes:
   - **In T3 Code:** call `change_environment` and `change_skills` on `t3flare-settings`, then `rebuild_base`.
-  - **Outside T3 Code:** apply via `pnpm onboard personalize`.
+  - **Outside T3 Code:** apply via `pnpm onboard personalize` (e.g., `--skill <owner/repo>`, repeatable, plus `--global-mise-file`, `--image-setup-file`, and `--extension <id=on|off>`).
 - **Done when:** `rebuild_base` is triggered in the cloud (or the Owner opts to skip personalization).
 
 ### 4. Parallel Work While `rebuild_base` Runs

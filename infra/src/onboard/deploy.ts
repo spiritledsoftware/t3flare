@@ -28,6 +28,7 @@ export interface RunDeployOptions {
   readonly allowHostChange?: boolean | undefined;
   readonly web?: boolean | undefined;
   readonly noPair?: boolean | undefined;
+  readonly profile?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly repoRoot?: string | undefined;
 }
@@ -71,10 +72,18 @@ export const runDeploy = async (io: OnboardIO, options: RunDeployOptions = {}): 
     ...(options.allowHostChange ? ["--allow-host-change"] : []),
   ];
 
+  const deployEnv: Record<string, string | undefined> | undefined =
+    options.env || options.profile
+      ? {
+          ...(options.profile ? { ALCHEMY_PROFILE: options.profile } : {}),
+          ...options.env,
+        }
+      : undefined;
+
   io.warn(`Running: pnpm ${deployArgs.join(" ")}`);
   const ran = await spawnStreaming("pnpm", deployArgs, {
     cwd: repoRoot,
-    env: options.env,
+    env: deployEnv,
     json: io.json,
   });
 
@@ -120,6 +129,7 @@ export const runDeployCommand = async (args: ReadonlyArray<string>, io: OnboardI
       "allow-host-change": { type: "boolean", default: false },
       web: { type: "boolean", default: false },
       "no-pair": { type: "boolean", default: false },
+      profile: { type: "string" },
     },
   });
 
@@ -127,6 +137,7 @@ export const runDeployCommand = async (args: ReadonlyArray<string>, io: OnboardI
     allowHostChange: values["allow-host-change"],
     web: values.web,
     noPair: values["no-pair"],
+    profile: values.profile,
   });
 
   if (io.json) io.writeJson(result);

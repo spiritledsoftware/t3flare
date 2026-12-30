@@ -212,7 +212,7 @@ export const formatSubcommandHelp = (command: OnboardSubcommand): string => {
       ].join("\n");
     case "deploy":
       return [
-        "Usage: pnpm onboard deploy [--allow-host-change] [--web] [--no-pair] [--non-interactive] [--json]",
+        "Usage: pnpm onboard deploy [--profile <name>] [--allow-host-change] [--web] [--no-pair] [--non-interactive] [--json]",
         "",
         "Deploys prod (`pnpm --filter @t3flare/environment run deploy prod`). On a fresh local interactive",
         "deploy (never in CI), offers/mints a one-time pairing link automatically.",

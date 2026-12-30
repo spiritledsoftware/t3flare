@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalTimers:off globalDate:off -- local CLI Cloudflare OAuth & probe helpers, not a Worker.
-import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { CLOUDFLARE_AUTH_PROVIDER_NAME } from "@alchemy.run/cloudflare/Auth/AuthConfig";
 import * as CloudflareOAuthClient from "@alchemy.run/cloudflare/Auth/OAuthClient";
@@ -11,14 +10,7 @@ import { PlatformServices } from "alchemy/Util/PlatformServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import {
-  INFRA_DIR,
-  type OnboardIO,
-  openUrlInBrowser,
-  promptLine,
-  readTrimmedSecretFile,
-  spawnCapture,
-} from "./shared.ts";
+import { type OnboardIO, openUrlInBrowser, promptLine, readTrimmedSecretFile } from "./shared.ts";
 
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
 const ZERO_TRUST_SETUP_URL = "https://one.dash.cloudflare.com/";
@@ -462,42 +454,32 @@ export const probeCloudflareAccount = async (options: {
   return { containers, access, workersDev, userEmail, zones };
 };
 
-/** Stores a Cloudflare API token in Alchemy's profile via `alchemy profile edit --method stored`. */
+/**
+ * Stores a Cloudflare API token in Alchemy's profile via `ProfileStore`, creating non-default profiles if missing
+ * and clearing cached state-store credentials so account switches take effect immediately.
+ */
 const storeApiTokenInAlchemyProfile = async (options: {
   readonly profile: string;
   readonly token: string;
   readonly accountId: string;
-}): Promise<void> => {
-  const existing = await readStoredCloudflareConfig(options.profile);
-  const actionFlag = existing !== undefined ? "--reconfigure" : "--add";
-  const alchemyBin = join(INFRA_DIR, "node_modules/.bin/alchemy");
-  const res = await spawnCapture(
-    alchemyBin,
-    [
-      "profile",
-      "edit",
-      "--profile",
-      options.profile,
-      actionFlag,
-      CLOUDFLARE_AUTH_PROVIDER_NAME,
-      "--method",
-      "stored",
-      "--set",
-      "apiToken=-",
-      "--set",
-      `accountId=${options.accountId}`,
-      "--config",
-      "github.ts",
-    ],
-    {
-      cwd: INFRA_DIR,
-      input: `${options.token}\n`,
-    },
+}): Promise<void> =>
+  runWithProfileStore(
+    Effect.gen(function* () {
+      const profiles = yield* ProfileStore;
+      const credentials = yield* CredentialsStore;
+      const existing = yield* profiles.getProfile(options.profile);
+      if (existing === undefined) {
+        yield* profiles.createProfile(options.profile);
+      }
+      yield* profiles.setProviderConfig(options.profile, CLOUDFLARE_AUTH_PROVIDER_NAME, {
+        method: "stored",
+        credentialType: "apiToken",
+        apiToken: options.token,
+        accountId: options.accountId,
+      });
+      yield* clearStoreCredentials(credentials, options.profile).pipe(Effect.ignore);
+    }),
   );
-  if (res.status !== 0) {
-    throw new Error(`alchemy profile edit failed (exit ${res.status}): ${(res.stderr || res.stdout).trim()}`);
-  }
-};
 
 export interface RunAuthOptions {
   readonly profile?: string | undefined;

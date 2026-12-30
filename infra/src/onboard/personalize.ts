@@ -182,9 +182,40 @@ export const runPersonalize = async (
         `POST /_t3flare/settings/api/skills/install (${source}) failed (HTTP ${installRes.status}): ${installRes.text.slice(0, 300)}`,
       );
     }
-    const names = preview.skills.map((s) => s.name);
-    appliedSkills.push({ source, installed: names });
-    io.warn(`[ok] Installed skills from ${source}: ${names.join(", ")}`);
+    const installPayload = installRes.json as
+      | {
+          readonly results?: ReadonlyArray<{
+            readonly name?: string;
+            readonly path?: string;
+            readonly action?: string;
+            readonly error?: string;
+          }>;
+        }
+      | undefined;
+    if (!Array.isArray(installPayload?.results)) {
+      throw new Error(
+        `POST /_t3flare/settings/api/skills/install (${source}) returned an invalid response: ${installRes.text.slice(0, 300)}`,
+      );
+    }
+    const installedNames: string[] = [];
+    const refusedEntries: string[] = [];
+    for (const entry of installPayload.results) {
+      const label = entry.name || entry.path || "(unknown)";
+      if (entry.error !== undefined && entry.error !== "") {
+        refusedEntries.push(`${label}: ${entry.error}`);
+      } else {
+        installedNames.push(label);
+      }
+    }
+    if (installedNames.length > 0) {
+      appliedSkills.push({ source, installed: installedNames });
+      io.warn(`[ok] Installed skills from ${source}: ${installedNames.join(", ")}`);
+    }
+    if (refusedEntries.length > 0) {
+      throw new Error(
+        `POST /_t3flare/settings/api/skills/install (${source}) refused ${refusedEntries.length} skill(s): ${refusedEntries.join("; ")}`,
+      );
+    }
   }
 
   // 4. Trigger Base snapshot rebuild when requested or when Base inputs changed (unless --no-rebuild).
