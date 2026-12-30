@@ -15,26 +15,46 @@ Anyone can deploy t3flare to their own Cloudflare account. Terms used here:
 The [README](../README.md#requirements) lists what a Deployment needs: a Cloudflare Workers Paid account with
 Containers and Access, a GitHub App, and a way to reach models.
 
+## Onboarding CLI (`pnpm onboard`)
+
+For first-time setup or Day-2 maintenance, use `pnpm onboard` (interactive wizard) or its composable, idempotent
+subcommands (each supports `--non-interactive` and `--json`). Coding agents follow
+[`docs/onboarding-agent.md`](onboarding-agent.md).
+
+| Command                                | What it does                                                                                                        |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `pnpm onboard`                         | Resumable interactive wizard through preflight, auth, config, GitHub App, deploy, pair, model endpoint, and CI.     |
+| `pnpm onboard preflight`               | Checks `git`, `gh`, Node 26, pnpm 12, Docker, clean `main`, `t3code` submodule + tags, and nested `node_modules`.   |
+| `pnpm onboard auth`                    | Signs into Alchemy's single `default` profile via Cloudflare OAuth device flow (or `--token-file`) and probes APIs. |
+| `pnpm onboard config`                  | Auto-discovers and writes Deployment settings to `~/.config/t3flare/dev.env` (`0600`).                              |
+| `pnpm onboard github-app`              | Registers and installs your GitHub App (`t3flare-<github-login>`), writing credentials only to `dev.env`.           |
+| `pnpm onboard deploy`                  | Deploys `prod` (`workers.dev` by default, or `T3FLARE_DOMAIN` if configured).                                       |
+| `pnpm onboard pair`                    | Mints a one-time pairing link (`POST /_t3flare/pairing-token`, full admin scopes) without touching bootstrap.       |
+| `pnpm onboard endpoint`                | Adds an API-key Model endpoint directly to the live `prod` Environment DO (no key written to `dev.env` or CI).      |
+| `pnpm onboard personalize`             | Applies Base tools/skills via `/_t3flare/settings/api/*` and prints `t3flare-settings` MCP snippets.                |
+| `pnpm onboard domain <host\|--remove>` | Upgrades `prod` to a custom domain or downgrades back to `workers.dev` (`--allow-host-change`), re-syncing CI.      |
+| `pnpm onboard ci [--auto-bump]`        | Enables Actions on your fork and syncs repo vars/secrets + `prod` env (`--auto-bump` opts into `bump.yml`/`land`).  |
+| `pnpm onboard sync`                    | Syncs Canonical `spiritledsoftware/t3flare` `main` into your fork and pushes `origin/main` to trigger CI.           |
+
 ## Deployment settings
 
 On a laptop, put them in `~/.config/t3flare/dev.env` (0600, outside the repository; [`dev.env.example`](../dev.env.example)
-lists every key). `stage.ts` reads that file itself, and a value already in the environment wins, so one can be given
-on the command line (`T3FLARE_OWNER_EMAIL=you@example.com node scripts/stage.ts deploy mystage`). Don't source
-`dev.env` into your shell. In CI they are the Deployment repository's variables and secrets, which `ci:setup` sets from
-`dev.env` (below).
+lists every key). `stage.ts` reads the keys it needs from that file, and a value already in the environment wins, so one
+can be given on the command line (`T3FLARE_OWNER_EMAIL=you@example.com node scripts/stage.ts deploy mystage`). Don't
+source `dev.env` into your shell. In CI they are the Deployment repository's variables and secrets, which `pnpm onboard ci`
+(`ci:setup`) sets from `dev.env` (below).
 
-| Name                            | Required                                  | Laptop                         | CI                          | Shape                         | What it does                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------------- | ----------------------------------------- | ------------------------------ | --------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `T3FLARE_ACCESS_TEAM_DOMAIN`    | every deploy                              | `dev.env`                      | repository variable         | `<team>.cloudflareaccess.com` | The Access team of the account. The Worker checks admin requests against its keys.                                                                                                                                                                                                                                                                                                                                         |
-| `T3FLARE_OWNER_EMAIL`           | every deploy                              | `dev.env`                      | repository **secret**       | an email address              | The one person Access admits to the admin routes. A secret in CI because Actions logs are public and a variable prints unmasked.                                                                                                                                                                                                                                                                                           |
-| `T3FLARE_T3_TRACK`              | every deploy, the bump and the land       | `dev.env`                      | repository variable         | `stable` or `nightly`         | The t3 track: which of t3's releases the Deployment follows ([ADR-0041](adr/0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md)). It names the pin's Server version, the bump takes the newest tag on it (only forward: after a switch to stable, it waits for a stable that contains the nightly pin), and an in-app Update takes only its releases. Keep your stock clients on the same update track. |
-| `T3FLARE_WORKERS_DEV_SUBDOMAIN` | every deploy                              | `dev.env`                      | repository variable         | a DNS label                   | The account's workers.dev subdomain (the `<x>` in `<x>.workers.dev`): a Stage without a domain is served at `t3flare-environment-<stage>.<x>.workers.dev`.                                                                                                                                                                                                                                                                 |
-| `T3FLARE_DOMAIN`                | `prod` only                               | the shell, for a `prod` deploy | `prod` environment variable | a hostname                    | `prod`'s custom domain, in a Cloudflare zone of the account. Any other Stage is refused while it is set. `ci:setup` needs it too.                                                                                                                                                                                                                                                                                          |
-| `T3FLARE_DOMAIN_ZONE_ID`        | `ci:setup` only                           | `dev.env`                      | not needed                  | 32 hex characters             | The id of `T3FLARE_DOMAIN`'s zone: `prod`'s CI token gets that zone's permissions.                                                                                                                                                                                                                                                                                                                                         |
-| `T3FLARE_UPDATE_REPO`           | no                                        | not set                        | `prod` environment variable | `owner/name`                  | The update target: the Deployment repository, whose CI an in-app Update dispatches. Unset, the Environment has no update target (see [Updating](#updating)). The one setting that fails open, so `deploy-prod.yml` logs `update target: set` or `update target: unset`.                                                                                                                                                    |
-| `GITHUB_REPOSITORY`             | the `infra` scripts                       | `dev.env`                      | set by Actions              | `owner/name`                  | The Deployment repository that `ci:setup` and `github-app:setup` configure. There is no default, not even the git remote.                                                                                                                                                                                                                                                                                                  |
-| `T3FLARE_STANDIN_ZONE`          | a deploy with `T3FLARE_STANDIN=1`         | `dev.env`                      | not needed                  | a hostname                    | The zone a test Stage's stand-in laptop gets its hostname in ([outbound-link.md](outbound-link.md)).                                                                                                                                                                                                                                                                                                                       |
-| `T3FLARE_FIXTURE_REPO`          | the acceptance test and the stage scripts | `dev.env`                      | `bump` environment variable | `owner/name`                  | A small repository the GitHub App is installed on, which the acceptance test clones and pushes branches to.                                                                                                                                                                                                                                                                                                                |
+| Name                            | Required                               | Laptop                                   | CI                          | Shape                         | What it does                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------- | -------------------------------------- | ---------------------------------------- | --------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `T3FLARE_ACCESS_TEAM_DOMAIN`    | every deploy                           | `dev.env`                                | repository variable         | `<team>.cloudflareaccess.com` | The Access team of the account. The Worker checks admin requests against its keys.                                                                                                                                                                                                                                                                                                                                         |
+| `T3FLARE_OWNER_EMAIL`           | every deploy                           | `dev.env`                                | repository **secret**       | an email address              | The one person Access admits to the admin routes. A secret in CI because Actions logs are public and a variable prints unmasked.                                                                                                                                                                                                                                                                                           |
+| `T3FLARE_T3_TRACK`              | every deploy, the bump and the land    | `dev.env`                                | repository variable         | `stable` or `nightly`         | The t3 track: which of t3's releases the Deployment follows ([ADR-0041](adr/0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md)). It names the pin's Server version, the bump takes the newest tag on it (only forward: after a switch to stable, it waits for a stable that contains the nightly pin), and an in-app Update takes only its releases. Keep your stock clients on the same update track. |
+| `T3FLARE_WORKERS_DEV_SUBDOMAIN` | every deploy                           | `dev.env`                                | repository variable         | a DNS label                   | The account's workers.dev subdomain (the `<x>` in `<x>.workers.dev`): a Stage without a domain is served at `t3flare-environment-<stage>.<x>.workers.dev`.                                                                                                                                                                                                                                                                 |
+| `T3FLARE_DOMAIN`                | optional (`prod` only)                 | `dev.env` (read on `prod` only) or shell | `prod` environment variable | a hostname                    | Optional custom domain for `prod`, in a Cloudflare zone of the account (its zone ID is resolved dynamically via Cloudflare's Zones API). Unset, `prod` runs on `workers.dev`. Exporting it in `process.env` for any non-`prod` Stage is refused. Downgrading an existing custom-domain `prod` to `workers.dev` requires `--allow-host-change`.                                                                             |
+| `T3FLARE_UPDATE_REPO`           | no (opt-in `--auto-bump` / maintainer) | not set                                  | `prod` environment variable | `owner/name`                  | The update target: the Deployment repository whose CI an in-app Update dispatches. Unset by default (see [Updating](#updating)); `--auto-bump` sets it to `GITHUB_REPOSITORY`. The one setting that fails open, so `deploy-prod.yml` logs `update target: set` or `update target: unset`.                                                                                                                                  |
+| `GITHUB_REPOSITORY`             | `ci:setup`                             | `dev.env`                                | set by Actions              | `owner/name`                  | The Deployment repository that `ci:setup` configures. `pnpm onboard ci` auto-detects it from `origin` while refusing `spiritledsoftware/t3flare` unless `--allow-canonical` is passed.                                                                                                                                                                                                                                     |
+| `T3FLARE_STANDIN_ZONE`          | a deploy with `T3FLARE_STANDIN=1`      | `dev.env`                                | not needed                  | a hostname                    | The zone a test Stage's stand-in laptop gets its hostname in ([outbound-link.md](outbound-link.md)).                                                                                                                                                                                                                                                                                                                       |
+| `T3FLARE_FIXTURE_REPO`          | optional (local dev / stage scripts)   | `dev.env`                                | not needed                  | `owner/name`                  | Optional small repository the GitHub App is installed on, used only by local acceptance tests and stage scripts (`stage.ts run`). Not needed for `prod` or `ci:setup`.                                                                                                                                                                                                                                                     |
 
 A missing or malformed setting stops the deploy before anything is built, with a message such as:
 
@@ -45,77 +65,92 @@ t3flare: T3FLARE_OWNER_EMAIL is not set. Deployment settings are listed in docs/
 `alchemy.run.ts` reads them again the same way, so a direct alchemy run is held to the same rules.
 
 The other keys in `dev.env` are not Deployment settings but credentials and options: `T3FLARE_GITHUB_APP_ID` and
-`T3FLARE_GITHUB_APP_PRIVATE_KEY` (written by `github-app:setup`), and `T3FLARE_MODEL_ENDPOINT`, the Stages' Model
-endpoints ([model-endpoints.md](model-endpoints.md#the-stages-model-endpoints)).
+`T3FLARE_GITHUB_APP_PRIVATE_KEY` (written by `pnpm onboard github-app` / `github-app:setup`), and optional
+`T3FLARE_MODEL_ENDPOINT`, the Stages' Model endpoints ([model-endpoints.md](model-endpoints.md#the-stages-model-endpoints)).
 
 ## Deploy
 
-`prod` is served at a custom domain (`T3FLARE_DOMAIN`), and only `prod` has one. alchemy attaches it as a Workers
-Custom Domain (DNS record and certificate included), puts the Access application on it, and makes it the Stage's only
-URL: the Worker's workers.dev and preview URLs are turned off. It also rate-limits t3's auth routes on that host (10
-`POST`s per 10 s per IP, then 429 for 10 s; [ADR-0010](adr/0010-the-endpoint-is-public-behind-t3s-own-auth.md)) in the
-zone's `http_ratelimit` phase, which the Stage then owns, so only one Stage per zone may have a domain. `stage.ts`
-refuses to deploy `prod` without it, and refuses any other Stage with it, as `alchemy.run.ts` does: another Stage on
-`prod`'s domain would take over `prod`'s Access application and rate limit.
+`prod` runs on `workers.dev` by default (`t3flare-environment-prod.<subdomain>.workers.dev`) with Cloudflare Access on
+`/_t3flare` and `/_t3flare/mcp`, and 256-bit tokens plus one-time pairing codes on t3's routes
+([ADR-0010](adr/0010-the-endpoint-is-public-behind-t3s-own-auth.md)). When `T3FLARE_DOMAIN` is set, alchemy attaches it
+as a Workers Custom Domain (DNS record and certificate included), puts the Access applications on it, turns off the
+Worker's `workers.dev` and preview URLs, and adds the zone `http_ratelimit` rule on t3's auth routes (10 `POST`s per
+10 s per IP, then 429 for 10 s; only one Stage per zone may have a domain). `T3FLARE_DOMAIN` may live in `dev.env` and
+is read only when `stage === "prod"` (exporting it in `process.env` on a non-`prod` Stage still fails closed). Dropping
+`T3FLARE_DOMAIN` on an already-deployed custom-domain `prod` requires `--allow-host-change` (or `pnpm onboard domain --remove`).
 
-1. Install the tools: Node and pnpm at the versions in `mise.toml` (`mise install`; they follow t3code's), Docker (running, for a deploy), `gh`
-   signed in, and `pnpm install` (the t3code submodule must be checked out). Run pnpm and `vp` from the repository,
-   never inside `t3code/` ([AGENTS.md](../AGENTS.md)).
-2. Log in to Cloudflare with alchemy: a `default` profile for deploys, and an `admin` profile that may create API
-   tokens, for `infra`.
-3. Copy [`dev.env.example`](../dev.env.example) to `~/.config/t3flare/dev.env` (mode 0600) and fill in the Deployment
-   settings. Optionally add the Stages' Model endpoint as `T3FLARE_MODEL_ENDPOINT`
-   ([model-endpoints.md](model-endpoints.md#the-stages-model-endpoints)); without it, a Stage deploys in the setup state,
-   and you add endpoints in its Settings page.
-4. Run `pnpm --filter @t3flare/infra run github-app:setup`, which registers the GitHub App and writes its id and key
-   into the same file. Install it on your fixture repository and on each repository the cloud should work on.
-   Optionally, upload [`assets/t3flare-app-icon.png`](assets/t3flare-app-icon.png) as its logo (the app's settings,
-   Display information): GitHub takes a logo only there, not from the registration.
-5. Deploy a test Stage: `pnpm --filter @t3flare/environment run deploy <stage>`
+1. Install the tools: Node and pnpm at the versions in `mise.toml` (`mise install`; they follow t3code's), Docker
+   (running, for a deploy), `gh` signed in, and `pnpm install --frozen-lockfile` (with the `t3code` submodule and its
+   release tags checked out: `git submodule update --init t3code && git -C t3code fetch --tags`). Run pnpm and `vp` from
+   the repository root, never inside `t3code/` ([AGENTS.md](../AGENTS.md)).
+2. Sign in to Cloudflare with a single Alchemy `default` profile: run `pnpm onboard auth` (uses Cloudflare's RFC 8628
+   OAuth device flow, or `--token-file <path>` for a stored API token), or manage profiles directly with `alchemy profile`
+   (both deploys and `ci:setup` use `default`; override with `--profile` or `ALCHEMY_PROFILE` if needed).
+3. Configure `~/.config/t3flare/dev.env` (mode 0600): run `pnpm onboard config` to auto-discover and write your
+   Deployment settings, or copy [`dev.env.example`](../dev.env.example) and fill them in manually. Model endpoints are
+   added after deploy via `pnpm onboard endpoint` or the Settings page (optional `T3FLARE_MODEL_ENDPOINT` is still
+   supported for throwaway Stages; [model-endpoints.md](model-endpoints.md#the-stages-model-endpoints)).
+4. Run `pnpm onboard github-app` (or `pnpm --filter @t3flare/infra run github-app:setup`), which registers a GitHub App
+   (default name `t3flare-<github-login>`) and writes its id and key into `~/.config/t3flare/dev.env`. Install it on
+   your personal account or organization (whichever repositories the cloud should work on). Optionally, upload
+   [`assets/t3flare-app-icon.png`](assets/t3flare-app-icon.png) as its logo in the app's GitHub settings.
+5. (Optional) Deploy a throwaway test Stage: `pnpm --filter @t3flare/environment run deploy <stage>`
    ([`apps/environment/scripts/stage.ts`](../apps/environment/scripts/stage.ts); a Stage name is lowercase letters,
    digits and inner dashes, short enough that the Environment Worker's name, `t3flare-environment-<stage>`, fits
    Cloudflare's 54-character limit on a Worker with preview URLs;
    [`stage-names.ts`](../apps/environment/stage-names.ts)). It builds the web client (when it is missing, or with
-   `--web`) and the two Workers, then runs alchemy, which builds and pushes the Container image, and then saves the
-   Stage's Model endpoint through the Settings page's API. A Stage's secrets are kept in
-   `apps/environment/.alchemy/stages/` (gitignored). A deploy replaces the Environment's code at once (connected
-   clients reconnect), while Cloudflare lets the agents Worker's busy Durable Objects finish their work first, for up
-   to five minutes.
-6. Deploy `prod` from a clean checkout of `main`: `T3FLARE_DOMAIN=t3.example.com pnpm --filter @t3flare/environment run deploy prod`.
-7. Pair your first client, then do the setup step on the Settings page
-   ([model-endpoints.md](model-endpoints.md#the-setup-step)): from `apps/environment`,
-   `node scripts/stage.ts run <stage> admin POST "/_t3flare/arm-bootstrap?minutes=15"`, then open
-   `/pair#token=<T3_BOOTSTRAP_TOKEN>` on the Stage's URL (the token is in `.alchemy/stages/<stage>.env.json`).
-   - Pair every later device (desktop, phone, another browser) with a one-time pairing link from that client: Settings
-     → Sharing & access.
-   - Don't reuse the bootstrap token for later devices: a second pairing with it signs the first bearer client out
+   `--web`) and the two Workers, then runs alchemy, which builds and pushes the Container image, and then saves any
+   `T3FLARE_MODEL_ENDPOINT` through the Settings page's API. A Stage's secrets are kept in
+   `apps/environment/.alchemy/stages/` (gitignored). A deploy replaces the Environment's code at once (connected clients
+   reconnect), while Cloudflare lets the agents Worker's busy Durable Objects finish their work first, for up to five
+   minutes.
+6. Deploy `prod` from a clean checkout of `main`: `pnpm onboard deploy` (or
+   `pnpm --filter @t3flare/environment run deploy prod`).
+7. Pair your first client: run `pnpm onboard pair`, which calls `POST /_t3flare/pairing-token` (full
+   `AuthAdministrativeClientScopes`) and prints/opens a clickable one-time `https://<host>/pair#token=<code>` link
+   without arming bootstrap or invalidating existing sessions. Then add a Model endpoint via `pnpm onboard endpoint` or
+   on the Settings page ([model-endpoints.md](model-endpoints.md#the-setup-step)).
+   - Pair every later device (desktop, phone, another browser) with another `pnpm onboard pair`, or with a one-time
+     pairing link / QR code from an already-paired client: **Settings → Sharing & access**.
+   - Recovery fallback: if you ever need bootstrap pairing directly, run
+     `node scripts/stage.ts run <stage> admin POST "/_t3flare/arm-bootstrap?minutes=15"` from `apps/environment` and
+     open `/pair#token=<T3_BOOTSTRAP_TOKEN>` (`.alchemy/stages/<stage>.env.json`). Don't reuse the bootstrap token for
+     later devices: a second pairing with it signs the first bearer client out
      ([ADR-0010](adr/0010-the-endpoint-is-public-behind-t3s-own-auth.md)).
    - The mobile and desktop apps must speak the orchestration protocol of the t3code release t3flare is pinned to
-     (`t3code/`): keep them on the Deployment's t3 track (Settings → About → Update track: Stable for `stable`,
+     (`t3code/`): keep them on the Deployment's t3 track (**Settings → About → Update track**: Stable for `stable`,
      Nightly for `nightly`). The web client is served by the Stage itself, so it always matches.
 
 ### CI (optional)
 
-From the Deployment repository, after a first `prod` deploy from the laptop, run
-`T3FLARE_DOMAIN=t3.example.com pnpm --filter @t3flare/infra run ci:setup` ([`infra/github.ts`](../infra/github.ts)). Its
-arguments go to `alchemy deploy`: add `--yes` to apply the plan without the approval prompt, as an agent with no
-terminal must. It reads `dev.env` and sets up:
+From your fork (Deployment repository), after a first `prod` deploy from your laptop, run `pnpm onboard ci` (or
+`pnpm --filter @t3flare/infra run ci:setup -- --yes`; [`infra/github.ts`](../infra/github.ts)). It runs on your single
+`default` Alchemy profile (if Cloudflare ever rejects minting `t3flare-ci-prod` from your OAuth credentials, re-run with
+`T3FLARE_CI_CLOUDFLARE_API_TOKEN=<token>` as a 1-step fallback). `pnpm onboard ci` enables Actions on the fork, refuses
+`spiritledsoftware/t3flare` unless `--allow-canonical` is passed, and configures:
 
 - the repository variables `T3FLARE_ACCESS_TEAM_DOMAIN`, `T3FLARE_WORKERS_DEV_SUBDOMAIN` and `T3FLARE_T3_TRACK`, and
   the repository secret `T3FLARE_OWNER_EMAIL`;
-- the `bump` GitHub environment, for the t3 bump of t3code's pin (ADR-0017, ADR-0041): its Cloudflare token, the account id,
-  `T3FLARE_FIXTURE_REPO`, and the secret `T3FLARE_MODEL_ENDPOINT`, the Model endpoints the job's Stage and acceptance
-  test set up (one per API, an Anthropic Messages and an OpenAI Responses one, so every CLI agent runs; without it the
-  bump's real turn has no model);
 - the `prod` GitHub environment (`main` only), for [`deploy-prod.yml`](../.github/workflows/deploy-prod.yml), which
-  deploys `prod` on every push to `main`: its own Cloudflare token (which also may attach Worker domains and edit the
-  rate limit in `T3FLARE_DOMAIN_ZONE_ID`'s zone), `T3FLARE_DOMAIN`, `T3FLARE_UPDATE_REPO` when `dev.env` has it, the GitHub
-  App, `T3FLARE_MODEL_ENDPOINT` (each deploy adds that endpoint to `prod` when `prod` has none of its id, and never
-  changes it once there), and the laptop's `prod` tokens;
-- the repository setting that lets Actions create pull requests (the bump proposes each new pin as one).
+  deploys `prod` on every push to `main`: its scoped Cloudflare token `t3flare-ci-prod` (when `T3FLARE_DOMAIN` is set,
+  its zone ID is resolved dynamically via the Zones API for zone domain/WAF permissions; when unset for `workers.dev`,
+  zone permissions are omitted), `T3FLARE_DOMAIN` when set, `T3FLARE_UPDATE_REPO` only when configured or `--auto-bump`
+  is passed, the GitHub App, optional `T3FLARE_MODEL_ENDPOINT`, and the laptop's `prod` tokens;
+- the repository setting that lets Actions create pull requests (`allow-actions-prs.ts`).
 
-Run it again after changing or rotating any of those. The `land` environment and its deploy key, which an in-app Update
-needs, are set by hand ([ADR-0037](adr/0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md) §7).
+Run it again after changing or rotating any of those (or use `pnpm onboard domain <host|--remove>` when changing
+`T3FLARE_DOMAIN`).
+
+#### Opt-in independent auto-bump (`--auto-bump` / Maintainer track)
+
+By default, user forks sync Canonical `spiritledsoftware/t3flare`'s `main` (see [Updating](#updating)) and do **not**
+enable `bump.yml` or `land.yml`, avoiding fork divergence when upstream `t3code` bumps need patch or shadow fixes. If
+you want your fork to run independent `t3code` bumps and enable the stock clients' in-app server Update buttons:
+
+1. Run `pnpm onboard ci --auto-bump` (or `pnpm --filter @t3flare/infra run ci:setup -- --yes --auto-bump`), which sets
+   `T3FLARE_UPDATE_REPO` on `prod` to your `GITHUB_REPOSITORY`.
+2. Create the `land` GitHub environment (`main` only), add its `T3FLARE_LAND_DEPLOY_KEY` secret, and configure the
+   `main` ruleset bypass by hand ([ADR-0037](adr/0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md) §7).
 
 ## The Grace: when deleted projects' files go
 
@@ -137,15 +172,20 @@ variable can delete it.
 
 ## Updating
 
-A Deployment runs the commit it was deployed from. To update it, pull the Canonical repository's `main` into your
-checkout (or the Deployment repository) and deploy the Stage again, as above. With CI, push the merged `main` to the
-Deployment repository and `deploy-prod.yml` deploys `prod`.
+A Deployment runs the commit it was deployed from.
 
-When `prod` is deployed by CI with `T3FLARE_UPDATE_REPO` set to the Deployment repository, the stock clients' Update
-buttons work too: a press dispatches that repository's bump workflow, which proves the new pin on the `bump` Stage and
-lands it on `main`, and the push deploys `prod`
-([ADR-0037](adr/0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md)).
-The GitHub App must be installed on that repository. Only `prod` takes an update target: a deploy of any other Stage
-with `T3FLARE_UPDATE_REPO` set is refused, since a press there would land on `main` and deploy `prod`. Without an update target, a press answers: "This Environment has
-no update target. Update it by deploying: pull the Canonical repository's main and deploy this Stage again
-(docs/deploy.md, Updating)."
+- **Default (Canonical `main` sync):** With CI set up in your fork (`pnpm onboard ci`), click GitHub's **Sync fork**
+  button on your fork's `main` branch or run `pnpm onboard sync` locally. Both push Canonical
+  `spiritledsoftware/t3flare`'s `main` to your fork's `main`, which triggers `deploy-prod.yml` to deploy `prod`
+  automatically (giving you both `t3flare` changes and Canonical's tested `t3code` bumps with zero divergence). Without
+  CI, pull `main` and run `pnpm onboard deploy`. CLI agent updates already run in place via the Base Builder
+  ([ADR-0054](adr/0054-cli-updates-run-in-place-via-the-base-snapshot-builder.md)).
+- **Opt-in independent auto-bump (`--auto-bump` / Maintainer):** When `prod` is deployed by CI with
+  `T3FLARE_UPDATE_REPO` set to the Deployment repository (via `pnpm onboard ci --auto-bump` plus the `land` environment
+  from [ADR-0037](adr/0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md) §7),
+  the stock clients' Update buttons work too: a press dispatches that repository's bump workflow, which verifies the new
+  pin and lands it on `main`, and the push deploys `prod`. The GitHub App must be installed on that repository. Only
+  `prod` takes an update target: a deploy of any other Stage with `T3FLARE_UPDATE_REPO` set is refused, since a press
+  there would land on `main` and deploy `prod`. Without an update target, a press answers: "This Environment has no
+  update target. Update it by deploying: pull the Canonical repository's main and deploy this Stage again
+  (docs/deploy.md, Updating)."
