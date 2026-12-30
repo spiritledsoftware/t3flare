@@ -76,3 +76,22 @@ ADR-0037 §11's repository), read it as the Maintainer's Deployment's setting.
 t3flare migrated its issue tracker from Linear to GitHub Issues on `spiritledsoftware/t3flare` and removed
 `.github/workflows/linear-project.yml` and `tools/linear-project.sh`. `T3FLARE_LINEAR_SYNC` is retired and no longer
 read anywhere.
+
+## Refinement (2026-12-30): optional `T3FLARE_DOMAIN`, dynamic zone resolution, and default fork sync
+
+- **`T3FLARE_DOMAIN` is optional for `prod` and may live in `dev.env`.** `prod` deploys on `workers.dev` when
+  `T3FLARE_DOMAIN` is unset. `T3FLARE_DOMAIN` may be stored in `~/.config/t3flare/dev.env` and is read from `dev.env`
+  only when `stage === "prod"` (exporting `T3FLARE_DOMAIN` in `process.env` on a non-`prod` Stage still fails closed).
+  Downgrading an already-deployed custom-domain `prod` back to `workers.dev` requires `--allow-host-change`.
+- **`T3FLARE_DOMAIN_ZONE_ID` is eliminated.** `infra/github.ts` resolves the Cloudflare zone ID dynamically via the
+  Cloudflare Zones API whenever `T3FLARE_DOMAIN` is set, and omits zone permissions on `t3flare-ci-prod` when `prod`
+  runs on `workers.dev`.
+- **Personal `AdminServiceToken` rotation timestamp removed from source.** The hardcoded `prod` rotation
+  (`clientSecretVersion: 2`, `previousClientSecretExpiresAt: "2026-11-15T13:00:00Z"`) in
+  `apps/environment/alchemy.run.ts` is removed so no Maintainer-specific timestamp remains in source and fresh
+  Deployments create `AdminServiceToken` cleanly.
+- **Default user forks sync Canonical `main` + `deploy-prod.yml`.** `pnpm onboard ci` (`ci:setup`) configures repo
+  variables/secrets and the `prod` environment only (removing `T3FLARE_FIXTURE_REPO` and the dead `bump` environment
+  from CI setup). User forks stay current by syncing Canonical `spiritledsoftware/t3flare`'s `main` (via GitHub's
+  **Sync fork** button or `pnpm onboard sync`), which triggers `deploy-prod.yml`; independent `bump.yml` + `land.yml`
+  automation (`T3FLARE_UPDATE_REPO`, `land` environment, deploy key, ruleset bypass) is opt-in via `--auto-bump`.

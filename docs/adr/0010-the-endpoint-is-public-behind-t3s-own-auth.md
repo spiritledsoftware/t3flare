@@ -117,3 +117,15 @@ one-time pairing exchanges and DPoP renewals).
   unparseable bytes and running regardless of Workspace `graceDays`, ADR-0003).
 - **DPoP log redaction.** `@t3flare/models/redact` now also redacts `DPoP <token>`, `subject_token`, `wsTicket`,
   `?wsTicket=`/`&dpop=`, and bare 2-part t3 HMAC-signed tokens while leaving DPoP error prose untouched.
+
+## Refinement (2026-12-30): `workers.dev` `prod` posture and `POST /_t3flare/pairing-token`
+
+- **`prod` on `workers.dev` runs without zone `http_ratelimit`.** When `T3FLARE_DOMAIN` is unset, `prod` deploys on
+  `workers.dev` with `AdminAccess` (`/_t3flare`), `SettingsAccess` (`/_t3flare/mcp`), 256-bit tokens, and one-time
+  pairing codes, and omits `AuthRateLimit` (Cloudflare zone `http_ratelimit` requires a custom-domain zone). Setting
+  `T3FLARE_DOMAIN` activates `AuthRateLimit` and disables `workers.dev`/preview URLs automatically, as before.
+- **`POST /_t3flare/pairing-token` replaces bootstrap-token reuse for client pairing.** Behind `AdminAccess` (service
+  token) plus `T3FLARE_ADMIN_TOKEN`, `POST /_t3flare/pairing-token` calls `ServerAuth.issuePairingCredential` directly
+  and mints a one-time pairing credential defaulting to `AuthAdministrativeClientScopes` (while honoring explicit
+  `scopes`, `access`, `label`, or `purpose: "peer-link"`). This pairs the first and subsequent devices without arming
+  bootstrap, restarting t3, exposing `T3_BOOTSTRAP_TOKEN`, or invalidating existing sessions.

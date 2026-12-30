@@ -9,6 +9,7 @@
 //   GET  /_t3flare/peer-links/count             SPI-1061 pre-B: how many outward link rows t3 stores (a count only; prod-safe)
 //   POST /_t3flare/arm-bootstrap?minutes=15     seed t3's bootstrap grant for a window (restarts t3 in place); 400 unless minutes > 0
 //   POST /_t3flare/disarm-bootstrap
+//   POST /_t3flare/pairing-token                mint a one-time pairing credential directly without arming bootstrap or restarting t3
 //   POST /_t3flare/restart?mode=abort|in-place  reset the object (as an eviction does), or restart t3 only
 //   POST /_t3flare/idle-check?force=1           run the idle check now (force: ignore the idle delay)
 //   POST /_t3flare/check/reboot                 boot t3 twice in this isolate, report module state that survived
@@ -253,6 +254,10 @@ export const handleAdmin = async (request: Request, environment: EnvironmentDO):
       case "POST /_t3flare/disarm-bootstrap":
         await environment.disarm();
         return json({ armed: false });
+      case "POST /_t3flare/pairing-token": {
+        const { handlePairingToken } = await import("./pairingToken.ts");
+        return await handlePairingToken(request, environment);
+      }
       case "POST /_t3flare/restart": {
         if (url.searchParams.get("mode") === "in-place") {
           await environment.restartRuntime("admin-restart");

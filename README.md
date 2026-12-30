@@ -15,6 +15,33 @@ https://github.com/user-attachments/assets/5dbc7d46-0e75-45ba-b2b1-4526ab2d507d
 > t3flare is built on t3code by T3 Tools Inc. and runs it, pinned, as a submodule. Please don't take t3flare's issues
 > to the t3code project.
 
+## Quick Start
+
+Paste this prompt into **T3 Code**, **Claude Code**, or **Codex** (no fork needed beforehand):
+
+```markdown
+Set up my own t3flare cloud dev environment from `spiritledsoftware/t3flare`.
+If we are not already inside a `t3flare` git repo: verify `gh` is logged in (guide me if not),
+fork and clone `spiritledsoftware/t3flare` into `~/src/t3flare` (or `./t3flare` if `~/src` does
+not exist; reuse an existing fork cleanly), run `git submodule update --init t3code` and
+`git -C t3code fetch --tags`, install the toolchain (`mise install` if available, else Node 26
+and pnpm 12) and `pnpm install --frozen-lockfile`.
+Then read `docs/onboarding-agent.md` and walk me through Phase A (deploy & pair `prod` on
+`workers.dev` or my domain) and Phase B (Settings MCP, models, Base tools/skills, optional
+peer link & GitHub Actions CI). Never ask me to paste secrets into chat.
+```
+
+**No agent? Run the interactive wizard:**
+
+```sh
+gh repo fork spiritledsoftware/t3flare --clone && cd t3flare
+git submodule update --init t3code && git -C t3code fetch --tags
+mise install && pnpm install --frozen-lockfile
+pnpm onboard
+```
+
+Prefer manual or modular steps? See [`docs/deploy.md`](docs/deploy.md).
+
 ## Status
 
 Experimental. t3flare is one Maintainer's working Deployment, published so others can run their own. It is maintained
@@ -68,34 +95,40 @@ jobs propose each new t3code or CLI release once it passes on your chosen track 
 ## Requirements
 
 1. **Cloudflare**: a Workers **Paid** account with **Containers**, and Cloudflare Access (Zero Trust) for the admin
-   routes ([ADR-0010](docs/adr/0010-the-endpoint-is-public-behind-t3s-own-auth.md)). A zone in the account for
-   `prod`'s hostname. Local Docker, which builds the Container image during a deploy.
+   routes ([ADR-0010](docs/adr/0010-the-endpoint-is-public-behind-t3s-own-auth.md)). `prod` runs on `workers.dev` out of
+   the box; a custom domain in a Cloudflare zone of your account is optional (and can be added later with
+   `pnpm onboard domain <hostname>`). Local Docker, which builds the Container image during a deploy.
 2. **A GitHub App** that gives each Workspace a token for its one repository
-   ([ADR-0013](docs/adr/0013-github-access-through-a-github-app-with-per-repo-tokens.md)). A setup script registers it
-   under your account.
-3. **Model access**: an API key for a provider pi-ai speaks (Anthropic, OpenAI, Google, Mistral, or any
-   OpenAI-compatible API, including a model proxy you run). You add it as a Model endpoint on the Settings page after
-   the first deploy; no deploy setting holds a model key. [`docs/model-endpoints.md`](docs/model-endpoints.md) is the
-   guide.
+   ([ADR-0013](docs/adr/0013-github-access-through-a-github-app-with-per-repo-tokens.md)). `pnpm onboard github-app`
+   registers it under your account.
+3. **Model access**: an API key for a provider pi-ai speaks (Anthropic, OpenAI, Google, OpenRouter, or any
+   OpenAI-compatible API), a ChatGPT/Copilot subscription, or a Claude Pro/Max or Antigravity CLI sign-in. You add it
+   after the first deploy via `pnpm onboard endpoint` or the Settings page; no deploy setting holds a model key.
+   [`docs/model-endpoints.md`](docs/model-endpoints.md) is the guide.
 
 ## Deploy your own
 
+Use the [Quick Start](#quick-start) above (`pnpm onboard` or the agent prompt), or run the modular steps directly:
+
 ```sh
-mise install && pnpm install                               # Node, pnpm; the t3code submodule checked out
-cp dev.env.example ~/.config/t3flare/dev.env               # chmod 600, then fill in your Deployment settings
-pnpm --filter @t3flare/infra run github-app:setup          # registers your GitHub App
-pnpm --filter @t3flare/environment run deploy <stage>      # a throwaway test Stage first
-T3FLARE_DOMAIN=t3.example.com pnpm --filter @t3flare/environment run deploy prod
-# pair your first client, then add a Model endpoint on the Settings page
+mise install && pnpm install --frozen-lockfile             # Node 26, pnpm 12; t3code submodule + tags checked out
+pnpm onboard auth                                          # single default Alchemy profile (Cloudflare OAuth)
+pnpm onboard config                                        # writes ~/.config/t3flare/dev.env (0600)
+pnpm onboard github-app                                    # registers your GitHub App
+pnpm onboard deploy                                        # deploys prod (workers.dev, or T3FLARE_DOMAIN if set)
+pnpm onboard pair                                          # opens a one-time pairing link for your first client
 ```
 
 [`docs/deploy.md`](docs/deploy.md) is the full guide: every Deployment setting (the source holds none of yours, and
-has no defaults), the Cloudflare logins, pairing, and the optional CI that deploys `prod` on every push to `main`.
+has no defaults), `pnpm onboard` subcommands, manual stage deploys, and optional CI that deploys `prod` on every push
+to `main`.
 
 ## Updating
 
-A Deployment runs the commit it was deployed from. Pull this repository's `main` and deploy again. With CI set up in
-your Deployment repository, pushing `main` deploys `prod`, and the stock clients' Update buttons work too
+A Deployment runs the commit it was deployed from. With CI set up in your fork (`pnpm onboard ci`), sync the Canonical
+repository's `main` via GitHub's **Sync fork** button or `pnpm onboard sync`, and `deploy-prod.yml` deploys `prod`
+automatically. Without CI, pull `main` and run `pnpm onboard deploy`. Opt-in independent `bump.yml`/`land.yml`
+workflows (`--auto-bump`) also enable the stock clients' in-app Update buttons
 ([docs/deploy.md, Updating](docs/deploy.md#updating)).
 
 ## Cost
@@ -141,8 +174,8 @@ publishes a prebuilt image ([ADR-0040](docs/adr/0040-the-workspace-image-is-buil
 
 ## Documentation
 
-- Deployers: [`docs/deploy.md`](docs/deploy.md), [`docs/model-endpoints.md`](docs/model-endpoints.md),
-  [`docs/cost.md`](docs/cost.md).
+- Deployers: [`docs/onboarding-agent.md`](docs/onboarding-agent.md), [`docs/deploy.md`](docs/deploy.md),
+  [`docs/model-endpoints.md`](docs/model-endpoints.md), [`docs/cost.md`](docs/cost.md).
 - Owners: [`docs/container-desktop.md`](docs/container-desktop.md), the Linux desktop agents drive in a Workspace's
   Container; [`docs/container-docker.md`](docs/container-docker.md), on-demand Docker Engine in a Workspace's
   Container.

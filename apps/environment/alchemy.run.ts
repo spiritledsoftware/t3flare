@@ -13,10 +13,11 @@
 // update target) are Deployment settings (docs/deploy.md), read from the environment with no default: a missing or
 // malformed one stops the deploy with its message (scripts/lib/deploymentSettings.ts; stage.ts checks them first).
 //
-// Prod alone has a custom domain (`T3FLARE_DOMAIN`; any other stage with one is refused below, a hostname in a Cloudflare
-// zone of the account, from the GitHub environment `prod` in CI and the laptop's environment otherwise). When set, it is
-// attached as a Workers Custom Domain and becomes the stage's only host: its workers.dev URL and preview URLs are
-// turned off, so the domain's rate limit (below) cannot be sidestepped. A stage without a domain is served at workers.dev.
+// Prod alone may have a custom domain (`T3FLARE_DOMAIN`, optional: unset deploys prod on workers.dev; any other stage
+// with one is refused below, a hostname in a Cloudflare zone of the account, from the GitHub environment `prod` in CI
+// or the laptop's shell / `~/.config/t3flare/dev.env` otherwise). When set, it is attached as a Workers Custom Domain
+// and becomes the stage's only host: its workers.dev URL and preview URLs are turned off, so the domain's rate limit
+// (below) cannot be sidestepped. A stage without a domain is served at workers.dev.
 //
 // Access (ADR-0010): `/ws`, `/mcp` and t3's auth routes are public (stock clients cannot pass Access); only
 // `<host>/_t3flare` (and below) has an Access application, admitting the owner by email and the stage's own service
@@ -182,9 +183,6 @@ export default Alchemy.Stack(
     const serviceToken = yield* Cloudflare.Access.ServiceToken("AdminServiceToken", {
       name: `${name}-admin`,
       duration: "8760h",
-      // Prod's secret was rotated on 2026-11-15, after it was printed in an agent's session; the old one stopped working
-      // within the hour. Bump the version to rotate again.
-      ...(stage === "prod" ? { clientSecretVersion: 2, previousClientSecretExpiresAt: "2026-11-15T13:00:00Z" } : {}),
     });
     const admin = yield* Cloudflare.Access.Application("AdminAccess", {
       name: `${name} admin`,
