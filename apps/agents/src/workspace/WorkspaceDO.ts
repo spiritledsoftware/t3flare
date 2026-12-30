@@ -59,7 +59,16 @@ import {
   type SkillDiscovery,
   SKILLS_MOUNT_ROOT,
 } from "@t3flare/skills";
-import { describeFailure, gitOutputCut, HARNESS_ROOT, REPO_ROOT, startRefusal } from "@t3flare/workspace-client";
+import {
+  describeFailure,
+  gitOutputCut,
+  HARNESS_ROOT,
+  MOUNT_LIMIT,
+  mountLimitHit,
+  REPO_ROOT,
+  startRefusal,
+  withMountLimitMessage,
+} from "@t3flare/workspace-client";
 
 import * as git from "isomorphic-git";
 
@@ -183,7 +192,6 @@ import {
   withinGuard,
 } from "./gitRepo.ts";
 import { containerPatterns, ContainerOnlyBackend, containerScript, submodulePaths } from "./containerOnly.ts";
-import { cloneFailureStderr, MOUNT_LIMIT, mountLimitHit } from "@t3flare/workspace-client";
 import { isomorphicFs } from "./isoFs.ts";
 import { CREDENTIAL_HELPER_VERSION } from "./credentialHelper.ts";
 import {
@@ -2824,8 +2832,7 @@ export class WorkspaceDO extends ContainerHost {
     });
     try {
       const result = await this.exec({ script, cwd: "/workspace", ...cloneLimit(input.timeoutMs) });
-      if (result.exitCode !== 0)
-        return { ok: false, tips: [], error: cloneFailureStderr(result.exitCode, result.stderr) };
+      if (result.exitCode !== 0) return { ok: false, tips: [], error: withMountLimitMessage(result.stderr) };
       return { ok: true, tips: parseTips(result.stdout) };
     } catch (error) {
       return { ok: false, tips: [], error: describeFailure(error) };
@@ -2861,7 +2868,7 @@ export class WorkspaceDO extends ContainerHost {
     });
     try {
       const result = await this.exec({ script, cwd: REPO_ROOT, ...checkpointLimit(input.timeoutMs) });
-      if (result.exitCode !== 0) return { ok: false, error: result.stderr };
+      if (result.exitCode !== 0) return { ok: false, error: withMountLimitMessage(result.stderr) };
       const answer = parseBundleAnswer(result.stdout);
       if (answer.commit === null) return { ok: false, error: `no commit for ${input.ref}` };
       return { ok: true, commit: answer.commit, bundle: answer.bundled ? bundle : null, config: answer.config };
@@ -2934,7 +2941,7 @@ export class WorkspaceDO extends ContainerHost {
     try {
       const result = await this.exec({ script, cwd: REPO_ROOT, ...cloneLimit(input.timeoutMs, "worktree checkout") });
       const head = result.stdout.trim().split("\n").at(-1) ?? "";
-      if (result.exitCode !== 0) return { ok: false, error: cloneFailureStderr(result.exitCode, result.stderr) };
+      if (result.exitCode !== 0) return { ok: false, error: withMountLimitMessage(result.stderr) };
       if (head !== input.commit) return { ok: false, error: `HEAD is ${head}, not ${input.commit}` };
       // In the background, as after a clone.
       this.ctx.waitUntil(this.#prime().catch(() => undefined));

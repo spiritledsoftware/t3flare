@@ -729,12 +729,5 @@ export const CONTAINER_PREVIEW_SOCKET_PATH = "/__t3flare/ws/";
 export const CONTAINER_PREVIEW_HEADER = "x-t3flare-preview";
 
 export { describeFailure, failureMessage, startRefusal } from "./startRefusal.ts";
-export {
-  cloneFailureStderr,
-  MOUNT_FILE_LIMIT_MESSAGE,
-  MOUNT_LIMIT,
-  MOUNT_MAX_FILE_BYTES,
-  mountLimitHit,
-  pastMountLimit,
-} from "./mountLimit.ts";
+export { MOUNT_FILE_LIMIT_MESSAGE, MOUNT_LIMIT, mountLimitHit, withMountLimitMessage } from "./mountLimit.ts";
 export * from "./skillsLock.ts";

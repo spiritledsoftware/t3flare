@@ -31,6 +31,14 @@ describe("the Container mount's per-file cap in a failed clone or checkout", () 
       expect(worktree.error).not.toContain("fatal: t3flare:");
     }
 
+    const bundle = await ws().worktreeBundle({ ref: "main", tips: [], name: "seed" });
+    expect(bundle.ok).toBe(false);
+    if (!bundle.ok) {
+      expect(bundle.error).toContain("File too large");
+      expect(bundle.error).toContain("256 MiB");
+      expect(bundle.error).not.toContain("fatal: t3flare:");
+    }
+
     const checkout = await ws().worktreeFinish({
       parent: "parent",
       bundle: null,
