@@ -7,7 +7,7 @@
     "ci:setup": "bash -c 'set -a; [ -f \"$HOME/.config/t3flare/dev.env\" ] && . \"$HOME/.config/t3flare/dev.env\"; set +a; args=(); for a in \"$@\"; do if [ \"$a\" = \"--auto-bump\" ]; then export T3FLARE_CI_AUTO_BUMP=1; else args+=(\"$a\"); fi; done; if ! alchemy deploy --config github.ts --stage ci \"${args[@]}\"; then if [ -z \"${T3FLARE_CI_CLOUDFLARE_API_TOKEN:-${T3FLARE_CI_PROD_CLOUDFLARE_API_TOKEN:-}}\" ]; then echo \"Hint: if Cloudflare rejected creating t3flare-ci-prod on your current credentials, create an Account API Token and re-run with T3FLARE_CI_CLOUDFLARE_API_TOKEN=<token>.\" >&2; fi; exit 1; fi; exec node allow-actions-prs.ts' ci-setup",
     "ci:destroy": "alchemy destroy --config github.ts --stage ci",
     "typecheck": "effect-tsgo tsrs --noEmit",
-    "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error github.ts allow-actions-prs.ts github-app-setup.ts src",
+    "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives-severity error github.ts allow-actions-prs.ts github-app-setup.ts onboard.ts src",
     "github-app:setup": "bash -c 'if [ -f \"$HOME/.config/t3flare/dev.env\" ]; then set -a; . \"$HOME/.config/t3flare/dev.env\"; set +a; fi; exec node github-app-setup.ts \"$@\"' github-app-setup",
     "test": "vitest run"
   },

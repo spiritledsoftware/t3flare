@@ -4,6 +4,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "onboard": "node infra/onboard.ts",
     "gen:workspace": "node scripts/gen-workspace.ts",
     "build:web": "pnpm --filter @t3tools/web run build",
     "check": "node scripts/worktree-setup.ts && node scripts/workspace-guard.ts && node scripts/check.ts",
