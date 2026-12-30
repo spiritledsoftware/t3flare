@@ -339,13 +339,28 @@ export const spawnStreaming = (
     }
   });
 
+/** Validates that a URL uses an http(s) scheme before handing it to an OS browser opener. */
+export const parseSafeBrowserUrl = (url: string): string | null => {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+};
+
 /** Opens a URL in the user's browser on a best-effort basis without blocking. */
 export const openUrlInBrowser = (url: string): void => {
-  const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-  const openerArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-  spawn(opener, openerArgs, { stdio: "ignore", detached: true })
-    .on("error", () => undefined)
-    .unref();
+  const safeUrl = parseSafeBrowserUrl(url);
+  if (safeUrl === null) return;
+  const child =
+    process.platform === "darwin"
+      ? spawn("open", [safeUrl], { stdio: "ignore", detached: true })
+      : process.platform === "win32"
+        ? spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl], { stdio: "ignore", detached: true })
+        : spawn("xdg-open", [safeUrl], { stdio: "ignore", detached: true });
+  child.on("error", () => undefined).unref();
 };
 
 /** Prompts the user for a line of input on stderr (never polluting stdout). */

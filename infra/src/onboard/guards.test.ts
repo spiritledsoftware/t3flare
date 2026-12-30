@@ -7,7 +7,7 @@ import { assertCiRepositoryAllowed } from "./ci.ts";
 import { buildEndpointDraft, buildSaveEndpointPayload, runEndpoint, selectEndpointModels } from "./endpoint.ts";
 import { assertPairAllowedInEnv, buildPairRequestBody, runPair } from "./pair.ts";
 import { runPersonalize } from "./personalize.ts";
-import { createOnboardIO, parseGitHubRepoFromRemote } from "./shared.ts";
+import { createOnboardIO, parseGitHubRepoFromRemote, parseSafeBrowserUrl } from "./shared.ts";
 
 describe("ci.ts Canonical repository safety guard", () => {
   it("refuses spiritledsoftware/t3flare by default and allows it only with --allow-canonical", () => {
@@ -303,5 +303,18 @@ describe("endpoint.ts presets, payload construction, and no dev.env sprawl", () 
     expect(output).not.toContain(secretKey);
     expect(JSON.stringify(result)).not.toContain(secretKey);
     expect(existsSync(join(repoRoot, "dev.env"))).toBe(false);
+  });
+});
+
+describe("shared.ts browser URL scheme guard", () => {
+  it("allows http and https URLs and rejects unsafe schemes or malformed inputs", () => {
+    expect(parseSafeBrowserUrl("https://prod.example.workers.dev/pair#token=abc")).toBe(
+      "https://prod.example.workers.dev/pair#token=abc",
+    );
+    expect(parseSafeBrowserUrl("http://localhost:8787/settings")).toBe("http://localhost:8787/settings");
+    expect(parseSafeBrowserUrl("javascript:alert(1)")).toBeNull();
+    expect(parseSafeBrowserUrl("file:///etc/passwd")).toBeNull();
+    expect(parseSafeBrowserUrl("not a url")).toBeNull();
+    expect(parseSafeBrowserUrl("")).toBeNull();
   });
 });
