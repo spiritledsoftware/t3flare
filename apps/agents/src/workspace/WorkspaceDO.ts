@@ -2768,7 +2768,7 @@ export class WorkspaceDO extends ContainerHost {
         ran: true,
         exitCode: result.exitCode,
         stdout: result.stdout,
-        stderr: cloneFailureStderr(result.exitCode, result.stderr),
+        stderr: result.stderr,
         ms: result.ms,
         ...(limitHit ? { mountLimit: MOUNT_LIMIT } : {}),
       };
@@ -2934,7 +2934,7 @@ export class WorkspaceDO extends ContainerHost {
     try {
       const result = await this.exec({ script, cwd: REPO_ROOT, ...cloneLimit(input.timeoutMs, "worktree checkout") });
       const head = result.stdout.trim().split("\n").at(-1) ?? "";
-      if (result.exitCode !== 0) return { ok: false, error: result.stderr };
+      if (result.exitCode !== 0) return { ok: false, error: cloneFailureStderr(result.exitCode, result.stderr) };
       if (head !== input.commit) return { ok: false, error: `HEAD is ${head}, not ${input.commit}` };
       // In the background, as after a clone.
       this.ctx.waitUntil(this.#prime().catch(() => undefined));

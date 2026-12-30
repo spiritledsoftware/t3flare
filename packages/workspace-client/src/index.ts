@@ -278,9 +278,9 @@ export type GitAnswer =
       /** Step 2b: an allow-listed `.git` read with no answer at all started the stopped Container (its name). */
       readonly startedContainer?: string;
       /**
-       * A clone the Container's mount stopped at its per-file cap (MOUNT_LIMIT): the stderr already names the limit,
-       * and the Environment's router adds its own trusted `fatal: t3flare: ` line from this flag, because the
-       * Container's stderr is passed through with any marker line indented.
+       * A clone the Container's mount stopped at its per-file cap (MOUNT_LIMIT): `stderr` stays the Container's raw
+       * stderr, and the Environment's router appends its own single trusted `fatal: t3flare: ` line from this flag
+       * after passing Container stderr through with any marker lines indented.
        */
       readonly mountLimit?: typeof MOUNT_LIMIT;
     }
@@ -732,7 +732,6 @@ export { describeFailure, failureMessage, startRefusal } from "./startRefusal.ts
 export {
   cloneFailureStderr,
   MOUNT_FILE_LIMIT_MESSAGE,
-  MOUNT_FILE_TOO_LARGE,
   MOUNT_LIMIT,
   MOUNT_MAX_FILE_BYTES,
   mountLimitHit,

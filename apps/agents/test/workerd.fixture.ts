@@ -34,7 +34,7 @@ import { WorkspaceDO, type ExecInput, type ExecResult, type WorkspaceEnv } from 
 
 export { ContainerBudget, WorkspaceDO };
 
-/** WorkspaceDO whose Container exec answers git's real EFBIG clone failure, to prove both clone paths name the limit. */
+/** WorkspaceDO whose Container exec answers git's real EFBIG failure, to prove clone and worktree paths surface the limit. */
 export class MountEfbigWorkspaceDO extends WorkspaceDO {
   override async exec(_input: ExecInput): Promise<ExecResult> {
     return {
