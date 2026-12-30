@@ -30,9 +30,23 @@ import {
   type VfsCompactResult,
 } from "../src/workspace/vfsCompact.ts";
 
-import { WorkspaceDO, type WorkspaceEnv } from "../src/workspace/WorkspaceDO.ts";
+import { WorkspaceDO, type ExecInput, type ExecResult, type WorkspaceEnv } from "../src/workspace/WorkspaceDO.ts";
 
 export { ContainerBudget, WorkspaceDO };
+
+/** WorkspaceDO whose Container exec answers git's real EFBIG failure, to prove clone and worktree paths surface the limit. */
+export class MountEfbigWorkspaceDO extends WorkspaceDO {
+  override async exec(_input: ExecInput): Promise<ExecResult> {
+    return {
+      exitCode: 128,
+      status: "exited",
+      stdout: "",
+      stderr:
+        "Cloning into 'repo'...\nfatal: write error: File too large\nfatal: fetch-pack: invalid index-pack output\n",
+      ms: 1,
+    };
+  }
+}
 
 /** A ContainerBudget on a clock that only `advance` moves, so lease timing never depends on how loaded the machine is. */
 export class FakeClockContainerBudget extends ContainerBudget {

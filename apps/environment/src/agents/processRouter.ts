@@ -9,6 +9,8 @@ import {
   headBytes,
   isUnderW,
   isWorktreeId,
+  MOUNT_FILE_LIMIT_MESSAGE,
+  MOUNT_LIMIT,
   normalize,
   REPO_ROOT,
   startRefusal,
@@ -250,8 +252,15 @@ const clone = async (request: { readonly id: string; readonly url: string }): Pr
   if (!answer.ran || answer.exitCode !== 0) {
     if (existing === undefined) services.workspaces.remove(request.id);
     else services.workspaces.setRemote(request.id, { host: null, owner: null, name: null, cloneUrl: null });
-    // The Container's stderr as `git` passes it through; a clone that did not run answers with a router line.
-    const stderr = answer.ran ? passedThrough(redactTokens(answer.stderr)) : routerLine(`fatal: ${answer.detail}`);
+    // The Container's stderr as `git` passes it through; a clone that did not run answers with a router line. A clone
+    // the mount stopped at its per-file cap gets the router's own line for the limit: the answer's flag, never the
+    // Container's stderr, decides it (its marker lines are indented above and stay hidden from t3).
+    const passed = answer.ran ? passedThrough(redactTokens(answer.stderr)) : "";
+    const limitLine =
+      answer.ran && answer.mountLimit === MOUNT_LIMIT
+        ? `${passed !== "" && !passed.endsWith("\n") ? "\n" : ""}${routerLine(`${T3FLARE_FATAL}${MOUNT_FILE_LIMIT_MESSAGE}`)}`
+        : "";
+    const stderr = answer.ran ? `${passed}${limitLine}` : routerLine(`fatal: ${answer.detail}`);
     return { exitCode: answer.ran ? answer.exitCode || 128 : 128, stdout: "", stderr, route: "clone", detail };
   }
   services.workspaces.setState(request.id, "ready");
