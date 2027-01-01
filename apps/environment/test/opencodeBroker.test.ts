@@ -1,4 +1,4 @@
-// OpenCode Console RFC 8628 OAuth client & single-flight broker invariants (Option B2b):
+// OpenCode Console RFC 8628 OAuth client & single-flight broker invariants (ADR-0051):
 // - Relative `verification_uri_complete` resolved against `${server}/`, non-HTTPS / cross-origin URLs rejected;
 // - RFC 8628 polling (`authorization_pending`, `slow_down` capped at 60s, `expired_token`, `access_denied`, org selection);
 // - Single-flight concurrency under rotating single-use refresh tokens, seal-before-return, 15s forced-refresh dedupe;
@@ -17,7 +17,6 @@ import {
 } from "../src/credentials/opencodeBroker.ts";
 import { sealedStore } from "../src/credentials/sealed.ts";
 
-// Note: alias import check — keep test clean against exported constant name.
 const makeKv = () => {
   const map = new Map<string, unknown>();
   return {
@@ -294,9 +293,17 @@ describe("OpenCode single-flight OAuth broker", () => {
       now: () => clock,
     });
 
-    // Adaptive margin sanity check: 6m for 1h TTL (> opencode's 5m), 30s floor for tiny TTLs.
+    // Adaptive margin stays strictly above opencode v2.6.7's 5m threshold for any TTL > 5m, with 30s floor for tiny TTLs.
     expect(openCodeRefreshMarginMs(3_600_000)).toBe(360_000);
+    expect(openCodeRefreshMarginMs(600_000)).toBe(360_000); // 10m TTL -> 6m margin (> 5m, prevents refresh spin-loop)
+    expect(openCodeRefreshMarginMs(330_000)).toBe(300_000); // 5.5m TTL -> 5m margin (ttl - 30s)
     expect(openCodeRefreshMarginMs(60_000)).toBe(30_000);
+
+    // secrets(instanceId) exposes named refresh_token for Environment DO leak-check hashing only.
+    await seed(clock + 3_600_000);
+    expect(await broker.secrets(INSTANCE_ID)).toEqual([
+      { name: `opencode-oauth:${INSTANCE_ID}:refresh`, value: "syn-refresh-1" },
+    ]);
 
     // Transient 503 while access token still valid: keeps sealed credential & returns valid access.
     await seed(clock + 120_000);
@@ -321,5 +328,62 @@ describe("OpenCode single-flight OAuth broker", () => {
     expect(await sealed.open(openCodeCredentialName(INSTANCE_ID))).toBeUndefined();
     expect(kv.get(openCodeCatalogCacheKey(INSTANCE_ID))).toBeUndefined();
     expect(broker.status(INSTANCE_ID).signedIn).toBe(false);
+    expect(await broker.secrets(INSTANCE_ID)).toEqual([]);
+  });
+
+  it("dedupes concurrent force:true refreshes on short-TTL (<18m) tokens so opencode never spin-loops", async () => {
+    const kv = makeKv();
+    let clock = 1_700_000_000_000;
+    let activeRefresh = "syn-short-refresh-1";
+    let refreshCalls = 0;
+
+    const sealed = sealedStore(kv, TEST_KEY, () => clock);
+    await sealed.put(
+      openCodeCredentialName(INSTANCE_ID),
+      JSON.stringify({
+        type: "oauth",
+        access: "syn-short-access-1",
+        refresh: activeRefresh,
+        expiresAt: clock + 240_000, // 4m left on a 10m TTL (opencode v2.6.7 triggers refresh at <5m)
+        ttlMs: 600_000,
+        accountId: "u1",
+        email: "owner@example.com",
+        orgId: "org_1",
+        orgName: "Org",
+      }),
+    );
+
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      refreshCalls++;
+      const parsed = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { refresh_token: string };
+      if (parsed.refresh_token !== activeRefresh) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+      }
+      activeRefresh = `syn-short-refresh-${refreshCalls + 1}`;
+      return new Response(
+        JSON.stringify({
+          access_token: `syn-short-access-${refreshCalls + 1}`,
+          refresh_token: activeRefresh,
+          expires_in: 600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const broker = createOpenCodeBroker({
+      kv,
+      sealed,
+      vendor: { fetch: fakeFetch, now: () => clock },
+      now: () => clock,
+    });
+
+    // Two concurrent Containers call force:true at once -> single upstream rotation, both receive the fresh 10m token.
+    const [a, b] = await Promise.all([
+      broker.directAccess(INSTANCE_ID, { force: true }),
+      broker.directAccess(INSTANCE_ID, { force: true }),
+    ]);
+    expect(refreshCalls).toBe(1);
+    expect(a).toEqual({ ok: true, access: "syn-short-access-2", expiresAt: clock + 600_000, orgId: "org_1" });
+    expect(b).toEqual(a);
   });
 });

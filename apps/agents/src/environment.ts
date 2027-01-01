@@ -50,7 +50,7 @@ export interface EnvironmentRpc {
   /** The model relay's target for an endpoint (SPI-1167): its base URL and headers with its credential, or why not. */
   modelRelayTarget(input: { readonly endpointId: string }): Promise<ModelRelayTarget>;
   /**
-   * Single-flight OpenCode Console direct access token (Option B2b): returns ONLY a fresh access token, its expiry,
+   * Single-flight OpenCode Console direct access token (ADR-0051): returns ONLY a fresh access token, its expiry,
    * and optional org id (never the real rotating `refresh_token`). Never boots t3.
    */
   opencodeDirectAccess(input: {

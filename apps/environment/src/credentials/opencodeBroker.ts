@@ -1,17 +1,18 @@
 // @effect-diagnostics globalConsole:off
-// Single-flight OpenCode Console OAuth broker in the Environment DO (Option B2b):
+// Single-flight OpenCode Console OAuth broker in the Environment DO (ADR-0051):
 // - Owns the real single-use rotating Console `refresh_token` in `SealedStore` (`opencode/<instanceId>/oauth`).
 //   The real `refresh_token` NEVER leaves this broker or enters a Container.
 // - Serializes every read/refresh/write/sign-out per `instanceId` via a Promise queue (`WeakMap` lock map matching
 //   `credentials/broker.ts`) so concurrent spawns or Container refresh requests never double-spend a rotating token.
 // - Always seals rotated `{ access, refresh, expiresAt, ttlMs, ... }` to `SealedStore` BEFORE returning to any caller.
-// - Uses an adaptive refresh margin (`min(6m, max(30s, floor(ttlMs / 3)))`, strictly larger than `opencode` v2.6.7's
-//   5-minute `Credential.expiring()` threshold for normal TTLs) and a 15-second forced-refresh dedupe window.
+// - Keeps the refresh margin strictly above `opencode` v2.6.7's 5-minute `Credential.expiring()` threshold whenever
+//   `ttlMs > 5 min` and deduplicates forced refreshes within a 15-second window.
 // - On `invalid_grant`, clears the sealed credential, marks status signed out with a fixed problem message, and clears
 //   the cached model catalog (`t3flare:opencode:catalog:<instanceId>`).
 // - On transient failures, preserves the sealed credential and returns a still-valid access token when `expiresAt > now`.
 import { OPENCODE_CONSOLE_URL } from "@t3flare/models/relay";
 
+import type { NamedSecret } from "../endpoints/leak.ts";
 import type { KvStorage } from "../harness/keys.ts";
 import {
   DEFAULT_OPENCODE_TTL_MS,
@@ -37,12 +38,20 @@ export const openCodePendingName = (instanceId: string): string => `opencode/${i
 /** Dedupe window for concurrent forced refreshes (e.g. parallel 401 retries across processes): 15 seconds. */
 export const OPENCODE_FORCE_REFRESH_DEDUPE_MS = 15_000;
 
+/** `opencode` v2.6.7's hardcoded `Credential.expiring()` proactive refresh threshold (5 minutes). */
+const OPENCODE_CLI_REFRESH_MARGIN_MS = 5 * 60_000;
+
 /**
- * Adaptive refresh-ahead margin: 6 minutes for normal (≥18m) TTLs — strictly larger than `opencode` v2.6.7's 5-minute
- * `Credential.expiring()` threshold — scaling down to `floor(ttlMs / 3)` (floor 30 s) for short-lived access tokens.
+ * Adaptive refresh-ahead margin: strictly above `opencode` v2.6.7's 5-minute threshold whenever `ttlMs > 5 min`
+ * (`min(6 min, ttlMs - 30 s)`) so proactive refreshes never spin on 10–15 min tokens, falling back to
+ * `max(30 s, floor(ttlMs / 3))` for very short lifetimes.
  */
-export const openCodeRefreshMarginMs = (ttlMs: number | undefined): number =>
-  Math.min(6 * 60_000, Math.max(30_000, Math.floor((ttlMs ?? DEFAULT_OPENCODE_TTL_MS) / 3)));
+export const openCodeRefreshMarginMs = (ttlMs: number | undefined): number => {
+  const life = ttlMs ?? DEFAULT_OPENCODE_TTL_MS;
+  return life > OPENCODE_CLI_REFRESH_MARGIN_MS
+    ? Math.min(6 * 60_000, life - 30_000)
+    : Math.max(30_000, Math.floor(life / 3));
+};
 
 /** Secret-free OpenCode Console sign-in status kept in DO KV. Never holds tokens or device codes. */
 export interface OpenCodeSignInStatus {
@@ -144,6 +153,8 @@ export interface OpenCodeBroker {
   directAccess(instanceId: string, options?: { readonly force?: boolean }): Promise<OpenCodeDirectAccessResult>;
   /** Builds ephemeral `opencode-auth.json` (with `refresh: ""` and `server: OPENCODE_CONSOLE_URL`) for direct spawn. */
   directLaunchCredential(instanceId: string): Promise<OpenCodeDirectLaunchResult>;
+  /** Sealed `refresh_token` as stored (read without renewing) for the admin leak check (`POST /_t3flare/check/leak`). */
+  secrets(instanceId: string): Promise<ReadonlyArray<NamedSecret>>;
   signOut(instanceId: string): Promise<{ readonly signedOut: boolean; readonly revoked: boolean }>;
 }
 
@@ -187,7 +198,8 @@ const isValidPending = (value: unknown): value is PendingOpenCodeSignIn => {
   );
 };
 
-const encodeBase64 = (text: string): string => {
+/** UTF-8 string to base64 (shared by `opencodeBroker.ts` and `opencodeCatalog.ts`). */
+export const encodeUtf8Base64 = (text: string): string => {
   const bytes = new TextEncoder().encode(text);
   let binary = "";
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
@@ -436,7 +448,7 @@ export const createOpenCodeBroker = (deps: OpenCodeBrokerDeps): OpenCodeBroker =
     });
     return {
       ok: true,
-      authFiles: { "opencode-auth.json": encodeBase64(authJson) },
+      authFiles: { "opencode-auth.json": encodeUtf8Base64(authJson) },
       expiresAt: result.expiresAt,
       orgId: result.orgId,
     };
@@ -547,27 +559,28 @@ export const createOpenCodeBroker = (deps: OpenCodeBrokerDeps): OpenCodeBroker =
   };
 
   const signOut = async (instanceId: string): Promise<{ readonly signedOut: boolean; readonly revoked: boolean }> => {
-    let taken: OpenCodeOAuthCredential | undefined;
-    try {
-      taken = await serial(instanceId, async () => {
-        const current = await readCredential(instanceId);
+    // Perform every local storage deletion atomically inside `serial(instanceId)` so a queued `start()` can never
+    // race against an unlocked cleanup step.
+    const taken = await serial(instanceId, async () => {
+      let current: OpenCodeOAuthCredential | undefined;
+      try {
+        current = await readCredential(instanceId);
+      } finally {
         sealed.remove(openCodePendingName(instanceId));
         sealed.remove(openCodeCredentialName(instanceId));
         kv.delete(openCodeCatalogCacheKey(instanceId));
-        setStatus(instanceId, {
-          ...NOT_SIGNED_IN,
-        });
-        return current;
-      });
-    } finally {
-      // Guarantee local state is cleared even if reading threw unexpectedly.
-      sealed.remove(openCodePendingName(instanceId));
-      sealed.remove(openCodeCredentialName(instanceId));
-      kv.delete(openCodeCatalogCacheKey(instanceId));
-    }
+        setStatus(instanceId, { ...NOT_SIGNED_IN });
+      }
+      return current;
+    });
     const revoked = taken !== undefined ? (await revokeOpenCode(vendor, taken.refresh)).confirmed : false;
     log({ instanceId, event: "sign-out", hadToken: taken !== undefined, revoked });
     return { signedOut: taken !== undefined, revoked };
+  };
+
+  const secrets = async (instanceId: string): Promise<ReadonlyArray<NamedSecret>> => {
+    const current = await readCredential(instanceId);
+    return current === undefined ? [] : [{ name: `opencode-oauth:${instanceId}:refresh`, value: current.refresh }];
   };
 
   return {
@@ -579,6 +592,7 @@ export const createOpenCodeBroker = (deps: OpenCodeBrokerDeps): OpenCodeBroker =
     access,
     directAccess,
     directLaunchCredential,
+    secrets,
     signOut,
   };
 };

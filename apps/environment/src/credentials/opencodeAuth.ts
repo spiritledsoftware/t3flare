@@ -1,4 +1,4 @@
-// OpenCode Console RFC 8628 device authorization, refresh, and revocation client (Option B2b):
+// OpenCode Console RFC 8628 device authorization, refresh, and revocation client (ADR-0051):
 // runs strictly inside the Environment DO so single-use rotating Console refresh tokens are owned by one single-flight
 // refresher and never enter a Container. Matches `anomalyco/opencode` v2.6.7 wire shapes verified in M0.
 //
@@ -180,7 +180,10 @@ const fetchConsoleUser = async (vendor: OpenCodeOAuthVendor, server: string, acc
       },
       ...oauthRequestOptions({ timeoutMs: vendor.timeoutMs }),
     });
-    if (!response.ok) return { id: null, email: null };
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return { id: null, email: null };
+    }
     const body: unknown = await response.json().catch(() => undefined);
     const data = isRecord(body) && isRecord(body.data) ? body.data : isRecord(body) ? body : undefined;
     if (data === undefined) return { id: null, email: null };
@@ -205,7 +208,10 @@ const fetchConsoleOrgs = async (
       },
       ...oauthRequestOptions({ timeoutMs: vendor.timeoutMs }),
     });
-    if (!response.ok) return [];
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return [];
+    }
     const body: unknown = await response.json().catch(() => undefined);
     const list = Array.isArray(body) ? body : isRecord(body) && Array.isArray(body.data) ? body.data : [];
     const orgs: Array<ConsoleOrg> = [];
@@ -256,6 +262,7 @@ export const startOpenCodeSignIn = async (vendor: OpenCodeOAuthVendor): Promise<
     );
   }
   if (!response.ok) {
+    void response.body?.cancel().catch(() => undefined);
     throw new Error(`OpenCode Console did not start device sign-in (HTTP ${response.status}). Start sign-in again.`);
   }
   const body: unknown = await response.json().catch(() => undefined);
@@ -349,7 +356,15 @@ export const pollOpenCodeSignIn = async (
         return { ok: false, spent: true, problem: EXPIRED_TEXT };
       case "access_denied":
         return { ok: false, spent: true, problem: "OpenCode sign-in was declined. Start sign-in again to retry." };
-      default:
+      default: {
+        if (response.status === 429) {
+          const retryAt = retryAfterMsOf(response, vendor.now());
+          const backoffMs =
+            retryAt === undefined
+              ? pending.intervalMs + SLOW_DOWN_INCREMENT_MS
+              : Math.max(MIN_POLL_INTERVAL_MS, retryAt - vendor.now());
+          return wait(WAITING_TEXT, backoffMs);
+        }
         if (response.status >= 400 && response.status < 500 && errorCode !== undefined) {
           return {
             ok: false,
@@ -358,6 +373,7 @@ export const pollOpenCodeSignIn = async (
           };
         }
         return wait(`OpenCode Console did not answer the sign-in poll (HTTP ${response.status}): still waiting.`);
+      }
     }
   }
 
@@ -477,6 +493,7 @@ export const revokeOpenCode = async (
       }).toString(),
       ...oauthRequestOptions({ timeoutMs: Math.min(vendor.timeoutMs ?? REVOKE_TIMEOUT_MS, REVOKE_TIMEOUT_MS) }),
     });
+    void response.body?.cancel().catch(() => undefined);
     return { confirmed: response.ok };
   } catch {
     return { confirmed: false };

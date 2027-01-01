@@ -1,11 +1,12 @@
-// OpenCode Console per-process bridge & handle isolation security boundaries (Option B2b):
+// OpenCode Console per-process bridge & handle isolation security boundaries (ADR-0051):
 // - ProcessHost refuses requesting BOTH `modelRelay` and `opencodeConsole`, mints `T3FLARE_OPENCODE_CONSOLE_HANDLE`
 //   only (never `T3FLARE_MODEL_HANDLE`), rejects cross-type handles, and revokes on process exit.
-// - `/t3flare/opencode-console/auth/device/token` enforces 8 KiB body cap, echoes process handle as `refresh_token`,
-//   maps `signed_out` -> 400 `invalid_grant` and `transient` -> 503.
+// - `/t3flare/opencode-console/auth/device/token` enforces 8 KiB body cap (naming `MAX_OPENCODE_TOKEN_BODY_BYTES`),
+//   echoes process handle as `refresh_token`, maps `signed_out` -> 400 `invalid_grant` and `transient` -> 503.
 // - `/t3flare/opencode-console/auth/oauth/revoke` returns 200 `{ ok: true }` without forwarding upstream.
-// - `/t3flare/opencode-console/api/...` blocks traversal/encoding bypasses, allowlists headers, blocks 3xx redirects,
-//   and strips `set-cookie`/hop-by-hop headers.
+// - `/t3flare/opencode-console/api/...` blocks traversal/encoding bypasses, allowlists headers, passes `304` cleanly,
+//   forwards safe `https:` 3xx redirects (`redirect: "manual"` on Worker) while blocking unsafe redirects, and strips
+//   `set-cookie`/hop-by-hop headers.
 import { MODEL_HANDLE_ENV, OPENCODE_CONSOLE_HANDLE_ENV, OPENCODE_CONSOLE_PREFIX } from "@t3flare/models/relay";
 import { describe, expect, it } from "vitest";
 
@@ -136,7 +137,7 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
     const upstreamRequests: Array<{ url: string; headers: Record<string, string> }> = [];
     const logs: Array<Record<string, unknown>> = [];
     let refreshMode: "ok" | "signed_out" | "transient" = "ok";
-    let upstreamRedirect = false;
+    let upstreamMode: "ok" | "not_modified" | "safe_redirect" | "http_redirect" | "cred_redirect" = "ok";
 
     const deps = {
       now: () => 1_700_000_000_000,
@@ -161,8 +162,20 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
           url: request.url,
           headers: Object.fromEntries(request.headers.entries()),
         });
-        if (upstreamRedirect) {
-          return new Response("", { status: 302, headers: { location: "https://evil.example" } });
+        if (upstreamMode === "not_modified") {
+          return new Response(null, { status: 304, headers: { etag: '"v1"', "set-cookie": "session=secret" } });
+        }
+        if (upstreamMode === "safe_redirect") {
+          return new Response("", {
+            status: 302,
+            headers: { location: "https://storage.example/skills/skill.tar.gz?sig=1", "set-cookie": "s=1" },
+          });
+        }
+        if (upstreamMode === "http_redirect") {
+          return new Response("", { status: 302, headers: { location: "http://evil.example/insecure" } });
+        }
+        if (upstreamMode === "cred_redirect") {
+          return new Response("", { status: 302, headers: { location: "https://user:pass@evil.example/x" } });
         }
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
@@ -192,7 +205,7 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
       org_id: "org_9",
     });
 
-    // 2. Oversized body (> 8 KiB) rejected with 413.
+    // 2. Oversized body (> 8 KiB) rejected with 413 naming the limit constant and byte count (ADR-0049 §4).
     const bigRes = await handleOpenCodeConsole(
       new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/auth/device/token`, {
         method: "POST",
@@ -201,6 +214,9 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
       deps,
     );
     expect(bigRes.status).toBe(413);
+    const bigJson = (await bigRes.json()) as { error: string; error_description: string };
+    expect(bigJson.error_description).toContain("MAX_OPENCODE_TOKEN_BODY_BYTES");
+    expect(bigJson.error_description).toContain("8192");
 
     // 3. signed_out -> 400 invalid_grant; transient -> 503.
     refreshMode = "signed_out";
@@ -267,12 +283,44 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
     expect(upstreamRequests[0]!.headers["x-forwarded-host"]).toBeUndefined();
     expect(upstreamRequests[0]!.headers.cookie).toBeUndefined();
 
-    upstreamRedirect = true;
-    const redirRes = await handleOpenCodeConsole(
+    // 5b. 304 Not Modified passes through cleanly with null body and stripped set-cookie.
+    upstreamMode = "not_modified";
+    const notModRes = await handleOpenCodeConsole(
+      new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/api/v2/config`, {
+        method: "GET",
+        headers: { "if-none-match": '"v1"' },
+      }),
+      deps,
+    );
+    expect(notModRes.status).toBe(304);
+    expect(notModRes.headers.get("etag")).toBe('"v1"');
+    expect(notModRes.headers.get("set-cookie")).toBeNull();
+    expect(notModRes.body).toBeNull();
+
+    // 5c. Safe https: 302 redirect (e.g. presigned skill download) passes through without Worker following it.
+    upstreamMode = "safe_redirect";
+    const safeRedirRes = await handleOpenCodeConsole(
+      new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/api/v2/skills/demo`, { method: "GET" }),
+      deps,
+    );
+    expect(safeRedirRes.status).toBe(302);
+    expect(safeRedirRes.headers.get("location")).toBe("https://storage.example/skills/skill.tar.gz?sig=1");
+    expect(safeRedirRes.headers.get("set-cookie")).toBeNull();
+
+    // 5d. Unsafe 302 redirects (non-HTTPS or embedded credentials) are rejected with 502.
+    upstreamMode = "http_redirect";
+    const httpRedirRes = await handleOpenCodeConsole(
       new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/api/v2/config`, { method: "GET" }),
       deps,
     );
-    expect(redirRes.status).toBe(502);
+    expect(httpRedirRes.status).toBe(502);
+
+    upstreamMode = "cred_redirect";
+    const credRedirRes = await handleOpenCodeConsole(
+      new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/api/v2/config`, { method: "GET" }),
+      deps,
+    );
+    expect(credRedirRes.status).toBe(502);
 
     // 6. Unknown path returns 404.
     const unknown = await handleOpenCodeConsole(

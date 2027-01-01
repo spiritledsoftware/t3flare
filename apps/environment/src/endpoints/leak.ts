@@ -37,6 +37,8 @@ export interface LeakKeySource {
   readonly signIn: (endpointId: string) => Promise<SignInLeakPatterns>;
   /** Provider-instance API-key relay target ids (e.g. Antigravity `ag-<hash>`, SPI-1462) to include in leak checks. */
   readonly providerTargets?: () => Promise<ReadonlyArray<string>>;
+  /** Additional broker-owned secrets (hashed patterns) such as OpenCode Console's rotating `refresh_token`. */
+  readonly extraPatterns?: () => Promise<ReadonlyArray<SignInLeakPatterns>>;
 }
 
 export interface LeakCredentials {
@@ -67,5 +69,9 @@ export const endpointLeakCredentials = async (source: LeakKeySource): Promise<Le
     await addTarget(endpoint.id);
   }
   for (const targetId of (await source.providerTargets?.()) ?? []) await addTarget(targetId);
+  for (const hashed of (await source.extraPatterns?.()) ?? []) {
+    patterns.push(...hashed.patterns);
+    notScanned.push(...hashed.tooShort.map((name) => ({ name, where: "everywhere" as const })));
+  }
   return { credentials, patterns, notScanned };
 };

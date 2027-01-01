@@ -140,13 +140,15 @@ describe("OpenCode's profile security", () => {
       expect(launch("opencode", args)).toHaveProperty("refused");
     }
 
-    const { json } = fileOf(answer, "/opencode.json");
+    const file = fileOf(answer, "/opencode.json");
+    const { json } = file;
+    // Compact JSON for OPENCODE_CONFIG_CONTENT; managed policies live in static `/etc/opencode/opencode.json`.
+    expect(file.text.trim()).not.toContain("\n");
     expect(JSON.stringify(json)).not.toMatch(/apiKey|x-api-key|"t3flare"/i);
-    const policies = json.policies as Array<{ action: string; resource: string; effect: string }>;
-    expect(policies.filter((entry) => entry.action === "provider.use")).toEqual([
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: "t3flare-endpoint-comm", effect: "allow" },
-      { action: "provider.use", resource: "t3flare-endpoint-oai", effect: "allow" },
+    expect(json.policies).toBeUndefined();
+    expect(Object.keys(json.providers as Record<string, unknown>)).toEqual([
+      "t3flare-endpoint-comm",
+      "t3flare-endpoint-oai",
     ]);
     const agents = json.agents as Record<
       string,
@@ -190,14 +192,23 @@ describe("OpenCode's profile security", () => {
       "OPENCODE_CONFIG_CONTENT",
       "OPENCODE_API_KEY",
     ]);
-    const directConfig = fileOf(directAnswer, "/opencode.json").json;
+    const directFile = fileOf(directAnswer, "/opencode.json");
+    expect(directFile.text.trim()).not.toContain("\n");
+    const directConfig = directFile.json;
     expect(directConfig.providers).toBeUndefined();
     expect(directConfig.plugins).toBeUndefined();
-    const directPolicies = directConfig.policies as Array<{ action: string; resource: string; effect: string }>;
-    expect(directPolicies).toContainEqual({ action: "provider.use", resource: "opencode", effect: "allow" });
-    expect(directPolicies).toContainEqual({ action: "provider.use", resource: "opencode-go", effect: "allow" });
-    expect(directPolicies).toContainEqual({ action: "integration.connect", resource: "opencode", effect: "allow" });
-    expect(directPolicies.some((entry) => entry.action === "websearch.use" && entry.effect === "deny")).toBe(false);
+    expect(directConfig.policies).toBeUndefined();
+
+    // Without either OpenCode sign-in or Model endpoints, refusal names both options.
+    const unconfigured = profileLaunch(
+      { cli: "opencode", args: ["acp"], key: "proc-oc-none", cwd: "/w/demo", env: {}, allowProbe: false },
+      { readStateFile: () => undefined, piExtensionSource: "" },
+    );
+    expect(unconfigured).toHaveProperty("refused");
+    if ("refused" in unconfigured) {
+      expect(unconfigured.refused).toContain("OpenCode");
+      expect(unconfigured.refused).toContain("Model endpoint");
+    }
 
     const relayAnswer = profileLaunch(
       { cli: "opencode", args: ["acp"], key: "proc-oc-relay", cwd: "/w/demo", env: {}, allowProbe: false },

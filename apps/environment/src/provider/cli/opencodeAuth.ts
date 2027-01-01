@@ -1,5 +1,5 @@
 // @effect-diagnostics effectFnOpportunity:off globalDate:off
-// OpenCode Console & Go ProviderAuthController (Option B2b):
+// OpenCode Console & Go ProviderAuthController (ADR-0051):
 // drives RFC 8628 device authorization directly through the Environment DO's single-flight `OpenCodeBroker` (zero
 // Auth-runner Container needed for sign-in or sign-out), emits stock `t3code`'s `deviceCode` interaction, polls in the
 // background until approval or expiry, triggers a catalog probe on completion, and revokes/clears on logout.
@@ -24,9 +24,6 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { environmentServices } from "../../agents/bindings.ts";
 import type { OpenCodeBroker } from "../../credentials/opencodeBroker.ts";
 import { workersLog } from "../../platform/workersLog.ts";
-
-/** Driver key for OpenCode Console OAuth sign-in. */
-export const OPENCODE_SIGN_IN_DRIVER = "opencode";
 
 const isSetupError = Schema.is(ProviderSetupError);
 
@@ -192,11 +189,30 @@ export const makeOpenCodeBrokerAuth = Effect.fn("makeOpenCodeBrokerAuth")(functi
         });
         if (polled.ok) {
           workersLog("log", { t3flare: "opencode-oauth-sign-in", instanceId: options.instanceId });
+          if (options.onSignedIn !== undefined) {
+            yield* lock.withPermits(1)(
+              Effect.gen(function* () {
+                if (activeFlow !== flow) return;
+                yield* publishFlow(
+                  flow,
+                  {
+                    ...flow.state,
+                    phase: "verifying",
+                    authorizationUrl: null,
+                    interaction: null,
+                    expiresAt: null,
+                    message: "Signed in to OpenCode. Loading models…",
+                  },
+                  null,
+                );
+              }),
+            );
+          }
           yield* options.onChanged;
           if (options.onSignedIn !== undefined) {
             yield* options.onSignedIn.pipe(Effect.ignore);
+            yield* options.onChanged;
           }
-          yield* options.onChanged;
           return;
         }
         if (polled.waiting === true) {
@@ -289,39 +305,46 @@ export const makeOpenCodeBrokerAuth = Effect.fn("makeOpenCodeBrokerAuth")(functi
 
     cancel: Effect.fn("OpenCodeBrokerAuth.cancel")(function* (ownerSessionId, flowId) {
       const flow = yield* lock.withPermits(1)(requireFlow(ownerSessionId, flowId, "cancel"));
-      const detached = yield* lock.withPermits(1)(
+      yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          if (activeFlow !== flow) return false;
-          activeFlow = undefined;
-          flow.aborted = true;
-          operation = "cancel";
-          yield* publishFlow(
-            flow,
-            {
-              ...flow.state,
-              phase: "cancelled",
-              authorizationUrl: null,
-              interaction: null,
-              expiresAt: null,
-              message: "OpenCode sign-in was cancelled.",
-            },
-            null,
+          const detached = yield* lock.withPermits(1)(
+            Effect.gen(function* () {
+              if (activeFlow !== flow) return false;
+              activeFlow = undefined;
+              flow.aborted = true;
+              operation = "cancel";
+              yield* publishFlow(
+                flow,
+                {
+                  ...flow.state,
+                  phase: "cancelled",
+                  authorizationUrl: null,
+                  interaction: null,
+                  expiresAt: null,
+                  message: "OpenCode sign-in was cancelled.",
+                },
+                null,
+              );
+              return true;
+            }),
           );
-          return true;
+          if (!detached) return;
+          yield* Effect.ensuring(
+            Effect.gen(function* () {
+              if (flow.fiber !== undefined) yield* Fiber.interrupt(flow.fiber);
+              const broker = getBroker();
+              if (broker !== undefined) {
+                yield* Effect.promise(() => broker.cancelPending(options.instanceId).catch(() => undefined));
+              }
+            }),
+            lock.withPermits(1)(
+              Effect.sync(() => {
+                if (operation === "cancel") operation = "idle";
+              }),
+            ),
+          );
         }),
       );
-      if (detached) {
-        if (flow.fiber !== undefined) yield* Fiber.interrupt(flow.fiber);
-        const broker = getBroker();
-        if (broker !== undefined) {
-          yield* Effect.promise(() => broker.cancelPending(options.instanceId).catch(() => undefined));
-        }
-        yield* lock.withPermits(1)(
-          Effect.sync(() => {
-            if (operation === "cancel") operation = "idle";
-          }),
-        );
-      }
       return flow.state;
     }),
 

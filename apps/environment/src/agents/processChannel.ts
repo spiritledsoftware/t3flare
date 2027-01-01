@@ -333,7 +333,7 @@ export interface ChannelStart {
   readonly thread?: string;
   /** The Model endpoints the process reaches through the model relay, by id (SPI-1167): with any, it gets a model handle. */
   readonly modelRelay?: ReadonlyArray<string>;
-  /** OpenCode Console direct refresh bridge (Option B2b; mutually exclusive with `modelRelay`). */
+  /** OpenCode Console direct refresh bridge (ADR-0051; mutually exclusive with `modelRelay`). */
   readonly opencodeConsole?: ProcessStartInput["opencodeConsole"];
   /** Opaque CLI sign-in auth files materialized at 0600 inside the process's ephemeral home (ADR-0051, SPI-1461). */
   readonly authFiles?: ProcessStartInput["authFiles"];

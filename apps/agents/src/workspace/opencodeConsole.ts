@@ -1,22 +1,25 @@
-// OpenCode Console per-process refresh & API bridge in `WorkspaceProxy` (Option B2b):
-// - `POST /t3flare/opencode-console/auth/device/token`: validates the per-process Console handle (capped 8 KiB JSON
-//   body, `grant_type: "refresh_token"`), asks `WorkspaceDO.opencodeConsoleRefresh` -> `EnvironmentDO.opencodeDirectAccess`,
-//   and returns a fresh access token while echoing the process handle as `refresh_token`. The real rotating Console
-//   refresh token never enters the Container.
+// OpenCode Console per-process refresh & API bridge in `WorkspaceProxy` (ADR-0051):
+// - `POST /t3flare/opencode-console/auth/device/token`: validates the per-process Console Handle (capped 8 KiB JSON
+//   body, `grant_type: "refresh_token"`), asks `WorkspaceDO.opencodeConsoleRefresh` -> `EnvironmentDO.opencodeDirectAccess`
+//   with `force: true` (deduped single-flight), and returns a fresh access token while echoing the process Handle as
+//   `refresh_token`. The real rotating Console refresh token never enters the Container.
 // - `POST /t3flare/opencode-console/auth/oauth/revoke`: returns `200 { ok: true }` locally without forwarding upstream,
 //   so a Container process cannot revoke the Owner's shared Console sign-in.
-// - `/t3flare/opencode-console/api/...`: validates path segments against traversal/encoding bypasses and proxies to
-//   `https://opencode.ai/console/api/...` with allowlisted headers only, `redirect: "manual"`, zero ambient credentials.
+// - `/t3flare/opencode-console/api/...`: validates path segments against traversal/encoding bypasses (`leavesBase`) and
+//   proxies to `https://opencode.ai/console/api/...` with allowlisted headers only, `redirect: "manual"`, zero ambient
+//   credentials. Null-body statuses (`204`, `205`, `304`) pass through with a null body; safe `https:` / same-origin
+//   relative redirects (`301`, `302`, `303`, `307`, `308`) without embedded credentials pass through so `opencode`'s
+//   own `follow()` can fetch presigned Console skills and web search gateways while malformed/unsafe redirects fail 502.
 // - Every other path under `/t3flare/opencode-console` returns `404`. Never logs tokens, handles, or request/response bodies.
 import { OPENCODE_CONSOLE_ORIGIN, OPENCODE_CONSOLE_PREFIX } from "@t3flare/models/relay";
 import { HANDLE } from "@t3flare/workspace-client";
 
+import { DROPPED_RESPONSE, leavesBase } from "./modelRelay.ts";
 import type { HandleCaller } from "./processHost.ts";
+import { declaredLength, readCapped } from "./routedBody.ts";
 
-/** Maximum request body size for `/auth/device/token` refresh requests (8 KiB). */
+/** Maximum request body size for `/auth/device/token` refresh requests (8 KiB; guards proxy memory). */
 export const MAX_OPENCODE_TOKEN_BODY_BYTES = 8 * 1024;
-/** Maximum URI decode passes before refusing a segment (matches `modelRelay.ts`). */
-const MAX_DECODES = 3;
 
 /** Allowlisted request headers forwarded to `https://opencode.ai/console/api/...` (lowercase). */
 const ALLOWED_API_HEADERS: ReadonlySet<string> = new Set([
@@ -28,17 +31,11 @@ const ALLOWED_API_HEADERS: ReadonlySet<string> = new Set([
   "if-none-match",
 ]);
 
-/** Response headers stripped when proxying Console API responses (hop-by-hop + cookies). */
-const DROPPED_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "set-cookie",
-]);
+/** HTTP statuses that must carry a null body in Fetch / workerd `Response`. */
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
+
+/** HTTP redirect statuses allowed to forward when `Location` passes origin/scheme/credential validation. */
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 export type OpenCodeConsoleRefreshAnswer =
   | {
@@ -84,63 +81,23 @@ const jsonResponse = (status: number, body: Record<string, unknown>): Response =
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   });
 
-const decodedSegment = (segment: string): string | undefined => {
-  let decoded = segment;
-  for (let round = 0; round <= MAX_DECODES; round++) {
-    let next: string;
-    try {
-      next = decodeURIComponent(decoded);
-    } catch {
-      return undefined;
-    }
-    if (next === decoded) return decoded;
-    decoded = next;
-  }
-  return undefined;
-};
-
-/** Same path-traversal and multi-decode guard as `modelRelay.ts` `leavesBase`. */
-const leavesConsoleBase = (subpath: string): boolean =>
-  subpath
-    .split("/")
-    .slice(1)
-    .some((segment) => {
-      const decoded = decodedSegment(segment);
-      // oxlint-disable-next-line no-control-regex -- control characters are what this refuses
-      return decoded === undefined || /^\.\.?(?:[;?#]|$)/.test(decoded) || /[/\\\u0000-\u001f\u007f]/.test(decoded);
-    });
-
-const readCappedBytes = async (
-  request: Request,
-  limit: number,
-): Promise<{ readonly bytes: Uint8Array } | { readonly tooLarge: true }> => {
-  const declared = Number(request.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > limit) return { tooLarge: true };
-  if (request.body === null) return { bytes: new Uint8Array(0) };
-  const reader = request.body.getReader();
-  const chunks: Array<Uint8Array> = [];
-  let total = 0;
+/**
+ * Validates an upstream 3xx `Location` header before forwarding the redirect to `opencode` in the Container:
+ * allows `https:` targets or same-origin relative paths (`/…`, not protocol-relative `//…`) with zero embedded
+ * credentials (`username`/`password`). Rejects `http:`, `javascript:`, protocol-relative, credentialed, or malformed URLs.
+ */
+const isSafeRedirectLocation = (rawLocation: string | null, base: URL): boolean => {
+  const trimmed = rawLocation?.trim() ?? "";
+  if (trimmed === "") return false;
+  let resolved: URL;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > limit) {
-        await reader.cancel().catch(() => undefined);
-        return { tooLarge: true };
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
+    resolved = new URL(trimmed, base);
+  } catch {
+    return false;
   }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { bytes: out };
+  if (resolved.username !== "" || resolved.password !== "") return false;
+  if (resolved.protocol === "https:") return true;
+  return trimmed.startsWith("/") && !trimmed.startsWith("//") && resolved.origin === base.origin;
 };
 
 /**
@@ -204,10 +161,13 @@ export const handleOpenCodeConsole = async (request: Request, deps: OpenCodeCons
       log("token", 405);
       return jsonResponse(405, { error: "invalid_request" });
     }
-    const read = await readCappedBytes(request, MAX_OPENCODE_TOKEN_BODY_BYTES);
+    const read = await readCapped(request.body, declaredLength(request.headers), MAX_OPENCODE_TOKEN_BODY_BYTES);
     if ("tooLarge" in read) {
       log("token", 413);
-      return jsonResponse(413, { error: "invalid_request" });
+      return jsonResponse(413, {
+        error: "invalid_request",
+        error_description: `Request body exceeds MAX_OPENCODE_TOKEN_BODY_BYTES (${MAX_OPENCODE_TOKEN_BODY_BYTES} bytes)`,
+      });
     }
     let parsed: unknown;
     try {
@@ -263,7 +223,7 @@ export const handleOpenCodeConsole = async (request: Request, deps: OpenCodeCons
   }
 
   if (subpath.startsWith("/api/")) {
-    if (leavesConsoleBase(subpath)) {
+    if (leavesBase(subpath)) {
       log("api", 400, { why: "invalid-path" });
       return jsonResponse(400, { error: "invalid_request" });
     }
@@ -290,14 +250,27 @@ export const handleOpenCodeConsole = async (request: Request, deps: OpenCodeCons
       log("api", 502, { why: error instanceof Error ? error.name : "error" });
       return jsonResponse(502, { error: "bad_gateway" });
     }
-    if (upstream.status >= 300 && upstream.status < 400) {
-      void upstream.body?.cancel().catch(() => undefined);
-      log("api", 502, { why: `redirect-${upstream.status}` });
-      return jsonResponse(502, { error: "bad_gateway" });
+    if (upstream.status >= 300 && upstream.status < 400 && upstream.status !== 304) {
+      const safe =
+        REDIRECT_STATUSES.has(upstream.status) && isSafeRedirectLocation(upstream.headers.get("location"), target);
+      if (!safe) {
+        void upstream.body?.cancel().catch(() => undefined);
+        log("api", 502, { why: `unsafe-redirect-${upstream.status}` });
+        return jsonResponse(502, { error: "bad_gateway" });
+      }
     }
     const responseHeaders = new Headers();
     for (const [name, value] of upstream.headers) {
-      if (!DROPPED_RESPONSE_HEADERS.has(name.toLowerCase())) responseHeaders.append(name, value);
+      if (!DROPPED_RESPONSE.has(name.toLowerCase())) responseHeaders.append(name, value);
+    }
+    if (NULL_BODY_STATUSES.has(upstream.status)) {
+      void upstream.body?.cancel().catch(() => undefined);
+      log("api", upstream.status);
+      return new Response(null, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: responseHeaders,
+      });
     }
     log("api", upstream.status);
     return new Response(upstream.body, {

@@ -133,7 +133,7 @@ export interface EnvironmentServices {
   readonly cliOverrides?: CliOverridesStore;
   /** Sealed CLI sign-in opaque auth file store (ADR-0051 §2, SPI-1461). Absent in unit tests that omit it. */
   readonly cliSignIns?: CliSignInStore;
-  /** Single-flight OpenCode Console OAuth broker (Option B2b). Absent in unit tests that omit it. */
+  /** Single-flight OpenCode Console OAuth broker (ADR-0051). Absent in unit tests that omit it. */
   readonly openCodeAuth?: OpenCodeBroker;
   /** Environment DO KV storage for secret-free caches (e.g. warm Antigravity model catalog; SPI-1464). */
   readonly kv?: KvStorage & { delete(key: string): unknown };

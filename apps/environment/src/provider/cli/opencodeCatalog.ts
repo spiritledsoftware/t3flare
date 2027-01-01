@@ -1,32 +1,33 @@
 // @effect-diagnostics globalDate:off cryptoRandomUUID:off
-// OpenCode direct Console & Go model catalog cache + Auth-runner probe (Option B2b):
+// OpenCode direct Console & Go model catalog cache + Auth-runner probe (ADR-0051):
 // - Persists secret-free `ServerProviderModel[]` in Environment DO KV (`t3flare:opencode:catalog:<instanceId>`) so
 //   `snapshotOf` never boots a Container on page load.
 // - Probes the live account's enabled `opencode/*` and `opencode-go/*` models and exact per-model reasoning `variants`
 //   in a short-lived Auth-runner Container using `opencode`'s private server (`GET /api/model`, `GET /api/provider`,
 //   `GET /api/model/default`), with `expires: 0` and `refresh: ""` so zero refresh tokens ever enter the Container.
+import { IMAGE_NODE } from "@t3flare/sandbox-image/leakscan";
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import { OPENCODE_CONSOLE_ORIGIN } from "@t3flare/models/relay";
 import { ServerProviderModel } from "@t3tools/contracts/server";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 import { type AuthRunnerHandle, type AuthRunnerRunInput, startAuthRunnerSession } from "../../agents/authRunner.ts";
 import { environmentServices } from "../../agents/bindings.ts";
-import { buildOpenCodeAuthImportJson, openCodeCatalogCacheKey } from "../../credentials/opencodeBroker.ts";
+import {
+  buildOpenCodeAuthImportJson,
+  encodeUtf8Base64,
+  openCodeCatalogCacheKey,
+} from "../../credentials/opencodeBroker.ts";
 import type { KvStorage } from "../../harness/keys.ts";
 
-/** DO KV key prefix for secret-free cached OpenCode Console/Go models (`t3flare:opencode:catalog:<instanceId>`). */
-export const OPENCODE_CATALOG_CACHE_PREFIX = "t3flare:opencode:catalog:";
 /** Caps the short-lived Auth-runner catalog probe (90 s; matches Antigravity's `MODEL_REFRESH_TIMEOUT_MS`). */
 export const OPENCODE_CATALOG_PROBE_TIMEOUT_MS = 90_000;
-/** Absolute Node binary in the Workspace image (matches `t3flare-claude-agent-acp` and `t3flare-pi`). */
-const IMAGE_NODE = "/usr/local/share/mise/installs/node/26.13.0/bin/node";
 /** Absolute pinned OpenCode binary in the Workspace image. */
 const IMAGE_OPENCODE = "/opt/t3flare/opencode/opencode";
-
-export const openCodeCatalogKey = openCodeCatalogCacheKey;
 
 const CachedOpenCodeCatalogSchema = Schema.Struct({
   v: Schema.Literal(1),
@@ -44,7 +45,7 @@ export const readCachedOpenCodeCatalog = (
 ): CachedOpenCodeCatalog | undefined => {
   if (kv === undefined) return undefined;
   try {
-    const raw = kv.get<unknown>(openCodeCatalogKey(instanceId));
+    const raw = kv.get<unknown>(openCodeCatalogCacheKey(instanceId));
     if (raw === undefined) return undefined;
     const decoded = decodeCachedOpenCodeCatalog(raw);
     return Option.isSome(decoded) ? decoded.value : undefined;
@@ -62,7 +63,7 @@ export const writeCachedOpenCodeCatalog = (
 ): void => {
   if (kv === undefined) return;
   try {
-    kv.put<CachedOpenCodeCatalog>(openCodeCatalogKey(instanceId), {
+    kv.put<CachedOpenCodeCatalog>(openCodeCatalogCacheKey(instanceId), {
       v: 1,
       source: "auth-runner",
       models: [...models],
@@ -80,7 +81,7 @@ export const clearCachedOpenCodeCatalog = (
 ): void => {
   if (kv === undefined) return;
   try {
-    kv.delete(openCodeCatalogKey(instanceId));
+    kv.delete(openCodeCatalogCacheKey(instanceId));
   } catch {
     // Best-effort cache invalidation.
   }
@@ -187,13 +188,6 @@ export const mapOpenCodeCatalogResponse = (payload: RawOpenCodeCatalogPayload): 
   return models;
 };
 
-const encodeBase64 = (text: string): string => {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary);
-};
-
 /**
  * Inline Node probe run inside the disposable Auth-runner Container:
  * 1. Writes static `/etc/opencode/opencode.json` allowing `opencode`, `opencode-go`, and `integration.connect: opencode`.
@@ -240,7 +234,7 @@ async function main() {
   const srv = spawn("${IMAGE_OPENCODE}", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
     cwd: home,
     env: { ...process.env, OPENCODE_SERVER_PASSWORD: password },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: "ignore",
   });
   const stop = () => { try { srv.kill("SIGTERM"); } catch {} };
   try {
@@ -338,7 +332,7 @@ export const opencodeCatalogProbeRunnerInput = (input: OpenCodeCatalogProbeInput
       OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
     },
     authFiles: {
-      "opencode-auth.json": encodeBase64(authJson),
+      "opencode-auth.json": encodeUtf8Base64(authJson),
     },
     timeoutMs: input.timeoutMs ?? OPENCODE_CATALOG_PROBE_TIMEOUT_MS,
   };
@@ -352,9 +346,45 @@ const defaultStartAuthSession = (input: AuthRunnerRunInput): Promise<AuthRunnerH
   return startAuthRunnerSession({ remote: runner.remote, environmentEpoch: runner.environmentEpoch }, input);
 };
 
+const collectCatalogFromHandle = async (handle: AuthRunnerHandle): Promise<ReadonlyArray<ServerProviderModel>> => {
+  let stdoutText = "";
+  const readStdout = (async () => {
+    const decoder = new TextDecoder();
+    for await (const chunk of handle.stdout) {
+      stdoutText += decoder.decode(chunk, { stream: true });
+    }
+    stdoutText += decoder.decode();
+  })();
+  const drainStderr = (async () => {
+    for await (const _chunk of handle.stderr) {
+      // Drain stderr so the pipe cannot block.
+    }
+  })();
+  const result = await handle.complete();
+  await Promise.all([readStdout, drainStderr]);
+  if (result.exitCode !== 0) {
+    throw new Error(`OpenCode model catalog probe exited with code ${result.exitCode}`);
+  }
+  const line = stdoutText
+    .split("\n")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.startsWith("{"))
+    .at(-1);
+  if (line === undefined) {
+    throw new Error("OpenCode model catalog probe returned no JSON catalog");
+  }
+  const parsed = JSON.parse(line) as RawOpenCodeCatalogPayload;
+  const models = mapOpenCodeCatalogResponse(parsed);
+  if (models.length === 0) {
+    throw new Error("OpenCode model catalog probe returned zero opencode or opencode-go models");
+  }
+  return models;
+};
+
 /**
  * Probes the signed-in account's enabled `opencode/*` and `opencode-go/*` models and variants in a disposable
- * Auth-runner Container and returns the mapped `ServerProviderModel[]`.
+ * Auth-runner Container and returns the mapped `ServerProviderModel[]`. Fails when zero models are returned so
+ * callers preserve any warm cached catalog in DO KV.
  */
 export const probeOpenCodeCatalog = async (
   input: OpenCodeCatalogProbeInput,
@@ -364,35 +394,32 @@ export const probeOpenCodeCatalog = async (
   const runnerInput = opencodeCatalogProbeRunnerInput(input);
   const handle = await startSession(runnerInput);
   try {
-    let stdoutText = "";
-    const readStdout = (async () => {
-      const decoder = new TextDecoder();
-      for await (const chunk of handle.stdout) {
-        stdoutText += decoder.decode(chunk, { stream: true });
-      }
-      stdoutText += decoder.decode();
-    })();
-    const drainStderr = (async () => {
-      for await (const _chunk of handle.stderr) {
-        // Drain stderr so the pipe cannot block.
-      }
-    })();
-    const result = await handle.complete();
-    await Promise.all([readStdout, drainStderr]);
-    if (result.exitCode !== 0) {
-      throw new Error(`OpenCode model catalog probe exited with code ${result.exitCode}`);
-    }
-    const line = stdoutText
-      .split("\n")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.startsWith("{"))
-      .at(-1);
-    if (line === undefined) {
-      throw new Error("OpenCode model catalog probe returned no JSON catalog");
-    }
-    const parsed = JSON.parse(line) as RawOpenCodeCatalogPayload;
-    return mapOpenCodeCatalogResponse(parsed);
+    return await collectCatalogFromHandle(handle);
   } finally {
     await handle.stop().catch(() => undefined);
   }
 };
+
+/**
+ * Scoped Effect wrapper around the Auth-runner catalog probe: binds `AuthRunnerHandle` via `Effect.acquireRelease`
+ * so interruption, `Effect.timeoutOrElse`, or instance scope close always stops the disposable Auth-runner Container.
+ */
+export const probeOpenCodeCatalogEffect = (
+  input: OpenCodeCatalogProbeInput,
+  options: { readonly startSession?: (runnerInput: AuthRunnerRunInput) => Promise<AuthRunnerHandle> } = {},
+): Effect.Effect<ReadonlyArray<ServerProviderModel>, Error, Scope.Scope> =>
+  Effect.gen(function* () {
+    const startSession = options.startSession ?? defaultStartAuthSession;
+    const runnerInput = opencodeCatalogProbeRunnerInput(input);
+    const handle = yield* Effect.acquireRelease(
+      Effect.tryPromise({
+        try: () => startSession(runnerInput),
+        catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+      }),
+      (acquired) => Effect.promise(() => acquired.stop().catch(() => undefined)),
+    );
+    return yield* Effect.tryPromise({
+      try: () => collectCatalogFromHandle(handle),
+      catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+    });
+  });

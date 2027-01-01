@@ -1,4 +1,4 @@
-// OpenCode's Model endpoints (SPI-1169) and native OpenCode Console & Go sign-in models (Option B2b):
+// OpenCode's Model endpoints (SPI-1169) and native OpenCode Console & Go sign-in models (ADR-0051):
 // - On Model endpoints: the endpoints whose API OpenCode speaks (Anthropic Messages, OpenAI Responses, OpenAI-compatible
 //   Completions) and that list a model, reached through the model relay (one OpenCode provider per endpoint).
 // - On OpenCode Console OAuth sign-in: enabled `opencode/*` and `opencode-go/*` models (probed via Auth runner and
@@ -76,7 +76,8 @@ export const opencodeModelsOf = (
  * The model as OpenCode names it:
  * - a Model relay endpoint slug maps to `t3flare-endpoint-<id>/<model>`;
  * - when signed in directly: native `opencode/*` and `opencode-go/*` slugs pass through unchanged, and `"default"` or
- *   retired slugs (`isRetiredSlug`) resolve to the cached direct catalog's default (falling back to relay or `"default"`);
+ *   retired slugs (`isRetiredSlug`) resolve to the cached direct catalog's default (or `"default"` when the catalog has
+ *   not loaded yet, so `opencode acp` uses its Console default instead of requesting an unconfigured relay provider);
  * - without direct sign-in: retired slugs fall back to the first relay model; unknown endpoint slugs map to their
  *   `t3flare-endpoint-<id>/<model>` id so t3's adapter refuses them before any request.
  */
@@ -92,10 +93,7 @@ export const opencodeModelId = (
     if (isOpenCodeDirectModel(slug)) return slug;
     if (slug === "default" || isRetiredSlug(slug)) {
       const catalog = options.catalog ?? [];
-      const directDefault = catalog.find((model) => model.isDefault)?.slug ?? catalog[0]?.slug;
-      if (directDefault !== undefined) return directDefault;
-      const relayFirst = relayPickerModels(opencodeEndpoints(endpoints))[0]?.slug;
-      return relayFirst === undefined ? "default" : (opencodeEndpointModel(relayFirst) ?? relayFirst);
+      return catalog.find((model) => model.isDefault)?.slug ?? catalog[0]?.slug ?? "default";
     }
     return parseEndpointSlug(slug) !== undefined ? (opencodeEndpointModel(slug) ?? slug) : slug;
   }

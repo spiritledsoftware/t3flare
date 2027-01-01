@@ -1,7 +1,9 @@
-// OpenCode direct Console/Go usage extraction (Option B2b):
+// OpenCode direct Console/Go usage extraction (ADR-0051):
 // converts `opencode acp` per-turn `PromptResponse.usage` and `usage_update` notifications into `@t3flare/models/usage`
 // entries for `t3flare_usage` (`agent: "opencode"`, `endpointId: "cli-sign-in"`), ONLY when `directCliSignIn === true`.
-// Relayed Model-endpoint turns are recorded solely by the Model relay (`relayUsage.ts`) and never passed here. Pure.
+// Relayed Model-endpoint turns are recorded solely by the Model relay (`relayUsage.ts`) and never passed here.
+// Always sets `costUsd: null` so `usage/records.ts` prices each turn from per-turn tokens instead of summing
+// `opencode acp`'s cumulative session `usage_update.cost.amount`. Pure.
 import { hasTokens, tokensOf, type UsageEntry } from "@t3flare/models/usage";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
@@ -12,8 +14,6 @@ export interface OpenCodeUsageContext {
   readonly session: string;
   readonly fallbackModel?: string | undefined;
   readonly now: number;
-  /** Optional USD cost captured from `usage_update` during the same turn. */
-  readonly costUsd?: number | null;
 }
 
 interface AcpUsagePayload {
@@ -40,22 +40,7 @@ export const normalizeOpenCodeUsageModel = (model: string | undefined): string |
   return trimmed;
 };
 
-const finiteCostUsd = (value: unknown): number | null =>
-  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-
-/** Extracts USD cost from an `opencode acp` `usage_update` notification (`cost: { amount, currency: "USD" }`). */
-export const extractOpenCodeUsageUpdateCost = (notification: EffectAcpSchema.SessionNotification): number | null => {
-  const update = notification.update as unknown as Record<string, unknown>;
-  if (update.sessionUpdate !== "usage_update" || !isRecord(update.cost)) return null;
-  if (update.cost.currency !== "USD") return null;
-  return finiteCostUsd(update.cost.amount);
-};
-
-const entryFromAcpUsage = (
-  usage: AcpUsagePayload,
-  context: OpenCodeUsageContext,
-  overrideCostUsd?: number | null,
-): UsageEntry | undefined => {
+const entryFromAcpUsage = (usage: AcpUsagePayload, context: OpenCodeUsageContext): UsageEntry | undefined => {
   const modelId = normalizeOpenCodeUsageModel(context.fallbackModel);
   if (modelId === undefined) return undefined;
   const tokens = tokensOf({
@@ -66,7 +51,6 @@ const entryFromAcpUsage = (
     reasoning: usage.thoughtTokens,
   });
   if (!hasTokens(tokens)) return undefined;
-  const costUsd = overrideCostUsd !== undefined ? overrideCostUsd : (context.costUsd ?? null);
   return {
     agent: "opencode",
     endpointId: OPENCODE_CLI_SIGN_IN_ENDPOINT,
@@ -74,15 +58,14 @@ const entryFromAcpUsage = (
     at: context.now,
     session: context.session,
     ...tokens,
-    costUsd,
+    costUsd: null,
   };
 };
 
 /**
  * Extracts per-turn `UsageEntry` rows from an `opencode acp` notification (`state_update` idle or `usage_update`
  * carrying token breakdown). A `usage_update` that reports only context window `used`/`size`/`cost` (the `v2.6.7`
- * shape) returns `[]` so `extractOpenCodePromptResponseUsage` records the full token breakdown with that USD cost
- * once per turn.
+ * shape) returns `[]` so `extractOpenCodePromptResponseUsage` records the full per-turn token breakdown once per turn.
  */
 export const extractOpenCodeAcpNotificationUsage = (
   notification: EffectAcpSchema.SessionNotification,
@@ -94,8 +77,7 @@ export const extractOpenCodeAcpNotificationUsage = (
     return entry === undefined ? [] : [entry];
   }
   if (update.sessionUpdate === "usage_update" && isRecord(update.usage)) {
-    const cost = extractOpenCodeUsageUpdateCost(notification);
-    const entry = entryFromAcpUsage(update.usage as AcpUsagePayload, context, cost ?? context.costUsd ?? null);
+    const entry = entryFromAcpUsage(update.usage as AcpUsagePayload, context);
     return entry === undefined ? [] : [entry];
   }
   return [];

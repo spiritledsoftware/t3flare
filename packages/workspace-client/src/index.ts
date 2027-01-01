@@ -442,8 +442,8 @@ export interface ProcessStartInput {
    */
   readonly modelRelay?: ReadonlyArray<string>;
   /**
-   * OpenCode Console direct refresh bridge (Option B2b): mutually exclusive with `modelRelay`. The Workspace DO mints
-   * a per-process Console handle passed only via `T3FLARE_OPENCODE_CONSOLE_HANDLE` and redeems it at
+   * OpenCode Console direct refresh bridge (ADR-0051): mutually exclusive with `modelRelay`. The Workspace DO mints
+   * a per-process Console Handle passed only via `T3FLARE_OPENCODE_CONSOLE_HANDLE` and redeems it at
    * `/t3flare/opencode-console/auth/device/token` against the Environment DO's single-flight OpenCode broker.
    */
   readonly opencodeConsole?: { readonly instanceId: string };

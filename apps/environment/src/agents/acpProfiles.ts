@@ -410,12 +410,11 @@ const ASKING: ReadonlyArray<{ readonly action: string; readonly resource: string
 ];
 
 const deny = (action: string, resource = "*") => ({ action, resource, effect: "deny" as const });
-const allow = (action: string, resource: string) => ({ action, resource, effect: "allow" as const });
 
 /**
  * Where OpenCode gets its models:
  * - `relay` (SPI-1169): the model relay, one provider per endpoint, the key plugin giving each the process's model handle;
- * - `direct` (Option B2b): native OpenCode Console & OpenCode Go (`opencode/*` + `opencode-go/*`) using a freshly
+ * - `direct` (ADR-0051): native OpenCode Console & OpenCode Go (`opencode/*` + `opencode-go/*`) using a freshly
  *   fetched access token and the WorkspaceProxy Console refresh bridge (no Model relay, no model handle).
  */
 export type OpenCodeMode =
@@ -482,26 +481,19 @@ const opencodeProviders = (mode: Extract<OpenCodeMode, { readonly kind: "relay" 
 };
 
 /**
- * OpenCode's per-process configuration (delivered via `OPENCODE_CONFIG_CONTENT` from `$home/opencode.json`, alongside
- * the mode-invariant static `/etc/opencode/opencode.json` managed policy).
- * - `relay` (SPI-1169): only configured Model relay providers are usable; `integration.connect` and `websearch.use`
- *   are denied; `opencode-key-plugin` injects the process model handle.
- * - `direct` (Option B2b): allows `opencode` and `opencode-go` providers, `integration.connect` for `opencode`, hosted
- *   `websearch.use`, and Console workspace instructions/skills (local parity); omits relay providers and key plugin.
+ * OpenCode's per-process configuration (delivered via `OPENCODE_CONFIG_CONTENT` from `$home/opencode.json`).
+ *
+ * In `opencode` v2.6.7, `OPENCODE_CONFIG_CONTENT` outranks project/user/Console configs for *settings* (`providers`,
+ * `model`, `small_model`, `plugins`, `permissions`, `agents`, `update`, `share`, `snapshots`, `lsp`, `formatter`),
+ * whereas managed `policies` are enforced exclusively from the mode-invariant static `/etc/opencode/opencode.json`
+ * written by `t3flare-opencode` (earliest-loaded policy doc wins across sources). Direct vs. relay credential
+ * isolation is enforced per process (`authFiles`/`opencodeConsole` vs. `modelRelay`/`T3FLARE_MODEL_HANDLE`).
  */
 export const opencodeConfig = (mode: OpenCodeMode) => {
   const asking = [...ASKING];
   if (mode.kind === "direct") {
     return {
       $schema: "https://opencode.ai/config.json",
-      policies: [
-        deny("provider.use"),
-        allow("provider.use", "opencode"),
-        allow("provider.use", "opencode-go"),
-        deny("integration.connect"),
-        allow("integration.connect", "opencode"),
-        allow("tool.use", "t3-code_*"),
-      ],
       permissions: asking,
       agents: {
         build: { permissions: asking },
@@ -523,14 +515,6 @@ export const opencodeConfig = (mode: OpenCodeMode) => {
     ...(model === undefined ? {} : { model }),
     ...(small === undefined ? {} : { small_model: small }),
     plugins: [OPENCODE_KEY_PLUGIN],
-    policies: [
-      deny("provider.use"),
-      ...Object.keys(providers).map((provider) => allow("provider.use", provider)),
-      // No vendor account (K3): OpenCode's sign-in and its hosted web search.
-      deny("integration.connect"),
-      deny("websearch.use"),
-      allow("tool.use", "t3-code_*"),
-    ],
     permissions: asking,
     agents: {
       build: { permissions: asking },
@@ -554,7 +538,7 @@ const opencodeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnsw
     !isOpenCodeRelayEndpointSlug(context.model, context.opencodeRelay?.endpoints ?? []);
   if (!useDirect && context.opencodeRelay === undefined)
     return {
-      refused: noEndpointFor("OpenCode", "Anthropic Messages, OpenAI Responses or OpenAI-compatible Completions"),
+      refused: `Sign in to OpenCode under Settings → Providers → OpenCode, or ${noEndpointFor("OpenCode", "Anthropic Messages, OpenAI Responses or OpenAI-compatible Completions")}`,
     };
   const home = homeOf(input.key);
   const thread = input.env.T3CODE_THREAD_ID;
@@ -585,7 +569,8 @@ const opencodeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnsw
     files: [
       {
         path: `${home}/opencode.json`,
-        text: `${JSON.stringify(opencodeConfig(mode), null, 1)}\n`,
+        // Compact JSON minimizes `OPENCODE_CONFIG_CONTENT` size against Linux's 128 KiB `MAX_ARG_STRLEN` limit.
+        text: `${JSON.stringify(opencodeConfig(mode))}\n`,
       },
     ],
     // SPI-1153: the Environment skills scoped to OpenCode (#362) as its user-level root (`$XDG_CONFIG_HOME/opencode/skills`).
@@ -594,7 +579,7 @@ const opencodeLaunch = (input: LaunchInput, context: ProfileContext): LaunchAnsw
     ...(mode.kind === "relay"
       ? // SPI-1169: the Workspace DO gives the process a model handle for these endpoints, in its environment only.
         { modelRelay: mode.relay.endpoints.filter(opencodeServes).map((endpoint) => endpoint.id) }
-      : // Option B2b: ephemeral access credential + per-process Console refresh handle (mutually exclusive with modelRelay).
+      : // ADR-0051: ephemeral access credential + per-process Console refresh Handle (mutually exclusive with modelRelay).
         {
           authFiles: context.opencodeDirect!.authFiles,
           opencodeConsole: { instanceId: context.opencodeDirect!.instanceId },

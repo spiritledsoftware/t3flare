@@ -154,7 +154,7 @@ interface Proc {
   readonly modelHandle: string | undefined;
   /** The Model endpoints its model handle is for (its profile's). */
   readonly modelEndpoints: ReadonlySet<string>;
-  /** Per-process OpenCode Console refresh handle (Option B2b; mutually exclusive with `modelHandle`). */
+  /** Per-process OpenCode Console refresh Handle (ADR-0051; mutually exclusive with `modelHandle`). */
   readonly opencodeConsoleHandle: string | undefined;
   /** Provider instance id bound to `opencodeConsoleHandle`. */
   readonly opencodeConsoleInstanceId: string | undefined;

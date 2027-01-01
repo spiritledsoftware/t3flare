@@ -85,8 +85,8 @@ export interface ProfileContext {
   /** SPI-1169: OpenCode on the endpoints whose API it speaks through the model relay (`opencodeRelayOf`). Absent: refused (unless `opencodeDirect` is set). */
   readonly opencodeRelay?: OpenCodeRelay;
   /**
-   * Option B2b: OpenCode Console direct sign-in credential (`opencode-auth.json` with `refresh: ""` and
-   * `server: OPENCODE_CONSOLE_URL`) + provider instance id for the WorkspaceProxy Console refresh bridge.
+   * OpenCode Console direct sign-in credential (`opencode-auth.json` with `refresh: ""` and
+   * `server: OPENCODE_CONSOLE_URL`) + provider instance id for the WorkspaceProxy Console refresh bridge (ADR-0051).
    * Mutually exclusive with `modelRelay`.
    */
   readonly opencodeDirect?: {
@@ -167,7 +167,7 @@ export interface Launch {
   readonly thread?: string;
   /** The Model endpoints the process reaches through the relay (SPI-1167): the Workspace DO gives it a handle for these. */
   readonly modelRelay?: ReadonlyArray<string>;
-  /** OpenCode Console per-process refresh bridge (Option B2b; mutually exclusive with `modelRelay`). */
+  /** OpenCode Console per-process refresh bridge (ADR-0051; mutually exclusive with `modelRelay`). */
   readonly opencodeConsole?: { readonly instanceId: string };
   /**
    * Opaque CLI sign-in auth files materialized at mode `0600` strictly inside the process's ephemeral Container-local

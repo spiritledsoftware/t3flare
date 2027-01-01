@@ -38,6 +38,8 @@ describe("the CLI manifest", () => {
     expect(fs.readFileSync(path.join(image, "t3flare-claude-agent-acp"), "utf8")).toContain(`${bin}/node `);
     // SPI-1460: Antigravity's browser helper runs on the same Node.
     expect(fs.readFileSync(path.join(image, "t3flare-antigravity-browser"), "utf8")).toContain(`${bin}/node `);
+    // ADR-0051: OpenCode's direct Console handle injector runs on the same Node.
+    expect(fs.readFileSync(path.join(image, "t3flare-opencode"), "utf8")).toContain(`${bin}/node `);
   });
 
   it("matches the Dockerfile's ARGs and launchers for Antigravity (SPI-1460)", () => {

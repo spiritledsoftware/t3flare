@@ -28,7 +28,7 @@ export const MODEL_RELAY_PREFIX = "/t3flare/model/";
 export const MODEL_HANDLE_ENV = "T3FLARE_MODEL_HANDLE";
 
 /**
- * OpenCode Console refresh & API bridge in `WorkspaceProxy` (Option B2b): unmodified `opencode` points its Console
+ * OpenCode Console refresh & API bridge in `WorkspaceProxy` (ADR-0051): unmodified `opencode` points its Console
  * `server` metadata here so single-use rotating refresh tokens stay exclusively in the Environment DO broker.
  */
 export const OPENCODE_CONSOLE_PREFIX = "/t3flare/opencode-console";

@@ -902,7 +902,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     return this.#cliSignIns;
   }
 
-  /** Single-flight OpenCode Console OAuth broker (Option B2b): owns rotating Console refresh tokens in DO storage. */
+  /** Single-flight OpenCode Console OAuth broker (ADR-0051): owns rotating Console refresh tokens in DO storage. */
   #openCodeBroker(): OpenCodeBroker {
     this.#openCodeAuth ??= createOpenCodeBroker({
       kv: this.ctx.storage.kv,
@@ -1016,7 +1016,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   }
 
   /**
-   * Single-flight OpenCode Console access token for a Workspace Container's refresh bridge (Option B2b).
+   * Single-flight OpenCode Console access token for a Workspace Container's refresh bridge (ADR-0051).
    * Returns ONLY a fresh access token, expiry, and optional orgId (never the rotating `refresh_token`). Never boots t3.
    */
   async opencodeDirectAccess(input: {
@@ -1028,6 +1028,15 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       return { ok: false, reason: "signed_out", message: "missing OpenCode provider instance id" };
     }
     return this.#openCodeBroker().directAccess(instanceId, { force: input.force === true });
+  }
+
+  /**
+   * Hashed pattern for OpenCode Console's sealed rotating `refresh_token` for the admin leak check
+   * (`POST /_t3flare/check/leak`, ADR-0016): read without renewing; never leaves this DO by value.
+   */
+  async openCodeLeakPatterns(): Promise<SignInLeakPatterns> {
+    const { signInLeakPatterns } = await import("./endpoints/leak.ts");
+    return signInLeakPatterns(await this.#openCodeBroker().secrets("opencode"));
   }
 
   /** Every configured Antigravity provider instance's `ag-<hash>` relay target id, for the admin leak check (SPI-1462). */

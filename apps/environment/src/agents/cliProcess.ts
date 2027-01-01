@@ -200,7 +200,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
     // SPI-1169: OpenCode on the endpoints whose API it speaks.
     const opencodeRelay =
       name === "opencode" ? opencodeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel()) : undefined;
-    // Option B2b: OpenCode Console direct sign-in (loaded only when NOT targeting a relay Model endpoint slug).
+    // OpenCode Console direct sign-in (ADR-0051; loaded only when NOT targeting a relay Model endpoint slug).
     const targetsOpenCodeRelay =
       name === "opencode" && isOpenCodeRelayEndpointSlug(session?.model, opencodeRelay?.endpoints ?? []);
     let opencodeDirect:

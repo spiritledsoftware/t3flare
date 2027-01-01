@@ -3884,15 +3884,16 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /**
-   * OpenCode Console direct refresh bridge (Option B2b), from `WorkspaceProxy`: validates the per-process Console
-   * handle (`opencodeConsoleCaller`, rejecting model-relay handles and exited processes) and fetches a fresh access
-   * token from the Environment DO's single-flight OpenCode broker.
+   * OpenCode Console direct refresh bridge (ADR-0051), from `WorkspaceProxy`: validates the per-process Console
+   * Handle (`opencodeConsoleCaller`, rejecting model-relay handles and exited processes) and requests a deduped
+   * forced refresh from the Environment DO's single-flight OpenCode broker.
    */
   async opencodeConsoleRefresh(input: { readonly handle: string }): Promise<OpenCodeConsoleRefreshAnswer> {
     return authorizeOpenCodeConsoleRefresh(input, {
       destroyed: this.#isDestroyed(),
       caller: (handle) => this.#processes.opencodeConsoleCaller(handle),
-      directAccess: ({ instanceId }) => environmentStub(this.env.ENVIRONMENT).opencodeDirectAccess({ instanceId }),
+      directAccess: ({ instanceId }) =>
+        environmentStub(this.env.ENVIRONMENT).opencodeDirectAccess({ instanceId, force: true }),
     });
   }
 

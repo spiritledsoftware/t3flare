@@ -1,20 +1,22 @@
 #!/bin/sh
-# OpenCode over ACP (step 4b, plan §4.2 with review F6 and M0 P2; Option B2b per-process isolation):
+# OpenCode over ACP (step 4b, plan §4.2 with review F6 and M0 P2; ADR-0051 direct Console/Go OAuth):
 # - Writes a mode-invariant static `/etc/opencode/opencode.json` (identical bytes for direct and relay launches, zero
-#   concurrent clobber race) holding Container-safe managed policies, and delivers per-process mode settings from
-#   `$home/opencode.json` via `OPENCODE_CONFIG_CONTENT` (outranking project/user config; `$home/opencode.json` stays
-#   intact for `opencode-key-plugin` on relay launches).
+#   concurrent clobber race) holding Container-wide managed policies (which outrank repo config and
+#   `OPENCODE_CONFIG_CONTENT` for `policies` in OpenCode v2.6.7), and delivers per-process mode settings from
+#   `$home/opencode.json` via `OPENCODE_CONFIG_CONTENT` (outranking project/user/Console config for settings;
+#   `$home/opencode.json` stays intact for `opencode-key-plugin` on relay launches).
 # - Watcher ends the process on any normalization diagnostic naming `/etc/opencode` or `OPENCODE_CONFIG_CONTENT`, and
 #   warns once on stderr for Owner dotfiles diagnostics in `$XDG_CONFIG_HOME/opencode/` (ADR-0047 §9).
-# - Direct Console sign-in (Option B2b): imports `$home/opencode-auth.json` into `$XDG_DATA_HOME/opencode/opencode.db`
+# - Direct Console sign-in (ADR-0051): imports `$home/opencode-auth.json` into `$XDG_DATA_HOME/opencode/opencode.db`
 #   with the per-process `T3FLARE_OPENCODE_CONSOLE_HANDLE` injected into `value.refresh` (never the real Console refresh
 #   token), then deletes both JSON files immediately before `exec`.
 # - Zero `/workspace` credential leak: restore deletes `permission`, `account`, `account_state`, `control_account`, AND
 #   `credential`; the 15 s snapshot loop vacuums into a Container-local `0600` temp file, deletes all five tables and
-#   vacuums locally, and only then atomically replaces `/workspace/.t3flare/opencode/opencode.db`.
+#   vacuums locally, and only then atomically replaces `/workspace/.t3flare/opencode/opencode.db` via a PID-qualified
+#   staging file.
 # - Both `T3FLARE_MODEL_HANDLE` and `T3FLARE_OPENCODE_CONSOLE_HANDLE` are unset before spawning background helpers and
 #   before `exec /opt/t3flare/opencode/opencode acp`.
-# - SPI-1209: every external program is named by its absolute path (the rest are shell builtins).
+# - SPI-1209: every external program is named by its absolute path (the rest are shell builtins; no `trap`).
 set -eu
 self=${2:-}
 if [ "${1:-}" = --t3flare-watch ]; then
@@ -38,38 +40,49 @@ if [ "${1:-}" = --t3flare-watch ]; then
 fi
 if [ "${1:-}" = --t3flare-snapshot ]; then
   # Snapshot: VACUUM INTO a Container-local 0600 temp file, scrub credentials/accounts/permissions + VACUUM locally,
-  # and only then atomically copy to `/workspace/.t3flare/opencode/opencode.db` so zero token bytes touch `/workspace`.
+  # and only then atomically copy to `/workspace/.t3flare/opencode/opencode.db` via a PID-qualified staging file so
+  # concurrent OpenCode processes in one Container never collide and zero token bytes touch `/workspace`.
   umask 077
   snapshot_dir=$3 db=$4 snapshot=$5
   local_tmp="$db.snapshot.$$.tmp"
-  /usr/bin/mkdir -p "$snapshot_dir"; last=""
+  ws_tmp="$snapshot_dir/.opencode.db.$$.tmp"
+  /usr/bin/mkdir -p "$snapshot_dir"; last=""; tick=0
   while kill -0 "$self" 2>/dev/null; do
-    /usr/bin/sleep 15
+    /usr/bin/sleep 1
+    tick=$((tick + 1))
+    [ "$tick" -lt 15 ] && continue
+    tick=0
     [ -f "$db" ] || continue
     now=$(/usr/bin/stat -c %Y "$db" "$db-wal" 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -1)
     [ "$now" = "$last" ] && continue
-    /usr/bin/rm -f "$local_tmp" "$snapshot_dir/.opencode.db.tmp"
+    /usr/bin/rm -f "$local_tmp" "$ws_tmp"
     if /usr/bin/sqlite3 "$db" "VACUUM INTO '$local_tmp'" 2>/dev/null; then
       for table in permission account account_state control_account; do
         /usr/bin/sqlite3 "$local_tmp" "DELETE FROM $table" 2>/dev/null || true
       done
       if /usr/bin/sqlite3 "$local_tmp" "DELETE FROM credential" 2>/dev/null \
         && /usr/bin/sqlite3 "$local_tmp" "VACUUM" 2>/dev/null \
-        && /usr/bin/cp "$local_tmp" "$snapshot_dir/.opencode.db.tmp" 2>/dev/null \
-        && /usr/bin/mv -f "$snapshot_dir/.opencode.db.tmp" "$snapshot" 2>/dev/null; then
+        && /usr/bin/cp "$local_tmp" "$ws_tmp" 2>/dev/null \
+        && /usr/bin/mv -f "$ws_tmp" "$snapshot" 2>/dev/null; then
         last=$now
       fi
     fi
-    /usr/bin/rm -f "$local_tmp" "$snapshot_dir/.opencode.db.tmp"
+    /usr/bin/rm -f "$local_tmp" "$ws_tmp"
   done
-  /usr/bin/rm -f "$local_tmp" "$snapshot_dir/.opencode.db.tmp"
+  /usr/bin/rm -f "$local_tmp" "$ws_tmp"
   exit 0
 fi
 home=/var/lib/t3flare/cli/${T3FLARE_EXEC:?}
 umask 077
 /usr/bin/mkdir -p /etc/opencode "$XDG_DATA_HOME/opencode/log"
 # Mode-invariant static system policy: identical bytes across concurrent direct and relay launches.
-printf '%s\n' '{"$schema":"https://opencode.ai/config.json","policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"t3flare-endpoint-*","effect":"allow"},{"action":"provider.use","resource":"opencode","effect":"allow"},{"action":"provider.use","resource":"opencode-go","effect":"allow"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"opencode","effect":"allow"},{"action":"tool.use","resource":"t3-code_*","effect":"allow"}]}' > "$home/.etc-opencode.json"
+# - `provider.use`: allows only Model relay (`t3flare-endpoint-*`) and OpenCode Console/Go (`opencode`, `opencode-go`).
+# - `integration.connect`: allows only `opencode` (required by `opencode auth import` on direct launches).
+# - `integration.use`: denies bare `opencode` (connectionless free tier) while still allowing signed-in Console
+#   accounts (`opencode#<orgID>`).
+# - `websearch.use`: denies all third-party websearch providers and allows only hosted OpenCode Console (`opencode`,
+#   which is active only when signed in — so relay launches stay blocked even against a hostile repo config).
+printf '%s\n' '{"$schema":"https://opencode.ai/config.json","policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"t3flare-endpoint-*","effect":"allow"},{"action":"provider.use","resource":"opencode","effect":"allow"},{"action":"provider.use","resource":"opencode-go","effect":"allow"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"opencode","effect":"allow"},{"action":"integration.use","resource":"opencode","effect":"deny"},{"action":"websearch.use","resource":"*","effect":"deny"},{"action":"websearch.use","resource":"opencode","effect":"allow"},{"action":"tool.use","resource":"t3-code_*","effect":"allow"}]}' > "$home/.etc-opencode.json"
 /usr/bin/install -m 644 "$home/.etc-opencode.json" "/etc/opencode/.opencode.$$.json"
 /usr/bin/mv -f "/etc/opencode/.opencode.$$.json" /etc/opencode/opencode.json
 /usr/bin/rm -f "$home/.etc-opencode.json"
@@ -83,7 +96,7 @@ if [ -f "$snapshot" ]; then
     /usr/bin/sqlite3 "$db" "DELETE FROM $table" 2>/dev/null || true
   done
 fi
-# Direct Console sign-in (Option B2b): inject per-process Console handle into `value.refresh`, import, and shred files.
+# Direct Console sign-in (ADR-0051): inject per-process Console handle into `value.refresh`, import, and shred files.
 auth_json="$home/opencode-auth.json"
 if [ -f "$auth_json" ]; then
   import_file="$home/.opencode-auth-import.$$.json"
@@ -113,5 +126,7 @@ lower=$(with_relay "${no_proxy-${NO_PROXY-}}")
 upper=$(with_relay "${NO_PROXY-${no_proxy-}}")
 log=$XDG_DATA_HOME/opencode/log/opencode.log
 /usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE "$0" --t3flare-watch "$$" "$log" </dev/null >/dev/null &
-/usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$db" "$snapshot" </dev/null >/dev/null 2>&1 &
+# Run snapshot loop in its own session without T3FLARE_EXEC so KILL_SCRIPT ends opencode first, letting the loop detect
+# exit within 1 s and remove its PID-qualified temp files cleanly without needing `trap` (keeping SPI-1209 closed).
+/usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE -u T3FLARE_EXEC /usr/bin/setsid "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$db" "$snapshot" </dev/null >/dev/null 2>&1 &
 exec /usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE OPENCODE_CONFIG_CONTENT="$config_content" no_proxy="$lower" NO_PROXY="$upper" /opt/t3flare/opencode/opencode acp

@@ -215,7 +215,7 @@ What t3flare passes to t3's generic ACP adapter (`makeAcpAdapter`) to run Claude
 _Avoid_: ACP driver, registry agent (t3's ACP Registry driver is another thing, refused)
 
 **Managed settings**:
-Claude Code's highest settings source, written per process into each Claude process's ephemeral home (`${home}/managed-settings.json`, served to `claude` via `/etc/claude-code/managed-settings.json`'s static `policyHelper`, `t3flare-claude-policy`, and to `claude-agent-acp` via `claude-handle-unset.cjs`) so concurrent **CLI sign-in** and **Model relay** sessions in one Container stay isolated and a repository's `.claude/` cannot override any managed key. In relay mode, its requests go to the Model relay's Model-routed URL with the process's Handle as its key; in CLI sign-in mode, `apiKeyHelper` and `ANTHROPIC_BASE_URL` are pinned empty and `allowedProviders` is pinned to `["anthropic"]`. OpenCode's counterpart is its **system configuration**, `/etc/opencode/opencode.json`: where its requests go, the Model relay's per-endpoint URLs.
+Claude Code's highest settings source, written per process into each Claude process's ephemeral home (`${home}/managed-settings.json`, served to `claude` via `/etc/claude-code/managed-settings.json`'s static `policyHelper`, `t3flare-claude-policy`, and to `claude-agent-acp` via `claude-handle-unset.cjs`) so concurrent **CLI sign-in** and **Model relay** sessions in one Container stay isolated and a repository's `.claude/` cannot override any managed key. In relay mode, its requests go to the Model relay's Model-routed URL with the process's Handle as its key; in CLI sign-in mode, `apiKeyHelper` and `ANTHROPIC_BASE_URL` are pinned empty and `allowedProviders` is pinned to `["anthropic"]`. OpenCode's counterpart is a static mode-invariant **system configuration** (`/etc/opencode/opencode.json`) holding Container-wide managed policies (`provider.use`, `integration.connect`, `integration.use`, `websearch.use`, `tool.use`) paired with per-process settings passed in `OPENCODE_CONFIG_CONTENT` (the Model relay's per-endpoint URLs and plugin in relay mode, or direct Console/Go settings with no relay plugin on direct OpenCode Console sign-in).
 
 ## Tools
 
@@ -507,7 +507,7 @@ An Owner's own paid plan with a model vendor (ChatGPT plan usage, or GitHub Copi
 _Avoid_: Subscription login, OAuth, account
 
 **CLI sign-in**:
-An Owner's sign-in owned directly by an unmodified **CLI agent** (Antigravity's Google or Gemini Enterprise account, and Claude Code's Claude Pro or Max plan) talking straight to its vendor, never shared with **Pi Durable** or another **CLI agent** and never routed through the **Model relay**; its opaque auth files are kept sealed in the **Environment DO** and materialized only in that CLI's ephemeral **Container**-local home.
+An Owner's sign-in owned directly by an unmodified **CLI agent** (Antigravity's Google or Gemini Enterprise account, Claude Code's Claude Pro or Max plan, and OpenCode's Console / OpenCode Go account) talking directly to its vendor, never shared with **Pi Durable** or another **CLI agent** and never routed through the **Model relay**. Antigravity and Claude Code seal their opaque auth files in the **Environment DO** and materialize them only in that CLI's ephemeral **Container**-local home; OpenCode keeps its rotating Console refresh token sealed strictly inside the **Environment DO**'s single-flight OAuth broker and hands each direct process only a short-lived access token plus a per-process Console **Handle** for refresh via `WorkspaceProxy`.
 _Avoid_: native sign-in, direct sign-in, vendor login, Subscription
 
 **Credential broker**:
@@ -523,7 +523,7 @@ The GitHub installation token t3's own PR and issue features use, with every per
 _Avoid_: gh token, PAT
 
 **Handle**:
-An opaque stand-in for a Model endpoint's credential (the model handle), given to one CLI agent process and good only at the Model relay, for that process's endpoints, while the process lives.
+An opaque per-process stand-in token scoped to one live CLI agent process and revoked on process exit: the model handle (`T3FLARE_MODEL_HANDLE`) is good only at the **Model relay** for that process's **Model endpoints**, and the OpenCode Console handle (`T3FLARE_OPENCODE_CONSOLE_HANDLE`, mutually exclusive with the model handle) is good only at `WorkspaceProxy`'s Console refresh bridge (`/t3flare/opencode-console/auth/device/token`).
 _Avoid_: placeholder, fake token
 
 **Safe mode**:
