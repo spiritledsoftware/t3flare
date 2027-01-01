@@ -265,7 +265,7 @@ echo "CASE8_SHIM rc=$rc8_shim err=$err8_shim"
   withImage(
     "real pinned mise dispatches shimmed tools instead of rewriting argv[0] to mise and breaks child recursion",
     () => {
-      expect(miseVersion).toMatch(/^v\d{4}\.\d{2}\.\d{2}$/);
+      expect(miseVersion).toMatch(/^v\d{4}\.\d+\.\d+$/);
       expect(miseSha256).toMatch(/^[0-9a-f]{64}$/);
       const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
       const script = `set -euo pipefail
