@@ -83,12 +83,13 @@ const jsonResponse = (status: number, body: Record<string, unknown>): Response =
 
 /**
  * Validates an upstream 3xx `Location` header before forwarding the redirect to `opencode` in the Container:
- * allows `https:` targets or same-origin relative paths (`/…`, not protocol-relative `//…`) with zero embedded
- * credentials (`username`/`password`). Rejects `http:`, `javascript:`, protocol-relative, credentialed, or malformed URLs.
+ * allows explicit `https://` URLs or clean single-slash same-origin relative paths (`/…`) with zero embedded
+ * credentials (`username`/`password`). Rejects protocol-relative (`//…`, `/\…`, `\\…`), backslash-prefixed, `http:`,
+ * `javascript:`, credentialed, or malformed URLs before forwarding.
  */
 const isSafeRedirectLocation = (rawLocation: string | null, base: URL): boolean => {
   const trimmed = rawLocation?.trim() ?? "";
-  if (trimmed === "") return false;
+  if (trimmed === "" || /^[/\\]{2}/.test(trimmed) || trimmed.startsWith("\\")) return false;
   let resolved: URL;
   try {
     resolved = new URL(trimmed, base);
@@ -96,8 +97,8 @@ const isSafeRedirectLocation = (rawLocation: string | null, base: URL): boolean 
     return false;
   }
   if (resolved.username !== "" || resolved.password !== "") return false;
-  if (resolved.protocol === "https:") return true;
-  return trimmed.startsWith("/") && !trimmed.startsWith("//") && resolved.origin === base.origin;
+  if (/^https:\/\//i.test(trimmed)) return resolved.protocol === "https:";
+  return trimmed.startsWith("/") && resolved.origin === base.origin;
 };
 
 /**

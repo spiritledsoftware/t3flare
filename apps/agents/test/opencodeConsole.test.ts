@@ -137,7 +137,14 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
     const upstreamRequests: Array<{ url: string; headers: Record<string, string> }> = [];
     const logs: Array<Record<string, unknown>> = [];
     let refreshMode: "ok" | "signed_out" | "transient" = "ok";
-    let upstreamMode: "ok" | "not_modified" | "safe_redirect" | "http_redirect" | "cred_redirect" = "ok";
+    let upstreamMode:
+      | "ok"
+      | "not_modified"
+      | "safe_redirect"
+      | "http_redirect"
+      | "cred_redirect"
+      | "proto_rel_redirect"
+      | "backslash_rel_redirect" = "ok";
 
     const deps = {
       now: () => 1_700_000_000_000,
@@ -176,6 +183,12 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
         }
         if (upstreamMode === "cred_redirect") {
           return new Response("", { status: 302, headers: { location: "https://user:pass@evil.example/x" } });
+        }
+        if (upstreamMode === "proto_rel_redirect") {
+          return new Response("", { status: 302, headers: { location: "//evil.example/x" } });
+        }
+        if (upstreamMode === "backslash_rel_redirect") {
+          return new Response("", { status: 302, headers: { location: "/\\evil.example/x" } });
         }
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
@@ -321,6 +334,21 @@ describe("WorkspaceProxy handleOpenCodeConsole", () => {
       deps,
     );
     expect(credRedirRes.status).toBe(502);
+
+    // 5e. Protocol-relative redirects (`//evil.example/x`, `/\evil.example/x`) are rejected with 502.
+    upstreamMode = "proto_rel_redirect";
+    const protoRelRes = await handleOpenCodeConsole(
+      new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/api/v2/config`, { method: "GET" }),
+      deps,
+    );
+    expect(protoRelRes.status).toBe(502);
+
+    upstreamMode = "backslash_rel_redirect";
+    const backslashRelRes = await handleOpenCodeConsole(
+      new Request(`http://computer.internal${OPENCODE_CONSOLE_PREFIX}/api/v2/config`, { method: "GET" }),
+      deps,
+    );
+    expect(backslashRelRes.status).toBe(502);
 
     // 6. Unknown path returns 404.
     const unknown = await handleOpenCodeConsole(

@@ -213,8 +213,6 @@ export interface DirectUsageRecorder {
 
 export interface GuardedRuntimeOptions {
   readonly directUsage?: DirectUsageRecorder;
-  /** Called with this session's `directCliSignIn` mode when a prompt/idle error is observed. */
-  readonly onFailureDirectMode?: (direct: boolean) => void;
 }
 
 const readOpenCodeModelFromConfigOptions = (
@@ -342,9 +340,7 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
         const result = yield* runtime.prompt(payload, promptOptions).pipe(
           Effect.tapError((cause) =>
             Effect.sync(() => {
-              const direct = isDirect();
-              if (isObject(cause)) causeDirectMode.set(cause, direct);
-              options.onFailureDirectMode?.(direct);
+              if (isObject(cause)) causeDirectMode.set(cause, isDirect());
             }),
           ),
         );
@@ -380,9 +376,7 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
           if (updatedModel !== undefined) slot.activeModel = updatedModel;
         }
         if (update.sessionUpdate === "state_update" && update.state === "idle" && isObject(update.error)) {
-          const direct = isDirect();
-          if (isObject(update.error.data)) causeDirectMode.set(update.error.data, direct);
-          options.onFailureDirectMode?.(direct);
+          if (isObject(update.error.data)) causeDirectMode.set(update.error.data, isDirect());
         }
         if (options.directUsage?.active() === true) {
           const usageContext = {

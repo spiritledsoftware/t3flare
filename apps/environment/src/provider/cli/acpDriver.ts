@@ -445,70 +445,61 @@ export const acpFlavor = (
   cli: AcpCli,
   driver: ProviderDriverKind,
   options: AcpFlavorOptions = {},
-): AcpAdapterFlavor => {
-  let lastFailureDirectMode: boolean | undefined;
-  return {
-    driver,
-    capabilities: acpCapabilities(cli),
-    // Carry HTTP MCP servers (`t3-code` and MCP gateway upstreams) in `httpMcpServers` rather than stdio bridges.
-    mcpOverHttp: true,
-    makeRuntime: (input) =>
-      Effect.gen(function* () {
-        const session = yield* CliSpawn;
-        const runtime = yield* (options.spawn ?? spawnRuntime(cli))(input);
-        const directUsage = {
-          active: () => session?.directCliSignIn === true,
-          sessionId: () => session?.process?.key ?? session?.thread ?? "",
-          fallbackModel: () => session?.model,
-          record:
-            options.recordDirectUsage ??
-            ((entries: ReadonlyArray<UsageEntry>) => {
-              const services = environmentServices();
-              services.usage.record(
-                entries,
-                services.modelEndpoints?.() ?? EMPTY_ENDPOINTS,
-                DateTime.toEpochMillis(DateTime.nowUnsafe()),
-              );
-            }),
-        };
-        return guardedRuntime(cli, runtime, {
-          directUsage,
-          onFailureDirectMode: (direct) => {
-            lastFailureDirectMode = direct;
-          },
-        });
+): AcpAdapterFlavor => ({
+  driver,
+  capabilities: acpCapabilities(cli),
+  // Carry HTTP MCP servers (`t3-code` and MCP gateway upstreams) in `httpMcpServers` rather than stdio bridges.
+  mcpOverHttp: true,
+  makeRuntime: (input) =>
+    Effect.gen(function* () {
+      const session = yield* CliSpawn;
+      const runtime = yield* (options.spawn ?? spawnRuntime(cli))(input);
+      const directUsage = {
+        active: () => session?.directCliSignIn === true,
+        sessionId: () => session?.process?.key ?? session?.thread ?? "",
+        fallbackModel: () => session?.model,
+        record:
+          options.recordDirectUsage ??
+          ((entries: ReadonlyArray<UsageEntry>) => {
+            const services = environmentServices();
+            services.usage.record(
+              entries,
+              services.modelEndpoints?.() ?? EMPTY_ENDPOINTS,
+              DateTime.toEpochMillis(DateTime.nowUnsafe()),
+            );
+          }),
+      };
+      return guardedRuntime(cli, runtime, { directUsage });
+    }),
+  // The agent is pinned to its asking mode (Claude's auto for t3's auto); t3's plan handling moves it to plan for a plan
+  // turn and back (plan §5.1).
+  ...(cli === "claude"
+    ? { sessionModeForPolicy: cliSessionModeForPolicy("claude") }
+    : { sessionConfigForPolicy: () => [{ id: "mode", value: PINNED_MODE.opencode }] }),
+  runtimeModeForSessionMode: cliRuntimeModeForSessionMode(cli),
+  // Native mode choices in a model selection are never applied (plan §3.3): the generic option loop skips owned ids.
+  ownedModelOptionIds: ["mode", ACP_SESSION_MODE_OPTION_ID],
+  permissionDisposition: cliPermissionDisposition,
+  promptFailure: (cause) =>
+    cliPromptFailure(cause, {
+      cli,
+      directCliSignIn: resolveCauseDirectCliSignIn(cause) ?? options.directSignedIn?.() === true,
+    }),
+  requiresSignIn: () => false,
+  ...options.prompt,
+  // Standard ACP v2 work state and subagent session events (take effect only when the agent negotiates ACP v2).
+  followAgentWorkState: true,
+  extractSubagentSessionEvent: extractAcpSubagentSessionEvent,
+  ...(cli === "claude"
+    ? {
+        applyModelSelection: applyClaudeModelSelection(options),
+        extractSubagentUpdate: extractClaudeSubagentUpdate,
+        isProvisionalSubagentTool: isClaudeProvisionalSubagentTool,
+      }
+    : {
+        applyModelSelection: applyOpenCodeModelSelection(options),
       }),
-    // The agent is pinned to its asking mode (Claude's auto for t3's auto); t3's plan handling moves it to plan for a plan
-    // turn and back (plan §5.1).
-    ...(cli === "claude"
-      ? { sessionModeForPolicy: cliSessionModeForPolicy("claude") }
-      : { sessionConfigForPolicy: () => [{ id: "mode", value: PINNED_MODE.opencode }] }),
-    runtimeModeForSessionMode: cliRuntimeModeForSessionMode(cli),
-    // Native mode choices in a model selection are never applied (plan §3.3): the generic option loop skips owned ids.
-    ownedModelOptionIds: ["mode", ACP_SESSION_MODE_OPTION_ID],
-    permissionDisposition: cliPermissionDisposition,
-    promptFailure: (cause) =>
-      cliPromptFailure(cause, {
-        cli,
-        directCliSignIn:
-          resolveCauseDirectCliSignIn(cause) ?? lastFailureDirectMode ?? options.directSignedIn?.() === true,
-      }),
-    requiresSignIn: () => false,
-    ...options.prompt,
-    // Standard ACP v2 work state and subagent session events (take effect only when the agent negotiates ACP v2).
-    followAgentWorkState: true,
-    extractSubagentSessionEvent: extractAcpSubagentSessionEvent,
-    ...(cli === "claude"
-      ? {
-          applyModelSelection: applyClaudeModelSelection(options),
-          extractSubagentUpdate: extractClaudeSubagentUpdate,
-          isProvisionalSubagentTool: isClaudeProvisionalSubagentTool,
-        }
-      : {
-          applyModelSelection: applyOpenCodeModelSelection(options),
-        }),
-  };
-};
+});
 
 /** The prompt hooks of a flavor (`acpPromptBuilder`'s). */
 export type AcpPromptHooks = Pick<AcpAdapterFlavor, "buildAttachmentPrompt" | "rewriteUserText">;
