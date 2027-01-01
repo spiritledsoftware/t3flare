@@ -17,7 +17,7 @@ import { environmentServices, parkAfterMsNow } from "./bindings.ts";
 import { traceProtocol } from "./processRouter.ts";
 import { scratchProjectOf } from "./scratch.ts";
 import { type ChannelProcess, type ChannelStart, ProcessRefused } from "./processChannel.ts";
-import { isClaudeRelayEndpointSlug } from "./acpProfiles.ts";
+import { isClaudeRelayEndpointSlug, isOpenCodeRelayEndpointSlug } from "./acpProfiles.ts";
 import { type CliName, profileLaunch } from "./cliProfiles.ts";
 import { isKeepableSession, KEEPABLE_SESSION_LENGTH } from "@t3flare/sandbox-image/process";
 import { nativeCallRecorder, nativeProtocolOf } from "../provider/cli/nativeCalls.ts";
@@ -28,6 +28,7 @@ import { takeEnvironmentSkillsAt } from "../provider/cli/environmentSkillsTake.t
 import { claudeRelayOf } from "../provider/cli/claudeEndpoints.ts";
 import { CLAUDE_SIGN_IN_DRIVER } from "../provider/cli/claudeAuth.ts";
 import { CLAUDE_CLI_DRIVER } from "../provider/cli/claudeDriver.ts";
+import { OPENCODE_CLI_DRIVER } from "../provider/cli/opencodeDriver.ts";
 import { opencodeRelayOf } from "../provider/cli/opencodeEndpoints.ts";
 import { lineMapper, piLineFromPi, piLineToPi, piRelayOf } from "../provider/cli/piEndpoints.ts";
 import { piGatewayServersFor } from "../provider/cli/piDriver.ts";
@@ -199,6 +200,24 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
     // SPI-1169: OpenCode on the endpoints whose API it speaks.
     const opencodeRelay =
       name === "opencode" ? opencodeRelayOf(services.modelEndpoints?.(), currentTextGenerationModel()) : undefined;
+    // Option B2b: OpenCode Console direct sign-in (loaded only when NOT targeting a relay Model endpoint slug).
+    const targetsOpenCodeRelay =
+      name === "opencode" && isOpenCodeRelayEndpointSlug(session?.model, opencodeRelay?.endpoints ?? []);
+    let opencodeDirect:
+      | { readonly instanceId: string; readonly authFiles: Readonly<Record<string, string>> }
+      | undefined;
+    if (
+      name === "opencode" &&
+      !targetsOpenCodeRelay &&
+      services.openCodeAuth !== undefined &&
+      services.openCodeAuth.status(OPENCODE_CLI_DRIVER).signedIn
+    ) {
+      const direct = yield* Effect.promise(() => services.openCodeAuth!.directLaunchCredential(OPENCODE_CLI_DRIVER));
+      if (!direct.ok) {
+        return yield* refused(name, direct.message);
+      }
+      opencodeDirect = { instanceId: OPENCODE_CLI_DRIVER, authFiles: direct.authFiles };
+    }
     // SPI-1170: pi on every endpoint that lists a model.
     const piRelay = name === "pi" ? piRelayOf(services.modelEndpoints?.()) : undefined;
     const piGatewayMcp =
@@ -254,6 +273,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
         ...(claudeRelay === undefined ? {} : { claudeRelay }),
         ...(claudeDirect === undefined ? {} : { claudeDirect }),
         ...(opencodeRelay === undefined ? {} : { opencodeRelay }),
+        ...(opencodeDirect === undefined ? {} : { opencodeDirect }),
         ...(piRelay === undefined ? {} : { piRelay }),
         ...(piGatewayMcp.length === 0 ? {} : { piGatewayMcp }),
         ...(antigravity === undefined ? {} : { antigravity }),
@@ -311,6 +331,7 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
           ? { thread: launch.thread }
           : {}),
       ...(launch.modelRelay === undefined ? {} : { modelRelay: launch.modelRelay }),
+      ...(launch.opencodeConsole === undefined ? {} : { opencodeConsole: launch.opencodeConsole }),
       ...(launch.authFiles === undefined ? {} : { authFiles: launch.authFiles }),
       // SPI-1389: its turns park as soon as its MCP tool timeout allows, for its life.
       parkAfterMs,

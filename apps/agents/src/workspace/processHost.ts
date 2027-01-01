@@ -27,7 +27,7 @@ import {
   T3_MAX_IDLE_PIN_MS,
   validateCliSignInBundle,
 } from "@t3flare/harness-registry";
-import { MODEL_HANDLE_ENV } from "@t3flare/models/relay";
+import { MODEL_HANDLE_ENV, OPENCODE_CONSOLE_HANDLE_ENV } from "@t3flare/models/relay";
 import { isProcessMarker, PROCESS_SHELL, processCommand, type ProcessFile } from "@t3flare/sandbox-image/process";
 import type {
   ProcessAnswer,
@@ -154,6 +154,10 @@ interface Proc {
   readonly modelHandle: string | undefined;
   /** The Model endpoints its model handle is for (its profile's). */
   readonly modelEndpoints: ReadonlySet<string>;
+  /** Per-process OpenCode Console refresh handle (Option B2b; mutually exclusive with `modelHandle`). */
+  readonly opencodeConsoleHandle: string | undefined;
+  /** Provider instance id bound to `opencodeConsoleHandle`. */
+  readonly opencodeConsoleInstanceId: string | undefined;
 }
 
 /** Who a model handle speaks for: a live CLI process of this Workspace (its key is the handle's id in logs). */
@@ -212,6 +216,31 @@ export class ProcessHost {
     for (const proc of this.#procs.values()) {
       if (proc.exited || proc.modelHandle === undefined || !sameHandle(proc.modelHandle, handle)) continue;
       return { key: proc.key, cli: proc.cli, thread: proc.marker.thread ?? null, endpoints: proc.modelEndpoints };
+    }
+    return null;
+  }
+
+  /**
+   * The live process OpenCode Console handle `handle` was issued to, or null: rejects unknown, revoked, and model-relay
+   * handles. Used exclusively by `/t3flare/opencode-console/auth/device/token`.
+   */
+  opencodeConsoleCaller(handle: string | null): (HandleCaller & { readonly instanceId: string }) | null {
+    if (handle === null || !HANDLE.test(handle)) return null;
+    for (const proc of this.#procs.values()) {
+      if (
+        proc.exited ||
+        proc.opencodeConsoleHandle === undefined ||
+        proc.opencodeConsoleInstanceId === undefined ||
+        !sameHandle(proc.opencodeConsoleHandle, handle)
+      ) {
+        continue;
+      }
+      return {
+        key: proc.key,
+        cli: proc.cli,
+        thread: proc.marker.thread ?? null,
+        instanceId: proc.opencodeConsoleInstanceId,
+      };
     }
     return null;
   }
@@ -296,6 +325,17 @@ export class ProcessHost {
   ): Promise<ProcessStartAnswer> {
     const refuse = (reason: string): ProcessStartAnswer => ({ ok: false, epoch: this.#deps.epoch, reason });
     if (!isProcessMarker(input.key)) return refuse(`t3flare: bad process marker ${input.key}`);
+    const hasModelRelay = (input.modelRelay ?? []).length > 0;
+    const hasOpencodeConsole = input.opencodeConsole !== undefined;
+    if (hasModelRelay && hasOpencodeConsole) {
+      return refuse("t3flare: a CLI process may not request both modelRelay and opencodeConsole");
+    }
+    if (
+      hasOpencodeConsole &&
+      (typeof input.opencodeConsole.instanceId !== "string" || input.opencodeConsole.instanceId.trim() === "")
+    ) {
+      return refuse("t3flare: opencodeConsole requires a non-empty instanceId");
+    }
     let validatedAuth: Readonly<Record<string, string>> | undefined;
     if (input.authFiles !== undefined) {
       try {
@@ -375,16 +415,20 @@ export class ProcessHost {
       reclaimAfterMs: CLI_RECLAIM_SECONDS * 1000,
       exited: false,
       killing: false,
-      modelHandle: (input.modelRelay ?? []).length > 0 ? newHandle() : undefined,
+      modelHandle: hasModelRelay ? newHandle() : undefined,
       modelEndpoints: new Set(input.modelRelay ?? []),
+      opencodeConsoleHandle: hasOpencodeConsole ? newHandle() : undefined,
+      opencodeConsoleInstanceId: input.opencodeConsole?.instanceId,
     };
     release();
     this.#procs.set(input.key, proc);
     this.#save();
-    // The model handle is this object's alone: whatever the profile's environment names it is dropped.
+    // Handles are this object's alone: whatever the profile's environment names is dropped first.
     const env: Record<string, string> = { ...this.#deps.baseEnv, ...input.env, ...extraEnv, T3FLARE_EXEC: input.key };
     delete env[MODEL_HANDLE_ENV];
+    delete env[OPENCODE_CONSOLE_HANDLE_ENV];
     if (proc.modelHandle !== undefined) env[MODEL_HANDLE_ENV] = proc.modelHandle;
+    if (proc.opencodeConsoleHandle !== undefined) env[OPENCODE_CONSOLE_HANDLE_ENV] = proc.opencodeConsoleHandle;
     try {
       const process = await this.#deps.spawn([PROCESS_SHELL, "-c", command], env);
       proc.process = process;

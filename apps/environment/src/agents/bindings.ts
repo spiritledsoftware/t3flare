@@ -30,6 +30,7 @@ import type { InPlaceCliUpdater } from "../updates/inPlaceCliUpdate.ts";
 import { pinVersionOf, type UpdatableCli } from "../updates/pins.ts";
 import type { ParkedCards, ParkedChangeAnswer } from "../provider/cli/parked.ts";
 import type { CliSignInStore } from "../credentials/cliSignIn.ts";
+import type { OpenCodeBroker } from "../credentials/opencodeBroker.ts";
 import type { KvStorage } from "../harness/keys.ts";
 import type { AuthRunnerRemote } from "./authRunner.ts";
 
@@ -132,6 +133,8 @@ export interface EnvironmentServices {
   readonly cliOverrides?: CliOverridesStore;
   /** Sealed CLI sign-in opaque auth file store (ADR-0051 §2, SPI-1461). Absent in unit tests that omit it. */
   readonly cliSignIns?: CliSignInStore;
+  /** Single-flight OpenCode Console OAuth broker (Option B2b). Absent in unit tests that omit it. */
+  readonly openCodeAuth?: OpenCodeBroker;
   /** Environment DO KV storage for secret-free caches (e.g. warm Antigravity model catalog; SPI-1464). */
   readonly kv?: KvStorage & { delete(key: string): unknown };
   /** Auth runner Container RPC target and boot epoch for CLI sign-in/sign-out (ADR-0051 §3, SPI-1466). */

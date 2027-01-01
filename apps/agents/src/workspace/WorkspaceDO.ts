@@ -207,6 +207,7 @@ import { type StaleOutcome, staleRead } from "./staleReads.ts";
 import { type CachedAnswer, keepsAnswer, readCache, readKey } from "./readCache.ts";
 import { VfsCompactor, type VfsCompactResult } from "./vfsCompact.ts";
 import { authorizeModelRelay, type ModelRelayAsk, type ModelRelayGrant } from "./modelRelay.ts";
+import { authorizeOpenCodeConsoleRefresh, type OpenCodeConsoleRefreshAnswer } from "./opencodeConsole.ts";
 import { RelayFailures } from "./relayFailures.ts";
 import { EndpointKeyPatterns, leakTargets } from "./endpointKeys.ts";
 import {
@@ -3879,6 +3880,19 @@ export class WorkspaceDO extends ContainerHost {
       caller: (handle) => this.#processes.modelCaller(handle),
       target: (endpointId) => environmentStub(this.env.ENVIRONMENT).modelRelayTarget({ endpointId }),
       remember: (endpointId, key) => this.#endpointKeys.remember(endpointId, key),
+    });
+  }
+
+  /**
+   * OpenCode Console direct refresh bridge (Option B2b), from `WorkspaceProxy`: validates the per-process Console
+   * handle (`opencodeConsoleCaller`, rejecting model-relay handles and exited processes) and fetches a fresh access
+   * token from the Environment DO's single-flight OpenCode broker.
+   */
+  async opencodeConsoleRefresh(input: { readonly handle: string }): Promise<OpenCodeConsoleRefreshAnswer> {
+    return authorizeOpenCodeConsoleRefresh(input, {
+      destroyed: this.#isDestroyed(),
+      caller: (handle) => this.#processes.opencodeConsoleCaller(handle),
+      directAccess: ({ instanceId }) => environmentStub(this.env.ENVIRONMENT).opencodeDirectAccess({ instanceId }),
     });
   }
 

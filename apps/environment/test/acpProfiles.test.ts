@@ -154,6 +154,62 @@ describe("OpenCode's profile security", () => {
     >;
     expect(agents.plan!.permissions.at(-1)).toEqual({ action: "edit", resource: "*", effect: "deny" });
   });
+
+  it("isolates OpenCode direct Console sign-in from relay mode and preserves local parity", () => {
+    const authFiles = { "opencode-auth.json": Buffer.from("[]").toString("base64") };
+    const dual: ProfileContext = {
+      ...context,
+      opencodeDirect: { instanceId: "opencode", authFiles },
+    };
+
+    const directAnswer = profileLaunch(
+      {
+        cli: "opencode",
+        args: ["acp"],
+        key: "proc-oc-direct",
+        cwd: "/w/demo",
+        env: {
+          T3FLARE_MODEL_HANDLE: "a".repeat(64),
+          T3FLARE_OPENCODE_CONSOLE_HANDLE: "b".repeat(64),
+          OPENCODE_CONFIG_CONTENT: "{}",
+          OPENCODE_API_KEY: "secret",
+        },
+        allowProbe: false,
+      },
+      { ...dual, model: "opencode-go/glm-5.4" },
+    );
+    if ("refused" in directAnswer) throw new Error(directAnswer.refused);
+    expect(directAnswer.modelRelay).toBeUndefined();
+    expect(directAnswer.opencodeConsole).toEqual({ instanceId: "opencode" });
+    expect(directAnswer.authFiles).toEqual(authFiles);
+    expect(directAnswer.env.OPENCODE_DISABLE_FREE_MODELS).toBeUndefined();
+    expect(directAnswer.env.OPENCODE_DISABLE_MODELS_FETCH).toBeUndefined();
+    expect(directAnswer.droppedEnv).toEqual([
+      "T3FLARE_MODEL_HANDLE",
+      "T3FLARE_OPENCODE_CONSOLE_HANDLE",
+      "OPENCODE_CONFIG_CONTENT",
+      "OPENCODE_API_KEY",
+    ]);
+    const directConfig = fileOf(directAnswer, "/opencode.json").json;
+    expect(directConfig.providers).toBeUndefined();
+    expect(directConfig.plugins).toBeUndefined();
+    const directPolicies = directConfig.policies as Array<{ action: string; resource: string; effect: string }>;
+    expect(directPolicies).toContainEqual({ action: "provider.use", resource: "opencode", effect: "allow" });
+    expect(directPolicies).toContainEqual({ action: "provider.use", resource: "opencode-go", effect: "allow" });
+    expect(directPolicies).toContainEqual({ action: "integration.connect", resource: "opencode", effect: "allow" });
+    expect(directPolicies.some((entry) => entry.action === "websearch.use" && entry.effect === "deny")).toBe(false);
+
+    const relayAnswer = profileLaunch(
+      { cli: "opencode", args: ["acp"], key: "proc-oc-relay", cwd: "/w/demo", env: {}, allowProbe: false },
+      { ...dual, model: "comm/claude-sonnet-5-5" },
+    );
+    if ("refused" in relayAnswer) throw new Error(relayAnswer.refused);
+    expect(relayAnswer.modelRelay).toEqual(["comm", "oai"]);
+    expect(relayAnswer.opencodeConsole).toBeUndefined();
+    expect(relayAnswer.authFiles).toBeUndefined();
+    expect(relayAnswer.env.OPENCODE_DISABLE_FREE_MODELS).toBe("1");
+    expect(relayAnswer.env.OPENCODE_DISABLE_MODELS_FETCH).toBe("1");
+  });
 });
 
 describe("Environment skills mounts (#362)", () => {

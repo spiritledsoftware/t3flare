@@ -60,6 +60,11 @@ import { openVariables } from "./harness/variableSeal.ts";
 import { auditWorkspace, harnessStore, resolveEnvironmentCached } from "./harness/store.ts";
 import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts";
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
+import {
+  createOpenCodeBroker,
+  type OpenCodeBroker,
+  type OpenCodeDirectAccessResult,
+} from "./credentials/opencodeBroker.ts";
 import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
 import {
@@ -336,6 +341,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       // The Model endpoints as stored now (SPI-1162), secret-free: every agent's models (ADR-0034). Absent: none.
       modelEndpoints: () => this.#endpointStore().load(),
       cliSignIns: this.#cliSignInStore(),
+      openCodeAuth: this.#openCodeBroker(),
       kv: ctx.storage.kv,
       ...(env.WORKSPACES === undefined
         ? {}
@@ -796,6 +802,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
   #endpointStoreInstance: EndpointStore | undefined;
   #broker: CredentialBroker | undefined;
   #cliSignIns: CliSignInStore | undefined;
+  #openCodeAuth: OpenCodeBroker | undefined;
   #cliOverrides: CliOverridesStore | undefined;
   #inPlaceCliUpdates: InPlaceCliUpdater | undefined;
 
@@ -893,6 +900,16 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       sealed: sealedStore(this.ctx.storage.kv, this.env.T3FLARE_CREDENTIALS_KEY),
     });
     return this.#cliSignIns;
+  }
+
+  /** Single-flight OpenCode Console OAuth broker (Option B2b): owns rotating Console refresh tokens in DO storage. */
+  #openCodeBroker(): OpenCodeBroker {
+    this.#openCodeAuth ??= createOpenCodeBroker({
+      kv: this.ctx.storage.kv,
+      sealed: sealedStore(this.ctx.storage.kv, this.env.T3FLARE_CREDENTIALS_KEY),
+      vendor: this.#vendorAccess(),
+    });
+    return this.#openCodeAuth;
   }
 
   /**
@@ -996,6 +1013,21 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
       });
     }
     return relayTargetOf(await this.#endpointStore().resolve(endpointId), endpointId);
+  }
+
+  /**
+   * Single-flight OpenCode Console access token for a Workspace Container's refresh bridge (Option B2b).
+   * Returns ONLY a fresh access token, expiry, and optional orgId (never the rotating `refresh_token`). Never boots t3.
+   */
+  async opencodeDirectAccess(input: {
+    readonly instanceId: string;
+    readonly force?: boolean;
+  }): Promise<OpenCodeDirectAccessResult> {
+    const instanceId = String(input.instanceId ?? "").trim();
+    if (instanceId === "") {
+      return { ok: false, reason: "signed_out", message: "missing OpenCode provider instance id" };
+    }
+    return this.#openCodeBroker().directAccess(instanceId, { force: input.force === true });
   }
 
   /** Every configured Antigravity provider instance's `ag-<hash>` relay target id, for the admin leak check (SPI-1462). */

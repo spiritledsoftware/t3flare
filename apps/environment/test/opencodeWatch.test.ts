@@ -42,4 +42,11 @@ describe.skipIf(!docker)("OpenCode's launcher watcher", () => {
     expect(result.stderr).toContain("source=/etc/opencode/opencode.json");
     expect(result.stdout.trim()).toBe("exit=143");
   }, 90_000);
+
+  it("also ends OpenCode on a normalization diagnostic naming OPENCODE_CONFIG_CONTENT", () => {
+    const result = watch(['message="configuration normalization diagnostic" source=OPENCODE_CONFIG_CONTENT']);
+    expect(result.stderr).toContain("t3flare:");
+    expect(result.stderr).toContain("source=OPENCODE_CONFIG_CONTENT");
+    expect(result.stdout.trim()).toBe("exit=143");
+  }, 90_000);
 });

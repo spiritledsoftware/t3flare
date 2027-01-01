@@ -442,6 +442,12 @@ export interface ProcessStartInput {
    */
   readonly modelRelay?: ReadonlyArray<string>;
   /**
+   * OpenCode Console direct refresh bridge (Option B2b): mutually exclusive with `modelRelay`. The Workspace DO mints
+   * a per-process Console handle passed only via `T3FLARE_OPENCODE_CONSOLE_HANDLE` and redeems it at
+   * `/t3flare/opencode-console/auth/device/token` against the Environment DO's single-flight OpenCode broker.
+   */
+  readonly opencodeConsole?: { readonly instanceId: string };
+  /**
    * Opaque CLI sign-in auth files (ADR-0051, SPI-1461): relative POSIX paths under the process's ephemeral
    * Container-local home (`/var/lib/t3flare/cli/<key>/…`), each mapped to base64-encoded bytes. Kept in memory only
    * (never written to `/workspace` or DO storage), materialized at mode `0600` (parent dirs `0700`), and removed on exit.

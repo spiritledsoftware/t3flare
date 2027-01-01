@@ -391,3 +391,15 @@ stay sealed in the **Environment DO** and are materialized ephemerally at mode `
 Container-local home (never synced to `/workspace`, removed on exit), talking directly to the vendor. API keys (including
 Antigravity's `gemini-api-key`) and ChatGPT **Subscription**s stay strictly on the **Model relay** under this ADR's
 Handle isolation.
+
+## Refinement (2027-01-01): OpenCode Console & Go hybrid direct access (rotating refresh token stays in Environment DO)
+
+Extending the narrow exception in [ADR-0051](0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)'s
+2027-01-01 refinement, an OpenCode direct Console sign-in keeps its real single-use rotating `refresh_token` strictly
+sealed inside the **Environment DO** (`credentials/opencodeBroker.ts`), never entering any **Container**. Each direct
+OpenCode process receives only a short-lived access token in Container-local ephemeral storage (shredded from JSON
+before `exec` and scrubbed from `opencode.db` before any `/workspace` snapshot) plus a revocable per-process Console
+**Handle** (`T3FLARE_OPENCODE_CONSOLE_HANDLE`, mutually exclusive with `T3FLARE_MODEL_HANDLE` and rejected by the
+**Model relay**) that can only ask `WorkspaceProxy` (`/t3flare/opencode-console/auth/device/token`) for a broker-minted
+fresh access token while that process lives. OpenCode **Model endpoint** launches stay strictly on the **Model relay**
+with `T3FLARE_MODEL_HANDLE` and zero Console credentials.

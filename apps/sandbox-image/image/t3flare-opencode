@@ -1,31 +1,35 @@
 #!/bin/sh
-# OpenCode over ACP (step 4b, plan §4.2 with review F6 and M0 P2): installs the system configuration the profile wrote
-# into this process's home (/etc/opencode outranks user and project files), copies in the synced session snapshot, and
-# becomes `opencode acp`. OpenCode drops a configuration statement it cannot read with only a warning in its log, which
-# would fail open: a watcher ends the process on any diagnostic about t3flare's file. Nothing goes to stdout.
-# ADR-0047 §9: a diagnostic about the Owner's own config, which the profile copied into XDG_CONFIG_HOME when "CLI agents
-# read your dotfiles" is on, is only said on stderr, once: OpenCode skipped that statement and runs on.
-# SPI-1169: a process on the model relay has its model handle in T3FLARE_MODEL_HANDLE. OpenCode starts without it
-# (`env -u` below), so no OpenCode process holds it and a repository's `{env:T3FLARE_MODEL_HANDLE}` finds nothing: the
-# key plugin reads it from the start environment of setsid, which started this script (`relay.js` `handleFrom`). The
-# watcher and the snapshot loop are this script run again without it. No file holds it.
-# SPI-1209: every program is named by its absolute path (the rest are the shell's builtins), the loops' too: this script
-# holds the handle (`env -u` itself would otherwise be looked up on PATH), the image puts mise's shims first on PATH and
-# /workspace's mise configuration is trusted, so a project could put an `env` or a `mkdir` there.
+# OpenCode over ACP (step 4b, plan §4.2 with review F6 and M0 P2; Option B2b per-process isolation):
+# - Writes a mode-invariant static `/etc/opencode/opencode.json` (identical bytes for direct and relay launches, zero
+#   concurrent clobber race) holding Container-safe managed policies, and delivers per-process mode settings from
+#   `$home/opencode.json` via `OPENCODE_CONFIG_CONTENT` (outranking project/user config; `$home/opencode.json` stays
+#   intact for `opencode-key-plugin` on relay launches).
+# - Watcher ends the process on any normalization diagnostic naming `/etc/opencode` or `OPENCODE_CONFIG_CONTENT`, and
+#   warns once on stderr for Owner dotfiles diagnostics in `$XDG_CONFIG_HOME/opencode/` (ADR-0047 §9).
+# - Direct Console sign-in (Option B2b): imports `$home/opencode-auth.json` into `$XDG_DATA_HOME/opencode/opencode.db`
+#   with the per-process `T3FLARE_OPENCODE_CONSOLE_HANDLE` injected into `value.refresh` (never the real Console refresh
+#   token), then deletes both JSON files immediately before `exec`.
+# - Zero `/workspace` credential leak: restore deletes `permission`, `account`, `account_state`, `control_account`, AND
+#   `credential`; the 15 s snapshot loop vacuums into a Container-local `0600` temp file, deletes all five tables and
+#   vacuums locally, and only then atomically replaces `/workspace/.t3flare/opencode/opencode.db`.
+# - Both `T3FLARE_MODEL_HANDLE` and `T3FLARE_OPENCODE_CONSOLE_HANDLE` are unset before spawning background helpers and
+#   before `exec /opt/t3flare/opencode/opencode acp`.
+# - SPI-1209: every external program is named by its absolute path (the rest are shell builtins).
 set -eu
 self=${2:-}
 if [ "${1:-}" = --t3flare-watch ]; then
   log=$3 noted=
   mine="configuration normalization diagnostic.*source=${XDG_CONFIG_HOME:-/nonexistent}/opencode/"
+  managed='configuration normalization diagnostic.*source=(/etc/opencode|OPENCODE_CONFIG_CONTENT)'
   while kill -0 "$self" 2>/dev/null; do
     if [ -z "$noted" ] && /usr/bin/grep -q "$mine" "$log" 2>/dev/null; then
       echo "t3flare: OpenCode skipped part of your config in ${XDG_CONFIG_HOME:-}/opencode, the copy of your ~/.config/opencode made because the Environment setting \"CLI agents read your dotfiles\" is on; fix it there, or turn the setting off to skip it" >&2
       /usr/bin/grep "$mine" "$log" | /usr/bin/head -3 >&2
       noted=1
     fi
-    if /usr/bin/grep -q 'configuration normalization diagnostic.*source=/etc/opencode' "$log" 2>/dev/null; then
+    if /usr/bin/grep -Eq "$managed" "$log" 2>/dev/null; then
       echo "t3flare: OpenCode could not read part of t3flare's configuration; the process was ended" >&2
-      /usr/bin/grep 'configuration normalization diagnostic.*source=/etc/opencode' "$log" | /usr/bin/head -3 >&2
+      /usr/bin/grep -E "$managed" "$log" | /usr/bin/head -3 >&2
       kill -TERM "$self"; exit 0
     fi
     /usr/bin/sleep 1
@@ -33,33 +37,81 @@ if [ "${1:-}" = --t3flare-watch ]; then
   exit 0
 fi
 if [ "${1:-}" = --t3flare-snapshot ]; then
-  # The snapshot: a consistent copy (VACUUM INTO reads in one transaction) whenever the database changed, every 15 s.
+  # Snapshot: VACUUM INTO a Container-local 0600 temp file, scrub credentials/accounts/permissions + VACUUM locally,
+  # and only then atomically copy to `/workspace/.t3flare/opencode/opencode.db` so zero token bytes touch `/workspace`.
+  umask 077
   snapshot_dir=$3 db=$4 snapshot=$5
+  local_tmp="$db.snapshot.$$.tmp"
   /usr/bin/mkdir -p "$snapshot_dir"; last=""
   while kill -0 "$self" 2>/dev/null; do
     /usr/bin/sleep 15
     [ -f "$db" ] || continue
     now=$(/usr/bin/stat -c %Y "$db" "$db-wal" 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -1)
     [ "$now" = "$last" ] && continue
-    /usr/bin/rm -f "$snapshot_dir/.opencode.db.tmp"
-    if /usr/bin/sqlite3 "$db" "VACUUM INTO '$snapshot_dir/.opencode.db.tmp'" 2>/dev/null; then /usr/bin/mv -f "$snapshot_dir/.opencode.db.tmp" "$snapshot"; last=$now; fi
+    /usr/bin/rm -f "$local_tmp" "$snapshot_dir/.opencode.db.tmp"
+    if /usr/bin/sqlite3 "$db" "VACUUM INTO '$local_tmp'" 2>/dev/null; then
+      for table in permission account account_state control_account; do
+        /usr/bin/sqlite3 "$local_tmp" "DELETE FROM $table" 2>/dev/null || true
+      done
+      if /usr/bin/sqlite3 "$local_tmp" "DELETE FROM credential" 2>/dev/null \
+        && /usr/bin/sqlite3 "$local_tmp" "VACUUM" 2>/dev/null \
+        && /usr/bin/cp "$local_tmp" "$snapshot_dir/.opencode.db.tmp" 2>/dev/null \
+        && /usr/bin/mv -f "$snapshot_dir/.opencode.db.tmp" "$snapshot" 2>/dev/null; then
+        last=$now
+      fi
+    fi
+    /usr/bin/rm -f "$local_tmp" "$snapshot_dir/.opencode.db.tmp"
   done
+  /usr/bin/rm -f "$local_tmp" "$snapshot_dir/.opencode.db.tmp"
   exit 0
 fi
 home=/var/lib/t3flare/cli/${T3FLARE_EXEC:?}
+umask 077
 /usr/bin/mkdir -p /etc/opencode "$XDG_DATA_HOME/opencode/log"
-/usr/bin/install -m 644 "$home/opencode.json" "/etc/opencode/.opencode.$$.json"
+# Mode-invariant static system policy: identical bytes across concurrent direct and relay launches.
+printf '%s\n' '{"$schema":"https://opencode.ai/config.json","policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"t3flare-endpoint-*","effect":"allow"},{"action":"provider.use","resource":"opencode","effect":"allow"},{"action":"provider.use","resource":"opencode-go","effect":"allow"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"opencode","effect":"allow"},{"action":"tool.use","resource":"t3-code_*","effect":"allow"}]}' > "$home/.etc-opencode.json"
+/usr/bin/install -m 644 "$home/.etc-opencode.json" "/etc/opencode/.opencode.$$.json"
 /usr/bin/mv -f "/etc/opencode/.opencode.$$.json" /etc/opencode/opencode.json
-# Sessions resume from the synced snapshot (plan §7, M0 P5). The snapshot is on agent-writable disk, so what OpenCode
-# would trust from it is removed first: saved "always" approvals (durable allow rules) and accounts.
+/usr/bin/rm -f "$home/.etc-opencode.json"
+# Sessions resume from the synced snapshot (plan §7, M0 P5). Scrub every table OpenCode would trust from agent-writable disk.
 snapshot_dir=/workspace/.t3flare/opencode
 snapshot=$snapshot_dir/opencode.db
 db=$XDG_DATA_HOME/opencode/opencode.db
 if [ -f "$snapshot" ]; then
   /usr/bin/cp "$snapshot" "$db"
-  for table in permission account account_state control_account; do /usr/bin/sqlite3 "$db" "DELETE FROM $table" 2>/dev/null || true; done
+  for table in permission account account_state control_account credential; do
+    /usr/bin/sqlite3 "$db" "DELETE FROM $table" 2>/dev/null || true
+  done
 fi
+# Direct Console sign-in (Option B2b): inject per-process Console handle into `value.refresh`, import, and shred files.
+auth_json="$home/opencode-auth.json"
+if [ -f "$auth_json" ]; then
+  import_file="$home/.opencode-auth-import.$$.json"
+  if [ -n "${T3FLARE_OPENCODE_CONSOLE_HANDLE:-}" ]; then
+    /usr/local/share/mise/installs/node/26.13.0/bin/node -e 'const fs=require("node:fs");const h=process.env.T3FLARE_OPENCODE_CONSOLE_HANDLE||"";const a=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));for(const e of a){if(e&&e.value&&e.value.type==="oauth")e.value.refresh=h;}fs.writeFileSync(process.argv[2],JSON.stringify(a),{mode:0o600});' "$auth_json" "$import_file"
+  else
+    /usr/bin/install -m 600 "$auth_json" "$import_file"
+  fi
+  /usr/bin/rm -f "$auth_json"
+  if ! /usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE -u OPENCODE_CONFIG_CONTENT /opt/t3flare/opencode/opencode --standalone auth import "$import_file" >/dev/null 2>&1; then
+    /usr/bin/rm -f "$import_file"
+    echo "t3flare: failed to import OpenCode direct sign-in credential" >&2
+    exit 1
+  fi
+  /usr/bin/rm -f "$import_file"
+fi
+config_content=$(/usr/bin/cat "$home/opencode.json")
+relay_host=computer.internal
+with_relay() {
+  case "$1" in
+    '*') printf '%s' "$1" ;;
+    '') printf '%s' "$relay_host" ;;
+    *) printf '%s,%s' "$1" "$relay_host" ;;
+  esac
+}
+lower=$(with_relay "${no_proxy-${NO_PROXY-}}")
+upper=$(with_relay "${NO_PROXY-${no_proxy-}}")
 log=$XDG_DATA_HOME/opencode/log/opencode.log
-/usr/bin/env -u T3FLARE_MODEL_HANDLE "$0" --t3flare-watch "$$" "$log" </dev/null >/dev/null &
-/usr/bin/env -u T3FLARE_MODEL_HANDLE "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$db" "$snapshot" </dev/null >/dev/null 2>&1 &
-exec /usr/bin/env -u T3FLARE_MODEL_HANDLE /opt/t3flare/opencode/opencode acp
+/usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE "$0" --t3flare-watch "$$" "$log" </dev/null >/dev/null &
+/usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE "$0" --t3flare-snapshot "$$" "$snapshot_dir" "$db" "$snapshot" </dev/null >/dev/null 2>&1 &
+exec /usr/bin/env -u T3FLARE_MODEL_HANDLE -u T3FLARE_OPENCODE_CONSOLE_HANDLE OPENCODE_CONFIG_CONTENT="$config_content" no_proxy="$lower" NO_PROXY="$upper" /opt/t3flare/opencode/opencode acp

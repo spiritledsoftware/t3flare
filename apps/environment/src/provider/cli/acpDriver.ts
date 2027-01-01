@@ -8,8 +8,9 @@
 // Turn limit).
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
 import { defaultProviderContinuationIdentity, type ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { refreshOnCliOverridesChanged } from "../../updates/cliOverrides.ts";
@@ -34,6 +35,7 @@ import { collectSessionConfigOptionValues, findModelConfigOption } from "@t3tool
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -73,7 +75,15 @@ import {
   isClaudeVersionedModel,
 } from "./claudeEndpoints.ts";
 import { CLAUDE_SIGN_IN_DRIVER, makeClaudeCliAuth } from "./claudeAuth.ts";
-import { opencodeModelId, opencodeModelsOf } from "./opencodeEndpoints.ts";
+import { makeOpenCodeBrokerAuth } from "./opencodeAuth.ts";
+import {
+  clearCachedOpenCodeCatalog,
+  OPENCODE_CATALOG_PROBE_TIMEOUT_MS,
+  probeOpenCodeCatalog,
+  readCachedOpenCodeCatalog,
+  writeCachedOpenCodeCatalog,
+} from "./opencodeCatalog.ts";
+import { isOpenCodeRelayModel, opencodeEndpoints, opencodeModelId, opencodeModelsOf } from "./opencodeEndpoints.ts";
 import { refreshOnEndpointsChanged } from "../../endpoints/changes.ts";
 import { EMPTY_ENDPOINTS, type ModelEndpoints } from "@t3flare/models/endpoints";
 import type { UsageEntry } from "@t3flare/models/usage";
@@ -224,24 +234,62 @@ const NEEDS_SETUP: Readonly<Record<AcpCli, string>> = {
   opencode: `${noEndpointFor("OpenCode", "Anthropic Messages, OpenAI Responses or OpenAI-compatible Completions")}.`,
 };
 
-/** A Claude Code or OpenCode snapshot: its direct CLI sign-in / endpoints' models, else needing setup (SPI-1176, SPI-1466). */
+/** A Claude Code or OpenCode snapshot: its direct CLI sign-in / endpoints' models, else needing setup (SPI-1176, SPI-1466, Option B2b). */
 export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?: string) =>
   Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const services = environmentServices();
     const version = resolveSpecVersion(spec.version)!;
-    if (spec.cli !== "claude") {
-      const models = opencodeModelsOf(services.modelEndpoints?.());
-      return buildServerProvider({
+    const endpoints = services.modelEndpoints?.();
+    if (spec.cli === "opencode") {
+      const openCodeAuth = services.openCodeAuth;
+      const openCodeInstanceId = instanceId ?? spec.driver;
+      const signIn = openCodeAuth?.status(openCodeInstanceId);
+      const directSignedIn = signIn?.signedIn === true;
+      const cachedCatalog = readCachedOpenCodeCatalog(services.kv, openCodeInstanceId);
+      const models = opencodeModelsOf(endpoints, {
+        directSignedIn,
+        ...(cachedCatalog === undefined ? {} : { catalog: cachedCatalog.models }),
+      });
+      const hasRelay = opencodeEndpoints(endpoints).length > 0;
+      const readyNote =
+        directSignedIn && hasRelay
+          ? "Runs OpenCode in the Workspace's Container using your OpenCode Console sign-in (direct to OpenCode) or Model endpoints; the binary, server URL, password and custom models settings are not used."
+          : directSignedIn
+            ? "Runs OpenCode in the Workspace's Container using your OpenCode Console sign-in directly to OpenCode; the binary, server URL, password and custom models settings are not used."
+            : IGNORED_SETTINGS.opencode;
+      const setupNote =
+        openCodeAuth?.available === true
+          ? directSignedIn && models.length === 0
+            ? "Signed in to OpenCode. Click Refresh models above to load your OpenCode and OpenCode Go models, or add a Model endpoint on the Settings page (/_t3flare/settings)."
+            : "Sign in with your OpenCode account above (OpenCode Console / Go), or add an Anthropic Messages, OpenAI Responses or OpenAI-compatible Model endpoint on the Settings page (/_t3flare/settings), under Model endpoints."
+          : NEEDS_SETUP.opencode;
+      const baseProbe = readinessOf(models, version, setupNote, readyNote);
+      // Always expose explicit `auth` status when the OpenCode broker is available (even when relay endpoints keep
+      // provider `status: "ready"`), so stock `ProviderAuthenticationSection` offers Sign in / Signed in accurately.
+      const auth =
+        openCodeAuth?.available === true
+          ? directSignedIn
+            ? {
+                status: "authenticated" as const,
+                canLogout: true,
+                label: signIn.orgName ? `OpenCode (${signIn.orgName})` : "OpenCode sign-in",
+                ...(signIn.email === null ? {} : { email: signIn.email }),
+              }
+            : { status: "unauthenticated" as const, canLogout: false }
+          : baseProbe.auth;
+      const draft = buildServerProvider({
         presentation: spec.presentation,
         enabled,
         checkedAt,
         models,
         slashCommands: CLI_BUILT_IN_COMMANDS[spec.cli],
-        probe: readinessOf(models, version, NEEDS_SETUP[spec.cli], IGNORED_SETTINGS[spec.cli]),
+        probe: { ...baseProbe, auth },
       });
+      return openCodeAuth?.available === true
+        ? { ...draft, setup: { canAuthenticate: true, canInstall: false } }
+        : draft;
     }
-    const endpoints = services.modelEndpoints?.();
     const cliSignIns = services.cliSignIns;
     const signIn = cliSignIns?.status(CLAUDE_SIGN_IN_DRIVER, instanceId ?? spec.driver);
     const directSignedIn = signIn?.signedIn === true;
@@ -289,8 +337,10 @@ export interface AcpFlavorOptions {
   readonly spawn?: AcpAdapterFlavor["makeRuntime"];
   /** SPI-1168, SPI-1169: the Model endpoints as stored now, for the CLI's model ids (an endpoint's by its slug). Absent: none. */
   readonly modelEndpoints?: () => ModelEndpoints | undefined;
-  /** ADR-0051, SPI-1466: whether Claude Code has an active direct CLI sign-in. */
+  /** ADR-0051, SPI-1466 / Option B2b: whether the CLI has an active direct sign-in. */
   readonly directSignedIn?: () => boolean;
+  /** Option B2b: cached direct OpenCode Console/Go models from DO KV. */
+  readonly openCodeCatalog?: () => ReadonlyArray<ServerProviderModel> | undefined;
   /** Effective CLI version (for Claude Code direct model catalog resolution). */
   readonly version?: string | (() => string);
   /** Override for recording direct CLI sign-in usage entries (tests); defaults to `environmentServices().usage.record`. */
@@ -347,13 +397,18 @@ const applyClaudeModelSelection = (
   });
 
 /**
- * Applies an OpenCode model selection over ACP after translating t3's model slug to the endpoint's OpenCode model id.
+ * Applies an OpenCode model selection over ACP after translating t3's model slug to the endpoint's OpenCode model id
+ * (or passing native `opencode/*` & `opencode-go/*` model ids through unchanged when signed in directly).
  */
 const applyOpenCodeModelSelection = (
-  options: Pick<AcpFlavorOptions, "modelEndpoints">,
+  options: Pick<AcpFlavorOptions, "modelEndpoints" | "directSignedIn" | "openCodeCatalog">,
 ): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
   Effect.fn("AcpCliDriver.applyOpenCodeModelSelection")(function* ({ runtime, startResult, modelSelection }) {
-    const requestedModel = opencodeModelId(modelSelection.model, options.modelEndpoints?.());
+    const catalog = options.openCodeCatalog?.();
+    const requestedModel = opencodeModelId(modelSelection.model, options.modelEndpoints?.(), {
+      directSignedIn: options.directSignedIn?.() === true,
+      ...(catalog === undefined ? {} : { catalog }),
+    });
     if (requestedModel.length === 0) return undefined;
     const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
     if (modelOption !== undefined) {
@@ -398,25 +453,22 @@ export const acpFlavor = (
     Effect.gen(function* () {
       const session = yield* CliSpawn;
       const runtime = yield* (options.spawn ?? spawnRuntime(cli))(input);
-      const directUsage =
-        cli === "claude"
-          ? {
-              active: () => session?.directCliSignIn === true,
-              sessionId: () => session?.process?.key ?? session?.thread ?? "",
-              fallbackModel: () => session?.model,
-              record:
-                options.recordDirectUsage ??
-                ((entries: ReadonlyArray<UsageEntry>) => {
-                  const services = environmentServices();
-                  services.usage.record(
-                    entries,
-                    services.modelEndpoints?.() ?? EMPTY_ENDPOINTS,
-                    DateTime.toEpochMillis(DateTime.nowUnsafe()),
-                  );
-                }),
-            }
-          : undefined;
-      return guardedRuntime(cli, runtime, directUsage === undefined ? {} : { directUsage });
+      const directUsage = {
+        active: () => session?.directCliSignIn === true,
+        sessionId: () => session?.process?.key ?? session?.thread ?? "",
+        fallbackModel: () => session?.model,
+        record:
+          options.recordDirectUsage ??
+          ((entries: ReadonlyArray<UsageEntry>) => {
+            const services = environmentServices();
+            services.usage.record(
+              entries,
+              services.modelEndpoints?.() ?? EMPTY_ENDPOINTS,
+              DateTime.toEpochMillis(DateTime.nowUnsafe()),
+            );
+          }),
+      };
+      return guardedRuntime(cli, runtime, { directUsage });
     }),
   // The agent is pinned to its asking mode (Claude's auto for t3's auto); t3's plan handling moves it to plan for a plan
   // turn and back (plan §5.1).
@@ -427,8 +479,7 @@ export const acpFlavor = (
   // Native mode choices in a model selection are never applied (plan §3.3): the generic option loop skips owned ids.
   ownedModelOptionIds: ["mode", ACP_SESSION_MODE_OPTION_ID],
   permissionDisposition: cliPermissionDisposition,
-  promptFailure: (cause) =>
-    cliPromptFailure(cause, { directCliSignIn: cli === "claude" && options.directSignedIn?.() === true }),
+  promptFailure: (cause) => cliPromptFailure(cause, { cli, directCliSignIn: options.directSignedIn?.() === true }),
   requiresSignIn: () => false,
   ...options.prompt,
   // Standard ACP v2 work state and subagent session events (take effect only when the agent negotiates ACP v2).
@@ -517,7 +568,10 @@ export const acpInstanceFlavor = (
           directSignedIn: () =>
             environmentServices().cliSignIns?.has(CLAUDE_SIGN_IN_DRIVER, instanceId ?? spec.driver) === true,
         }
-      : {}),
+      : {
+          directSignedIn: () => environmentServices().openCodeAuth?.status(instanceId ?? spec.driver).signedIn === true,
+          openCodeCatalog: () => readCachedOpenCodeCatalog(environmentServices().kv, instanceId ?? spec.driver)?.models,
+        }),
   });
 
 /**
@@ -600,39 +654,106 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
     steerRestartsTurn: true,
     ...(spec.cli === "claude" ? { rewriteTurnText: claudeMentionRewrite(skillsAccess) } : {}),
   });
-  // ADR-0051, SPI-1466: switching a Claude thread between a CLI sign-in model and a Model endpoint relay model
-  // must restart the session so the replacement process launches in the matching profile mode. Also restart when
-  // leaving `"default"` (which could have opened on relay before CLI sign-in existed) or when a live session's actual
-  // `directCliSignIn` mode differs from the target model's mode.
-  const orchestrationAdapter =
-    spec.cli === "claude"
-      ? {
-          ...wrappedAdapter,
-          planSelectionTransition: (transition: Parameters<typeof wrappedAdapter.planSelectionTransition>[0]) => {
-            const endpoints = environmentServices().modelEndpoints?.();
-            const currentIsRelay = isClaudeRelayModel(transition.current.model, endpoints);
-            const targetIsRelay = isClaudeRelayModel(transition.target.model, endpoints);
-            const liveModeMismatch = [...sessions.values()].some(
-              (liveSession) =>
-                liveSession.model === transition.current.model &&
-                liveSession.directCliSignIn !== undefined &&
-                liveSession.directCliSignIn === targetIsRelay,
-            );
-            if (
-              currentIsRelay !== targetIsRelay ||
-              (transition.current.model === "default" && transition.target.model !== "default") ||
-              liveModeMismatch
-            ) {
-              return Effect.succeed({ type: "restart_session" as const });
-            }
-            return wrappedAdapter.planSelectionTransition(transition);
-          },
-        }
-      : wrappedAdapter;
+  // ADR-0051, SPI-1466 / Option B2b: switching a Claude or OpenCode thread between a direct sign-in model and a
+  // Model endpoint relay model must restart the session so the replacement process launches in the matching profile
+  // mode. Also restart when leaving `"default"` (which could have opened in either mode) or when a live session's
+  // actual `directCliSignIn` mode differs from the target model's mode.
+  const isRelayModelForCli = spec.cli === "claude" ? isClaudeRelayModel : isOpenCodeRelayModel;
+  const orchestrationAdapter = {
+    ...wrappedAdapter,
+    planSelectionTransition: (transition: Parameters<typeof wrappedAdapter.planSelectionTransition>[0]) => {
+      const endpoints = environmentServices().modelEndpoints?.();
+      const currentIsRelay = isRelayModelForCli(transition.current.model, endpoints);
+      const targetIsRelay = isRelayModelForCli(transition.target.model, endpoints);
+      const liveModeMismatch = [...sessions.values()].some(
+        (liveSession) =>
+          liveSession.model === transition.current.model &&
+          liveSession.directCliSignIn !== undefined &&
+          liveSession.directCliSignIn === targetIsRelay,
+      );
+      if (
+        currentIsRelay !== targetIsRelay ||
+        (transition.current.model === "default" && transition.target.model !== "default") ||
+        liveModeMismatch
+      ) {
+        return Effect.succeed({ type: "restart_session" as const });
+      }
+      return wrappedAdapter.planSelectionTransition(transition);
+    },
+  };
+  const refreshOpenCodeModels: Effect.Effect<void, ProviderDriverError> = Effect.gen(function* () {
+    const services = environmentServices();
+    const broker = services.openCodeAuth;
+    if (broker === undefined || !broker.available) {
+      return yield* new ProviderDriverError({
+        driver: spec.driver,
+        instanceId,
+        detail: "OpenCode sign-in is not available in this Environment.",
+      });
+    }
+    const access = yield* Effect.tryPromise({
+      try: () => broker.access(instanceId),
+      catch: (cause) =>
+        new ProviderDriverError({
+          driver: spec.driver,
+          instanceId,
+          detail: "Could not refresh OpenCode credentials before probing models.",
+          cause,
+        }),
+    });
+    if (!access.ok) {
+      if (access.reason === "signed_out") {
+        clearCachedOpenCodeCatalog(services.kv, instanceId);
+        yield* snapshot.refresh.pipe(Effect.ignore);
+      }
+      return yield* new ProviderDriverError({
+        driver: spec.driver,
+        instanceId,
+        detail: access.message,
+      });
+    }
+    const models = yield* Effect.tryPromise({
+      try: () =>
+        probeOpenCodeCatalog({
+          access: access.access,
+          accountId: access.accountId,
+          email: access.email,
+          orgId: access.orgId,
+          orgName: access.orgName,
+          timeoutMs: OPENCODE_CATALOG_PROBE_TIMEOUT_MS,
+        }),
+      catch: (cause) =>
+        new ProviderDriverError({
+          driver: spec.driver,
+          instanceId,
+          detail: `Could not refresh OpenCode models from Console: ${cause instanceof Error ? cause.message : String(cause)}`,
+          cause,
+        }),
+    });
+    writeCachedOpenCodeCatalog(services.kv, instanceId, models, DateTime.toEpochMillis(yield* DateTime.now));
+    yield* snapshot.refresh.pipe(Effect.ignore);
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.millis(OPENCODE_CATALOG_PROBE_TIMEOUT_MS),
+      orElse: () =>
+        Effect.fail(
+          new ProviderDriverError({
+            driver: spec.driver,
+            instanceId,
+            detail: `OpenCode model refresh timed out after ${OPENCODE_CATALOG_PROBE_TIMEOUT_MS / 1_000} s (OPENCODE_CATALOG_PROBE_TIMEOUT_MS).`,
+          }),
+        ),
+    }),
+  );
   const auth =
     spec.cli === "claude"
       ? yield* makeClaudeCliAuth({ instanceId, onChanged: snapshot.refresh.pipe(Effect.asVoid) })
-      : undefined;
+      : yield* makeOpenCodeBrokerAuth({
+          instanceId,
+          onChanged: snapshot.refresh.pipe(Effect.asVoid),
+          onSignedIn: refreshOpenCodeModels.pipe(Effect.ignore),
+          onSignedOut: Effect.sync(() => clearCachedOpenCodeCatalog(environmentServices().kv, instanceId)),
+        });
   return {
     instanceId,
     driverKind: spec.driver,
@@ -641,7 +762,8 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
     accentColor,
     enabled,
     snapshot,
-    ...(auth === undefined ? {} : { auth }),
+    auth,
+    ...(spec.cli === "opencode" ? { refreshModels: () => refreshOpenCodeModels } : {}),
     // SPI-1151: the Workspace's Repo skills and commands at the CLI's roots, from the Workspace DO (never a spawn).
     // OpenCode's repo commands are not listed: over ACP their reply never reaches t3 (stage pcli).
     snapshotForCwd: cliSnapshotForCwdOf({

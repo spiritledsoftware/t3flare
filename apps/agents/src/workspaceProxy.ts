@@ -15,6 +15,7 @@ import { isRelayTargetId, MODEL_RELAY_PREFIX, MODEL_ROUTED_ID } from "@t3flare/m
 
 import { type EnvironmentDO, environmentStub, limitsSender, usageSender } from "./environment.ts";
 import { handleModelRelay, isModelRelayPath, workspaceRelayDeps } from "./workspace/modelRelay.ts";
+import { handleOpenCodeConsole, isOpenCodeConsolePath } from "./workspace/opencodeConsole.ts";
 import { CREDENTIAL_PATH, type WorkspaceDO } from "./workspace/WorkspaceDO.ts";
 
 /** The Worker's bindings the proxy reads: computer's `WorkspaceProxy` types its `env` as `unknown`. */
@@ -27,7 +28,8 @@ export class WorkspaceProxy extends ComputerWorkspaceProxy {
   override async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
     const modelRelay = isModelRelayPath(pathname);
-    if (pathname !== CREDENTIAL_PATH && !modelRelay) return super.fetch(request);
+    const opencodeConsole = isOpenCodeConsolePath(pathname);
+    if (pathname !== CREDENTIAL_PATH && !modelRelay && !opencodeConsole) return super.fetch(request);
     const { binding, id, name } = this.ctx.props;
     // SAFETY: computer types the proxy's `env` as `unknown`; it is this Worker's env, which `ProxyEnv` describes.
     const env = this.env as ProxyEnv;
@@ -64,6 +66,25 @@ export class WorkspaceProxy extends ComputerWorkspaceProxy {
           }),
         );
         return new Response("t3flare: the model relay failed\n", { status: 502 });
+      });
+    }
+    if (opencodeConsole) {
+      return handleOpenCodeConsole(request, {
+        refresh: (input) => workspace.opencodeConsoleRefresh(input),
+        fetch: (upstream) => fetch(upstream),
+        log: (event) => console.log(JSON.stringify(event)),
+        now: () => Date.now(),
+      }).catch((error: unknown) => {
+        console.warn(
+          JSON.stringify({
+            t3flare: "opencode-console-failed",
+            error: error instanceof Error ? error.name : "error",
+          }),
+        );
+        return new Response(JSON.stringify({ error: "bad_gateway" }), {
+          status: 502,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        });
       });
     }
     return workspace.fetch(new Request(request.url, { method: "GET" }));

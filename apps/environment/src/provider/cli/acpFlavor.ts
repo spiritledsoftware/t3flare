@@ -27,6 +27,11 @@ import type * as EffectAcpErrors from "effect-acp/errors";
 
 import { workersLog } from "../../platform/workersLog.ts";
 import { extractClaudeAcpNotificationUsage, extractClaudePromptResponseUsage } from "./claudeUsage.ts";
+import {
+  extractOpenCodeAcpNotificationUsage,
+  extractOpenCodePromptResponseUsage,
+  extractOpenCodeUsageUpdateCost,
+} from "./opencodeUsage.ts";
 
 export type AcpCli = "claude" | "opencode";
 
@@ -108,7 +113,7 @@ const errorText = (cause: unknown): string => {
  */
 export const cliPromptFailure = (
   cause: unknown,
-  options: { readonly directCliSignIn?: boolean } = {},
+  options: { readonly directCliSignIn?: boolean; readonly cli?: AcpCli } = {},
 ): OrchestrationV2ProviderFailure => {
   const text = errorText(cause);
   const code = isAcpRequestError(cause) ? String(cause.code) : null;
@@ -118,7 +123,9 @@ export const cliPromptFailure = (
       class: "permission_error",
       message:
         options.directCliSignIn === true
-          ? "Claude Code's sign-in expired or was refused. Sign in again in Settings → Providers → Claude."
+          ? options.cli === "opencode"
+            ? "OpenCode's sign-in expired or was refused. Sign in again in Settings → Providers → OpenCode."
+            : "Claude Code's sign-in expired or was refused. Sign in again in Settings → Providers → Claude."
           : "The Model endpoint refused the agent's credential. Check the endpoint's key or sign-in on the Settings page; this agent never signs in to a vendor itself.",
       code,
       retryable: false,
@@ -167,8 +174,10 @@ const planTurnEnd = (
 export interface GuardSlot {
   /** A plan was handed to t3 during the running prompt: Claude's stop after the denied ExitPlanMode is the plan's end. */
   planCaptured: boolean;
-  /** Direct CLI sign-in usage was already recorded from a v2 `state_update` for the running prompt (prevents v1 dedupe). */
+  /** Direct CLI sign-in usage was already recorded from a notification for the running prompt (prevents v1 dedupe). */
   turnUsageRecorded: boolean;
+  /** USD cost observed from an OpenCode `usage_update` notification during the running prompt. */
+  turnCostUsd: number | null;
 }
 
 /** Direct CLI sign-in usage recording hook for `guardedRuntime` (ADR-0051, SPI-1466). */
@@ -193,7 +202,7 @@ export interface GuardedRuntimeOptions {
  * - Direct CLI sign-in turns (never relayed turns) record per-turn ACP usage into `t3flare_usage` (SPI-1466).
  */
 export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRuntimeOptions = {}): Runtime => {
-  const slot: GuardSlot = { planCaptured: false, turnUsageRecorded: false };
+  const slot: GuardSlot = { planCaptured: false, turnUsageRecorded: false, turnCostUsd: null };
   let planSeq = 0;
   let sessionUpdateHandler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
   const recordDirectUsage = (entries: ReadonlyArray<UsageEntry>): void => {
@@ -234,15 +243,19 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
       Effect.gen(function* () {
         slot.planCaptured = false;
         slot.turnUsageRecorded = false;
+        slot.turnCostUsd = null;
         const result = yield* runtime.prompt(payload, promptOptions);
-        if (cli === "claude" && !slot.turnUsageRecorded && options.directUsage?.active() === true) {
-          recordDirectUsage(
-            extractClaudePromptResponseUsage(result, {
-              session: options.directUsage.sessionId(),
-              fallbackModel: options.directUsage.fallbackModel(),
-              now: (options.directUsage.now ?? Date.now)(),
-            }),
-          );
+        if (!slot.turnUsageRecorded && options.directUsage?.active() === true) {
+          const usageContext = {
+            session: options.directUsage.sessionId(),
+            fallbackModel: options.directUsage.fallbackModel(),
+            now: (options.directUsage.now ?? Date.now)(),
+          };
+          const entries =
+            cli === "claude"
+              ? extractClaudePromptResponseUsage(result, usageContext)
+              : extractOpenCodePromptResponseUsage(result, { ...usageContext, costUsd: slot.turnCostUsd });
+          recordDirectUsage(entries);
         }
         // Review F1: denying ExitPlanMode makes Claude stop the prompt as cancelled; the plan turn ended with its plan.
         return slot.planCaptured && result.stopReason === "cancelled"
@@ -252,14 +265,23 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
     handleSessionUpdate: (handler) => {
       sessionUpdateHandler = handler;
       return runtime.handleSessionUpdate((notification) => {
-        if (cli === "claude" && options.directUsage?.active() === true) {
-          recordDirectUsage(
-            extractClaudeAcpNotificationUsage(notification, {
-              session: options.directUsage.sessionId(),
-              fallbackModel: options.directUsage.fallbackModel(),
-              now: (options.directUsage.now ?? Date.now)(),
-            }),
-          );
+        if (options.directUsage?.active() === true) {
+          const usageContext = {
+            session: options.directUsage.sessionId(),
+            fallbackModel: options.directUsage.fallbackModel(),
+            now: (options.directUsage.now ?? Date.now)(),
+          };
+          if (cli === "claude") {
+            recordDirectUsage(extractClaudeAcpNotificationUsage(notification, usageContext));
+          } else {
+            const cost = extractOpenCodeUsageUpdateCost(notification);
+            if (cost !== null) slot.turnCostUsd = cost;
+            if (!slot.turnUsageRecorded) {
+              recordDirectUsage(
+                extractOpenCodeAcpNotificationUsage(notification, { ...usageContext, costUsd: slot.turnCostUsd }),
+              );
+            }
+          }
         }
         return handler(planTurnEnd(slot, notification));
       });

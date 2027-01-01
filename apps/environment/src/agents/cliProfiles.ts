@@ -82,8 +82,17 @@ export interface ProfileContext {
    * Model endpoint slug), Claude Code runs directly against Anthropic with no Model relay or Handle.
    */
   readonly claudeDirect?: { readonly authFiles: Readonly<Record<string, string>> };
-  /** SPI-1169: OpenCode on the endpoints whose API it speaks through the model relay (`opencodeRelayOf`). Absent: refused. */
+  /** SPI-1169: OpenCode on the endpoints whose API it speaks through the model relay (`opencodeRelayOf`). Absent: refused (unless `opencodeDirect` is set). */
   readonly opencodeRelay?: OpenCodeRelay;
+  /**
+   * Option B2b: OpenCode Console direct sign-in credential (`opencode-auth.json` with `refresh: ""` and
+   * `server: OPENCODE_CONSOLE_URL`) + provider instance id for the WorkspaceProxy Console refresh bridge.
+   * Mutually exclusive with `modelRelay`.
+   */
+  readonly opencodeDirect?: {
+    readonly instanceId: string;
+    readonly authFiles: Readonly<Record<string, string>>;
+  };
   /** SPI-1170: pi on the endpoints through the model relay (`piRelayOf`). Absent: refused. */
   readonly piRelay?: PiRelay;
   /** Stock t3 MCP gateway / headerless HTTPS servers for pi's `mcp.json` (ADR-0028). */
@@ -158,6 +167,8 @@ export interface Launch {
   readonly thread?: string;
   /** The Model endpoints the process reaches through the relay (SPI-1167): the Workspace DO gives it a handle for these. */
   readonly modelRelay?: ReadonlyArray<string>;
+  /** OpenCode Console per-process refresh bridge (Option B2b; mutually exclusive with `modelRelay`). */
+  readonly opencodeConsole?: { readonly instanceId: string };
   /**
    * Opaque CLI sign-in auth files materialized at mode `0600` strictly inside the process's ephemeral Container-local
    * home (`/var/lib/t3flare/cli/<key>/…`), never in `/workspace`, removed on exit (ADR-0051, SPI-1461, SPI-1466).
