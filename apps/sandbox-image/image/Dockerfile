@@ -172,6 +172,17 @@ RUN cd /usr/local/share/t3flare \
       case "$t" in /usr/local/bin/mise|mise) ln -sfn /opt/t3flare/mise/bin/mise "$s" ;; esac; \
     done \
  && test "$(readlink /usr/local/share/mise/shims/git)" = /opt/t3flare/mise/bin/mise \
+ && (cd / \
+     && PATH="/opt/t3flare/mise/bin:/usr/local/share/mise/shims:/usr/local/bin:/usr/bin:/bin" \
+        MISE_SYSTEM_CONFIG_FILE=/usr/local/share/t3flare/mise.toml \
+        MISE_GLOBAL_CONFIG_FILE=/nonexistent \
+        MISE_TRUSTED_CONFIG_PATHS=/usr/local/share/t3flare \
+        git --version | grep -q '^git version ' \
+     && PATH="/opt/t3flare/mise/bin:/usr/local/share/mise/shims:/usr/local/bin:/usr/bin:/bin" \
+        MISE_SYSTEM_CONFIG_FILE=/usr/local/share/t3flare/mise.toml \
+        MISE_GLOBAL_CONFIG_FILE=/nonexistent \
+        MISE_TRUSTED_CONFIG_PATHS=/usr/local/share/t3flare \
+        gh --version | grep -q '^gh version ') \
  && for n in /usr/local/share/mise/installs/node/*/bin/node; do [ -f "$n" ] && [ ! -L "$n" ] && strip --strip-unneeded "$n"; done \
  && rm -rf /root/.cache /root/.local /tmp/*
 
