@@ -116,8 +116,8 @@ export const workspaceRelayDeps = (
   },
 });
 
-/** Response headers not passed back: hop-by-hop ones and cookies. */
-const DROPPED_RESPONSE = new Set([
+/** Response headers not passed back: hop-by-hop ones and cookies (shared with `opencodeConsole.ts`). */
+export const DROPPED_RESPONSE = new Set([
   "connection",
   "keep-alive",
   "proxy-connection",
@@ -169,7 +169,7 @@ export const MAX_DECODES = 3;
  * malformed escape, an overlong UTF-8 byte) or it has not settled after `MAX_DECODES` decodes. Either is refused: an
  * upstream's own, laxer decoder could read something else there.
  */
-const decodedSegment = (segment: string): string | undefined => {
+export const decodedSegment = (segment: string): string | undefined => {
   let decoded = segment;
   for (let round = 0; round <= MAX_DECODES; round++) {
     let next: string;
@@ -189,7 +189,7 @@ const decodedSegment = (segment: string): string | undefined => {
  * not decode cleanly, a dot segment (also followed by a `;` parameter, as Tomcat reads `..;`, or by a `?` or `#` a re-parsing upstream would split at), or a `/`, `\` or control
  * character (a NUL a server may cut at, a CR or LF) in a segment, in any encoding. `URL` has already resolved literal and singly encoded dot segments, and turned a literal `\` into `/`.
  */
-const leavesBase = (rest: string): boolean =>
+export const leavesBase = (rest: string): boolean =>
   rest
     .split("/")
     .slice(1)

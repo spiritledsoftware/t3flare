@@ -480,6 +480,7 @@ export const handleAdmin = async (request: Request, environment: EnvironmentDO):
           providerTargets: () => environment.antigravityRelayTargetIds(),
           target: (endpointId) => environment.modelRelayTarget({ endpointId }),
           signIn: (endpointId) => environment.signInLeakPatterns(endpointId),
+          extraPatterns: async () => [await environment.openCodeLeakPatterns()],
         });
         // The names looked for (never a value), so a scan's coverage shows; a sign-in's token too short to hash is named.
         const lookedFor = [...credentials, ...patterns].map((credential) => credential.name);

@@ -49,6 +49,17 @@ export interface EnvironmentRpc {
   endpointCredential(input: EndpointCredentialRequest): Promise<EndpointCredential>;
   /** The model relay's target for an endpoint (SPI-1167): its base URL and headers with its credential, or why not. */
   modelRelayTarget(input: { readonly endpointId: string }): Promise<ModelRelayTarget>;
+  /**
+   * Single-flight OpenCode Console direct access token (ADR-0051): returns ONLY a fresh access token, its expiry,
+   * and optional org id (never the real rotating `refresh_token`). Never boots t3.
+   */
+  opencodeDirectAccess(input: {
+    readonly instanceId: string;
+    readonly force?: boolean;
+  }): Promise<
+    | { readonly ok: true; readonly access: string; readonly expiresAt: number; readonly orgId: string | null }
+    | { readonly ok: false; readonly reason: "signed_out" | "transient"; readonly message: string }
+  >;
   /** A Session's, text generation's or the model relay's usage records, kept for t3's Usage page (SPI-1173). Never boots t3. */
   recordUsage(input: { readonly entries: ReadonlyArray<UsageEntry> }): Promise<{ readonly kept: number }>;
   /** A Session's, text generation's or the model relay's limit readings, for t3's limit meters (SPI-1174). Never boots t3. */

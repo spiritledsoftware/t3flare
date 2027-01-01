@@ -140,19 +140,86 @@ describe("OpenCode's profile security", () => {
       expect(launch("opencode", args)).toHaveProperty("refused");
     }
 
-    const { json } = fileOf(answer, "/opencode.json");
+    const file = fileOf(answer, "/opencode.json");
+    const { json } = file;
+    // Compact JSON for OPENCODE_CONFIG_CONTENT; managed policies live in static `/etc/opencode/opencode.json`.
+    expect(file.text.trim()).not.toContain("\n");
     expect(JSON.stringify(json)).not.toMatch(/apiKey|x-api-key|"t3flare"/i);
-    const policies = json.policies as Array<{ action: string; resource: string; effect: string }>;
-    expect(policies.filter((entry) => entry.action === "provider.use")).toEqual([
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: "t3flare-endpoint-comm", effect: "allow" },
-      { action: "provider.use", resource: "t3flare-endpoint-oai", effect: "allow" },
+    expect(json.policies).toBeUndefined();
+    expect(Object.keys(json.providers as Record<string, unknown>)).toEqual([
+      "t3flare-endpoint-comm",
+      "t3flare-endpoint-oai",
     ]);
     const agents = json.agents as Record<
       string,
       { permissions: Array<{ action: string; resource: string; effect: string }> }
     >;
     expect(agents.plan!.permissions.at(-1)).toEqual({ action: "edit", resource: "*", effect: "deny" });
+  });
+
+  it("isolates OpenCode direct Console sign-in from relay mode and preserves local parity", () => {
+    const authFiles = { "opencode-auth.json": Buffer.from("[]").toString("base64") };
+    const dual: ProfileContext = {
+      ...context,
+      opencodeDirect: { instanceId: "opencode", authFiles },
+    };
+
+    const directAnswer = profileLaunch(
+      {
+        cli: "opencode",
+        args: ["acp"],
+        key: "proc-oc-direct",
+        cwd: "/w/demo",
+        env: {
+          T3FLARE_MODEL_HANDLE: "a".repeat(64),
+          T3FLARE_OPENCODE_CONSOLE_HANDLE: "b".repeat(64),
+          OPENCODE_CONFIG_CONTENT: "{}",
+          OPENCODE_API_KEY: "secret",
+        },
+        allowProbe: false,
+      },
+      { ...dual, model: "opencode-go/glm-5.4" },
+    );
+    if ("refused" in directAnswer) throw new Error(directAnswer.refused);
+    expect(directAnswer.modelRelay).toBeUndefined();
+    expect(directAnswer.opencodeConsole).toEqual({ instanceId: "opencode" });
+    expect(directAnswer.authFiles).toEqual(authFiles);
+    expect(directAnswer.env.OPENCODE_DISABLE_FREE_MODELS).toBeUndefined();
+    expect(directAnswer.env.OPENCODE_DISABLE_MODELS_FETCH).toBeUndefined();
+    expect(directAnswer.droppedEnv).toEqual([
+      "T3FLARE_MODEL_HANDLE",
+      "T3FLARE_OPENCODE_CONSOLE_HANDLE",
+      "OPENCODE_CONFIG_CONTENT",
+      "OPENCODE_API_KEY",
+    ]);
+    const directFile = fileOf(directAnswer, "/opencode.json");
+    expect(directFile.text.trim()).not.toContain("\n");
+    const directConfig = directFile.json;
+    expect(directConfig.providers).toBeUndefined();
+    expect(directConfig.plugins).toBeUndefined();
+    expect(directConfig.policies).toBeUndefined();
+
+    // Without either OpenCode sign-in or Model endpoints, refusal names both options.
+    const unconfigured = profileLaunch(
+      { cli: "opencode", args: ["acp"], key: "proc-oc-none", cwd: "/w/demo", env: {}, allowProbe: false },
+      { readStateFile: () => undefined, piExtensionSource: "" },
+    );
+    expect(unconfigured).toHaveProperty("refused");
+    if ("refused" in unconfigured) {
+      expect(unconfigured.refused).toContain("OpenCode");
+      expect(unconfigured.refused).toContain("Model endpoint");
+    }
+
+    const relayAnswer = profileLaunch(
+      { cli: "opencode", args: ["acp"], key: "proc-oc-relay", cwd: "/w/demo", env: {}, allowProbe: false },
+      { ...dual, model: "comm/claude-sonnet-5-5" },
+    );
+    if ("refused" in relayAnswer) throw new Error(relayAnswer.refused);
+    expect(relayAnswer.modelRelay).toEqual(["comm", "oai"]);
+    expect(relayAnswer.opencodeConsole).toBeUndefined();
+    expect(relayAnswer.authFiles).toBeUndefined();
+    expect(relayAnswer.env.OPENCODE_DISABLE_FREE_MODELS).toBe("1");
+    expect(relayAnswer.env.OPENCODE_DISABLE_MODELS_FETCH).toBe("1");
   });
 });
 

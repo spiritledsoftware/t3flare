@@ -1,14 +1,32 @@
-// OpenCode's Model endpoints (SPI-1169): the endpoints whose API OpenCode speaks (Anthropic Messages, OpenAI Responses,
-// OpenAI-compatible Completions) and that list a model. OpenCode runs on them through the model relay (without one it is
-// refused at its spawn, SPI-1176): one OpenCode provider per endpoint, each at the relay's per-endpoint URL (OpenCode
-// takes a base URL per provider, so no model-routed URL is needed), and a model switch between two endpoints stays in
-// the thread's process. Its small model is the text-generation model when that is one of these endpoints' models. Pure.
+// OpenCode's Model endpoints (SPI-1169) and native OpenCode Console & Go sign-in models (ADR-0051):
+// - On Model endpoints: the endpoints whose API OpenCode speaks (Anthropic Messages, OpenAI Responses, OpenAI-compatible
+//   Completions) and that list a model, reached through the model relay (one OpenCode provider per endpoint).
+// - On OpenCode Console OAuth sign-in: enabled `opencode/*` and `opencode-go/*` models (probed via Auth runner and
+//   cached secret-free in DO KV), running directly to OpenCode with the per-process Console refresh bridge.
+// Both coexist: when signed in, direct OpenCode / OpenCode Go models appear first and any Model endpoints remain
+// selectable after them. Pure.
 import type { ServerProviderModel } from "@t3tools/contracts/server";
-import { type ModelEndpoint, type ModelEndpoints, selectionSlug } from "@t3flare/models/endpoints";
+import {
+  isRetiredSlug,
+  type ModelEndpoint,
+  type ModelEndpoints,
+  parseEndpointSlug,
+  selectionSlug,
+} from "@t3flare/models/endpoints";
 import { relayedEndpoints } from "@t3flare/models/relay";
 
-import { opencodeEndpointModel, type OpenCodeRelay, opencodeServes } from "../../agents/acpProfiles.ts";
+import {
+  isOpenCodeRelayEndpointSlug,
+  opencodeEndpointModel,
+  type OpenCodeRelay,
+  opencodeServes,
+} from "../../agents/acpProfiles.ts";
 import { relayPickerModels, relayTextModel } from "./relayModels.ts";
+
+export interface OpenCodeModelOptions {
+  readonly directSignedIn?: boolean;
+  readonly catalog?: ReadonlyArray<ServerProviderModel>;
+}
 
 /** The endpoints OpenCode reaches through the model relay: relayed, an API it has a provider package for, and a model. */
 export const opencodeEndpoints = (endpoints: ModelEndpoints | undefined): ReadonlyArray<ModelEndpoint> =>
@@ -25,17 +43,60 @@ export const opencodeRelayOf = (
   return { endpoints: own, model: picker[0]?.slug, smallModel: relayTextModel(own, textModel) };
 };
 
-/** OpenCode's model list: those endpoints' models by slug, grouped by endpoint, the first the default; empty without one. */
-export const opencodeModelsOf = (endpoints: ModelEndpoints | undefined): ReadonlyArray<ServerProviderModel> =>
-  relayPickerModels(opencodeEndpoints(endpoints));
+/** Whether `slug` targets one of the configured OpenCode Model relay endpoints (as opposed to direct Console/Go). */
+export const isOpenCodeRelayModel = (slug: string, endpoints: ModelEndpoints | undefined): boolean =>
+  isOpenCodeRelayEndpointSlug(slug, opencodeEndpoints(endpoints));
+
+/** Whether `slug` is a native OpenCode Console (`opencode/*`) or OpenCode Go (`opencode-go/*`) model id. */
+export const isOpenCodeDirectModel = (slug: string): boolean =>
+  slug.startsWith("opencode/") || slug.startsWith("opencode-go/");
 
 /**
- * The model as OpenCode names it: an endpoint's slug as its provider's model (`t3flare-endpoint-<id>/<model>`). An old
- * model (`isRetiredSlug`) is the default model, the list's first (`selectionSlug`). A slug
- * of an endpoint OpenCode does not reach is its provider's model all the same, which the session does not offer: t3's
- * adapter refuses it before any request.
+ * OpenCode's model list:
+ * - when signed in directly with a cached catalog: direct `opencode/*` and `opencode-go/*` models first (preserving
+ *   `isDefault`), followed by any Model endpoints' models (with `isDefault` removed so only one model is default);
+ * - otherwise: the Model endpoints' models by slug (empty without one: needs setup).
  */
-export const opencodeModelId = (slug: string, endpoints: ModelEndpoints | undefined): string => {
+export const opencodeModelsOf = (
+  endpoints: ModelEndpoints | undefined,
+  options: OpenCodeModelOptions = {},
+): ReadonlyArray<ServerProviderModel> => {
+  const relay = relayPickerModels(opencodeEndpoints(endpoints));
+  if (options.directSignedIn !== true) return relay;
+  const catalog = options.catalog ?? [];
+  if (catalog.length === 0) return relay;
+  const hasDefault = catalog.some((model) => model.isDefault === true);
+  const direct = hasDefault
+    ? catalog
+    : catalog.map((model, index) => (index === 0 ? { ...model, isDefault: true } : model));
+  return [...direct, ...relay.map(({ isDefault: _drop, ...model }) => model)];
+};
+
+/**
+ * The model as OpenCode names it:
+ * - a Model relay endpoint slug maps to `t3flare-endpoint-<id>/<model>`;
+ * - when signed in directly: native `opencode/*` and `opencode-go/*` slugs pass through unchanged, and `"default"` or
+ *   retired slugs (`isRetiredSlug`) resolve to the cached direct catalog's default (or `"default"` when the catalog has
+ *   not loaded yet, so `opencode acp` uses its Console default instead of requesting an unconfigured relay provider);
+ * - without direct sign-in: retired slugs fall back to the first relay model; unknown endpoint slugs map to their
+ *   `t3flare-endpoint-<id>/<model>` id so t3's adapter refuses them before any request.
+ */
+export const opencodeModelId = (
+  slug: string,
+  endpoints: ModelEndpoints | undefined,
+  options: OpenCodeModelOptions = {},
+): string => {
+  if (isOpenCodeRelayModel(slug, endpoints)) {
+    return opencodeEndpointModel(slug) ?? slug;
+  }
+  if (options.directSignedIn === true) {
+    if (isOpenCodeDirectModel(slug)) return slug;
+    if (slug === "default" || isRetiredSlug(slug)) {
+      const catalog = options.catalog ?? [];
+      return catalog.find((model) => model.isDefault)?.slug ?? catalog[0]?.slug ?? "default";
+    }
+    return parseEndpointSlug(slug) !== undefined ? (opencodeEndpointModel(slug) ?? slug) : slug;
+  }
   const chosen = selectionSlug(slug, relayPickerModels(opencodeEndpoints(endpoints))[0]?.slug);
   return opencodeEndpointModel(chosen) ?? chosen;
 };

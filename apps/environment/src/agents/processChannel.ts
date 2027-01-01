@@ -333,6 +333,8 @@ export interface ChannelStart {
   readonly thread?: string;
   /** The Model endpoints the process reaches through the model relay, by id (SPI-1167): with any, it gets a model handle. */
   readonly modelRelay?: ReadonlyArray<string>;
+  /** OpenCode Console direct refresh bridge (ADR-0051; mutually exclusive with `modelRelay`). */
+  readonly opencodeConsole?: ProcessStartInput["opencodeConsole"];
   /** Opaque CLI sign-in auth files materialized at 0600 inside the process's ephemeral home (ADR-0051, SPI-1461). */
   readonly authFiles?: ProcessStartInput["authFiles"];
   /** Made by the caller when it needs the key before the start (the profile's per-process home). */
@@ -413,6 +415,7 @@ export class ProcessChannel {
         ...(input.keep === undefined ? {} : { keep: input.keep }),
         ...(input.thread === undefined ? {} : { thread: input.thread }),
         ...(input.modelRelay === undefined ? {} : { modelRelay: input.modelRelay }),
+        ...(input.opencodeConsole === undefined ? {} : { opencodeConsole: input.opencodeConsole }),
         ...(input.authFiles === undefined ? {} : { authFiles: input.authFiles }),
       });
     } catch (error) {

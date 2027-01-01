@@ -174,27 +174,31 @@ export const declaredLength = (headers: Headers): number | undefined => {
 export const readCapped = async (
   body: ReadableStream<Uint8Array> | null,
   declared: number | undefined,
+  maxBytes: number = MAX_ROUTED_BODY_BYTES,
 ): Promise<{ readonly bytes: Uint8Array } | { readonly tooLarge: true }> => {
+  if (declared !== undefined && declared > maxBytes) return { tooLarge: true };
   if (body === null) return { bytes: new Uint8Array(0) };
-  let buffer = new Uint8Array(Math.min(declared ?? 64 * 1024, MAX_ROUTED_BODY_BYTES));
+  let buffer = new Uint8Array(Math.min(declared ?? Math.min(64 * 1024, maxBytes), maxBytes));
   let size = 0;
   const reader = body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (size + value.byteLength > MAX_ROUTED_BODY_BYTES) {
-      void reader.cancel().catch(() => undefined);
-      return { tooLarge: true };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.byteLength > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        return { tooLarge: true };
+      }
+      if (size + value.byteLength > buffer.length) {
+        const grown = new Uint8Array(Math.min(maxBytes, Math.max(buffer.length * 2, size + value.byteLength)));
+        grown.set(buffer.subarray(0, size));
+        buffer = grown;
+      }
+      buffer.set(value, size);
+      size += value.byteLength;
     }
-    if (size + value.byteLength > buffer.length) {
-      const grown = new Uint8Array(
-        Math.min(MAX_ROUTED_BODY_BYTES, Math.max(buffer.length * 2, size + value.byteLength)),
-      );
-      grown.set(buffer.subarray(0, size));
-      buffer = grown;
-    }
-    buffer.set(value, size);
-    size += value.byteLength;
+  } finally {
+    reader.releaseLock();
   }
   return { bytes: buffer.subarray(0, size) };
 };

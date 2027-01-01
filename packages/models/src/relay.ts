@@ -27,6 +27,16 @@ export const MODEL_RELAY_PREFIX = "/t3flare/model/";
 /** The variable a CLI process reads its model handle from (Codex's provider `env_key`). */
 export const MODEL_HANDLE_ENV = "T3FLARE_MODEL_HANDLE";
 
+/**
+ * OpenCode Console refresh & API bridge in `WorkspaceProxy` (ADR-0051): unmodified `opencode` points its Console
+ * `server` metadata here so single-use rotating refresh tokens stay exclusively in the Environment DO broker.
+ */
+export const OPENCODE_CONSOLE_PREFIX = "/t3flare/opencode-console";
+export const OPENCODE_CONSOLE_URL = `http://computer.internal${OPENCODE_CONSOLE_PREFIX}`;
+export const OPENCODE_CONSOLE_ORIGIN = "https://opencode.ai/console";
+/** Per-process handle env var minted by `WorkspaceDO` for OpenCode direct launches (mutually exclusive with `MODEL_HANDLE_ENV`). */
+export const OPENCODE_CONSOLE_HANDLE_ENV = "T3FLARE_OPENCODE_CONSOLE_HANDLE";
+
 /** An endpoint's base URL as a CLI in the Container reaches it through the relay. */
 export const modelRelayUrl = (endpointId: string): string =>
   `http://computer.internal${MODEL_RELAY_PREFIX}${endpointId}`;
