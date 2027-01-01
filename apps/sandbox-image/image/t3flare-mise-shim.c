@@ -1,19 +1,19 @@
 /*
- * t3flare-mise-shim: recursion guard around mise and its system shims.
+ * t3flare-mise-shim: recursion guard around mise and its shims.
  *
- * The Workspace image installs git only via mise (`conda:git`) and places mise's shims ahead of system bin dirs on
- * PATH. Upstream `mise` spawns `git` internally (e.g. `git ls-remote`, `mise dot`) without stripping shims from PATH,
- * which re-enters `/usr/local/share/mise/shims/git` -> `mise` -> `git` in an exponential OOM fork bomb.
+ * The Workspace image installs git only via mise (`conda:git`) and places `/opt/t3flare/mise/bin` ahead of mise's
+ * shims and `/usr/local/bin` on PATH. Upstream `mise` spawns `git` internally (e.g. `git ls-remote`, `mise dot`)
+ * without stripping shims from PATH, which re-enters `/usr/local/share/mise/shims/git` -> `mise` -> `git` in an
+ * exponential OOM fork bomb.
  *
- * Normal invocations pass straight through to the real mise binary (`argv[0]` untouched, preserving owner-pinned tools
- * and hostile-config checks). When invoked as a non-`mise` shim with a `mise` ancestor in `/proc`, this guard bypasses
- * `mise`, strips mise shim directories from PATH, and execs the real tool binary directly from sanitized PATH or
- * `<system_installs>/<pkg>/<ver>/bin/<tool>`.
+ * This guard is installed at `/opt/t3flare/mise/bin/mise` while the real `mise` binary lives at `/usr/local/bin/mise`.
+ * Normal invocations pass straight through to `/usr/local/bin/mise` (`argv[0]` untouched, preserving owner-pinned
+ * tools and hostile-config checks), with `__MISE_BIN=/opt/t3flare/mise/bin/mise` set on direct `mise` invocations so
+ * shims created by `mise reshim` keep targeting this guard even if an Owner's Image setup replaces `/usr/local/bin/mise`.
  *
- * Env overrides for tests:
- *   T3FLARE_MISE_REAL             Real mise binary to exec (overrides auto-detection of upgraded `/usr/local/bin/mise`).
- *   T3FLARE_MISE_BIN              Path checked for an Owner-upgraded mise binary (default: /usr/local/bin/mise).
- *   T3FLARE_MISE_SYSTEM_INSTALLS  Base directory for system mise installs (default: /usr/local/share/mise/installs).
+ * When invoked as a non-`mise` shim with a `mise` ancestor in `/proc`, this guard bypasses `mise`, strips mise shim
+ * directories and `/opt/t3flare/mise/bin` from PATH, ignores relative and workspace PATH entries, and execs the real
+ * tool binary from sanitized PATH or `/usr/local/share/mise/installs/<pkg>/<ver>/bin/<tool>`.
  */
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -21,7 +21,6 @@
 
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -31,15 +30,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define DEFAULT_MISE_REAL "/usr/local/libexec/t3flare/mise"
-#define DEFAULT_MISE_BIN "/usr/local/bin/mise"
-#define DEFAULT_SYSTEM_INSTALLS "/usr/local/share/mise/installs"
+#define GUARD_MISE_BIN "/opt/t3flare/mise/bin/mise"
+#define GUARD_MISE_DIR "/opt/t3flare/mise/bin"
+#define REAL_MISE_BIN "/usr/local/bin/mise"
+#define SYSTEM_INSTALLS_DIR "/usr/local/share/mise/installs"
+/* Guards `/proc/<pid>/status` parent traversal against unbounded loops on deeply nested or malformed process trees. */
 #define MAX_ANCESTOR_HOPS 64
-
-static const char *env_or(const char *name, const char *fallback) {
-  const char *val = getenv(name);
-  return (val != NULL && val[0] != '\0') ? val : fallback;
-}
 
 static const char *base_name(const char *path) {
   if (path == NULL) return "";
@@ -49,68 +45,6 @@ static const char *base_name(const char *path) {
 
 static bool same_file(const struct stat *a, const struct stat *b) {
   return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
-}
-
-/*
- * Returns true if `path` is the same binary as `/proc/self/exe` (same inode, or identical copy of this guard).
- * Comparing contents when sizes match ensures a copied `/usr/local/bin/mise` is recognized as our guard while an
- * Owner-upgraded `mise` binary (even overwritten in place) is recognized as a different binary.
- */
-static bool is_same_binary(const char *path, const struct stat *self_st, bool has_self_st) {
-  if (!has_self_st || path == NULL || path[0] == '\0') return false;
-  struct stat st;
-  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-  if (same_file(&st, self_st)) return true;
-  if (st.st_size != self_st->st_size) return false;
-
-  int fd1 = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-  if (fd1 < 0) return false;
-  int fd2 = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd2 < 0) {
-    close(fd1);
-    return false;
-  }
-
-  unsigned char buf1[4096];
-  unsigned char buf2[4096];
-  bool equal = true;
-  for (;;) {
-    ssize_t n1;
-    do {
-      n1 = read(fd1, buf1, sizeof(buf1));
-    } while (n1 < 0 && errno == EINTR);
-    if (n1 < 0) {
-      equal = false;
-      break;
-    }
-    if (n1 == 0) {
-      ssize_t n2;
-      do {
-        n2 = read(fd2, buf2, 1);
-      } while (n2 < 0 && errno == EINTR);
-      if (n2 != 0) equal = false;
-      break;
-    }
-    size_t want = (size_t)n1;
-    size_t got = 0;
-    while (got < want) {
-      ssize_t n2 = read(fd2, buf2 + got, want - got);
-      if (n2 < 0 && errno == EINTR) continue;
-      if (n2 <= 0) {
-        equal = false;
-        break;
-      }
-      got += (size_t)n2;
-    }
-    if (!equal || memcmp(buf1, buf2, want) != 0) {
-      equal = false;
-      break;
-    }
-  }
-
-  close(fd2);
-  close(fd1);
-  return equal;
 }
 
 static void strip_deleted_suffix(char *path) {
@@ -142,44 +76,39 @@ static pid_t read_ppid(pid_t pid) {
 }
 
 struct mise_ctx {
-  const char *real_mise;
   struct stat real_st;
   bool has_real_st;
-  struct stat default_real_st;
-  bool has_default_real_st;
-  const char *mise_bin;
-  struct stat bin_st;
-  bool bin_is_upgraded;
+  struct stat guard_st;
+  bool has_guard_st;
   struct stat self_st;
   bool has_self_st;
 };
+
+static bool is_guard_stat(const struct stat *st, const struct mise_ctx *ctx) {
+  if (ctx->has_self_st && same_file(st, &ctx->self_st)) return true;
+  if (ctx->has_guard_st && same_file(st, &ctx->guard_st)) return true;
+  return false;
+}
 
 static bool is_mise_process(pid_t pid, const struct mise_ctx *ctx) {
   char link_path[64];
   snprintf(link_path, sizeof(link_path), "/proc/%ld/exe", (long)pid);
 
   struct stat anc_st;
-  bool has_anc_st = (stat(link_path, &anc_st) == 0);
-  if (has_anc_st) {
-    if (ctx->has_self_st && same_file(&anc_st, &ctx->self_st)) return false;
+  if (stat(link_path, &anc_st) == 0) {
+    if (is_guard_stat(&anc_st, ctx)) return false;
     if (ctx->has_real_st && same_file(&anc_st, &ctx->real_st)) return true;
-    if (ctx->has_default_real_st && same_file(&anc_st, &ctx->default_real_st)) return true;
-    if (ctx->bin_is_upgraded && same_file(&anc_st, &ctx->bin_st)) return true;
   }
 
   char exe_buf[PATH_MAX];
   ssize_t n = readlink(link_path, exe_buf, sizeof(exe_buf) - 1);
-  if (n <= 0) return false;
+  if (n <= 0 || (size_t)n >= sizeof(exe_buf) - 1) return false;
   exe_buf[n] = '\0';
   strip_deleted_suffix(exe_buf);
 
-  if (strcmp(exe_buf, ctx->real_mise) == 0) return true;
-  if (strcmp(exe_buf, DEFAULT_MISE_REAL) == 0) return true;
-  if (ctx->bin_is_upgraded && strcmp(exe_buf, ctx->mise_bin) == 0) return true;
-  if (strcmp(base_name(exe_buf), "mise") == 0) {
-    if (is_same_binary(exe_buf, &ctx->self_st, ctx->has_self_st)) return false;
-    return true;
-  }
+  if (strcmp(exe_buf, GUARD_MISE_BIN) == 0) return false;
+  if (strcmp(exe_buf, REAL_MISE_BIN) == 0) return true;
+  if (strcmp(base_name(exe_buf), "mise") == 0) return true;
   return false;
 }
 
@@ -205,9 +134,16 @@ static bool path_eq(const char *dir, size_t len, const char *target) {
   return len == tlen && memcmp(dir, target, len) == 0;
 }
 
-static bool is_shim_dir(const char *dir, size_t len, const char *mise_shims_dir, const char *mise_data_shims) {
+static bool path_is_or_under(const char *dir, size_t len, const char *prefix) {
+  size_t plen = strlen(prefix);
+  if (len < plen || memcmp(dir, prefix, plen) != 0) return false;
+  return len == plen || dir[plen] == '/';
+}
+
+static bool is_excluded_path_dir(const char *dir, size_t len, const char *mise_shims_dir, const char *mise_data_shims) {
   len = trim_trailing_slashes(dir, len);
   if (len == 0) return true;
+  if (path_eq(dir, len, GUARD_MISE_DIR)) return true;
   if (path_eq(dir, len, "/root/.local/share/mise/shims")) return true;
   if (path_eq(dir, len, "/usr/local/share/mise/shims")) return true;
   if (path_eq(dir, len, mise_shims_dir)) return true;
@@ -217,6 +153,16 @@ static bool is_shim_dir(const char *dir, size_t len, const char *mise_shims_dir,
   if (len >= slen && memcmp(dir + len - slen, suffix, slen) == 0) return true;
   if (len == 10 && memcmp(dir, "mise/shims", 10) == 0) return true;
   return false;
+}
+
+/* Rejects relative entries, workspace-controlled directories, and the guard dir when searching PATH for a fallback. */
+static bool is_trusted_fallback_dir(const char *dir, size_t len) {
+  len = trim_trailing_slashes(dir, len);
+  if (len == 0 || dir[0] != '/') return false;
+  if (path_eq(dir, len, GUARD_MISE_DIR)) return false;
+  if (path_is_or_under(dir, len, "/workspace")) return false;
+  if (path_is_or_under(dir, len, "/w")) return false;
+  return true;
 }
 
 static char *build_sanitized_path(const char *orig_path) {
@@ -246,7 +192,7 @@ static char *build_sanitized_path(const char *orig_path) {
   for (;;) {
     const char *colon = strchr(p, ':');
     size_t seg_len = colon != NULL ? (size_t)(colon - p) : strlen(p);
-    if (seg_len > 0 && !is_shim_dir(p, seg_len, mise_shims_dir, mise_data_shims)) {
+    if (seg_len > 0 && !is_excluded_path_dir(p, seg_len, mise_shims_dir, mise_data_shims)) {
       if (out_len > 0) out[out_len++] = ':';
       memcpy(out + out_len, p, seg_len);
       out_len += seg_len;
@@ -260,15 +206,12 @@ static char *build_sanitized_path(const char *orig_path) {
 }
 
 static bool is_valid_fallback(const char *candidate, const struct mise_ctx *ctx) {
+  if (strcmp(candidate, GUARD_MISE_BIN) == 0 || strcmp(candidate, REAL_MISE_BIN) == 0) return false;
   struct stat st;
   if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode)) return false;
   if (access(candidate, X_OK) != 0) return false;
-  if (ctx->has_self_st && (same_file(&st, &ctx->self_st) || is_same_binary(candidate, &ctx->self_st, ctx->has_self_st))) {
-    return false;
-  }
+  if (is_guard_stat(&st, ctx)) return false;
   if (ctx->has_real_st && same_file(&st, &ctx->real_st)) return false;
-  if (ctx->has_default_real_st && same_file(&st, &ctx->default_real_st)) return false;
-  if (ctx->bin_is_upgraded && same_file(&st, &ctx->bin_st)) return false;
   return true;
 }
 
@@ -280,7 +223,7 @@ static bool find_on_path(const char *sanitized_path, const char *tool, char *out
     const char *colon = strchr(p, ':');
     size_t dlen = colon != NULL ? (size_t)(colon - p) : strlen(p);
     size_t trimmed = trim_trailing_slashes(p, dlen);
-    if (trimmed > 0) {
+    if (is_trusted_fallback_dir(p, trimmed)) {
       int n;
       if (trimmed == 1 && p[0] == '/') {
         n = snprintf(out, out_sz, "/%s", tool);
@@ -346,37 +289,30 @@ int main(int argc, char **argv) {
   struct mise_ctx ctx;
   memset(&ctx, 0, sizeof(ctx));
 
-  ctx.mise_bin = env_or("T3FLARE_MISE_BIN", DEFAULT_MISE_BIN);
   ctx.has_self_st = (stat("/proc/self/exe", &ctx.self_st) == 0);
-  if (stat(ctx.mise_bin, &ctx.bin_st) == 0 && S_ISREG(ctx.bin_st.st_mode) && access(ctx.mise_bin, X_OK) == 0 &&
-      !is_same_binary(ctx.mise_bin, &ctx.self_st, ctx.has_self_st)) {
-    ctx.bin_is_upgraded = true;
-  }
+  ctx.has_guard_st = (stat(GUARD_MISE_BIN, &ctx.guard_st) == 0);
+  ctx.has_real_st = (stat(REAL_MISE_BIN, &ctx.real_st) == 0);
 
-  const char *override_real = getenv("T3FLARE_MISE_REAL");
-  if (override_real != NULL && override_real[0] != '\0') {
-    ctx.real_mise = override_real;
-  } else {
-    ctx.real_mise = ctx.bin_is_upgraded ? ctx.mise_bin : DEFAULT_MISE_REAL;
+  /* Fail closed if `/usr/local/bin/mise` ever resolves to this guard itself, preventing an exec loop. */
+  if (ctx.has_real_st && is_guard_stat(&ctx.real_st, &ctx)) {
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: %s resolves to guard itself; refusing self-exec\n", REAL_MISE_BIN);
+    _exit(127);
   }
-
-  ctx.has_real_st = (stat(ctx.real_mise, &ctx.real_st) == 0);
-  ctx.has_default_real_st = (stat(DEFAULT_MISE_REAL, &ctx.default_real_st) == 0);
 
   const char *tool = base_name(argv[0]);
   if (strcmp(tool, "mise") == 0) {
     const char *mise_bin_env = getenv("__MISE_BIN");
-    if ((mise_bin_env == NULL || mise_bin_env[0] == '\0') && access(ctx.mise_bin, X_OK) == 0) {
-      setenv("__MISE_BIN", ctx.mise_bin, 1);
+    if ((mise_bin_env == NULL || mise_bin_env[0] == '\0') && access(GUARD_MISE_BIN, X_OK) == 0) {
+      setenv("__MISE_BIN", GUARD_MISE_BIN, 1);
     }
-    execv(ctx.real_mise, argv);
-    dprintf(STDERR_FILENO, "t3flare-mise-shim: exec '%s' failed: %s\n", ctx.real_mise, strerror(errno));
+    execv(REAL_MISE_BIN, argv);
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: exec '%s' failed: %s\n", REAL_MISE_BIN, strerror(errno));
     _exit(127);
   }
 
   if (!has_mise_ancestor(&ctx)) {
-    execv(ctx.real_mise, argv);
-    dprintf(STDERR_FILENO, "t3flare-mise-shim: exec '%s' failed: %s\n", ctx.real_mise, strerror(errno));
+    execv(REAL_MISE_BIN, argv);
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: exec '%s' failed: %s\n", REAL_MISE_BIN, strerror(errno));
     _exit(127);
   }
 
@@ -387,12 +323,16 @@ int main(int argc, char **argv) {
   }
 
   char *sanitized_path = build_sanitized_path(getenv("PATH"));
-  const char *system_installs = env_or("T3FLARE_MISE_SYSTEM_INSTALLS", DEFAULT_SYSTEM_INSTALLS);
+  if (sanitized_path == NULL) {
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: failed to sanitize PATH\n");
+    _exit(127);
+  }
+
   char resolved[PATH_MAX];
   bool found = false;
-  if (sanitized_path != NULL && find_on_path(sanitized_path, tool, resolved, sizeof(resolved), &ctx)) {
+  if (find_on_path(sanitized_path, tool, resolved, sizeof(resolved), &ctx)) {
     found = true;
-  } else if (find_in_system_installs(system_installs, tool, resolved, sizeof(resolved), &ctx)) {
+  } else if (find_in_system_installs(SYSTEM_INSTALLS_DIR, tool, resolved, sizeof(resolved), &ctx)) {
     found = true;
   }
 
@@ -405,7 +345,7 @@ int main(int argc, char **argv) {
   const char *last_slash = strrchr(resolved, '/');
   size_t dir_len = (last_slash == NULL) ? 0 : (last_slash == resolved ? 1 : (size_t)(last_slash - resolved));
   if (dir_len > 0) {
-    size_t san_len = sanitized_path != NULL ? strlen(sanitized_path) : 0;
+    size_t san_len = strlen(sanitized_path);
     char *new_path = malloc(dir_len + (san_len > 0 ? 1 + san_len : 0) + 1);
     if (new_path != NULL) {
       memcpy(new_path, resolved, dir_len);
@@ -415,11 +355,22 @@ int main(int argc, char **argv) {
       } else {
         new_path[dir_len] = '\0';
       }
-      setenv("PATH", new_path, 1);
+      if (setenv("PATH", new_path, 1) != 0) {
+        free(new_path);
+        free(sanitized_path);
+        dprintf(STDERR_FILENO, "t3flare-mise-shim: failed to set PATH\n");
+        _exit(127);
+      }
       free(new_path);
+    } else if (setenv("PATH", sanitized_path, 1) != 0) {
+      free(sanitized_path);
+      dprintf(STDERR_FILENO, "t3flare-mise-shim: failed to set PATH\n");
+      _exit(127);
     }
-  } else if (sanitized_path != NULL) {
-    setenv("PATH", sanitized_path, 1);
+  } else if (setenv("PATH", sanitized_path, 1) != 0) {
+    free(sanitized_path);
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: failed to set PATH\n");
+    _exit(127);
   }
   free(sanitized_path);
 

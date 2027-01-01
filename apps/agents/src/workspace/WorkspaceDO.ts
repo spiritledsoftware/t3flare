@@ -426,6 +426,11 @@ const SANDBOX_PROBE_TIMEOUT_MS = 15_000;
  * terminal and CLI spawns cannot wedge permanently; normal runs finish in ~1.5 ms.
  */
 const SKILLS_LOCK_TIMEOUT_MS = 30_000;
+/**
+ * Guards `ProcessHost.materializeAuth` and `cleanupHome` against a stalled exec or stdin pipe under Container memory
+ * pressure so CLI startup and teardown cannot wedge indefinitely; normal runs finish in milliseconds.
+ */
+const CLI_HOME_OP_TIMEOUT_MS = 30_000;
 
 /** The last checkpoint captured: its commit, the files' revision then, and HEAD then (the alias above the guard). */
 const LAST_CAPTURE_KEY = "t3flare:last-capture";
@@ -962,22 +967,61 @@ export class WorkspaceDO extends ContainerHost {
       materializeAuth: async (key, files) => {
         const container = this.ctx.container;
         if (container === undefined || !container.running) throw new Error("the Container is not running");
-        const proc = await container.exec([...materializeAuthArgv()], {
-          stdin: "pipe",
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const writer = proc.stdin?.getWriter();
-        await writer?.write(new TextEncoder().encode(JSON.stringify({ root: `${CLI_HOMES}/.auth-${key}`, files })));
-        await writer?.close();
-        const code = await proc.exitCode;
-        if (code !== 0) throw new Error(`auth file materialization exited ${code}`);
+        const payload = new TextEncoder().encode(JSON.stringify({ root: `${CLI_HOMES}/.auth-${key}`, files }));
+        const outcome = await runBoundedExit(async () => {
+          const proc = await container.exec([...materializeAuthArgv()], {
+            stdin: "pipe",
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const writeStdin = (async () => {
+            const writer = proc.stdin?.getWriter();
+            if (writer === undefined) return;
+            try {
+              await writer.write(payload);
+              await writer.close();
+            } catch {
+              // Process exited early or was killed on timeout before consuming stdin.
+            } finally {
+              writer.releaseLock();
+            }
+          })();
+          return {
+            exitCode: Promise.all([writeStdin, proc.exitCode]).then(([, code]) => code),
+            kill: (signal) => proc.kill(signal),
+          };
+        }, CLI_HOME_OP_TIMEOUT_MS);
+        if (outcome.ended === "timedOut") {
+          console.warn(
+            JSON.stringify({
+              t3flare: "cli-auth-materialize",
+              workspace: this.#workspaceId() ?? null,
+              timedOut: true,
+              timeoutMs: CLI_HOME_OP_TIMEOUT_MS,
+            }),
+          );
+          throw new Error(`auth file materialization timed out after ${CLI_HOME_OP_TIMEOUT_MS} ms`);
+        }
+        if (outcome.ended === "failed") throw outcome.error;
+        if (outcome.exitCode !== 0) throw new Error(`auth file materialization exited ${String(outcome.exitCode)}`);
       },
       cleanupHome: async (key) => {
         const container = this.ctx.container;
         if (container === undefined || !container.running) return;
-        const proc = await container.exec([...cleanupHomeArgv(key)], { stdout: "ignore", stderr: "ignore" });
-        await proc.exitCode.catch(() => undefined);
+        const outcome = await runBoundedExit(
+          () => container.exec([...cleanupHomeArgv(key)], { stdout: "ignore", stderr: "ignore" }),
+          CLI_HOME_OP_TIMEOUT_MS,
+        );
+        if (outcome.ended === "timedOut") {
+          console.warn(
+            JSON.stringify({
+              t3flare: "cli-home-cleanup",
+              workspace: this.#workspaceId() ?? null,
+              timedOut: true,
+              timeoutMs: CLI_HOME_OP_TIMEOUT_MS,
+            }),
+          );
+        }
       },
     });
   }
@@ -1181,6 +1225,7 @@ export class WorkspaceDO extends ContainerHost {
             workspace: this.#workspaceId() ?? null,
             works: false,
             timedOut: true,
+            timeoutMs: SANDBOX_PROBE_TIMEOUT_MS,
           }),
         );
         return false;
@@ -1248,11 +1293,11 @@ export class WorkspaceDO extends ContainerHost {
         JSON.stringify({
           t3flare: "skills-lock",
           workspace: this.#workspaceId() ?? null,
-          runtime: key ?? "unknown",
           timedOut: true,
+          timeoutMs: SKILLS_LOCK_TIMEOUT_MS,
         }),
       );
-      return;
+      throw new Error(`the Container's skills lock timed out after ${SKILLS_LOCK_TIMEOUT_MS} ms`);
     }
     if (outcome.ended === "failed") {
       if (outcome.phase === "start") throw outcome.error;

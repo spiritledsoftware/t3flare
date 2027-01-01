@@ -69,10 +69,10 @@ describe.skipIf(!docker)("the Container setup's wrapper script", { timeout: 120_
   }, 320_000);
 
   withImage(
-    "runs once per disk in / with HOME=/root, caps output window, enforces TERM/KILL timeouts, reaps timed-out process groups while keeping clean background children, and joins a live script after a killed wrapper",
+    "runs once per disk in / with HOME=/root, caps output window, enforces TERM/KILL timeouts, reaps process groups on any non-zero exit while keeping clean background children, and joins a live script after a killed wrapper",
     () => {
       const {
-        cases: [ok, again, long, term, kill, cleanBg],
+        cases: [ok, again, long, term, kill, innerTimeout, cleanBg],
         field,
         parseField,
       } = run(
@@ -88,10 +88,15 @@ describe.skipIf(!docker)("the Container setup's wrapper script", { timeout: 120_
             text: "trap '' TERM\nbash -c 'trap \"\" TERM; sleep 60' &\necho $! > /t/kill-orphan.pid\necho stubborn\nsleep 30\n",
             seconds: 1,
           },
+          {
+            text: "bash -c 'trap \"\" TERM; sleep 60' &\necho $! > /t/fail-orphan.pid\ntimeout 1 sleep 10\n",
+            seconds: 60,
+          },
           { text: "sleep 60 </dev/null >/dev/null 2>&1 &\necho $! > /t/clean-bg.pid\necho bg-started\n", seconds: 60 },
         ],
         `echo "TERM_ORPHAN $(kill -0 "$(cat /t/term-orphan.pid)" 2>/dev/null && echo alive || echo dead)"
 echo "KILL_ORPHAN $(kill -0 "$(cat /t/kill-orphan.pid)" 2>/dev/null && echo alive || echo dead)"
+echo "FAIL_ORPHAN $(kill -0 "$(cat /t/fail-orphan.pid)" 2>/dev/null && echo alive || echo dead)"
 echo "CLEAN_BG $(kill -0 "$(cat /t/clean-bg.pid)" 2>/dev/null && echo alive || echo dead)"
 kill -9 "$(cat /t/clean-bg.pid)" 2>/dev/null || true
 printf 'echo run >> /root/runs\ntouch /t/ready\ni=0; until [ -f /t/killed ] || [ "$i" -ge 100 ]; do sleep 0.05; i=$((i + 1)); done\nsleep 0.3\necho finished\nexit 4\n' > /t/in
@@ -111,9 +116,11 @@ echo "RUNS $(wc -l < /root/runs)"`,
       expect(long?.output.endsWith("aaaaEND\n")).toBe(true);
       expect(term).toMatchObject({ answer: { exitCode: 124, timedOut: true }, output: "started\n" });
       expect(kill).toMatchObject({ answer: { exitCode: 137, timedOut: true } });
+      expect(innerTimeout).toMatchObject({ answer: { exitCode: 124, timedOut: false } });
       expect(cleanBg).toMatchObject({ answer: { exitCode: 0, timedOut: false }, output: "bg-started\n" });
       expect(field("TERM_ORPHAN")).toBe("dead");
       expect(field("KILL_ORPHAN")).toBe("dead");
+      expect(field("FAIL_ORPHAN")).toBe("dead");
       expect(field("CLEAN_BG")).toBe("alive");
       expect(field("RUNS")).toBe("1");
       expect(parseField("RETRY")).toMatchObject({

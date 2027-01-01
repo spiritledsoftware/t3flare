@@ -43,7 +43,7 @@ guard=$!
 trap 'kill "$guard" 2>/dev/null; exit 0' TERM INT
 trap 'kill "$guard" 2>/dev/null' EXIT
 
-stopping='^sending SIG[A-Z]+ to process ([0-9]+) uid [0-9]+ "(.*)": (badness -?[0-9]+|oom_score -?[0-9]+, oom_score_adj -?[0-9]+), VmRSS ([0-9]+) MiB'
+stopping='^sending SIG[A-Z]+ to process ([0-9]+) uid [0-9]+ "([^"]*)": (badness -?[0-9]+|oom_score -?[0-9]+, oom_score_adj -?[0-9]+), VmRSS ([0-9]+) MiB'
 # earlyoom's banner as it starts (`sending SIGTERM when mem <= 15.00% and swap <= 10.00%,`), which stops nothing.
 limits='^sending SIG[A-Z]+ when '
 declare -A noted=()
