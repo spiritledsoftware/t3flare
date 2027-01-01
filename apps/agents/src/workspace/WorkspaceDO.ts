@@ -156,7 +156,7 @@ import {
   withContainerSteps,
 } from "./containerLaunch.ts";
 import { ContainerSetup, type ContainerSetupState } from "./containerSetup.ts";
-import { type ContainerExec, ContainerSteps, sequenced } from "./containerStep.ts";
+import { type ContainerExec, ContainerSteps, runBoundedExit, sequenced } from "./containerStep.ts";
 import { GlobalMise, type GlobalMiseState } from "./globalMise.ts";
 import { StoppedExecs, StoppedExecsBackend } from "./stoppedExecs.ts";
 import {
@@ -416,6 +416,21 @@ const SCAN_SKIP = [
 ];
 /** How often terminals' heartbeats are checked while any is open. */
 const TERMINAL_EXPIRE_EVERY_MS = 15_000;
+/**
+ * Guards `#sandboxWorks()` against a stalled `bwrap` probe under Container memory pressure so CLI launches cannot
+ * wedge permanently on startup; a healthy probe finishes in well under a second.
+ */
+const SANDBOX_PROBE_TIMEOUT_MS = 15_000;
+/**
+ * Guards `#ensureSkillsLocked()` against a stalled skills read-only mount exec under Container memory pressure so
+ * terminal and CLI spawns cannot wedge permanently; normal runs finish in ~1.5 ms.
+ */
+const SKILLS_LOCK_TIMEOUT_MS = 30_000;
+/**
+ * Guards `ProcessHost.materializeAuth` and `cleanupHome` against a stalled exec or stdin pipe under Container memory
+ * pressure so CLI startup and teardown cannot wedge indefinitely; normal runs finish in milliseconds.
+ */
+const CLI_HOME_OP_TIMEOUT_MS = 30_000;
 
 /** The last checkpoint captured: its commit, the files' revision then, and HEAD then (the alias above the guard). */
 const LAST_CAPTURE_KEY = "t3flare:last-capture";
@@ -631,14 +646,26 @@ export class WorkspaceDO extends ContainerHost {
           stderr: "pipe",
           env: commandEnv(this.#variables(), COMMAND_ENV, env),
         });
-        const writer = process.stdin?.getWriter();
-        await writer?.write(new TextEncoder().encode(stdin));
-        await writer?.close();
+        // Write and close stdin inside the `output` promise flow so `kill()` can abort a stalled write immediately.
+        const writeStdin = (async () => {
+          const writer = process.stdin?.getWriter();
+          if (writer === undefined) return;
+          try {
+            if (stdin.length > 0) await writer.write(new TextEncoder().encode(stdin));
+            await writer.close();
+          } catch {
+            // Process exited early or was killed before consuming stdin (e.g. broken pipe or deadline).
+          } finally {
+            writer.releaseLock();
+          }
+        })();
         return {
-          output: Promise.all([process.output(), process.exitCode.catch(() => null)]).then(([output, exitCode]) => ({
-            stdout: new TextDecoder().decode(output.stdout),
-            exitCode,
-          })),
+          output: Promise.all([writeStdin, process.output(), process.exitCode.catch(() => null)]).then(
+            ([, output, exitCode]) => ({
+              stdout: new TextDecoder().decode(output.stdout),
+              exitCode,
+            }),
+          ),
           kill: () => process.kill(9),
         };
       };
@@ -940,22 +967,61 @@ export class WorkspaceDO extends ContainerHost {
       materializeAuth: async (key, files) => {
         const container = this.ctx.container;
         if (container === undefined || !container.running) throw new Error("the Container is not running");
-        const proc = await container.exec([...materializeAuthArgv()], {
-          stdin: "pipe",
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const writer = proc.stdin?.getWriter();
-        await writer?.write(new TextEncoder().encode(JSON.stringify({ root: `${CLI_HOMES}/.auth-${key}`, files })));
-        await writer?.close();
-        const code = await proc.exitCode;
-        if (code !== 0) throw new Error(`auth file materialization exited ${code}`);
+        const payload = new TextEncoder().encode(JSON.stringify({ root: `${CLI_HOMES}/.auth-${key}`, files }));
+        const outcome = await runBoundedExit(async () => {
+          const proc = await container.exec([...materializeAuthArgv()], {
+            stdin: "pipe",
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const writeStdin = (async () => {
+            const writer = proc.stdin?.getWriter();
+            if (writer === undefined) return;
+            try {
+              await writer.write(payload);
+              await writer.close();
+            } catch {
+              // Process exited early or was killed on timeout before consuming stdin.
+            } finally {
+              writer.releaseLock();
+            }
+          })();
+          return {
+            exitCode: Promise.all([writeStdin, proc.exitCode]).then(([, code]) => code),
+            kill: (signal) => proc.kill(signal),
+          };
+        }, CLI_HOME_OP_TIMEOUT_MS);
+        if (outcome.ended === "timedOut") {
+          console.warn(
+            JSON.stringify({
+              t3flare: "cli-auth-materialize",
+              workspace: this.#workspaceId() ?? null,
+              timedOut: true,
+              timeoutMs: CLI_HOME_OP_TIMEOUT_MS,
+            }),
+          );
+          throw new Error(`auth file materialization timed out after ${CLI_HOME_OP_TIMEOUT_MS} ms`);
+        }
+        if (outcome.ended === "failed") throw outcome.error;
+        if (outcome.exitCode !== 0) throw new Error(`auth file materialization exited ${String(outcome.exitCode)}`);
       },
       cleanupHome: async (key) => {
         const container = this.ctx.container;
         if (container === undefined || !container.running) return;
-        const proc = await container.exec([...cleanupHomeArgv(key)], { stdout: "ignore", stderr: "ignore" });
-        await proc.exitCode.catch(() => undefined);
+        const outcome = await runBoundedExit(
+          () => container.exec([...cleanupHomeArgv(key)], { stdout: "ignore", stderr: "ignore" }),
+          CLI_HOME_OP_TIMEOUT_MS,
+        );
+        if (outcome.ended === "timedOut") {
+          console.warn(
+            JSON.stringify({
+              t3flare: "cli-home-cleanup",
+              workspace: this.#workspaceId() ?? null,
+              timedOut: true,
+              timeoutMs: CLI_HOME_OP_TIMEOUT_MS,
+            }),
+          );
+        }
       },
     });
   }
@@ -1138,22 +1204,39 @@ export class WorkspaceDO extends ContainerHost {
 
   /** bubblewrap in the running Container (Codex's Linux sandbox needs user namespaces): once per Container start. */
   #sandboxWorks(): Promise<boolean> {
-    this.#sandbox ??= (async () => {
+    if (this.#sandbox !== undefined) return this.#sandbox;
+    let promise: Promise<boolean> | undefined;
+    promise = (async () => {
       const container = this.ctx.container;
       if (container === undefined || !container.running) return false;
-      try {
-        const process = await container.exec(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], {
-          stdout: "ignore",
-          stderr: "ignore",
-        });
-        const works = (await process.exitCode) === 0;
-        console.log(JSON.stringify({ t3flare: "sandbox-probe", workspace: this.#workspaceId() ?? null, works }));
-        return works;
-      } catch {
+      const outcome = await runBoundedExit(
+        () =>
+          container.exec(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], {
+            stdout: "ignore",
+            stderr: "ignore",
+          }),
+        SANDBOX_PROBE_TIMEOUT_MS,
+      );
+      if (outcome.ended === "timedOut") {
+        if (this.#sandbox === promise) this.#sandbox = undefined;
+        console.log(
+          JSON.stringify({
+            t3flare: "sandbox-probe",
+            workspace: this.#workspaceId() ?? null,
+            works: false,
+            timedOut: true,
+            timeoutMs: SANDBOX_PROBE_TIMEOUT_MS,
+          }),
+        );
         return false;
       }
+      if (outcome.ended === "failed") return false;
+      const works = outcome.exitCode === 0;
+      console.log(JSON.stringify({ t3flare: "sandbox-probe", workspace: this.#workspaceId() ?? null, works }));
+      return works;
     })();
-    return this.#sandbox;
+    this.#sandbox = promise;
+    return promise;
   }
 
   /** The running Container's runtime id (`spawnRuntime`): computer's stored one, else the last connect's. */
@@ -1201,9 +1284,26 @@ export class WorkspaceDO extends ContainerHost {
     const key = runtime ?? (await this.#currentRuntime());
     if (key !== undefined && this.#skillsLockedRuntime === key) return;
     const lockScript = containerScript(patterns ?? (await this.#containerPatterns()), ":");
-    const proc = await container.exec(["sh", "-c", lockScript], { stdout: "ignore", stderr: "ignore" });
-    const code = await proc.exitCode.catch(() => 1);
-    if (code === 0 && key !== undefined) this.#skillsLockedRuntime = key;
+    const outcome = await runBoundedExit(
+      () => container.exec(["sh", "-c", lockScript], { stdout: "ignore", stderr: "ignore" }),
+      SKILLS_LOCK_TIMEOUT_MS,
+    );
+    if (outcome.ended === "timedOut") {
+      console.warn(
+        JSON.stringify({
+          t3flare: "skills-lock",
+          workspace: this.#workspaceId() ?? null,
+          timedOut: true,
+          timeoutMs: SKILLS_LOCK_TIMEOUT_MS,
+        }),
+      );
+      throw new Error(`the Container's skills lock timed out after ${SKILLS_LOCK_TIMEOUT_MS} ms`);
+    }
+    if (outcome.ended === "failed") {
+      if (outcome.phase === "start") throw outcome.error;
+      return;
+    }
+    if (outcome.exitCode === 0 && key !== undefined) this.#skillsLockedRuntime = key;
   }
 
   /**

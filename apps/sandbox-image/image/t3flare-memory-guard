@@ -5,7 +5,8 @@
 # For each process earlyoom announces it is stopping, it leaves a note for the commands that run meanwhile: a file
 # named by the time in microseconds, which `command.bash` prints on stderr when each of those commands ends. earlyoom
 # announces a stop before it sends the signal (`sending SIGTERM to process <pid> uid <uid> "<name>": badness <n>,
-# VmRSS <n> MiB`), so the note is there before the process dies and the command it belonged to can end. earlyoom's
+# VmRSS <n> MiB`, or in earlyoom v1.9+ `oom_score <n>, oom_score_adj <n>, VmRSS <n> MiB, cmdline "..."`), so the note
+# is there before the process dies and the command it belonged to can end. earlyoom's
 # own hook (`-N`) runs only once the process has exited, which is too late: by then that command has often ended. A
 # process sent SIGTERM and then SIGKILL gets one note. Each note is written beside its name and renamed into place,
 # so a command never reads half of one. The supervisor removes the notes of an earlier start (a snapshot keeps them)
@@ -21,9 +22,10 @@ notes=${T3FLARE_MEMORY_NOTES:-/run/t3flare-memory-guard}
 memory_percent=15,8
 memory_kib=1048576,524288
 # Process names (at most 15 characters, as the kernel keeps them) earlyoom never stops: computerd, the supervisor, this
-# script, and Container Docker's socket activator (`t3flare-docker-activate`). `dockerd` and `containerd` stay killable
-# so OOMing Docker builds never stall computerd; the activator transparently re-arms the socket on the next connect.
-avoid='^(computerd|t3flare-supervi|t3flare-memory-|t3flare-docker-)$'
+# script, and Container Docker's socket activator (`t3flare-docker-activate`). `--ignore` excludes them completely
+# (unlike `--avoid`, which only subtracts 300 from oom_score). `dockerd` and `containerd` stay killable so OOMing
+# Docker builds never stall computerd; the activator transparently re-arms the socket on the next connect.
+ignore='^(computerd|t3flare-supervi|t3flare-memory-|t3flare-docker-)$'
 
 mkdir -p -- "$notes"
 
@@ -35,13 +37,13 @@ fi
 # Ahead of the commands, so the notes keep up when the CPU is busy too (as root; where it is refused, as it is).
 renice -n -20 -p $$ >/dev/null 2>&1
 
-exec 4< <(exec "$earlyoom" -m "$memory_percent" -M "$memory_kib" -r 0 -p --avoid "$avoid" 2>&1)
+exec 4< <(exec "$earlyoom" -m "$memory_percent" -M "$memory_kib" -r 0 -p --ignore "$ignore" 2>&1)
 guard=$!
 
 trap 'kill "$guard" 2>/dev/null; exit 0' TERM INT
 trap 'kill "$guard" 2>/dev/null' EXIT
 
-stopping='^sending SIG[A-Z]+ to process ([0-9]+) uid [0-9]+ "(.*)": badness -?[0-9]+, VmRSS ([0-9]+) MiB'
+stopping='^sending SIG[A-Z]+ to process ([0-9]+) uid [0-9]+ "([^"]*)": (badness -?[0-9]+|oom_score -?[0-9]+, oom_score_adj -?[0-9]+), VmRSS ([0-9]+) MiB'
 # earlyoom's banner as it starts (`sending SIGTERM when mem <= 15.00% and swap <= 10.00%,`), which stops nothing.
 limits='^sending SIG[A-Z]+ when '
 declare -A noted=()
@@ -51,7 +53,7 @@ while IFS= read -r line <&4; do
 
   if [[ $line =~ $stopping ]]; then
     pid=${BASH_REMATCH[1]}
-    what="\`${BASH_REMATCH[2]}\` (pid $pid, ${BASH_REMATCH[3]} MiB)"
+    what="\`${BASH_REMATCH[2]}\` (pid $pid, ${BASH_REMATCH[4]} MiB)"
   elif [[ $line == "sending SIG"* && ! $line =~ $limits ]]; then
     # Another earlyoom's wording: still a stop, of a process it does not name in a way this reads.
     pid=unknown

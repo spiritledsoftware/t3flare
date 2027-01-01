@@ -110,19 +110,21 @@ RUN apt-get update \
       noVNC-${NOVNC_VERSION}/package.json noVNC-${NOVNC_VERSION}/LICENSE.txt
 
 # Container C helpers (Docker's socket activator #332/ADR-0052, entrypoint supervisor `t3flare-supervise`,
-# and skills read-only mount helper `t3flare-lock-skills`), compiled in a stage of their own so the final
-# image holds only the stripped binaries.
+# skills read-only mount helper `t3flare-lock-skills`, and mise shim recursion guard `t3flare-mise-shim`),
+# compiled in a stage of their own so the final image holds only the stripped binaries.
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS docker-activate
 COPY t3flare-docker-activate.c /src/t3flare-docker-activate.c
 COPY t3flare-supervise.c /src/t3flare-supervise.c
 COPY t3flare-lock-skills.c /src/t3flare-lock-skills.c
+COPY t3flare-mise-shim.c /src/t3flare-mise-shim.c
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-docker-activate /src/t3flare-docker-activate.c \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-supervise /src/t3flare-supervise.c \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-lock-skills /src/t3flare-lock-skills.c \
- && strip /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills \
- && chmod 755 /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills
+ && gcc -O2 -Wall -Wextra -Werror -o /t3flare-mise-shim /src/t3flare-mise-shim.c \
+ && strip /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills /t3flare-mise-shim \
+ && chmod 755 /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills /t3flare-mise-shim
 
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS workspace
 
@@ -144,7 +146,12 @@ RUN apt-get update \
  && sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
-COPY --from=mise /mise /usr/local/bin/mise
+# The real pinned mise binary stays at `/usr/local/bin/mise`; the recursion guard sits ahead of shims on PATH at
+# `/opt/t3flare/mise/bin/mise` (following `/opt/t3flare/docker/bin` and `/opt/t3flare/desktop/bin`). Because
+# `/opt/t3flare/mise/bin` precedes shims and `/usr/local/bin`, both system shims and any future `mise reshim` keep
+# targeting `/opt/t3flare/mise/bin/mise` even if an Owner's Image setup overwrites `/usr/local/bin/mise`.
+COPY --from=mise --chown=0:0 /mise /usr/local/bin/mise
+COPY --from=docker-activate --chown=0:0 /t3flare-mise-shim /opt/t3flare/mise/bin/mise
 
 # The base mise.toml's Toolchains (`mise.toml`, which commands read as mise's system config), installed into mise's
 # system directory, /usr/local/share/mise/installs, where mise looks for a version a config asks for before it
@@ -154,10 +161,17 @@ COPY --from=mise /mise /usr/local/bin/mise
 # the final image.
 COPY mise.toml /usr/local/share/t3flare/mise.toml
 RUN cd /usr/local/share/t3flare \
+ && export PATH="/opt/t3flare/mise/bin:$PATH" \
  && export MISE_GLOBAL_CONFIG_FILE=/usr/local/share/t3flare/mise.toml MISE_TRUSTED_CONFIG_PATHS=/usr/local/share/t3flare \
  && mise install --system \
  && mise lock --global --platform linux-x64 \
  && mise reshim --system \
+ && for s in /usr/local/share/mise/shims/*; do \
+      [ -L "$s" ] || continue; \
+      t="$(readlink "$s")"; \
+      case "$t" in /usr/local/bin/mise|mise) ln -sfn /opt/t3flare/mise/bin/mise "$s" ;; esac; \
+    done \
+ && test "$(readlink /usr/local/share/mise/shims/git)" = /opt/t3flare/mise/bin/mise \
  && for n in /usr/local/share/mise/installs/node/*/bin/node; do [ -f "$n" ] && [ ! -L "$n" ] && strip --strip-unneeded "$n"; done \
  && rm -rf /root/.cache /root/.local /tmp/*
 
@@ -333,7 +347,7 @@ ENV PORT=8080 \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/container-desktop/bus \
     ACCESSIBILITY_ENABLED=1 \
     QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 \
-    PATH=/opt/t3flare/docker/bin:/opt/t3flare/desktop/bin:/root/.local/share/mise/shims:/usr/local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/opt/t3flare/docker/bin:/opt/t3flare/desktop/bin:/opt/t3flare/mise/bin:/root/.local/share/mise/shims:/usr/local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EXPOSE 8080
 
 # computerd runs under the C supervisor (`t3flare-supervise`) that launches computerd immediately, starts Container

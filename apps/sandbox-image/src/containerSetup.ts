@@ -83,9 +83,24 @@ if [ ! -f "$run.ended" ]; then
   rm -f "$dir"/run.*
   cat > "$dir/setup.sh"
   date +%s%N > "$run.started"
-  ( timeout -k ${b.killAfter} "$seconds" bash "$dir/setup.sh" > "$dir/output.log" 2>&1 < /dev/null 9>&-
-    printf '%s' "$?" > "$run.code"
-    date +%s%N > "$run.ended" ) &
+  # Run in its own session (setsid -w) so any non-zero exit (timeout, earlyoom kill, or failed setup) reaps orphaned
+  # descendants (uutils' timeout kills only its direct child); clean exit 0 keeps intentional background processes.
+  ( setsid -w bash -c 'printf %s "$$" > "$1"; shift; exec timeout -k ${b.killAfter} "$@"' _ "$run.pgid" "$seconds" bash "$dir/setup.sh" > "$dir/output.log" 2>&1 < /dev/null 9>&-
+    code=$?
+    printf '%s' "$code" > "$run.code"
+    date +%s%N > "$run.ended"
+    if [ "$code" -ne 0 ]; then
+      pgid=$(cat "$run.pgid" 2>/dev/null || true)
+      if [ -n "$pgid" ] && [ "$pgid" -gt 1 ] 2>/dev/null; then
+        kill -TERM -- "-$pgid" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          kill -0 -- "-$pgid" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill -KILL -- "-$pgid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$run.pgid" ) &
   wait $!
 fi
 code=$(cat "$run.code")

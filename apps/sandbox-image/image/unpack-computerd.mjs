@@ -106,7 +106,7 @@ if (patched === seaStubbed) {
 }
 
 // Node v26 overwrites /proc/<pid>/comm with "node-MainThread" at startup; setting process.title restores
-// "computerd" so PROOF_SCRIPT, port discovery (ports.ts), and earlyoom's avoid regex keep recognizing it.
+// "computerd" so PROOF_SCRIPT, port discovery (ports.ts), and earlyoom's ignore regex keep recognizing it.
 const setTitle = 'process.title = "computerd";\n';
 let titled;
 if (patched.startsWith("#!")) {

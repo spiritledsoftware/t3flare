@@ -119,10 +119,22 @@ if [ ! -L "$stage" ] && [ ! -f "$stage" ]; then
   rm -f "$global"
   line=$(answer false null false 0 ',"dotfiles":false')
 else
-  # The lock's fd is closed for the install and the checks: a child left after a timeout's KILL (uutils' timeout
-  # kills the process, not its group) must not hold the lock for the next lay-down.
-  MISE_GLOBAL_CONFIG_FILE="$stage" timeout -k ${b.installKillAfter} "$install_seconds" mise install > "$dir/install.log" 2>&1 9>&-
+  # Run in its own session (setsid -w) and reap the entire process group afterward: uutils' timeout signals only its
+  # direct child, so orphaned descendants (e.g. from a timed-out install) would otherwise outlive the lay-down. The
+  # lock's fd is closed for the install and the checks so no descendant can hold the lock for the next lay-down.
+  rm -f "$dir/install.pgid"
+  MISE_GLOBAL_CONFIG_FILE="$stage" setsid -w bash -c 'printf %s "$$" > "$1"; shift; exec timeout -k ${b.installKillAfter} "$@"' _ "$dir/install.pgid" "$install_seconds" mise install > "$dir/install.log" 2>&1 9>&-
   install=$?
+  pgid=$(cat "$dir/install.pgid" 2>/dev/null || true)
+  rm -f "$dir/install.pgid"
+  if [ -n "$pgid" ] && [ "$pgid" -gt 1 ] 2>/dev/null; then
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 -- "-$pgid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+  fi
   timed=false
   case $install in 124|137) timed=true ;; esac
   laid=false

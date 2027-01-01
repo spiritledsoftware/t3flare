@@ -83,7 +83,7 @@ ${after}`;
 cat > /t/script.sh <<'T3FLARE_EOF'
 ${GLOBAL_MISE_SCRIPT}
 T3FLARE_EOF
-SCRIPT=$(${options.shortBounds === true ? `sed -e 's/timeout -k ${GLOBAL_MISE_BOUNDS.installKillAfter} "$install_seconds" mise install/timeout -k 1 "$install_seconds" mise install/' /t/script.sh` : "cat /t/script.sh"})
+SCRIPT=$(${options.shortBounds === true ? `sed -e 's/timeout -k ${GLOBAL_MISE_BOUNDS.installKillAfter} /timeout -k 1 /' /t/script.sh` : "cat /t/script.sh"})
 ${steps}
 `;
   const result = spawnSync("docker", ["run", "--rm", "-i", IMAGE, "bash", "-s"], {
@@ -126,12 +126,34 @@ describe.skipIf(!docker)("the Global mise config's lay-down script", { timeout: 
     if (!pulled && process.env.CI !== undefined) throw new Error(`could not pull ${IMAGE}`);
   }, 320_000);
 
-  withImage("enforces TERM/KILL timeouts without leaking flock to a killed child", () => {
+  withImage("enforces TERM/KILL timeouts without leaking flock or orphaned process groups", () => {
     const result = run(
       [
         { text: NODE, env: "STUB_SLEEP=10" },
-        { text: NODE, revision: 2, env: "STUB_SLEEP=30 STUB_IGNORE_TERM=1" },
-        { text: NODE, revision: 3 },
+        {
+          text: NODE,
+          revision: 2,
+          before: `cat > /stub/mise <<'EOF'
+#!/bin/bash
+trap '' TERM
+bash -c 'trap "" TERM; sleep 60' &
+echo $! > /t/orphan.pid
+sleep 30
+EOF
+chmod +x /stub/mise`,
+          after: `orphan=$(cat /t/orphan.pid 2>/dev/null || true)
+echo "ORPHAN_ALIVE $(printf %s "$([ -n "$orphan" ] && kill -0 "$orphan" 2>/dev/null && echo yes || echo no)" | base64 -w0)"
+echo "PGID_FILE $(printf %s "$([ -e ${GLOBAL_MISE_DIR}/install.pgid ] && echo yes || echo no)" | base64 -w0)"`,
+        },
+        {
+          text: NODE,
+          revision: 3,
+          before: `cat > /stub/mise <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x /stub/mise`,
+        },
       ],
       { shortBounds: true },
     );
@@ -141,6 +163,8 @@ describe.skipIf(!docker)("the Global mise config's lay-down script", { timeout: 
       [0, false, true],
     ]);
     expect(result.answers[2]?.locked).toBeUndefined();
+    expect(result.decode("ORPHAN_ALIVE")).toBe("no");
+    expect(result.decode("PGID_FILE")).toBe("no");
   });
 
   withImage(

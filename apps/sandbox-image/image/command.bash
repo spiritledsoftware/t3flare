@@ -16,15 +16,25 @@
 unset BASH_ENV
 
 __t3flare_started=${EPOCHREALTIME/[.,]/}
+# Guards command stderr and Container setup's tail window from being drowned by an OOM burst.
+__t3flare_max_notes=20
 
 __t3flare_memory_notes() {
-  local note name
+  local note name shown=0 extra=0
 
   for note in "${T3FLARE_MEMORY_NOTES:-/run/t3flare-memory-guard}"/*; do
     name=${note##*/}
     [[ $name =~ ^[0-9]+$ ]] && ((name >= __t3flare_started)) || continue
-    printf '%s\n' "$(<"$note")" >&2
+    if ((shown < __t3flare_max_notes)); then
+      printf '%s\n' "$(<"$note")" >&2
+      shown=$((shown + 1))
+    else
+      extra=$((extra + 1))
+    fi
   done
+  if ((extra > 0)); then
+    printf 't3flare: the memory guard stopped %d more processes while this command ran.\n' "$extra" >&2
+  fi
 }
 
 trap __t3flare_memory_notes EXIT
