@@ -18,6 +18,75 @@ export interface ContainerExec {
   kill(): void;
 }
 
+/** A running Container process with an exit code and a kill signal (subset of Cloudflare's Container process). */
+export interface BoundedContainerProcess {
+  readonly exitCode: Promise<number | null>;
+  kill(signal?: number): void;
+}
+
+/** Outcome of `runBoundedExit`: process exited, deadline fired, or start/exit failed. */
+export type BoundedExitResult =
+  | { readonly ended: "exit"; readonly exitCode: number | null }
+  | { readonly ended: "timedOut" }
+  | { readonly ended: "failed"; readonly phase: "start" | "exit"; readonly error: unknown };
+
+/**
+ * Runs a fire-and-check Container exec bounded by `timeoutMs`: starts the timer BEFORE calling `start()` so a hung
+ * `container.exec(...)` trips the timeout too, kills the process on timeout (including if `start()` resolves late),
+ * and suppresses unhandled rejections from a late-settling start or exitCode.
+ */
+export const runBoundedExit = async (
+  start: () => Promise<BoundedContainerProcess>,
+  timeoutMs: number,
+): Promise<BoundedExitResult> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let proc: BoundedContainerProcess | undefined;
+  const deadline = new Promise<"timedOut">((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc?.kill(9);
+      } catch {
+        // best effort kill on timeout
+      }
+      resolve("timedOut");
+    }, timeoutMs);
+  });
+  const run = (async (): Promise<BoundedExitResult> => {
+    let started: BoundedContainerProcess;
+    try {
+      started = await start();
+    } catch (error) {
+      return { ended: "failed", phase: "start", error };
+    }
+    if (timedOut) {
+      try {
+        started.kill(9);
+      } catch {
+        // best effort kill of late-resolving exec
+      }
+      void started.exitCode.catch(() => undefined);
+      return { ended: "timedOut" };
+    }
+    proc = started;
+    void started.exitCode.catch(() => undefined);
+    try {
+      const exitCode = await started.exitCode;
+      return { ended: "exit", exitCode };
+    } catch (error) {
+      return { ended: "failed", phase: "exit", error };
+    }
+  })();
+  void run.catch(() => undefined);
+  try {
+    const raced = await Promise.race([run, deadline]);
+    return raced === "timedOut" ? { ended: "timedOut" } : raced;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 /**
  * At most this many runs per Container: one, one at once after an exec failure, one more from a later caller. Not a
  * setting: it is t3flare's own robustness against a refused or broken exec, not a choice about the Owner's script.
@@ -150,17 +219,40 @@ export class ContainerStep<State extends StepState> {
     const deps = this.#deps;
     const release = deps.hold();
     let result: StepRun;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const exec = await deps.exec(argv, stdin);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const ended = await Promise.race([
-        exec.output,
-        new Promise<"deadline">((resolve) => {
-          timer = setTimeout(() => resolve("deadline"), deadlineMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
+      let timedOut = false;
+      let startedExec: ContainerExec | undefined;
+      // Start the deadline BEFORE `deps.exec(...)` so a stalled Container exec/stdin cannot wedge `#running` or leak `hold()`.
+      const deadline = new Promise<"deadline">((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          try {
+            startedExec?.kill();
+          } catch {
+            // best effort kill on deadline
+          }
+          resolve("deadline");
+        }, deadlineMs);
+      });
+      const runPromise = (async () => {
+        const exec = await deps.exec(argv, stdin);
+        if (timedOut) {
+          try {
+            exec.kill();
+          } catch {
+            // best effort kill of late-resolving exec
+          }
+          void exec.output.catch(() => undefined);
+          return "deadline" as const;
+        }
+        startedExec = exec;
+        void exec.output.catch(() => undefined);
+        return await exec.output;
+      })();
+      void runPromise.catch(() => undefined);
+      const ended = await Promise.race([runPromise, deadline]);
       if (ended === "deadline") {
-        exec.kill();
         result = { ended: "deadline" };
       } else {
         result = { ended: "output", stdout: ended.stdout, exitCode: ended.exitCode };
@@ -168,6 +260,7 @@ export class ContainerStep<State extends StepState> {
     } catch (cause) {
       result = { ended: "failed", error: String(cause instanceof Error ? cause.message : cause) };
     } finally {
+      clearTimeout(timer);
       release();
     }
     await deps.used().catch(() => undefined);

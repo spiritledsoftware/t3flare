@@ -110,19 +110,21 @@ RUN apt-get update \
       noVNC-${NOVNC_VERSION}/package.json noVNC-${NOVNC_VERSION}/LICENSE.txt
 
 # Container C helpers (Docker's socket activator #332/ADR-0052, entrypoint supervisor `t3flare-supervise`,
-# and skills read-only mount helper `t3flare-lock-skills`), compiled in a stage of their own so the final
-# image holds only the stripped binaries.
+# skills read-only mount helper `t3flare-lock-skills`, and mise shim recursion guard `t3flare-mise-shim`),
+# compiled in a stage of their own so the final image holds only the stripped binaries.
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS docker-activate
 COPY t3flare-docker-activate.c /src/t3flare-docker-activate.c
 COPY t3flare-supervise.c /src/t3flare-supervise.c
 COPY t3flare-lock-skills.c /src/t3flare-lock-skills.c
+COPY t3flare-mise-shim.c /src/t3flare-mise-shim.c
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-docker-activate /src/t3flare-docker-activate.c \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-supervise /src/t3flare-supervise.c \
  && gcc -O2 -Wall -Wextra -Werror -o /t3flare-lock-skills /src/t3flare-lock-skills.c \
- && strip /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills \
- && chmod 755 /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills
+ && gcc -O2 -Wall -Wextra -Werror -o /t3flare-mise-shim /src/t3flare-mise-shim.c \
+ && strip /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills /t3flare-mise-shim \
+ && chmod 755 /t3flare-docker-activate /t3flare-supervise /t3flare-lock-skills /t3flare-mise-shim
 
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS workspace
 
@@ -144,7 +146,13 @@ RUN apt-get update \
  && sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 
-COPY --from=mise /mise /usr/local/bin/mise
+# The real pinned mise binary sits under `/usr/local/libexec/t3flare/mise`; `/usr/local/bin/mise` and the system shims
+# go through `t3flare-mise-shim` so internal `mise` -> `git` calls never re-enter `mise` via shims. Keeping the guard
+# as a separate file at `/usr/local/libexec/t3flare/t3flare-mise-shim` (and retargeting `/usr/local/share/mise/shims/*`
+# to it) preserves recursion protection even if an Owner's Image setup replaces `/usr/local/bin/mise` with a newer mise.
+COPY --from=mise --chown=0:0 /mise /usr/local/libexec/t3flare/mise
+COPY --from=docker-activate --chown=0:0 /t3flare-mise-shim /usr/local/libexec/t3flare/t3flare-mise-shim
+COPY --from=docker-activate --chown=0:0 /t3flare-mise-shim /usr/local/bin/mise
 
 # The base mise.toml's Toolchains (`mise.toml`, which commands read as mise's system config), installed into mise's
 # system directory, /usr/local/share/mise/installs, where mise looks for a version a config asks for before it
@@ -158,6 +166,12 @@ RUN cd /usr/local/share/t3flare \
  && mise install --system \
  && mise lock --global --platform linux-x64 \
  && mise reshim --system \
+ && for s in /usr/local/share/mise/shims/*; do \
+      [ -L "$s" ] || continue; \
+      t="$(readlink "$s")"; \
+      case "$t" in /usr/local/bin/mise|/usr/local/libexec/t3flare/mise|mise) ln -sfn /usr/local/libexec/t3flare/t3flare-mise-shim "$s" ;; esac; \
+    done \
+ && test "$(readlink /usr/local/share/mise/shims/git)" = /usr/local/libexec/t3flare/t3flare-mise-shim \
  && for n in /usr/local/share/mise/installs/node/*/bin/node; do [ -f "$n" ] && [ ! -L "$n" ] && strip --strip-unneeded "$n"; done \
  && rm -rf /root/.cache /root/.local /tmp/*
 
