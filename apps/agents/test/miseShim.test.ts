@@ -1,8 +1,13 @@
 // Compiles `apps/sandbox-image/image/t3flare-mise-shim.c` on Ubuntu 26.04 and proves its recursion-guard invariants
-// against real Linux `/proc/<pid>/exe` and `/proc/<pid>/status`:
+// against real Linux `/proc/<pid>/exe`, `/proc/<pid>/status`, and `AT_EXECFN`:
 // - Real layout: guard at `/opt/t3flare/mise/bin/mise`, real `mise` at `/usr/local/bin/mise`.
-// - Direct `mise` sets `__MISE_BIN=/opt/t3flare/mise/bin/mise` (when unset) and execs `/usr/local/bin/mise`.
-// - Normal shim invocation (no `mise` ancestor) execs `/usr/local/bin/mise` with `argv[0]` untouched.
+// - Direct `mise` sets `__MISE_BIN=/opt/t3flare/mise/bin/mise` (when unset) and execs `/usr/local/bin/mise`
+//   with `AT_EXECFN=/usr/local/bin/mise`.
+// - Normal shim invocation (no `mise` ancestor) execs `/proc/self/fd/<N>` of `/usr/local/bin/mise` with `argv[0]`
+//   untouched, so `AT_EXECFN` is not a mise binary name (mise v2026.12.21+ rewrites `argv[0]` to `mise` otherwise)
+//   while `/proc/self/exe` remains `/usr/local/bin/mise`.
+// - A real pinned `mise` binary dispatches `mytool` via its shim (bare, full path, and args) instead of acting as
+//   direct `mise`, and a shim spawned by real `mise` breaks recursion.
 // - Recursive shim invocation (direct or indirect `mise` ancestor) bypasses `mise`, strips mise shim dirs and
 //   `/opt/t3flare/mise/bin` from PATH, ignores relative/workspace PATH hijack entries (`.`, `/workspace/...`, `/w/...`),
 //   and execs the real fallback from trusted PATH or `/usr/local/share/mise/installs/<pkg>/<ver>/bin/<tool>` (or 127).
@@ -18,10 +23,11 @@ import { beforeAll, describe, expect, it, type TestContext } from "vitest";
 
 const IMAGE = "ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c";
 const docker = spawnSync("docker", ["info"], { encoding: "utf8", timeout: 20_000 }).status === 0;
-const shimSource = fs.readFileSync(
-  path.resolve(import.meta.dirname, "../../sandbox-image/image/t3flare-mise-shim.c"),
-  "utf8",
-);
+const imageDir = path.resolve(import.meta.dirname, "../../sandbox-image/image");
+const shimSource = fs.readFileSync(path.join(imageDir, "t3flare-mise-shim.c"), "utf8");
+const dockerfile = fs.readFileSync(path.join(imageDir, "Dockerfile"), "utf8");
+const miseVersion = /^ARG MISE_VERSION=(\S+)$/m.exec(dockerfile)?.[1] ?? "";
+const miseSha256 = /^ARG MISE_SHA256=(\S+)$/m.exec(dockerfile)?.[1] ?? "";
 let pulled = false;
 
 const withImage = (name: string, fn: () => void) =>
@@ -37,11 +43,13 @@ const withImage = (name: string, fn: () => void) =>
  *   - `--spawn-via-sh`: spawns `sh -c "git via-sh-arg"` (multi-hop ancestor check).
  *   - `--spawn-missing`: spawns `notatool arg` (missing fallback -> exit 127).
  *   - `reshim`: mimics `mise reshim` writing `/root/.local/share/mise/shims/git -> $__MISE_BIN`.
- *   - otherwise: prints `REAL_MISE:<TAG> argv0=<argv[0]> arg1=<argv[1]> __MISE_BIN=<env>`.
+ *   - otherwise: prints `REAL_MISE:<TAG> argv0=<argv[0]> arg1=<argv[1]> __MISE_BIN=<env> execfn=<AT_EXECFN> exe=<exe>`.
  */
-const fakeMiseSource = (tag: string) => `#include <stdio.h>
+const fakeMiseSource = (tag: string) => `#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -77,9 +85,18 @@ int main(int argc, char **argv) {
     printf("RESHIM target=%s\\n", target);
     return 0;
   }
+  const char *execfn = (const char *)(uintptr_t)getauxval(AT_EXECFN);
+  if (execfn == NULL) execfn = "";
+  char exe_buf[4096];
+  ssize_t exe_n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+  if (exe_n > 0) {
+    exe_buf[exe_n] = '\\0';
+  } else {
+    snprintf(exe_buf, sizeof(exe_buf), "?");
+  }
   const char *mb = getenv("__MISE_BIN");
-  printf("REAL_MISE:${tag} argv0=%s arg1=%s __MISE_BIN=%s\\n",
-         argv[0], argc >= 2 ? argv[1] : "", mb ? mb : "");
+  printf("REAL_MISE:${tag} argv0=%s arg1=%s __MISE_BIN=%s execfn=%s exe=%s\\n",
+         argv[0], argc >= 2 ? argv[1] : "", mb ? mb : "", execfn, exe_buf);
   return 0;
 }
 `;
@@ -138,7 +155,9 @@ export PATH=/opt/t3flare/mise/bin:/root/.local/share/mise/shims:/usr/local/share
 unset __MISE_BIN
 echo "CASE1 $(mise --version)"
 
-# 2. Normal shim invocation (no mise ancestor) execs /usr/local/bin/mise preserving argv[0].
+# 2. Normal shim invocation (no mise ancestor) execs /usr/local/bin/mise via /proc/self/fd/<N>, preserving argv[0]
+# and keeping /proc/self/exe at /usr/local/bin/mise while AT_EXECFN stays off mise's basename.
+echo "CASE2_BARE $(git --version)"
 echo "CASE2 $(/usr/local/share/mise/shims/git --version)"
 
 # 3. Direct recursion: mise -> git shim -> bypasses mise, strips guard & shim dirs from PATH, runs system install git.
@@ -172,8 +191,11 @@ ln -sfn /opt/t3flare/mise/bin/mise /usr/local/bin/mise
 set +e
 err8=$(/opt/t3flare/mise/bin/mise --version 2>&1)
 rc8=$?
+err8_shim=$(/usr/local/share/mise/shims/git --version 2>&1)
+rc8_shim=$?
 set -e
 echo "CASE8 rc=$rc8 err=$err8"
+echo "CASE8_SHIM rc=$rc8_shim err=$err8_shim"
 `;
 
       const result = spawnSync("docker", ["run", "--rm", "-i", "--platform", "linux/amd64", IMAGE, "bash", "-s"], {
@@ -185,8 +207,19 @@ echo "CASE8 rc=$rc8 err=$err8"
       const lines = result.stdout.split("\n");
       const lineOf = (prefix: string) => lines.find((l) => l.startsWith(`${prefix} `))?.slice(prefix.length + 1) ?? "";
 
-      expect(lineOf("CASE1")).toBe("REAL_MISE:pinned argv0=mise arg1=--version __MISE_BIN=/opt/t3flare/mise/bin/mise");
-      expect(lineOf("CASE2")).toBe("REAL_MISE:pinned argv0=/usr/local/share/mise/shims/git arg1=--version __MISE_BIN=");
+      const expectShimDelegation = (line: string, tag: string, argv0: string) => {
+        expect(line).toMatch(
+          new RegExp(
+            `^REAL_MISE:${tag} argv0=${argv0} arg1=--version __MISE_BIN= execfn=/proc/self/fd/\\d+ exe=/usr/local/bin/mise$`,
+          ),
+        );
+      };
+
+      expect(lineOf("CASE1")).toBe(
+        "REAL_MISE:pinned argv0=mise arg1=--version __MISE_BIN=/opt/t3flare/mise/bin/mise execfn=/usr/local/bin/mise exe=/usr/local/bin/mise",
+      );
+      expectShimDelegation(lineOf("CASE2_BARE"), "pinned", "git");
+      expectShimDelegation(lineOf("CASE2"), "pinned", "/usr/local/share/mise/shims/git");
 
       const case3 = lineOf("CASE3");
       expect(case3).toContain("FALLBACK_GIT");
@@ -212,12 +245,8 @@ echo "CASE8 rc=$rc8 err=$err8"
 
       expect(lineOf("CASE7_RESHIM")).toBe("RESHIM target=/opt/t3flare/mise/bin/mise");
       expect(lineOf("CASE7_LINK")).toBe("/opt/t3flare/mise/bin/mise");
-      expect(lineOf("CASE7_USER_SHIM")).toBe(
-        "REAL_MISE:upgraded argv0=/root/.local/share/mise/shims/git arg1=--version __MISE_BIN=",
-      );
-      expect(lineOf("CASE7_SYS_SHIM")).toBe(
-        "REAL_MISE:upgraded argv0=/usr/local/share/mise/shims/git arg1=--version __MISE_BIN=",
-      );
+      expectShimDelegation(lineOf("CASE7_USER_SHIM"), "upgraded", "/root/.local/share/mise/shims/git");
+      expectShimDelegation(lineOf("CASE7_SYS_SHIM"), "upgraded", "/usr/local/share/mise/shims/git");
       const case7Recurse = lineOf("CASE7_RECURSE");
       expect(case7Recurse).toContain("FALLBACK_GIT");
       expect(case7Recurse).toContain("arg1=recursive-arg");
@@ -227,6 +256,67 @@ echo "CASE8 rc=$rc8 err=$err8"
       expect(lineOf("CASE8")).toBe(
         "rc=127 err=t3flare-mise-shim: /usr/local/bin/mise resolves to guard itself; refusing self-exec",
       );
+      expect(lineOf("CASE8_SHIM")).toBe(
+        "rc=127 err=t3flare-mise-shim: /usr/local/bin/mise resolves to guard itself; refusing self-exec",
+      );
+    },
+  );
+
+  withImage(
+    "real pinned mise dispatches shimmed tools instead of rewriting argv[0] to mise and breaks child recursion",
+    () => {
+      expect(miseVersion).toMatch(/^v\d{4}\.\d{2}\.\d{2}$/);
+      expect(miseSha256).toMatch(/^[0-9a-f]{64}$/);
+      const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+      const script = `set -euo pipefail
+apt-get update -qq >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev curl ca-certificates >/dev/null
+
+mkdir -p /src /opt/t3flare/mise/bin /usr/local/bin /usr/local/share/mise/shims
+printf %s '${b64(shimSource)}' | base64 -d > /src/t3flare-mise-shim.c
+gcc -O2 -Wall -Wextra -Werror -o /opt/t3flare/mise/bin/mise /src/t3flare-mise-shim.c
+
+curl -fsSL -o /usr/local/bin/mise "https://github.com/jdx/mise/releases/download/${miseVersion}/mise-${miseVersion}-linux-x64"
+echo "${miseSha256}  /usr/local/bin/mise" | sha256sum -c -
+chmod 755 /usr/local/bin/mise
+
+cat > /usr/bin/mytool <<'EOF'
+#!/bin/sh
+echo "REAL_MYTOOL argv0=$0 args=$*"
+EOF
+chmod 755 /usr/bin/mytool
+ln -sfn /opt/t3flare/mise/bin/mise /usr/local/share/mise/shims/mytool
+
+export PATH=/opt/t3flare/mise/bin:/usr/local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+export MISE_GLOBAL_CONFIG_FILE=/nonexistent MISE_SYSTEM_CONFIG_FILE=/nonexistent
+cd /root
+
+echo "REAL_MISE_VERSION $(mise --version)"
+echo "REAL_MYTOOL_BARE $(mytool --version)"
+echo "REAL_MYTOOL_SHIM $(/usr/local/share/mise/shims/mytool --version)"
+set +e
+clone_out=$(mytool clone --depth 1 2>&1)
+clone_rc=$?
+set -e
+echo "REAL_MYTOOL_ARGS rc=$clone_rc out=$clone_out"
+echo "RECURSE_MYTOOL $(mise exec -- mytool child-arg)"
+`;
+
+      const result = spawnSync("docker", ["run", "--rm", "-i", "--platform", "linux/amd64", IMAGE, "bash", "-s"], {
+        input: script,
+        encoding: "utf8",
+        timeout: 170_000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.split("\n");
+      const lineOf = (prefix: string) => lines.find((l) => l.startsWith(`${prefix} `))?.slice(prefix.length + 1) ?? "";
+
+      expect(lineOf("REAL_MISE_VERSION")).toContain(miseVersion.replace(/^v/, ""));
+      expect(lineOf("REAL_MYTOOL_BARE")).toBe("REAL_MYTOOL argv0=/usr/bin/mytool args=--version");
+      expect(lineOf("REAL_MYTOOL_SHIM")).toBe("REAL_MYTOOL argv0=/usr/bin/mytool args=--version");
+      expect(lineOf("REAL_MYTOOL_ARGS")).toBe("rc=0 out=REAL_MYTOOL argv0=/usr/bin/mytool args=clone --depth 1");
+      expect(lineOf("REAL_MYTOOL_ARGS")).not.toContain("no tasks defined in ~");
+      expect(lineOf("RECURSE_MYTOOL")).toBe("REAL_MYTOOL argv0=/usr/bin/mytool args=child-arg");
     },
   );
 });

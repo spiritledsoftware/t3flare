@@ -7,9 +7,18 @@
  * exponential OOM fork bomb.
  *
  * This guard is installed at `/opt/t3flare/mise/bin/mise` while the real `mise` binary lives at `/usr/local/bin/mise`.
- * Normal invocations pass straight through to `/usr/local/bin/mise` (`argv[0]` untouched, preserving owner-pinned
- * tools and hostile-config checks), with `__MISE_BIN=/opt/t3flare/mise/bin/mise` set on direct `mise` invocations so
- * shims created by `mise reshim` keep targeting this guard even if an Owner's Image setup replaces `/usr/local/bin/mise`.
+ * Direct `mise` invocations pass straight through to `/usr/local/bin/mise` (`argv[0]` untouched, preserving
+ * owner-pinned tools and hostile-config checks), with `__MISE_BIN=/opt/t3flare/mise/bin/mise` set so shims created
+ * by `mise reshim` keep targeting this guard even if an Owner's Image setup replaces `/usr/local/bin/mise`.
+ *
+ * Non-recursive shim invocations (no `mise` ancestor) also delegate to the real `mise` binary, but via
+ * `/proc/self/fd/<N>` opened on `/usr/local/bin/mise` rather than its pathname. Since mise v2026.12.21,
+ * `with_executed_name` rewrites `argv[0]` to the `mise` binary whenever `AT_EXECFN`'s basename is a mise binary name
+ * and `argv[0]` is a shim, so passing `/usr/local/bin/mise` as the exec path makes `mise` treat every shim invocation
+ * (e.g. `git --version`) as direct `mise`. Exec'ing the `/proc/self/fd/<N>` path keeps `AT_EXECFN` off mise's
+ * basename check while `/proc/self/exe` still resolves to `/usr/local/bin/mise`, so `mise` preserves `argv[0]` and
+ * dispatches the shim normally. (`/proc/self/fd/<N>` instead of `fexecve` because `O_CLOEXEC` + `execveat` returns
+ * `ENOENT` under Rosetta/QEMU binfmt_misc.)
  *
  * When invoked as a non-`mise` shim with a `mise` ancestor in `/proc`, this guard bypasses `mise`, strips mise shim
  * directories and `/opt/t3flare/mise/bin` from PATH, ignores relative and workspace PATH entries, and execs the real
@@ -21,6 +30,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -280,6 +290,44 @@ static bool find_in_system_installs(const char *installs_dir, const char *tool, 
   return found;
 }
 
+/*
+ * Delegates a non-recursive shim invocation to the real `mise` binary via `/proc/self/fd/<N>`.
+ * Keeping `AT_EXECFN` off `/usr/local/bin/mise` makes mise v2026.12.21+ preserve `argv[0]` for shim dispatch,
+ * while `/proc/self/exe` still points at `/usr/local/bin/mise`. The stat check on the opened fd closes the
+ * self-exec window atomically (no TOCTOU between validation and exec).
+ */
+static void exec_real_mise_as_shim(char **argv, const struct mise_ctx *ctx) {
+  int fd = open(REAL_MISE_BIN, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: open '%s' failed: %s\n", REAL_MISE_BIN, strerror(errno));
+    _exit(127);
+  }
+  struct stat fd_st;
+  if (fstat(fd, &fd_st) != 0) {
+    int err = errno;
+    close(fd);
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: fstat '%s' failed: %s\n", REAL_MISE_BIN, strerror(err));
+    _exit(127);
+  }
+  if (is_guard_stat(&fd_st, ctx)) {
+    close(fd);
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: %s resolves to guard itself; refusing self-exec\n", REAL_MISE_BIN);
+    _exit(127);
+  }
+  char fd_path[64];
+  int n = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+  if (n <= 0 || (size_t)n >= sizeof(fd_path)) {
+    close(fd);
+    dprintf(STDERR_FILENO, "t3flare-mise-shim: failed to format /proc/self/fd path\n");
+    _exit(127);
+  }
+  execv(fd_path, argv);
+  int err = errno;
+  close(fd);
+  dprintf(STDERR_FILENO, "t3flare-mise-shim: exec '%s' failed: %s\n", REAL_MISE_BIN, strerror(err));
+  _exit(127);
+}
+
 int main(int argc, char **argv) {
   if (argc < 1 || argv[0] == NULL) {
     dprintf(STDERR_FILENO, "t3flare-mise-shim: missing argv[0]\n");
@@ -311,9 +359,7 @@ int main(int argc, char **argv) {
   }
 
   if (!has_mise_ancestor(&ctx)) {
-    execv(REAL_MISE_BIN, argv);
-    dprintf(STDERR_FILENO, "t3flare-mise-shim: exec '%s' failed: %s\n", REAL_MISE_BIN, strerror(errno));
-    _exit(127);
+    exec_real_mise_as_shim(argv, &ctx);
   }
 
   /* Recursion detected: a `mise` ancestor spawned this shim. Bypass `mise` and exec a real binary directly. */
