@@ -114,27 +114,10 @@ describe("port discovery isolation and signal safety (review M7)", () => {
 describe("the ServerBrowserContexts Shadow (U59)", () => {
   it("exports what stock exports, and the class has stock's public methods", () => {
     expect(Object.keys(Shadow)).toEqual(expect.arrayContaining(Object.keys(Stock)));
-    const methods = (prototype: object) =>
-      Object.getOwnPropertyNames(prototype).filter(
-        (name) =>
-          name !== "constructor" && typeof Object.getOwnPropertyDescriptor(prototype, name)?.value === "function",
-      );
-    const stock = methods(Stock.ServerBrowserContexts.prototype).filter(
-      (name) =>
-        ![
-          "chromium",
-          "fs",
-          "launchOptions",
-          "launch",
-          "sharedBrowser",
-          "sharedContext",
-          "retireWhenIdle",
-          "retire",
-          "createContext",
-          "profileDirectory",
-          "dispose",
-        ].includes(name),
-    );
-    expect(methods(Shadow.ServerBrowserContexts.prototype)).toEqual(expect.arrayContaining(stock));
+    // TypeScript private methods appear on the prototype. Only stock's public keys belong to the Shadow's contract.
+    type PublicContexts = Pick<Stock.ServerBrowserContexts, keyof Stock.ServerBrowserContexts>;
+    Shadow.ServerBrowserContexts satisfies new (
+      ...args: ConstructorParameters<typeof Stock.ServerBrowserContexts>
+    ) => PublicContexts;
   });
 });
