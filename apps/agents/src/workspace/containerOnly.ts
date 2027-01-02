@@ -10,6 +10,7 @@ import type { WorkspaceBackend } from "@cloudflare/computer";
 import { timeLimitHit } from "@t3flare/harness-registry";
 import { SKILLS_LOCK_SCRIPT, startRefusal } from "@t3flare/workspace-client";
 
+import { shellWord } from "./checkpointScripts.ts";
 import { REPO_ROOT, WORKSPACE_ROOT } from "./constants.ts";
 
 /** The repo, as computer's ignore patterns name it (from the mount root, `/workspace`). */
@@ -64,7 +65,7 @@ export const submoduleDirsScript = (patterns: ReadonlyArray<string>): string => 
   // own disk on it) would make fail.
   return dirs.length === 0
     ? ""
-    : `[ -e ${REPO_ROOT}/.git ] && mkdir -p -- ${dirs.map((dir) => `'${dir}'`).join(" ")} 2>/dev/null\n`;
+    : `[ -e ${REPO_ROOT}/.git ] && mkdir -p -- ${dirs.map(shellWord).join(" ")} 2>/dev/null\n`;
 };
 
 /**
