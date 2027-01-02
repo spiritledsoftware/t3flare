@@ -28,6 +28,7 @@ import * as path from "node:path";
 
 import { enable as enableAcp, INSTANCE as ACP } from "./lib/acpTurn.ts";
 import { enable as enableCli, ensureProject, modelOf } from "./lib/cliTurn.ts";
+import { redactSecrets } from "./lib/redact.ts";
 import {
   admin,
   dispatch,
@@ -69,43 +70,24 @@ const adminBearer = `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}`;
 // ---------------------------------------------------------------------------------------------------------------------
 // Evidence
 
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
 const SIGNED_KEYS = /^(requestState|mcp-session-id|session|elicitationId)$/;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value)
-        // A secret's mark is { set, setAt } only (the stage-run docs).
-        .filter(([key]) => key !== "fingerprint")
-        .map(([key, inner]) => [
-          key,
-          SIGNED_KEYS.test(key) && typeof inner === "string"
-            ? inner === ""
-              ? ""
-              : "present"
-            : SECRET_KEYS.test(key) && typeof inner === "string"
-              ? "[redacted]"
-              : redact(inner),
-        ]),
-    );
-  }
-  if (typeof value === "string") {
+const redact = (value: unknown): unknown =>
+  redactSecrets(value, {
+    signedKeys: SIGNED_KEYS,
+    // A secret's mark is { set, setAt } only (the stage-run docs).
+    omitKeys: ["fingerprint"],
     // Signed tokens and Access assertions never reach evidence, wherever they appear in a text.
     // The owner's Access `sub` and email are kept as "owner:…" and "[email]" (comparisons are made before this).
-    return (
-      value
+    string: (text) =>
+      text
         .replace(/\bv1\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "v1.[signed]")
         .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[jwt]")
         .replace(/owner:[A-Za-z0-9_-]{6,}/g, "owner:…")
         // Access's login URLs carry a signed `meta` (a JWT); any long token-like run is cut too.
         .replace(/meta=[^&\s"`)]+/g, "meta=…")
         .replace(/[A-Za-z0-9_-]{120,}(\.[A-Za-z0-9_-]{20,})*/g, "[cut]")
-        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}/g, "[email]")
-    );
-  }
-  return value;
-};
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}/g, "[email]"),
+  });
 
 let deployed: string | null = null;
 const deployedCommit = async () => {

@@ -5,10 +5,8 @@
 import { EMPTY_HARNESS } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { csrfToken } from "../src/harness/csrf.ts";
-import { handleHarness } from "../src/harness/panel.ts";
 import { changeText } from "../src/settings/render.ts";
-import { HOST, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
+import { panelPost, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
 import { skillMd } from "./skillRepo.fixture.ts";
 
 let fixture: SettingsFixture | undefined;
@@ -21,21 +19,6 @@ const world = () => {
   fixture = settingsFixture({ harness: EMPTY_HARNESS });
   return fixture;
 };
-
-const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
-  handleHarness(
-    new Request(`https://${HOST}${path}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        origin: `https://${HOST}`,
-        "sec-fetch-site": "same-origin",
-        "x-t3flare-csrf": await csrfToken(f.store.csrfKey(), "owner-sub", f.now()),
-      },
-      body: JSON.stringify(body),
-    }),
-    f.panel(),
-  );
 
 const seedSkills = async (f: SettingsFixture, names: ReadonlyArray<string>) => {
   const files: Record<string, string> = {};

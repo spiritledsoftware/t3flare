@@ -27,12 +27,10 @@ import { T3FLARE_FATAL } from "../src/agents/gitRoutes.ts";
 import * as ProcessRouter from "../src/agents/processRouter.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
 import { exitedFields } from "../src/platform/childProcess.ts";
+import { loadPatchedGitCore } from "./fixtures/patchedGitCore.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const T3 = path.resolve(here, "../../../t3code");
-const VCS = path.join(T3, "apps/server/src/vcs");
 const PATCH = path.resolve(here, "../../../patches/0008-git-errors-keep-t3flares-reason.patch");
-const SOURCE = "apps/server/src/vcs/GitVcsDriverCore.ts";
 const REFUSAL = "the Container cannot start: Container budget (3) reached: raise it at /_t3flare/settings#environment";
 const REPO_ROOT = "/workspace/repo";
 
@@ -48,27 +46,15 @@ afterAll(() => {
 });
 
 beforeAll(async () => {
-  fs.mkdirSync(path.resolve(here, "../dist"), { recursive: true });
-  work = fs.mkdtempSync(path.resolve(here, "../dist/patch-0008-"));
   root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "t3flare-git-reason-")));
-  fs.mkdirSync(path.join(work, path.dirname(SOURCE)), { recursive: true });
-  fs.copyFileSync(path.join(T3, SOURCE), path.join(work, SOURCE));
-  // A repo of its own: inside t3flare's checkout, `git apply` would take the Patch's paths from t3flare's root and skip them.
-  execFileSync("git", ["init", "-q", work]);
-  const applied = spawnSync("git", ["apply", "--whitespace=nowarn", PATCH], { cwd: work, encoding: "utf8" });
-  expect(applied.stderr).toBe("");
-  expect(applied.status).toBe(0);
-  // The copy's relative imports point at the pinned tree, so it shares t3's services and error classes.
-  const file = path.join(work, SOURCE);
-  const text = fs
-    .readFileSync(file, "utf8")
-    .replace(
-      /from "(\.\.?\/[^"]+)"/g,
-      (_, specifier: string) => `from ${JSON.stringify(path.resolve(VCS, specifier))}`,
-    );
-  fs.writeFileSync(file, text);
-  expect(text).toContain("t3flareReason(result.stderr)");
-  patchedCore = ((await import(/* @vite-ignore */ file)) as { makeGitVcsDriverCore: MakeCore }).makeGitVcsDriverCore;
+  const loaded = await loadPatchedGitCore<MakeCore>({
+    here,
+    patches: [PATCH],
+    workPrefix: "patch-0008-",
+    expectText: "t3flareReason(result.stderr)",
+  });
+  work = loaded.work;
+  patchedCore = loaded.core;
 });
 
 const ENV = {

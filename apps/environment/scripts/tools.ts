@@ -32,7 +32,9 @@ import {
   uuid,
   wsCall,
 } from "./lib/client.ts";
+import { adminHeaders, accessHeaders, harnessClient } from "./lib/harnessClient.ts";
 import { McpClient, mintPairingCode, signIn } from "./lib/peer.ts";
+import { redactSecrets } from "./lib/redact.ts";
 import { tailing } from "./lib/tail.ts";
 import { fixtureRepo, workersDevUrl } from "./lib/scriptSettings.ts";
 
@@ -46,24 +48,6 @@ const MODEL = {
 // T3FLARE_EVIDENCE_DIR (repo-relative) sends the evidence elsewhere: the Settings server's runs re-use `panel` and `cli-mcp`.
 const EVIDENCE = path.resolve(import.meta.dirname, "../../..", process.env.T3FLARE_EVIDENCE_DIR ?? ".evidence/tools");
 const HARNESS = process.env.T3FLARE_HARNESS_URL ?? "";
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
-
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  return value;
-};
 
 /** A phone number given to the harness (T3FLARE_EXECUTOR_TO) never reaches evidence: shown as +1***<last four>. */
 const scrubNumber = (raw: string) => {
@@ -80,33 +64,16 @@ const writeEvidence = (name: string, value: unknown) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, name),
-    scrubNumber(`${JSON.stringify(redact({ at: new Date().toISOString(), ...(value as object) }), null, 1)}\n`),
+    scrubNumber(`${JSON.stringify(redactSecrets({ at: new Date().toISOString(), ...(value as object) }), null, 1)}\n`),
   );
   console.log(`wrote ${path.join(EVIDENCE, name)}`);
 };
 
 /** The panel's JSON API at `/_t3flare/settings` on the t3 host, as a script calls it: the service token and the admin token. */
-const harness = async (method: string, pathname: string, body?: unknown, headers: Record<string, string> = {}) => {
-  const response = await fetch(new URL(pathname, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: {
-      ...accessHeaders,
-      authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-      ...headers,
-    },
-    ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  let json: any = text.slice(0, 300);
-  try {
-    json = JSON.parse(text);
-  } catch {
-    // text
-  }
-  return { status: response.status, json, headers: response.headers };
-};
+const harness = harnessClient({
+  harness: HARNESS,
+  bodyAsText: true,
+});
 
 const setPreset = async (preset: string) => harness("POST", "/_t3flare/settings/api/tools", { preset });
 
@@ -686,7 +653,7 @@ const panel = async () => {
     settings: { inlineBudget: 2000 },
   });
   const noToken = await fetch(new URL("/_t3flare/settings/api/settings", t3), {
-    headers: accessHeaders,
+    headers: accessHeaders(),
     redirect: "manual",
   });
   results.push({
@@ -2240,7 +2207,7 @@ switch (command) {
     // carries the add-a-server form.
     const page = await fetch(new URL("/_t3flare/settings", HARNESS), {
       redirect: "manual",
-      headers: { ...accessHeaders, authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}` },
+      headers: adminHeaders(),
     });
     const html = await page.text();
     const rows = (await harness("GET", "/_t3flare/settings/api/mcp")).json?.servers ?? [];

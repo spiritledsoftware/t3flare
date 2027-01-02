@@ -43,7 +43,7 @@ describe("sealing (variableSeal.ts)", () => {
     const again = await sealVariablesIn({ variables: [kept("T"), plain("B", "2")] }, stored, sealer);
     expect(again).toEqual({
       ok: true,
-      settings: first.ok ? { variables: [...(first.settings.variables as Array<unknown>), plain("B", "2")] } : {},
+      settings: { variables: [...(first.settings.variables as Array<unknown>), plain("B", "2")] },
     });
     expect(await sealVariablesIn({ variables: [kept("U")] }, stored, sealer)).toEqual({
       ok: false,

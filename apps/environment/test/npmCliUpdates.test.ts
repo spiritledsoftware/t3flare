@@ -29,6 +29,7 @@ import {
   parsePiReleaseDocument,
   resolveNpmCliRelease,
 } from "../src/updates/npmRelease.ts";
+import { memoryKv } from "./kv.fixture.ts";
 
 const FLOORS: CliFloors = {
   codex: { version: "0.167.2" },
@@ -43,16 +44,6 @@ const CLAUDE_PRESENTATION: AcpCliDriverSpec["presentation"] = {
   showInteractionModeToggle: true,
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
   supportsConversationRollback: false,
-};
-
-const memoryKv = () => {
-  const map = new Map<string, unknown>();
-  return {
-    get: <T>(key: string): T | undefined => map.get(key) as T | undefined,
-    put: (key: string, value: unknown) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-    has: (key: string) => map.has(key),
-  };
 };
 
 afterEach(() => {

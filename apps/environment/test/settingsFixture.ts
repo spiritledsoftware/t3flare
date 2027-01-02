@@ -16,7 +16,8 @@ import {
 
 import type { AccessCaller } from "../src/access.ts";
 import { valueSealer } from "../src/credentials/sealed.ts";
-import { type HarnessDeps, harnessStatus } from "../src/harness/panel.ts";
+import { csrfToken } from "../src/harness/csrf.ts";
+import { type HarnessDeps, handleHarness, harnessStatus } from "../src/harness/panel.ts";
 import { harnessStore } from "../src/harness/store.ts";
 import { cliThreadState } from "../src/provider/cli/cliAsk.ts";
 import { DURABLE_AGENT, durableModes, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
@@ -26,6 +27,7 @@ import { ownerClients } from "../src/settings/clients.ts";
 import { changesApiOf, ownerResume, type SettingsServerDeps, settingsOwnerCall } from "../src/settings/server.ts";
 import type { SettingsCallAnswer } from "../src/settings/types.ts";
 import { skillStore } from "../src/skills/store.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 import { fakeGithub } from "./skillRepo.fixture.ts";
 
@@ -35,16 +37,8 @@ export const PANEL = `https://${HOST}/_t3flare/settings`;
 /** The Stage's credentials key a secret Variable is sealed with (ADR-0046). */
 export const CREDENTIALS_KEY = "c".repeat(64);
 
-export const memory = () => {
-  const map = new Map<string, unknown>();
-  return {
-    get: <T>(key: string) => map.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-    /** Every key and value kept (the leak scan, settingsHostile.test.ts). */
-    entries: () => [...map.entries()],
-  };
-};
+/** Every key and value kept is in `entries` (the leak scan, settingsHostile.test.ts). */
+export const memory = memoryKv;
 
 /**
  * A Settings call's structured result, or `{ unavailable }` with the message when the call reached no tool (the server
@@ -266,6 +260,25 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
 };
 
 export type SettingsFixture = ReturnType<typeof settingsFixture>;
+
+/** The panel's write headers for the owner (Origin, Sec-Fetch-Site, the CSRF token). */
+export const panelHeaders = async (f: SettingsFixture) => ({
+  "content-type": "application/json",
+  origin: `https://${HOST}`,
+  "sec-fetch-site": "same-origin",
+  "x-t3flare-csrf": await csrfToken(f.store.csrfKey(), "owner-sub", f.now()),
+});
+
+/** POSTs to a Settings page route: a full path, or one relative to `/_t3flare/settings`. */
+export const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
+  handleHarness(
+    new Request(`https://${HOST}${path.startsWith("/_t3flare/settings") ? path : `/_t3flare/settings${path}`}`, {
+      method: "POST",
+      headers: await panelHeaders(f),
+      body: JSON.stringify(body),
+    }),
+    f.panel(),
+  );
 
 /** Lets pending promise chains run. */
 export const flush = async (times = 20) => {

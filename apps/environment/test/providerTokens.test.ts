@@ -1,6 +1,6 @@
 // @effect-diagnostics effectFnOpportunity:off globalDate:off nodeBuiltinImport:off
 // Multi-owner GitHub App token scoping and fingerprint isolation across t3's own GitHub providers.
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,7 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { ChildProcessSpawner } from "effect/process";
 import { HttpClient, HttpClientResponse } from "effect/http";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 import * as GitHubAppAccess from "../../../t3code/packages/source-control-github/src/server/GitHubAppAccess.ts";
 import * as GitHubAppSignIn from "../../../t3code/packages/source-control-github/src/server/GitHubAppSignIn.ts";
@@ -142,9 +142,10 @@ const stockPullRequests = (seen: Array<string>) =>
     ),
   );
 
+const bodyDir = mkdtempSync(join(tmpdir(), "t3flare-provider-tokens-"));
+afterAll(() => rmSync(bodyDir, { recursive: true, force: true }));
 const bodyFile = (() => {
-  const dir = mkdtempSync(join(tmpdir(), "t3flare-provider-tokens-"));
-  const path = join(dir, "body.md");
+  const path = join(bodyDir, "body.md");
   writeFileSync(path, "The change.\n");
   return path;
 })();

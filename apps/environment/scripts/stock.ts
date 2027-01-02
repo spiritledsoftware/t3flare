@@ -26,6 +26,7 @@ import {
   wsCall,
 } from "./lib/client.ts";
 import { McpClient, mintPairingCode, signIn } from "./lib/peer.ts";
+import { redactSecrets } from "./lib/redact.ts";
 import { fixtureRepo } from "./lib/scriptSettings.ts";
 
 const FIXTURE = fixtureRepo();
@@ -37,28 +38,24 @@ const DURABLE = {
 const EVIDENCE = path.resolve(import.meta.dirname, "../../../.evidence/stock");
 const marker = Date.now().toString(36);
 
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  // A GitHub token in any text (an agent's output) never reaches evidence.
-  return typeof value === "string"
-    ? value
-        .replace(/gh[sopu]_[A-Za-z0-9]{20,}/g, "[token]")
-        .replace(/x-access-token:[^@\s]+/g, "x-access-token:[token]")
-    : value;
-};
 const writeEvidence = (name: string, value: unknown) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, name),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), ...(value as object) }), null, 1)}\n`,
+    `${JSON.stringify(
+      redactSecrets(
+        { at: new Date().toISOString(), ...(value as object) },
+        {
+          // A GitHub token in any text (an agent's output) never reaches evidence.
+          string: (text) =>
+            text
+              .replace(/gh[sopu]_[A-Za-z0-9]{20,}/g, "[token]")
+              .replace(/x-access-token:[^@\s]+/g, "x-access-token:[token]"),
+        },
+      ),
+      null,
+      1,
+    )}\n`,
   );
   console.log(`wrote .evidence/stock/${name}`);
 };

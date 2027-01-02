@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { ensureProject } from "./lib/cliTurn.ts";
+import { accessHeaders, adminHeaders, harnessClient } from "./lib/harnessClient.ts";
 import {
   admin,
   DEFAULT_MODEL,
@@ -39,11 +40,7 @@ import {
 const HARNESS = process.env.T3FLARE_HARNESS_URL ?? "";
 const T3 = process.env.T3_URL ?? "";
 const OUT = path.resolve(import.meta.dirname, "../../../.evidence/environment-settings");
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
-const scriptHeaders = { ...accessHeaders, authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}` };
+const scriptHeaders = adminHeaders();
 const WORKSPACE = "penv-sizes";
 const SIZES = [
   "cpu-1",
@@ -78,22 +75,11 @@ const writeEvidence = async (name: string, value: Record<string, unknown>) => {
 };
 
 /** The panel's JSON API as a script calls it: the service token and the admin token. */
-const harness = async (method: string, pathname: string, body?: unknown, headers: Record<string, string> = {}) => {
-  const response = await fetch(new URL(pathname, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: { ...scriptHeaders, ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
-    ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  let json: any;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    json = text.slice(0, 300);
-  }
-  return { status: response.status, json };
-};
+const harness = harnessClient({
+  headers: () => scriptHeaders,
+  bodyAsText: true,
+  fallback: (text) => text.slice(0, 300),
+});
 
 const setEnvironment = async (settings: Record<string, unknown>) => {
   const answer = await harness("POST", "/_t3flare/settings/api/environment", { settings });
@@ -690,7 +676,7 @@ const safety = async () => {
     statuses: forged,
     ok: forged.every((status) => [302, 401, 403].includes(status)),
   });
-  const noToken = [await statuses(accessHeaders, false), await statuses(accessHeaders, true)];
+  const noToken = [await statuses(accessHeaders(), false), await statuses(accessHeaders(), true)];
   cases.push({
     name: "the service token without the admin token: refused",
     statuses: noToken,

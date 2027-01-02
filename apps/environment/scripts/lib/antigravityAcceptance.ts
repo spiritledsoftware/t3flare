@@ -10,20 +10,9 @@ import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import { antigravityRelayTargetId } from "@t3flare/models/relay";
 import { CLIS } from "@t3flare/sandbox-image/clis";
 
-import {
-  admin,
-  dispatch,
-  itemsOf,
-  projectionOf,
-  runsOf,
-  sendMessage,
-  SETTLED,
-  sleep,
-  threadWindow,
-  uuid,
-  wsCall,
-} from "./client.ts";
+import { admin, itemsOf, projectionOf, runsOf, threadWindow, wsCall } from "./client.ts";
 import { changed, EDIT_AND_TEST, ensureProject } from "./acpTurn.ts";
+import { createThread, settleTurn } from "./turn.ts";
 
 export interface AntigravityAcceptanceReport {
   readonly ok: boolean;
@@ -64,47 +53,24 @@ export const antigravityAcceptance = async (cookie: string, apiKey: string): Pro
       model: ANTIGRAVITY_DEFAULT_MODEL,
       options: [],
     };
-    const threadId = uuid();
-    await dispatch(cookie, {
-      type: "thread.create",
-      commandId: uuid(),
-      threadId,
+    const threadId = await createThread(cookie, {
       projectId,
       title: "antigravity approval-required",
       modelSelection: model,
       runtimeMode: "approval-required",
       interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
     });
 
     const before = projectionOf(await threadWindow(cookie, threadId));
     const runsBefore = runsOf(before).length;
     const requestsBefore = new Set<string>((before?.runtimeRequests ?? []).map((r: any) => r.id));
-    await sendMessage(cookie, threadId, EDIT_AND_TEST, model);
-
-    const answered: Array<{ id: string; at: number }> = [];
-    let projection: any;
-    while (Date.now() - started < 10 * 60_000) {
-      projection = projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
-      for (const request of (projection?.runtimeRequests ?? []).filter(
-        (r: any) => r.status === "pending" && !answered.some((a) => a.id === r.id),
-      )) {
-        answered.push({ id: request.id, at: Date.now() });
-        await dispatch(cookie, {
-          type: "runtime-request.respond",
-          commandId: uuid(),
-          threadId,
-          requestId: request.id,
-          decision: "accept",
-        });
-      }
-      const runs = runsOf(projection);
-      if (runs.length > runsBefore && runs.every((run) => SETTLED.has(run.status))) break;
-      await sleep(1500);
-    }
+    const projection = await settleTurn(cookie, threadId, {
+      prompt: EDIT_AND_TEST,
+      model,
+      runsBefore,
+      started,
+      approve: "accept",
+    });
 
     const runs = runsOf(projection).map((run: any) => ({
       id: run.id,

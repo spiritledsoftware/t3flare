@@ -149,10 +149,12 @@ afterAll(async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const project = (command: string, async = true) => ({
+const project = (command: string) => ({
   id: ProjectId.make("p1"),
   workspaceRoot: demo(),
-  scripts: [{ id: "setup", name: "Setup", command, icon: "configure" as never, runOnWorktreeCreate: true, async }],
+  scripts: [
+    { id: "setup", name: "Setup", command, icon: "configure" as never, runOnWorktreeCreate: true, async: true },
+  ],
 });
 
 const runSetup = (threadId: string, command: string) =>
@@ -226,7 +228,7 @@ describe.skipIf(BASH === undefined || PYTHON === undefined)(
           const finished = yield* until(/SL1EPT[\s\S]*\$ $/, 10_000);
           yield* Effect.sleep("300 millis");
           yield* terminals.closeIdle({ threadId: "thread-busy" });
-          const closed = yield* until(/./, 10).pipe(Effect.andThen(waitFor(() => exits.length > 0, 5000)));
+          const closed = yield* waitFor(() => exits.length > 0, 5000);
           return { keptWhileBusy, finished, closed };
         }),
       );

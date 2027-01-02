@@ -17,6 +17,8 @@ import * as path from "node:path";
 
 import { enable, INSTANCE } from "./lib/acpTurn.ts";
 import { ensureProject } from "./lib/cliTurn.ts";
+import { redactSecrets } from "./lib/redact.ts";
+import { settleThread } from "./lib/turn.ts";
 import {
   dispatch,
   itemsOf,
@@ -34,28 +36,13 @@ import {
 const SLUG = process.env.T3FLARE_P997_MODEL ?? "anthropic/claude-haiku-5-5";
 const DURABLE = { instanceId: "piDurable", model: SLUG, options: [] };
 const EVIDENCE = path.resolve(import.meta.dirname, "../../../.evidence/spi-997");
-const SETTLED = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
 const WORDS = ["FIG-3", "PLUM-9", "KIWI-7"];
-
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  return value;
-};
 
 const writeEvidence = (name: string, value: unknown) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, name),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), model: SLUG, ...(value as object) }), null, 1)}\n`,
+    `${JSON.stringify(redactSecrets({ at: new Date().toISOString(), model: SLUG, ...(value as object) }), null, 1)}\n`,
   );
   console.log(`wrote .evidence/spi-997/${name}`);
 };
@@ -66,30 +53,8 @@ const projection = async (threadId: string): Promise<any> =>
   projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
 
 /** Waits until the thread has a run of ordinal `ordinal` or later and all its runs have settled; every card accepted. */
-const settle = async (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> => {
-  const started = Date.now();
-  let current: any;
-  const answered = new Set<string>();
-  while (Date.now() - started < timeoutMs) {
-    current = await projection(threadId);
-    for (const request of (current?.runtimeRequests ?? []).filter(
-      (r: any) => r.status === "pending" && !answered.has(r.id),
-    )) {
-      answered.add(request.id);
-      await dispatch(cookie, {
-        type: "runtime-request.respond",
-        commandId: uuid(),
-        threadId,
-        requestId: request.id,
-        decision: "accept",
-      }).catch(() => undefined);
-    }
-    const runs = runsOf(current);
-    if (runs.some((run: any) => run.ordinal >= ordinal) && runs.every((run) => SETTLED.has(run.status))) return current;
-    await sleep(1000);
-  }
-  throw new Error(`timed out: runs ${JSON.stringify(runsOf(current).map((run) => run.status))}`);
-};
+const settle = (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> =>
+  settleThread(cookie, threadId, ordinal, { timeoutMs, pollMs: 1000, projection });
 
 /** The newest assistant text of the run with ordinal `ordinal` (or the newest run). */
 const answerOf = (view: any, runId?: string): string => {

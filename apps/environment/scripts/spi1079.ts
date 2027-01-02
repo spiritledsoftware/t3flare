@@ -12,6 +12,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { enable as enableCli, ensureProject, modelOf } from "./lib/cliTurn.ts";
+import { harnessClient } from "./lib/harnessClient.ts";
+import { redactSecrets } from "./lib/redact.ts";
 import {
   admin,
   dispatch,
@@ -37,54 +39,18 @@ const MODEL = {
   options: /claude/.test(SLUG) ? [{ id: "thinking", value: "low" }] : [],
 };
 const EVIDENCE = path.resolve(import.meta.dirname, "../../../.evidence/spi-1079");
-const HARNESS = process.env.T3FLARE_HARNESS_URL ?? "";
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
 const MARKER = "t3flare-elicit";
-
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  return value;
-};
 
 const writeEvidence = (name: string, value: unknown) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, name),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), ...(value as object) }), null, 1)}\n`,
+    `${JSON.stringify(redactSecrets({ at: new Date().toISOString(), ...(value as object) }), null, 1)}\n`,
   );
   console.log(`wrote .evidence/spi-1079/${name}`);
 };
 
-const harness = async (method: string, pathname: string, body?: unknown) => {
-  const response = await fetch(new URL(pathname, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: {
-      ...accessHeaders,
-      authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  try {
-    return { status: response.status, json: JSON.parse(text) as any };
-  } catch {
-    return { status: response.status, json: text.slice(0, 300) as any };
-  }
-};
+const harness = harnessClient();
 
 const fixtureLog = async (): Promise<Array<string>> =>
   (

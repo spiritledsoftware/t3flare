@@ -130,8 +130,6 @@ import { AUDIT_API_PATH, TOKEN_PATH } from "./pageScript.ts";
 import { type AuditActor, auditWorkspace, type HarnessStore } from "./store.ts";
 
 export const CSRF_HEADER = "x-t3flare-csrf";
-/** Where the page asks for a new token (SPI-1366). */
-export const TOKEN_API_PATH = TOKEN_PATH;
 /**
  * How many audit entries the page shows at once: a page, not a cap (SPI-1366). Show older loads the next from
  * `/api/audit`.
@@ -232,7 +230,7 @@ export const runningContainers = async (
 };
 
 /** The built-in Settings MCP server as the panel shows it. */
-export const mcpOverview = async (deps: HarnessDeps) => {
+export const mcpOverview = (deps: HarnessDeps) => {
   const server = mcpServersOf(deps.store.load())[SETTINGS_SERVER]!;
   return [
     {
@@ -343,18 +341,19 @@ const unsafeWrite = async (request: Request, deps: HarnessDeps): Promise<string 
     if (origin === null) return "a browser change needs its Origin";
     const now = deps.now?.() ?? Date.now();
     // The token lasts `PAGE_TOKEN_HOURS` (SPI-1366, SPI-1387).
-    const hours = PAGE_TOKEN_HOURS;
-    if (!(await csrfValid(deps.store.csrfKey(), deps.caller.subject, request.headers.get(CSRF_HEADER), now, hours)))
+    if (
+      !(await csrfValid(
+        deps.store.csrfKey(),
+        deps.caller.subject,
+        request.headers.get(CSRF_HEADER),
+        now,
+        PAGE_TOKEN_HOURS,
+      ))
+    )
       return "bad CSRF token";
   }
   return undefined;
 };
-
-/** A page of the audit log as the page takes it: the entries, and where Show older starts when more are kept. */
-const auditOfPage = (page: ReturnType<typeof auditPage>) => ({
-  audit: page.entries,
-  ...(page.before === undefined ? {} : { auditBefore: page.before }),
-});
 
 /** Lightweight sidebar audit count without copying or rendering the full log on non-audit routes. */
 const lightweightAuditCount = (store: HarnessStore): string => {
@@ -456,11 +455,13 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
     }
     case "skills":
       return renderSkillsPage(meta, deps.skills === undefined ? {} : { skills: skillsOverview(deps.skills) });
-    case "tools":
+    case "tools": {
+      const t3Tools = deps.store.lastT3Tools();
       return renderToolsPage(meta, {
         resolved: resolveHarness(storedHarness),
-        ...(deps.store.lastT3Tools() === undefined ? {} : { t3Tools: deps.store.lastT3Tools()! }),
+        ...(t3Tools === undefined ? {} : { t3Tools }),
       });
+    }
     case "extensions":
       return renderExtensionsPage(meta, { resolved: resolveHarness(storedHarness) });
     case "endpoints":
@@ -482,7 +483,7 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
       );
     case "settings-server":
       return renderSettingsServerPage(meta, {
-        mcp: await mcpOverview(deps),
+        mcp: mcpOverview(deps),
         ...(deps.clients === undefined && deps.ownerEndpoint === undefined
           ? {}
           : {
@@ -494,8 +495,13 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
             }),
         ...(deps.redirectUris === undefined ? {} : { redirectUris: await redirectUrisViewOf(deps.redirectUris) }),
       });
-    case "audit":
-      return renderAuditPage(meta, auditOfPage(auditData!));
+    case "audit": {
+      const page = auditData!;
+      return renderAuditPage(meta, {
+        audit: page.entries,
+        ...(page.before === undefined ? {} : { auditBefore: page.before }),
+      });
+    }
   }
 };
 
@@ -603,7 +609,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     }
     // The last Test base build (SPI-1334): the page polls it while a test runs. A read: it starts nothing.
     if (path === TEST_BASE_PATH) return json(testAnswer(await refreshedTestRecord(deps.store, deps.readTestBase)));
-    if (path === `${SETTINGS_PAGE_PATH}/api/mcp`) return json({ servers: await mcpOverview(deps) });
+    if (path === `${SETTINGS_PAGE_PATH}/api/mcp`) return json({ servers: mcpOverview(deps) });
     if (path === AUDIT_API_PATH) {
       // A page of the log (SPI-1366): the page's Show older asks for the next with the last one's `before`.
       const number = (name: string) => {
@@ -616,7 +622,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       );
     }
     // The page's token, new (SPI-1366): the page asks for it when a change is refused for a token that ran out.
-    if (path === TOKEN_API_PATH) {
+    if (path === TOKEN_PATH) {
       const subject = deps.caller.kind === "owner" ? deps.caller.subject : "";
       return json({
         token: subject === "" ? "" : await csrfToken(deps.store.csrfKey(), subject, deps.now?.() ?? Date.now()),

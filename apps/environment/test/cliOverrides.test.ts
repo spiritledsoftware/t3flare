@@ -35,19 +35,8 @@ import {
   cliOverridesStore,
   refreshOnCliOverridesChanged,
 } from "../src/updates/cliOverrides.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { settingsFixture, structured } from "./settingsFixture.ts";
-
-const memoryKv = () => {
-  const map = new Map<string, unknown>();
-  return {
-    get: <T>(key: string): T | undefined => map.get(key) as T | undefined,
-    put: (key: string, value: unknown) => {
-      map.set(key, structuredClone(value));
-    },
-    delete: (key: string) => map.delete(key),
-    has: (key: string) => map.has(key),
-  };
-};
 
 const FLOORS_V1: CliFloors = {
   codex: { version: "0.167.2" },

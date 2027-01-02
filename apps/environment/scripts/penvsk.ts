@@ -23,19 +23,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { ensureProject } from "./lib/cliTurn.ts";
-import {
-  admin,
-  dispatch,
-  itemsOf,
-  pair,
-  projectionOf,
-  runsOf,
-  sendMessage,
-  sleep,
-  threadWindow,
-  uuid,
-  wsCall,
-} from "./lib/client.ts";
+import { adminHeaders, harnessClient } from "./lib/harnessClient.ts";
+import { redactSecrets } from "./lib/redact.ts";
+import { settleThread } from "./lib/turn.ts";
+import { admin, dispatch, itemsOf, pair, runsOf, sendMessage, sleep, uuid, wsCall } from "./lib/client.ts";
 import { fixtureRepo } from "./lib/scriptSettings.ts";
 
 const SLUG = process.env.T3FLARE_PENVSK_MODEL ?? "anthropic/claude-sonnet-5-5";
@@ -44,12 +35,7 @@ const T3 = process.env.T3_URL ?? "";
 const HARNESS = process.env.T3FLARE_HARNESS_URL ?? "";
 const OUT = path.resolve(import.meta.dirname, "../../../.evidence/spi-1001");
 const REPO_FIXTURE = path.resolve(import.meta.dirname, "../test/fixtures/skills");
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
-const scriptHeaders = { ...accessHeaders, authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}` };
-const SETTLED = new Set(["completed", "failed", "interrupted", "cancelled"]);
+const scriptHeaders = adminHeaders();
 const PROJECT = "penvsk-proj";
 /** Where the durable agent's Environment skills are mounted (#362). */
 const MOUNT = "/workspace/.t3flare/skills/durable";
@@ -59,19 +45,7 @@ const FIXTURE_REPO = fixtureRepo();
 const ENV_BRANCH = "spi1148-env";
 const REFUSALS_BRANCH = "spi1148-refusals";
 
-const SECRET_KEYS = /token|authorization|cookie|secret|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  return value;
-};
+const PENVSK_SECRET_KEYS = /token|authorization|cookie|secret|bearer|credential|csrf/i;
 
 const deployedCommit = async (): Promise<string | null> =>
   (await admin("GET", "/_t3flare/health")).json?.build?.commit ?? null;
@@ -80,26 +54,17 @@ const writeEvidence = async (name: string, value: Record<string, unknown>) => {
   fs.mkdirSync(OUT, { recursive: true });
   fs.writeFileSync(
     path.join(OUT, name),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), host: new URL(T3).host, commit: await deployedCommit(), model: SLUG, ...value }), null, 1)}\n`,
+    `${JSON.stringify(redactSecrets({ at: new Date().toISOString(), host: new URL(T3).host, commit: await deployedCommit(), model: SLUG, ...value }, { keys: PENVSK_SECRET_KEYS }), null, 1)}\n`,
   );
   console.log(`wrote .evidence/spi-1001/${name} (ok: ${String(value.ok)})`);
 };
 
 /** The panel's JSON API as a script calls it: the service token and the admin token. */
-const harness = async (method: string, pathname: string, body?: unknown) => {
-  const response = await fetch(new URL(`/_t3flare/settings/api/${pathname}`, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: { ...scriptHeaders, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  try {
-    return { status: response.status, json: JSON.parse(text) as any };
-  } catch {
-    return { status: response.status, json: text.trim() as any };
-  }
-};
+const harness = harnessClient({
+  prefix: "/_t3flare/settings/api/",
+  headers: () => scriptHeaders,
+  fallback: (text) => text.trim(),
+});
 
 /** One Workspace call through the admin route (`workspace-call`), its answer and the Container's state after. */
 const call = async (body: unknown, id = PROJECT) => {
@@ -172,26 +137,8 @@ const composerSnapshot = async () => {
   return { error: reply?.error ?? null, skills: (scoped?.skills ?? []) as Array<any> };
 };
 
-const settle = async (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> => {
-  const started = Date.now();
-  let current: any;
-  while (Date.now() - started < timeoutMs) {
-    current = projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
-    for (const request of (current?.runtimeRequests ?? []).filter((r: any) => r.status === "pending")) {
-      await dispatch(cookie, {
-        type: "runtime-request.respond",
-        commandId: uuid(),
-        threadId,
-        requestId: request.id,
-        decision: "accept",
-      }).catch(() => undefined);
-    }
-    const runs = runsOf(current);
-    if (runs.some((run: any) => run.ordinal >= ordinal) && runs.every((run) => SETTLED.has(run.status))) return current;
-    await sleep(1000);
-  }
-  throw new Error(`timed out: runs ${JSON.stringify(runsOf(current).map((run) => run.status))}`);
-};
+const settle = (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> =>
+  settleThread(cookie, threadId, ordinal, { timeoutMs, pollMs: 1000 });
 
 const newThread = async (title: string) => {
   const threadId = uuid();

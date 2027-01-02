@@ -6,18 +6,9 @@ import { describe, expect, it, vi } from "vitest";
 import { sealedStore } from "../src/credentials/sealed.ts";
 import { ENDPOINTS_KEY, endpointStore } from "../src/endpoints/store.ts";
 import { fillEndpoints } from "./endpointsFixture.ts";
+import { memoryKv as memory } from "./kv.fixture.ts";
 
 const KEY = "c".repeat(64);
-
-const memory = () => {
-  const map = new Map<string, unknown>();
-  return {
-    map,
-    get: <T>(key: string) => map.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-  };
-};
 
 const setup = (options: { readonly credentialsKey?: string } = { credentialsKey: KEY }) => {
   const kv = memory();

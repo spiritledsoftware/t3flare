@@ -5,14 +5,21 @@
 import { EMPTY_HARNESS, fitStoredVariables, resolveEnvironment, resolveHarness } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { csrfToken } from "../src/harness/csrf.ts";
 import { handleHarness } from "../src/harness/panel.ts";
 import { CHANGES_API_PATH } from "../src/harness/paths.ts";
 import { CHANGES_TABLE } from "../src/settings/changes.ts";
 import { answerOpenChange } from "../src/settings/openChanges.ts";
 import { answerDepsOf, changesApiOf } from "../src/settings/server.ts";
 import { bodyOf, endpointOf, modern } from "./settingsEndpointFixture.ts";
-import { HOST, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
+import {
+  HOST,
+  panelHeaders,
+  panelPost,
+  settingsFixture,
+  type SettingsFixture,
+  structured,
+  textOf,
+} from "./settingsFixture.ts";
 import { skillMd } from "./skillRepo.fixture.ts";
 
 let fixture: SettingsFixture | undefined;
@@ -26,23 +33,6 @@ const world = (options: Parameters<typeof settingsFixture>[0] = {}) => {
   fixture = settingsFixture({ harness: EMPTY_HARNESS, ...options });
   return fixture;
 };
-
-const panelHeaders = async (f: SettingsFixture) => ({
-  "content-type": "application/json",
-  origin: `https://${HOST}`,
-  "sec-fetch-site": "same-origin",
-  "x-t3flare-csrf": await csrfToken(f.store.csrfKey(), "owner-sub", f.now()),
-});
-
-const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
-  handleHarness(
-    new Request(`https://${HOST}${path}`, {
-      method: "POST",
-      headers: await panelHeaders(f),
-      body: JSON.stringify(body),
-    }),
-    f.panel(),
-  );
 
 const panelGet = (f: SettingsFixture, path: string) => handleHarness(new Request(`https://${HOST}${path}`), f.panel());
 

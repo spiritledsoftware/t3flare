@@ -5,10 +5,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { decodeHarnessChange, decodeMcpChange, decodeToolsChange } from "../src/harness/changeBodies.ts";
-import { csrfToken } from "../src/harness/csrf.ts";
-import { handleHarness } from "../src/harness/panel.ts";
 import { DURABLE_AGENT, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
-import { HOST, settingsFixture, structured, type SettingsFixture } from "./settingsFixture.ts";
+import { panelPost, settingsFixture, structured, type SettingsFixture } from "./settingsFixture.ts";
 
 let fixture: SettingsFixture | undefined;
 const unregisters: Array<() => void> = [];
@@ -21,23 +19,6 @@ const world = () => {
   fixture = settingsFixture();
   return fixture;
 };
-
-/** The panel's write headers for the owner (Origin, Sec-Fetch-Site, the CSRF token). */
-const panelHeaders = async (f: SettingsFixture) => ({
-  "content-type": "application/json",
-  origin: `https://${HOST}`,
-  "sec-fetch-site": "same-origin",
-  "x-t3flare-csrf": await csrfToken(f.store.csrfKey(), "owner-sub", f.now()),
-});
-const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
-  handleHarness(
-    new Request(`https://${HOST}/_t3flare/settings${path}`, {
-      method: "POST",
-      headers: await panelHeaders(f),
-      body: JSON.stringify(body),
-    }),
-    f.panel(),
-  );
 
 describe("#364: a free narrowing change applies at once outside plan, whatever the runtime mode", () => {
   it("applies a narrowing change in approval-required, while a widening one still asks", async () => {
@@ -71,8 +52,9 @@ describe("#364: a free narrowing change applies at once outside plan, whatever t
   it("plan mode refuses even a narrowing change, even under full-access", async () => {
     const f = world();
     const thread = "thread-plan-full-access";
-    noteDurableModes(thread, { runtimeMode: "full-access", interactionMode: "plan" }, {});
-    unregisters.push(() => forgetDurableModes(thread, {}));
+    const owner = {};
+    noteDurableModes(thread, { runtimeMode: "full-access", interactionMode: "plan" }, owner);
+    unregisters.push(() => forgetDurableModes(thread, owner));
     const answer = await f.call({ door: "own", thread, agent: DURABLE_AGENT }, "change_environment", {
       expectedRevision: 0,
       settings: { containerBudget: 2 },

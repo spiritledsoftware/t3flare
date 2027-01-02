@@ -8,6 +8,7 @@ import { DURABLE_AGENT, durableModes, forgetDurableModes, noteDurableModes } fro
 import type { OwnCaller } from "../src/settings/caller.ts";
 import { settingsChanges } from "../src/settings/changes.ts";
 import { NO_MODES_REFUSAL, settingsOwnerCall } from "../src/settings/server.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
 describe("Settings server caller mode isolation and fail-closed writes", () => {
@@ -23,13 +24,7 @@ describe("Settings server caller mode isolation and fail-closed writes", () => {
   });
 
   it("refuses writes from a mode-less Durable thread while allowing reads, and permits writes once modes are noted", async () => {
-    const map = new Map<string, unknown>();
-    const kv = {
-      get: <T>(key: string) => map.get(key) as T | undefined,
-      put: <T>(key: string, value: T) => void map.set(key, structuredClone(value)),
-      delete: (key: string) => map.delete(key),
-    };
-    const store = harnessStore(kv);
+    const store = harnessStore(memoryKv());
     const deps = {
       ops: { store, now: () => 0 },
       modes: (caller: OwnCaller) => (caller.thread === undefined ? undefined : durableModes(caller.thread)),

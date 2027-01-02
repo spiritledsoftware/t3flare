@@ -145,7 +145,6 @@ import {
   rebaseArgsForTool,
   scopeForEnvironment,
   scopeForExtension,
-  scopeForNamedSkill,
   scopeForNamedSkills,
   scopeForPurge,
   scopeForSkillsItem,
@@ -317,8 +316,15 @@ const refusal = (capped: CapRefusal, extra: Readonly<Record<string, unknown>> = 
 const stringArg = (args: Readonly<Record<string, unknown>>, key: string): string | undefined =>
   typeof args[key] === "string" ? (args[key] as string) : undefined;
 
-const objectArg = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+/** An asked change of `caller`: another identity's change is treated as unknown so nothing leaks across doors. */
+const ownsAskedChange = (
+  record: ChangeRecord | undefined,
+  caller: Pick<ChangeCaller, "door" | "key">,
+): record is ChangeRecord =>
+  record !== undefined &&
+  record.tier === "asked" &&
+  record.caller.door === caller.door &&
+  record.caller.key === caller.key;
 
 // ── Reads ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -508,7 +514,7 @@ const planExtension = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string
   const extension = stringArg(args, "extension");
   if (extension === undefined) return { refused: "extension names one extension" };
   if (args.enabled !== undefined && typeof args.enabled !== "boolean") return { refused: "enabled is true or false" };
-  const rawSettings = args.settings === undefined ? undefined : objectArg(args.settings);
+  const rawSettings = isRecord(args.settings) ? args.settings : undefined;
   if (args.settings !== undefined && rawSettings === undefined)
     return { refused: "settings is an object of setting names and values" };
   const settings = rawSettings === undefined ? undefined : withoutNulls(rawSettings);
@@ -594,8 +600,8 @@ const withheldText = (variables: unknown): string => {
 };
 
 const planEnvironment = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const rawSettings = objectArg(args.settings);
-  if (rawSettings === undefined) return { refused: "settings is an object of Environment settings" };
+  if (!isRecord(args.settings)) return { refused: "settings is an object of Environment settings" };
+  const rawSettings = args.settings;
   const settings = withoutNulls(rawSettings);
   const stored = deps.ops.store.loadEnvironment();
   const applied = applyEnvironmentChange(stored, { settings });
@@ -806,7 +812,7 @@ const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, u
         { op, name: row.name, commit },
         () => preview({ source, commit, folders: [row.path] }, "update", { from: row.commit }),
         skillsRun("/update", { name, commit }),
-        { network: true, scope: scopeForNamedSkill(skills.store, { op: "update", name: row.name, commit }) },
+        { network: true, scope: scopeForNamedSkills(skills.store, { op: "update", names: [row.name], commit }) },
       );
     }
     case "set_agents": {
@@ -1557,12 +1563,7 @@ const replacePendingProblem = (
 ): string | undefined => {
   for (const id of replaceIds) {
     const record = isChangeId(id) ? deps.changes.get(id) : undefined;
-    if (
-      record === undefined ||
-      record.tier !== "asked" ||
-      record.caller.door !== caller.door ||
-      record.caller.key !== caller.key
-    ) {
+    if (!ownsAskedChange(record, caller)) {
       return `Not changed: no open change of yours has id ${id}.`;
     }
     if (record.state === "applying") {
@@ -1895,9 +1896,8 @@ const resolveAndSealEnvironment = async (
   args: Readonly<Record<string, unknown>>,
   caller: EndpointCaller,
 ): Promise<SealedWriteResult> => {
-  const rawSettings = objectArg(args.settings);
-  if (rawSettings === undefined) return { ok: true, args };
-  const settings = withoutNulls(rawSettings);
+  if (!isRecord(args.settings)) return { ok: true, args };
+  const settings = withoutNulls(args.settings);
   if (!Object.hasOwn(settings, "variables")) return { ok: true, args: { ...args, settings } };
   const entries = variableEntries(settings.variables);
   if (entries === undefined) return { ok: true, args: { ...args, settings } };
@@ -2067,9 +2067,8 @@ const resolveAndSealExtension = async (
   const args = withoutNulls(rawArgs);
   const extension = stringArg(args, "extension");
   if (extension === undefined) return { ok: true, args };
-  const rawSettings = args.settings === undefined ? undefined : objectArg(args.settings);
-  if (rawSettings === undefined) return { ok: true, args };
-  const settings = withoutNulls(rawSettings);
+  if (!isRecord(args.settings)) return { ok: true, args };
+  const settings = withoutNulls(args.settings);
   const extensions = deps.ops.extensions ?? EXTENSIONS;
   const entry = extensions.find((candidate) => candidate.id === extension);
   if (entry === undefined) return { ok: true, args };
@@ -2659,13 +2658,7 @@ export const ownerCancelChange = async (
   }
   const id = reqId ?? chgId!;
   const record = isChangeId(id) ? deps.changes.get(id) : undefined;
-  // Another caller's change is treated as unknown so nothing leaks across threads or doors.
-  if (
-    record === undefined ||
-    record.tier !== "asked" ||
-    record.caller.door !== caller.door ||
-    record.caller.key !== caller.key
-  ) {
+  if (!ownsAskedChange(record, caller)) {
     return refuse("unknown", "Not cancelled: no open change of yours has that id.");
   }
   if (!isOpen(record)) {
@@ -2801,7 +2794,7 @@ export const ownerResume = async (
   if (barred !== undefined) return refuse(barred.reason, barred.text);
   if (hiddenTools(deps)("resume")) return refuse("hidden", HIDDEN_SINCE_REFUSAL("resume"));
   const requestId = args.requestId;
-  const action = objectArg(args.response)?.action;
+  const action = isRecord(args.response) ? args.response.action : undefined;
   if (typeof requestId !== "string" || (action !== "accept" && action !== "decline" && action !== "cancel")) {
     return refuse(
       "invalid",
@@ -2809,13 +2802,7 @@ export const ownerResume = async (
     );
   }
   const record = isChangeId(requestId) ? deps.changes.get(requestId) : undefined;
-  // Another identity's change is as unknown as a made-up one: nothing says it exists.
-  if (
-    record === undefined ||
-    record.tier !== "asked" ||
-    record.caller.door !== caller.door ||
-    record.caller.key !== caller.key
-  ) {
+  if (!ownsAskedChange(record, caller)) {
     return refuse(
       "unknown",
       "Not changed: no change of yours has that requestId (it may have closed long ago). To ask again, read the settings and call the original tool again.",
@@ -2844,8 +2831,8 @@ export const ownerResume = async (
   }
   if (action === "cancel")
     return ownerOutcome((await withdrawOwnerChange(deps, target.id, "agent")) ?? outcomeOf(target), target);
-  const responseObj = objectArg(args.response);
-  const contentObj = objectArg(responseObj?.content);
+  const responseObj = isRecord(args.response) ? args.response : undefined;
+  const contentObj = isRecord(responseObj?.content) ? responseObj.content : undefined;
   const applyOver = contentObj?.applyOver === true || responseObj?.applyOver === true;
   return answerOwnerChange(deps, target, caller, "agent", action, applyOver ? { applyOver: true } : {});
 };

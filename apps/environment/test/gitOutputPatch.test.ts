@@ -2,7 +2,7 @@
 // Patch 0010 (SPI-1375): proves against real patched `t3code/apps/server/src/vcs/GitVcsDriverCore.ts` and real git
 // that t3's git output arrives as its head under t3's cap (never computer's silent tail), respects truncation markers
 // and rewrite slack, and fails closed when a cut answer comes back shorter than the cap.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -25,14 +25,12 @@ import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents
 import { GIT_OUTPUT_CAP_ENV } from "../src/agents/gitRoutes.ts";
 import * as ProcessRouter from "../src/agents/processRouter.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
+import { loadPatchedGitCore } from "./fixtures/patchedGitCore.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const T3 = path.resolve(here, "../../../t3code");
-const VCS = path.join(T3, "apps/server/src/vcs");
 const PATCHES = ["0008-git-errors-keep-t3flares-reason.patch", "0010-git-output-cap-reaches-the-router.patch"].map(
   (name) => path.resolve(here, "../../../patches", name),
 );
-const SOURCE = "apps/server/src/vcs/GitVcsDriverCore.ts";
 const REPO_ROOT = "/workspace/repo";
 const CWD = "/w/t3flare";
 
@@ -46,27 +44,15 @@ afterAll(() => {
 });
 
 beforeAll(async () => {
-  fs.mkdirSync(path.resolve(here, "../dist"), { recursive: true });
-  work = fs.mkdtempSync(path.resolve(here, "../dist/patch-0010-"));
   root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "t3flare-git-output-")));
-  fs.mkdirSync(path.join(work, path.dirname(SOURCE)), { recursive: true });
-  fs.copyFileSync(path.join(T3, SOURCE), path.join(work, SOURCE));
-  execFileSync("git", ["init", "-q", work]);
-  for (const patch of PATCHES) {
-    const applied = spawnSync("git", ["apply", "--whitespace=nowarn", patch], { cwd: work, encoding: "utf8" });
-    expect(applied.stderr).toBe("");
-    expect(applied.status).toBe(0);
-  }
-  const file = path.join(work, SOURCE);
-  const text = fs
-    .readFileSync(file, "utf8")
-    .replace(
-      /from "(\.\.?\/[^"]+)"/g,
-      (_, specifier: string) => `from ${JSON.stringify(path.resolve(VCS, specifier))}`,
-    );
-  fs.writeFileSync(file, text);
-  expect(text).toContain(`${GIT_OUTPUT_CAP_ENV}: String(maxOutputBytes)`);
-  patchedCore = ((await import(/* @vite-ignore */ file)) as { makeGitVcsDriverCore: MakeCore }).makeGitVcsDriverCore;
+  const loaded = await loadPatchedGitCore<MakeCore>({
+    here,
+    patches: PATCHES,
+    workPrefix: "patch-0010-",
+    expectText: `${GIT_OUTPUT_CAP_ENV}: String(maxOutputBytes)`,
+  });
+  work = loaded.work;
+  patchedCore = loaded.core;
 });
 
 const ENV = {

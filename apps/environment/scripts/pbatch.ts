@@ -9,6 +9,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { enable as enableCli, ensureProject } from "./lib/cliTurn.ts";
+import { redactSecrets } from "./lib/redact.ts";
+import { settleThread } from "./lib/turn.ts";
 import {
   admin,
   base,
@@ -33,28 +35,25 @@ const FIXTURE = fixtureRepo();
 const PROJECT = "pbatch-fixture";
 const DURABLE = { instanceId: "piDurable", model: "anthropic/claude-haiku-5-5", options: [] };
 const CODEX = { instanceId: "codex", model: "gpt-6-luna", options: [] };
-const SETTLED = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
 
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf|code_verifier/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  // A hook URL carries its token: keep its shape only.
-  return typeof value === "string" ? value.replace(/(\/api\/hooks\/[^/\s"]+\/)[A-Za-z0-9_-]{8,}/g, "$1[token]") : value;
-};
+const PBATCH_SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf|code_verifier/i;
 
 const writeEvidence = (name: string, value: Record<string, unknown>) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, `${name}.json`),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), host: base.host, ...value }), null, 1)}\n`,
+    `${JSON.stringify(
+      redactSecrets(
+        { at: new Date().toISOString(), host: base.host, ...value },
+        {
+          keys: PBATCH_SECRET_KEYS,
+          // A hook URL carries its token: keep its shape only.
+          string: (text) => text.replace(/(\/api\/hooks\/[^/\s"]+\/)[A-Za-z0-9_-]{8,}/g, "$1[token]"),
+        },
+      ),
+      null,
+      1,
+    )}\n`,
   );
   console.log(`${name}: ${value.ok === true ? "PASS" : "FAIL"} -> .evidence/parity-batch/${name}.json`);
   if (value.ok !== true) process.exitCode = 1;
@@ -90,26 +89,8 @@ await wsCall(cookie, "server.updateSettings", {
 
 const projection = async (threadId: string): Promise<any> =>
   projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
-const settle = async (threadId: string, ordinal: number, timeoutMs = 8 * 60_000): Promise<any> => {
-  const started = Date.now();
-  let current: any;
-  while (Date.now() - started < timeoutMs) {
-    current = await projection(threadId);
-    for (const request of (current?.runtimeRequests ?? []).filter((r: any) => r.status === "pending")) {
-      await dispatch(cookie, {
-        type: "runtime-request.respond",
-        commandId: uuid(),
-        threadId,
-        requestId: request.id,
-        decision: "accept",
-      }).catch(() => undefined);
-    }
-    const runs = runsOf(current);
-    if (runs.some((run: any) => run.ordinal >= ordinal) && runs.every((run) => SETTLED.has(run.status))) return current;
-    await sleep(1500);
-  }
-  throw new Error(`timed out: runs ${JSON.stringify(runsOf(current).map((run: any) => run.status))}`);
-};
+const settle = (threadId: string, ordinal: number, timeoutMs = 8 * 60_000): Promise<any> =>
+  settleThread(cookie, threadId, ordinal, { timeoutMs, projection });
 const lastAnswer = (view: any) =>
   String(
     itemsOf(view)

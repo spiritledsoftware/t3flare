@@ -6,20 +6,17 @@ import { describe, expect, it } from "vitest";
 import { skillsChange, skillsOverview, viewSkill } from "../src/skills/api.ts";
 import { harnessStore } from "../src/harness/store.ts";
 import { skillStore } from "../src/skills/store.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { fakeGithub, skillMd } from "./skillRepo.fixture.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
 const github = fakeGithub();
-const kv = new Map<string, unknown>();
-const kvApi = {
-  get: <T>(key: string) => kv.get(key) as T | undefined,
-  put: <T>(key: string, value: T) => void kv.set(key, value),
-};
+const kv = memoryKv();
 const store = skillStore({
   sql: nodeSqlStorage(),
   transactionSync: (closure) => closure(),
-  harness: harnessStore(kvApi),
-  kv: kvApi,
+  harness: harnessStore(kv),
+  kv,
 });
 
 const deps = {

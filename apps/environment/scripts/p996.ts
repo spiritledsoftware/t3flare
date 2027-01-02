@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 import { RpcClient } from "effect/rpc";
 
 import { ensureProject } from "./lib/cliTurn.ts";
+import { redactSecrets } from "./lib/redact.ts";
 import {
   dispatch,
   itemsOf,
@@ -40,25 +41,11 @@ const EVIDENCE = path.resolve(import.meta.dirname, "../../../.evidence/spi-996")
 /** The web client's Implement prefix (t3code `apps/web/src/proposedPlan.ts`, `PLAN_IMPLEMENTATION_PROMPT_PREFIX`). */
 const IMPLEMENT_PREFIX = "PLEASE IMPLEMENT THIS PLAN:\n";
 
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  return value;
-};
-
 const writeEvidence = (name: string, value: unknown) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, name),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), model: SLUG, ...(value as object) }), null, 1)}\n`,
+    `${JSON.stringify(redactSecrets({ at: new Date().toISOString(), model: SLUG, ...(value as object) }), null, 1)}\n`,
   );
   console.log(`wrote .evidence/spi-996/${name}`);
 };

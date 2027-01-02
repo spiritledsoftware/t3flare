@@ -424,6 +424,10 @@ export const settingsChanges = (
     sql.exec(`DELETE FROM ${CHANGES_TABLE} WHERE closed_at IS NOT NULL AND closed_at < ?`, at - keptMs());
     sql.exec(`DELETE FROM ${READS_TABLE} WHERE at < ?`, at - READ_WINDOW_MS);
   };
+  const put = (record: ChangeRecord) => {
+    prepare();
+    write(record);
+  };
   return {
     appliedSince: (key, since) => {
       prepare();
@@ -448,14 +452,8 @@ export const settingsChanges = (
         .toArray()[0];
       return Number(row?.count ?? 0);
     },
-    recordApplied: (record) => {
-      prepare();
-      write(record);
-    },
-    insert: (record) => {
-      prepare();
-      write(record);
-    },
+    recordApplied: put,
+    insert: put,
     get: (id) => {
       prepare();
       return rows(`id = ?`, id)[0];

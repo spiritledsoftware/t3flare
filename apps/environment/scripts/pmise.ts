@@ -11,6 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { ensureProject } from "./lib/cliTurn.ts";
+import { adminHeaders, harnessClient } from "./lib/harnessClient.ts";
 import {
   admin,
   DEFAULT_MODEL,
@@ -31,14 +32,9 @@ import {
 import { tailing } from "./lib/tail.ts";
 import { attachTerminal, stripAnsi } from "./lib/terminal.ts";
 
-const HARNESS = process.env.T3FLARE_HARNESS_URL ?? "";
 const T3 = process.env.T3_URL ?? "";
 const OUT = path.resolve(import.meta.dirname, "../../../.evidence/global-mise");
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
-const scriptHeaders = { ...accessHeaders, authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}` };
+const scriptHeaders = adminHeaders();
 const WORKSPACE = "pmise";
 const SONNET = process.env.T3FLARE_PMISE_MODEL ?? "anthropic/claude-sonnet-5-5";
 
@@ -65,22 +61,10 @@ const writeEvidence = async (name: string, value: Record<string, unknown>) => {
 };
 
 /** The panel's JSON API as a script calls it: the service token and the admin token. */
-const harness = async (method: string, pathname: string, body?: unknown) => {
-  const response = await fetch(new URL(pathname, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: { ...scriptHeaders, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  let json: any;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    json = text.slice(0, 600);
-  }
-  return { status: response.status, json };
-};
+const harness = harnessClient({
+  headers: () => scriptHeaders,
+  fallback: (text) => text.slice(0, 600),
+});
 
 const setEnvironment = async (settings: Record<string, unknown>) => {
   const answer = await harness("POST", "/_t3flare/settings/api/environment", { settings });
