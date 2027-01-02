@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -26,7 +27,7 @@ import { describe, expect, it } from "vitest";
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
 import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import { acpFlavor, type AcpFlavorOptions } from "../src/provider/cli/acpDriver.ts";
-import type { AcpCli } from "../src/provider/cli/acpFlavor.ts";
+import { guardedRuntime, type AcpCli } from "../src/provider/cli/acpFlavor.ts";
 import { CliSpawn, sessionFor } from "../src/provider/cli/wrapper.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -481,4 +482,108 @@ describe("ACP adapter flavors (Claude Code & OpenCode)", () => {
         expect(answers(log)).toEqual(["reject"]);
       }),
     ));
+
+  it("preserves planCaptured across ACP v2 state_update:idle before prompt() resolves and resets cleanly on later turns (#447)", async () => {
+    let onUpdate: ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>) | undefined;
+    let onPermission:
+      | ((
+          params: EffectAcpSchema.RequestPermissionRequest,
+          context: unknown,
+        ) => Effect.Effect<EffectAcpSchema.RequestPermissionResponse>)
+      | undefined;
+    let turn = 0;
+    const delivered: Array<EffectAcpSchema.SessionNotification> = [];
+
+    const idleNotification = (
+      stopReason: "cancelled" | "error",
+      error?: unknown,
+    ): EffectAcpSchema.SessionNotification =>
+      ({
+        sessionId: "claude-session",
+        update: {
+          sessionUpdate: "state_update",
+          state: "idle",
+          stopReason,
+          ...(error === undefined ? {} : { error }),
+        },
+      }) as unknown as EffectAcpSchema.SessionNotification;
+
+    const exitPlanRequest = (toolCallId: string): EffectAcpSchema.RequestPermissionRequest =>
+      ({
+        sessionId: "claude-session",
+        toolCall: {
+          toolCallId,
+          kind: "switch_mode",
+          title: "ExitPlanMode",
+          rawInput: { plan: "# Plan\n1. Ship fix" },
+        },
+        options: CLAUDE.exitPlanOptions,
+      }) as unknown as EffectAcpSchema.RequestPermissionRequest;
+
+    const fakeRuntime = {
+      getModeState: Effect.succeed({ currentModeId: "plan", availableModes: [{ id: "plan", name: "plan" }] }),
+      getConfigOptions: Effect.succeed([]),
+      handleSessionUpdate: (handler: NonNullable<typeof onUpdate>) =>
+        Effect.sync(() => {
+          onUpdate = handler;
+        }),
+      handleRequestPermission: (handler: NonNullable<typeof onPermission>) =>
+        Effect.sync(() => {
+          onPermission = handler;
+        }),
+      prompt: () =>
+        Effect.gen(function* () {
+          turn += 1;
+          if (turn === 1) {
+            // ACP v2: ExitPlanMode denied -> state_update:idle(cancelled) arrives BEFORE prompt() resolves as cancelled.
+            yield* onPermission!(exitPlanRequest("tc-plan-1"), {});
+            yield* onUpdate!(idleNotification("cancelled"));
+            return { stopReason: "cancelled" } as EffectAcpSchema.PromptResponse;
+          }
+          if (turn === 2) {
+            // Subsequent non-captured turn: neither state_update:idle nor prompt() may be rewritten.
+            yield* onUpdate!(idleNotification("cancelled"));
+            return { stopReason: "cancelled" } as EffectAcpSchema.PromptResponse;
+          }
+          // Turn 3 (reverse ordering): prompt() resolves before state_update:idle(error) arrives.
+          yield* onPermission!(exitPlanRequest("tc-plan-3"), {});
+          return { stopReason: "cancelled" } as EffectAcpSchema.PromptResponse;
+        }),
+    } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+    const wrapped = guardedRuntime("claude", fakeRuntime);
+    const results = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* wrapped.handleSessionUpdate((notification) =>
+          Effect.sync(() => {
+            delivered.push(notification);
+          }),
+        );
+        yield* wrapped.handleRequestPermission(() =>
+          Effect.succeed({ outcome: { outcome: "selected", optionId: "reject" } }),
+        );
+        const turn1 = yield* wrapped.prompt({ prompt: [] });
+        const turn2 = yield* wrapped.prompt({ prompt: [] });
+        const turn3 = yield* wrapped.prompt({ prompt: [] });
+        yield* onUpdate!(idleNotification("error", { message: "interrupted" }));
+        // A stray second idle(cancelled) after turn 3 already settled must NOT be rewritten.
+        yield* onUpdate!(idleNotification("cancelled"));
+        return { turn1, turn2, turn3 };
+      }),
+    );
+
+    expect(results.turn1.stopReason).toBe("end_turn");
+    expect(results.turn2.stopReason).toBe("cancelled");
+    expect(results.turn3.stopReason).toBe("end_turn");
+
+    const idleUpdates = delivered
+      .map((notification) => notification.update as unknown as Record<string, unknown>)
+      .filter((update) => update.sessionUpdate === "state_update" && update.state === "idle");
+    expect(idleUpdates).toEqual([
+      { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+      { sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" },
+      { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+      { sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" },
+    ]);
+  });
 });

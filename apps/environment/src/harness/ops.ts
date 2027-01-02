@@ -147,6 +147,9 @@ const extensionAuditView = (
   return { ...state, settings };
 };
 
+/** Retry cap when unversioned concurrent Environment writes interleave during async secret sealing. */
+const MAX_ENVIRONMENT_SEAL_RETRIES = 8;
+
 /** One extension's switch or settings (ADR-0026): validated against its registry entry, it bumps the Harness revision. */
 export const changeExtension = async (
   deps: OpsDeps,
@@ -154,10 +157,12 @@ export const changeExtension = async (
   options: OpOptions,
   sealing: Sealing = {},
 ): Promise<Outcome<{ revision: number; resolved: ReturnType<typeof resolveHarness> }>> => {
-  const before = deps.store.load();
   const extensions = deps.extensions ?? EXTENSIONS;
-  const sealed = await sealExtensionSettingsIn(change, before, deps.variableSealer, sealing, extensions);
+  // Seal async before the synchronous load -> apply -> revision check -> save critical section;
+  // `sealExtensionSettingsIn` does not depend on stored harness state.
+  const sealed = await sealExtensionSettingsIn(change, deps.store.load(), deps.variableSealer, sealing, extensions);
   if (!sealed.ok) return refuse(400, sealed.error);
+  const before = deps.store.load();
   const applied = applyChange(before, sealed.change, extensions);
   if (!applied.ok) return refuse(400, applied.error);
   const stale = moved("Harness", before.revision, options.expectedRevision);
@@ -223,37 +228,58 @@ export const changeEnvironment = async (
   options: OpOptions,
   sealing: Sealing = {},
 ): Promise<Outcome<{ unchanged?: true; revision: number; resolved: ReturnType<typeof resolveEnvironment> }>> => {
-  const before = deps.store.loadEnvironment();
-  // A secret Variable's value is sealed before anything else sees it (ADR-0046 §1): the stored value, the resolved one
-  // answered here and the audit entry hold its fingerprint only.
-  const sealed = await sealVariablesIn(settings, before, deps.variableSealer, sealing);
-  if (!sealed.ok) return refuse(400, sealed.error);
-  const applied = applyEnvironmentChange(before, { settings: sealed.settings });
-  if (!applied.ok) return refuse(400, applied.error);
-  const stale = moved("Environment", before.revision, options.expectedRevision);
-  if (stale !== undefined) return stale;
-  const resolved = resolveEnvironment(applied.environment);
-  if (applied.changed.length === 0)
-    return { ok: true, unchanged: true, revision: applied.environment.revision, resolved };
-  deps.store.saveEnvironment(applied.environment);
-  const keys = applied.changed;
-  // A `file` setting (the Global mise config) is audited as its size and SHA-256, not its text: the log is one stored
-  // value of up to 1 000 entries (ADR-0032's Global mise config refinement, a departure from §3's values as resolved).
-  const shown = async (key: EnvironmentKey, value: unknown) =>
-    settingOf(key).schema.type === "file" ? digestOf(String(value)) : value;
-  const pick = async (from: ReturnType<typeof resolveEnvironment>) =>
-    Object.fromEntries(await Promise.all(keys.map(async (key) => [key, await shown(key, from[key])] as const)));
-  audit(deps, options.actor, {
-    entity: "environment",
-    action: "environment.change",
-    target: keys.join(", "),
-    before: await pick(resolveEnvironment(before)),
-    after: await pick(resolved),
-  });
-  if (keys.some((key) => (SWEEP_SETTING_KEYS as ReadonlyArray<string>).includes(key))) deps.sweepSettingsChanged?.();
-  const movedInputs = BASE_INPUTS.filter(([key]) => keys.includes(key)).map(([, words]) => words);
-  if (movedInputs.length > 0) deps.baseInputsChanged?.(movedInputs.join("; "));
-  return { ok: true, revision: applied.environment.revision, resolved };
+  for (let attempt = 0; attempt < MAX_ENVIRONMENT_SEAL_RETRIES; attempt++) {
+    const before = deps.store.loadEnvironment();
+    // A secret Variable's value is sealed before anything else sees it (ADR-0046 §1): the stored value, the resolved one
+    // answered here and the audit entry hold its fingerprint only.
+    const sealed = await sealVariablesIn(settings, before, deps.variableSealer, sealing);
+    if (!sealed.ok) return refuse(400, sealed.error);
+    // Re-read synchronously after async sealing so revision validation and commit cannot race concurrent writes.
+    const current = deps.store.loadEnvironment();
+    if (current.revision !== before.revision) {
+      if (options.expectedRevision !== undefined) {
+        const applied = applyEnvironmentChange(current, { settings: sealed.settings });
+        if (!applied.ok) return refuse(400, applied.error);
+        const stale = moved("Environment", current.revision, options.expectedRevision);
+        if (stale !== undefined) return stale;
+      }
+      // Re-seal against `current` so any kept `valueRedacted` secrets and concurrent edits are preserved.
+      continue;
+    }
+    const applied = applyEnvironmentChange(current, { settings: sealed.settings });
+    if (!applied.ok) return refuse(400, applied.error);
+    const stale = moved("Environment", current.revision, options.expectedRevision);
+    if (stale !== undefined) return stale;
+    const resolved = resolveEnvironment(applied.environment);
+    if (applied.changed.length === 0)
+      return { ok: true, unchanged: true, revision: applied.environment.revision, resolved };
+    deps.store.saveEnvironment(applied.environment);
+    const keys = applied.changed;
+    // A `file` setting (the Global mise config) is audited as its size and SHA-256, not its text: the log is one stored
+    // value of up to 1 000 entries (ADR-0032's Global mise config refinement, a departure from §3's values as resolved).
+    const shown = async (key: EnvironmentKey, value: unknown) =>
+      settingOf(key).schema.type === "file" ? digestOf(String(value)) : value;
+    const pick = async (from: ReturnType<typeof resolveEnvironment>) =>
+      Object.fromEntries(await Promise.all(keys.map(async (key) => [key, await shown(key, from[key])] as const)));
+    audit(deps, options.actor, {
+      entity: "environment",
+      action: "environment.change",
+      target: keys.join(", "),
+      before: await pick(resolveEnvironment(current)),
+      after: await pick(resolved),
+    });
+    if (keys.some((key) => (SWEEP_SETTING_KEYS as ReadonlyArray<string>).includes(key))) deps.sweepSettingsChanged?.();
+    const movedInputs = BASE_INPUTS.filter(([key]) => keys.includes(key)).map(([, words]) => words);
+    if (movedInputs.length > 0) deps.baseInputsChanged?.(movedInputs.join("; "));
+    return { ok: true, revision: applied.environment.revision, resolved };
+  }
+  const current = deps.store.loadEnvironment();
+  return {
+    ok: false,
+    status: 409,
+    error: `the Environment settings kept changing while this change was made (exceeded ${MAX_ENVIRONMENT_SEAL_RETRIES} retries); try again`,
+    revision: current.revision,
+  };
 };
 
 /** A per-tool Exposure change is logged against its tool, anything else against the Settings server. */

@@ -3,7 +3,7 @@
 // and only the agents a skill is scoped to see it. Plain Node SQLite, as the adapter's own tests.
 import { describe, expect, it } from "vitest";
 
-import { type SkillAgentScope, skillSetHash, SKILL_AGENTS } from "@t3flare/skills";
+import { EMPTY_SKILL_SET_HASH, type SkillAgentScope, skillSetHash, SKILL_AGENTS } from "@t3flare/skills";
 
 import { harnessStore } from "../src/harness/store.ts";
 import type { FetchedSkill } from "../src/skills/fetch.ts";
@@ -200,5 +200,76 @@ describe("a scope change and the set's hash (#362)", () => {
     // A scope to "all" is the default an install takes.
     await install(store, a, "all");
     expect(store.get("a")?.agents).toBe("all");
+  });
+
+  it("folds repeated and contradicting batch items sequentially so DB rows, revision, and set hash stay consistent (#447)", async () => {
+    const store = make();
+    const a = fetched("a");
+    const b = fetched("b");
+    await install(store, a, "all");
+    await install(store, b, "all");
+    const revBefore = store.revision();
+    const hashBefore = store.hash();
+
+    // Contradicting toggle back to initial state is a net no-op: DB, revision, and hash all stay unchanged.
+    expect(
+      await store.apply(
+        {
+          kind: "batch",
+          changes: [
+            { kind: "enable", name: "a", enabled: false },
+            { kind: "enable", name: "a", enabled: true },
+          ],
+        },
+        "test",
+        2_000,
+      ),
+    ).toEqual({ ok: true, action: "unchanged", revision: revBefore, hash: hashBefore });
+    expect(store.get("a")?.enabled).toBe(true);
+    expect(store.revision()).toBe(revBefore);
+    expect(store.hash()).toBe(hashBefore);
+
+    // Repeated scope writes plus remove-then-enable on the same skill: final DB state and persisted hash agree.
+    const mixed = await store.apply(
+      {
+        kind: "batch",
+        changes: [
+          { kind: "scope", name: "a", agents: ["pi"] },
+          { kind: "scope", name: "a", agents: ["claude"] },
+          { kind: "remove", name: "b" },
+          { kind: "enable", name: "b", enabled: true },
+        ],
+      },
+      "test",
+      3_000,
+    );
+    const expectedClaudeHash = await skillSetHash({}, { "claude/a/SKILL.md": a.files["SKILL.md"]!.sha256 });
+    expect(mixed).toEqual({ ok: true, action: "skill-scope", revision: revBefore + 1, hash: expectedClaudeHash });
+    expect(store.get("a")?.agents).toEqual(["claude"]);
+    expect(store.get("b")).toBeUndefined();
+    expect(store.hash()).toBe(expectedClaudeHash);
+
+    // Scope toggled back to current plus disable on the same skill leaves only the net disable in DB and hash.
+    const disabled = await store.apply(
+      {
+        kind: "batch",
+        changes: [
+          { kind: "scope", name: "a", agents: ["pi"] },
+          { kind: "scope", name: "a", agents: ["claude"] },
+          { kind: "enable", name: "a", enabled: false },
+        ],
+      },
+      "test",
+      4_000,
+    );
+    expect(disabled).toEqual({
+      ok: true,
+      action: "skill-disable",
+      revision: revBefore + 2,
+      hash: EMPTY_SKILL_SET_HASH,
+    });
+    expect(store.get("a")?.enabled).toBe(false);
+    expect(store.get("a")?.agents).toEqual(["claude"]);
+    expect(store.hash()).toBe(EMPTY_SKILL_SET_HASH);
   });
 });
