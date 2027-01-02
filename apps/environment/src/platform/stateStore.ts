@@ -518,7 +518,7 @@ export const rename = (fromInput: string, toInput: string) => {
   const to = normalize(toInput);
   const entry = get(from);
   if (entry === undefined) throw new FsError("ENOENT", "rename", from);
-  if (from === "/") throw new FsError("EINVAL", "rename", from);
+  if (from === "/" || to === "/") throw new FsError("EINVAL", "rename", from === "/" ? from : to);
   if (from === to) return;
   if (entry.kind === "dir" && to.startsWith(`${from}/`)) throw new FsError("EINVAL", "rename", to);
   requireParentDir(to, "rename");

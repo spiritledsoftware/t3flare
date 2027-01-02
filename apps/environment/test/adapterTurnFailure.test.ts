@@ -98,7 +98,15 @@ describe("PiDurableAdapter startTurn failure status", () => {
           } as unknown as ProviderAdapter.ProviderAdapterTurnInput;
           const result = yield* Effect.exit(runtime.startTurn(turnInput));
           expect(Exit.isFailure(result)).toBe(true);
-          yield* Effect.sleep("20 millis");
+          for (
+            let attempt = 0;
+            attempt < 100 &&
+            !events.some(
+              (event) => event.type === "provider_session.updated" && event.providerSession.status === "ready",
+            );
+            attempt++
+          )
+            yield* Effect.sleep("5 millis");
 
           const threadEvents = events.filter(
             (event): event is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "provider_thread.updated" }> =>

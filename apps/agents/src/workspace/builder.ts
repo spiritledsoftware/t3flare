@@ -70,6 +70,8 @@ export const platformContainer = (ctx: DurableObjectState): BuilderContainer => 
           ...(env === undefined ? {} : { env: { ...env } }),
         });
         live = child;
+        // Handle an exit-code rejection even while stdin writes hang, so killing the process cannot surface unhandled.
+        void child.exitCode.catch(() => null);
         if (timedOut) {
           child.kill(9);
           throw new Error(`the exec ran past ${timeoutMs} ms`);

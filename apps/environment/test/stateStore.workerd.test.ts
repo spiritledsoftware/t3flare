@@ -251,8 +251,10 @@ describe("State directory", () => {
     await inObject("rename-bounds", () => {
       store.mkdir("/t3/dir/sub", { recursive: true });
       expect(() => store.rename("/", "/t3/elsewhere")).toThrow(expect.objectContaining({ code: "EINVAL" }));
+      expect(() => store.rename("/t3/dir", "/")).toThrow(expect.objectContaining({ code: "EINVAL" }));
       expect(() => store.rename("/t3/dir", "/t3/dir/sub/child")).toThrow(expect.objectContaining({ code: "EINVAL" }));
       expect(store.get("/t3/dir/sub")?.kind).toBe("dir");
+      expect(store.get("/")?.kind).toBe("dir");
     });
   });
 
