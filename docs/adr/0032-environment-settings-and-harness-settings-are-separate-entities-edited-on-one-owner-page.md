@@ -8,6 +8,8 @@ day). Report: [`docs-archive-1:docs/steps/environment-settings.md`](https://gith
 [ADR-0049](0049-settings-follow-local-parity-and-guardrails-are-opt-in.md)
 (which settings exist, and where the page shows them).
 
+**Amended by [ADR-0035](0035-agents-change-t3flares-settings-through-the-settings-server.md)'s #366 refinement (2026-12-22):** Environment skills keep their own revision and audit entity `skills`, independent of the Environment settings' revision and entity.
+
 ADR-0026 gave t3flare one owner page and one settings entity, the **Harness settings**: Pi Durable's extensions and the
 MCP server set, read by a Session at a turn's start. What every Workspace's Container gets (its size, how long it may
 sit idle, how many run at once, and later the Global mise config and the Environment skills) is a different thing with

@@ -48,7 +48,7 @@ In scope, as t3flare builds and configures them:
 Out of scope:
 
 - unmodified t3code and the stock T3 Code clients: report those to [pingdotgg/t3code](https://github.com/pingdotgg/t3code);
-- the CLI agents themselves (Codex, Claude Code, OpenCode, pi) and Cloudflare's platform: report those to their publishers;
+- the CLI agents themselves (Codex, Claude Code, OpenCode, Antigravity, pi) and Cloudflare's platform: report those to their publishers;
 - a Deployment's own misconfiguration;
 - anything that first needs Owner-equivalent access, including the residual ADR-0037 §6 records for a Workspace opted
   in to changing CI;

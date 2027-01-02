@@ -118,8 +118,8 @@ Ask the Owner which model access path(s) they want to configure:
      ```
      (For `--preset custom`, also pass `--id <slug>` and `--base-url <url>`.)
    - This writes the Model endpoint directly to the live `prod` Environment DO via `/_t3flare/settings/api/endpoints` (sealed, survives redeploys) and does **not** duplicate the key into `dev.env` or CI secrets.
-2. **Claude Pro/Max or Antigravity direct CLI sign-in:**
-   - Direct the Owner to **Settings → Providers** in their paired T3 client ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)).
+2. **Claude Pro/Max, Antigravity or OpenCode Console/Go direct CLI sign-in:**
+   - Direct the Owner to **Settings → Providers** in their paired T3 client ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)). Claude Pro/Max and Antigravity use the ephemeral Auth runner Container; OpenCode Console/Go completes an RFC 8628 device OAuth sign-in through the Environment DO's single-flight broker (no Auth runner Container).
    - Note that Pi Durable and automatic thread titles still benefit from an API-key Model endpoint.
 3. **ChatGPT or GitHub Copilot subscription:**
    - Direct the Owner to `https://<host>/_t3flare/settings/endpoints` to complete subscription sign-in.

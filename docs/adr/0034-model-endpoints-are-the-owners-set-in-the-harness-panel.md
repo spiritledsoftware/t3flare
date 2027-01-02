@@ -8,6 +8,8 @@ and the endpoints stood side by side; items 2, 5, 6 and 8 below say what they di
 the end what holds now) and refines [ADR-0032](0032-environment-settings-and-harness-settings-are-separate-entities-edited-on-one-owner-page.md)
 (a third entity on the same page).
 
+**Amended by [ADR-0051](0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md) (including its 2027-01-01 OpenCode refinement, #440):** Claude Pro/Max no longer uses Model endpoints, and Claude Code and OpenCode direct CLI sign-in coexist with Model endpoints (so item 1's Claude plan sign-in and item 6's "every Claude Code/OpenCode process runs on the endpoints" are superseded).
+
 t3flare stops depending on the Model proxy. The owner configures **Model endpoints**: each is an API pi-ai speaks
 (Anthropic Messages, OpenAI Responses, OpenAI-compatible Completions, Google Generative AI, Mistral), at a base URL,
 with an API key, a sign-in (SPI-1164: ChatGPT plan usage first; SPI-1165: a Claude plan; SPI-1166: a GitHub Copilot

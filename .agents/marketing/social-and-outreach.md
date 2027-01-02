@@ -15,13 +15,13 @@ For a small X account, **peer DMs and substantive replies to relevant threads wi
 
 > Running coding agents on my laptop died every time I closed the lid, and hosted cloud agents lock you to one vendor and mark up the bill. I built t3flare to run a self-hosted T3 Code environment inside my own Cloudflare account for about $6 to $10 a month.
 >
-> Stock T3 web, desktop, and mobile apps connect straight to it and run Claude Code, Codex, OpenCode, Antigravity, Pi CLI, and Pi Durable in on-demand Containers. API keys stay sealed outside the Container, idle WebSockets hibernate at the edge, and zero telemetry leaves your account.
+> Stock T3 web, desktop, and mobile apps connect straight to it and run Pi Durable (in Durable Objects) and Claude Code, Codex, OpenCode, Antigravity, and Pi CLI (in on-demand Containers). API keys stay sealed outside the Container, idle WebSockets hibernate at the edge, and zero telemetry leaves your account.
 >
 > MIT licensed and unofficial: https://github.com/spiritledsoftware/t3flare
 
 **Reply 1 (post right after, only if you want a concrete pointer):**
 
-> Cost audit and all 51 architecture decisions are in the repo (docs/cost.md and docs/adr). It is still experimental and requires Cloudflare Workers Paid with Containers, Access, a GitHub App, and local Docker to build your own image.
+> Cost audit and all 55 architecture decisions are in the repo (docs/cost.md and docs/adr). It is still experimental and requires Cloudflare Workers Paid with Containers, Access, a GitHub App, and local Docker to build your own image.
 
 ---
 
@@ -83,7 +83,7 @@ Send these one by one as real engineer-to-engineer notes, not copy-paste blasts.
 
 > Hey Sam, wanted to share a pretty hefty real-world Alchemy deployment we have been running in production.
 >
-> t3flare uses Alchemy to deploy a self-hosted T3 Code cloud coding-agent stack to any user's own Cloudflare account (Workers, Durable Objects, Containers, custom domain, Cloudflare Access, zone rate limits, plus a second stack that provisions GitHub Actions environments and tokens): https://github.com/spiritledsoftware/t3flare
+> t3flare uses Alchemy to deploy a self-hosted T3 Code cloud coding-agent stack to any user's own Cloudflare account (Workers, Durable Objects, Containers, Cloudflare Access, plus a custom domain and zone rate limits when T3FLARE_DOMAIN is set, plus a second stack that provisions GitHub Actions environments and tokens): https://github.com/spiritledsoftware/t3flare
 >
 > Being able to keep every owner's settings outside the repo and deploy throwaway test Stages with one command has been huge for our workflow. Feel free to point to apps/environment/alchemy.run.ts if you ever want another multi-Worker plus Containers reference example.
 
@@ -97,7 +97,7 @@ Send these one by one as real engineer-to-engineer notes, not copy-paste blasts.
 
 > Hey [Name], I have been building an unofficial self-hosted Cloudflare environment for stock T3 Code clients (web, desktop, mobile) called t3flare: https://github.com/spiritledsoftware/t3flare
 >
-> We keep t3code pinned as an untouched submodule and layer over it so we track upstream releases cleanly. One real thing we caught from production telemetry while adding WebSocket hibernation: backgroundActivityReporter.ts in the web client still sends server.reportClientActivity every 25s even on hidden tabs, which was keeping our Durable Object awake 24/7 (~332k GB-s a month). Figured I would share both the project and that finding in case throttling hidden-tab polls makes sense upstream.
+> We keep t3code pinned as an untouched submodule and layer over it so we track upstream releases cleanly. One real thing we caught from production telemetry while adding WebSocket hibernation: backgroundActivityReporter.ts in the web client sends server.reportClientActivity on a timer even on hidden tabs (every 25s when we found it; upstream moved it to 75s in the pinned v0.1.18), which was keeping our Durable Object awake 24/7 (~332k GB-s a month). Figured I would share both the project and that finding in case throttling hidden-tab polls makes sense upstream.
 
 ---
 

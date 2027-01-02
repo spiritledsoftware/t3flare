@@ -275,10 +275,9 @@ budget, how long a Container start waits for it, how long open Terminals hold th
 how long a clone, a checkpoint or any other Container command may run, the Global mise config, the Image setup
 and the Container setup, the Environment skills, the Variables, whether Terminals and CLI agents read the Owner's
 dotfiles, which Container ports a preview reaches, how long usage records and Pi's and Claude Code's sessions are kept,
-how long an MCP call may run, how many of a repository's skills are listed (`repoSkillsListed`), how long the
-Environment waits idle and what wakes it (`idleAfterSeconds`, `prWatchWakeMinutes`), how long text generation may take
-(`textGenerationSeconds`), the MCP servers row's connect and listing time limits (`mcpConnectSeconds`,
-`mcpListSeconds`), and the Grace (`graceDays`, 0 never). What only guards t3flare's own machinery is a named constant in
+how many of a repository's skills are listed (`repoSkillsListed`), how long the Environment waits idle and what wakes
+it (`idleAfterSeconds`, `prWatchWakeMinutes`), how long text generation may take (`textGenerationSeconds`), and the
+Grace (`graceDays`, 0 never). What only guards t3flare's own machinery is a named constant in
 `packages/harness-registry/src/environment.ts`, not a setting (SPI-1387, ADR-0049 §3).
 t3flare's own, not t3's server settings.
 _Avoid_: environment config, server settings, Container settings
@@ -357,7 +356,7 @@ An MCP endpoint whose tools t3flare's agents may call: stock `t3-code` (non-disa
 Tools** and reached through the MCP gateway.
 
 **MCP gateway**:
-Stock t3's `/mcp/up/<name>` verbatim HTTP relay (default on in **Settings → Labs → MCP gateway**, unlocked), mounted in
+Stock t3's `/mcp/up/<name>` verbatim HTTP relay (on by default, turned off only by a managed policy), mounted in
 the Environment DO with every outbound MCP, OAuth, and icon request routed through `t3flare-mcp`'s `McpGatewayFetch`
 entrypoint (`MCP_GATEWAY`). Proxies OAuth-signed-in and static-header HTTPS servers behind the thread's T3 bearer so
 third-party credentials never enter a Container, and dispatches `/mcp/up/settings` in-process to `handleSettingsMcp`
@@ -595,11 +594,11 @@ A pin that passed its bump check and trusted `land-check.ts` verification but is
 _Avoid_: candidate, pending bump
 
 **Update gate**:
-The gate label recorded on an in-app Update's bump (since #324, both gates run the same static/unit checks with no live `bump`-stage deploy; `deploy-prod.yml` runs `pnpm run check` and its smoke check after landing).
+The gate label recorded on an in-app Update's bump (since #324, both gates run the same static/unit checks with no live `bump`-stage deploy; `deploy-prod.yml` runs its smoke check after landing and runs `pnpm run check` unless the fail-closed fast path proves the commit, #389).
 _Avoid_: fast gate, smoke
 
 **Full gate**:
-The gate label recorded on a scheduled t3 bump that proposes a pull request (since #324, runs the same `pnpm run check` as the Update gate with no live `bump`-stage deploy or post-land verify run).
+The gate label recorded on a poll-dispatched (hourly Worker Cron Trigger, #388) t3 bump that proposes a pull request (since #324, runs the same `pnpm run check` as the Update gate with no live `bump`-stage deploy or post-land verify run).
 _Avoid_: full test, slow gate
 
 **Land**:

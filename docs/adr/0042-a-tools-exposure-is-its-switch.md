@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-21). Refines [ADR-0026](0026-pi-durable-harness-settings-live-in-the-environment-and-an-owner-only-panel-edits-them.md) (the panel's extension registry) and [ADR-0027](0027-the-durable-agent-has-code-mode-in-a-sandbox-worker-and-its-guards-live-in-the-tools.md) §5 (the offered-tools preset).
 
+**Amended by [ADR-0028](0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md)'s 2026-12-09 refinement (#337):** Direct/third-party MCP servers were retired from the Harness settings and moved to stock t3's Settings → Tools; Exposures and the `core`/`codemode-only`/`everything` presets now cover built-in tools, t3's tools, and the built-in Settings server's tools (the `t3-code` card sits in Tools).
+
 The panel had one switch per extension, a preset for which tools are offered without a search, and a separate `web.search` boolean. Most of those switches only decide which tools the model gets, and the preset could not set one tool. The owner could not, for instance, drop `ask_user` for a harness whose question tools come from an MCP server: it was a locked core extension.
 
 So every tool a Durable agent is offered has an **Exposure**, as MCP servers' tools already had (ADR-0028): `direct` (in every request), `deferred` (loaded by `tool_search`; scripts call it any time), `codemode` (code mode's scripts only) or `hidden` (callable by no one).

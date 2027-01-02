@@ -61,7 +61,7 @@ _Before opening any PR or issue, verify the repo's `CONTRIBUTING.md` and latest 
 - **Route:** Web form (`https://alternativeto.net`, requires account login).
 - **Alternatives to tag:** OpenAI Codex Cloud, Cursor, Devin, Gitpod/Ona.
 - **Tailored description:**
-  `t3flare is an MIT-licensed self-hosted cloud environment for T3 Code that deploys into your own Cloudflare account. Connect the unmodified T3 Code web, desktop, and mobile apps to run Claude Code, Codex, OpenCode, Antigravity, Pi CLI, and Pi Durable in on-demand Cloudflare Containers with sealed API keys, per-repo GitHub App tokens, browser previews, an X11 desktop over noVNC, and zero product analytics.`
+  `t3flare is an MIT-licensed self-hosted cloud environment for T3 Code that deploys into your own Cloudflare account. Connect the unmodified T3 Code web, desktop, and mobile apps to run Pi Durable (in Durable Objects) and Claude Code, Codex, OpenCode, Antigravity, and Pi CLI (in on-demand Cloudflare Containers) with sealed API keys, per-repo GitHub App tokens, browser previews, an X11 desktop over noVNC, and zero product analytics.`
 
 ### 6. `punkpeye/awesome-mcp-clients` (Secondary Fit)
 

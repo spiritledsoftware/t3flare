@@ -54,8 +54,8 @@ workspace 9; `T3FLARE_DEMO_WORKSPACE` changes it), and a Deployment you can depl
 | --- | --- |
 | The stock T3 Code clients; a cloud Environment you own | README.md, What you get |
 | Restart mid-turn. It carries on. / A restart costs a re-prompt, never the conversation. | ADR-0004, and the `durable-restart` footage |
-| Your model endpoints. No vendor keys in the box. | README.md, CLI agents; ADR-0013 |
-| From $5/mo on Cloudflare, + your model usage; heavy use ≈ $35/mo | docs/cost.md |
+| Your model endpoints. No vendor keys in the box. | README.md, CLI agents; ADR-0016 |
+| From $5/mo on Cloudflare, + your model usage; heavy use ≈ $35/mo | docs/cost.md (cpu-1 baseline; current standard-3 default is ≈ $51.70/mo) |
 | Delegate from your laptop (a Remote task over a Peer link) | GLOSSARY.md, Remote task and Peer link; the `remote-task` footage |
 | The phone's "Done: t3flare-fixture" alert | t3code/infra/relay/src/agentActivity/agentActivityAlerts.ts |
 

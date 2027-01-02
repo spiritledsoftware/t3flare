@@ -96,7 +96,7 @@ Facts observed on 2026-11-28:
 
 ## 4. Live wire checks (`agy` `1.5.19`) and M0 verification
 
-Verified live against the pinned `agy` `1.5.19` (build `4821414830800896`) binary in isolated Docker Containers (`apps/environment/test/docker/antigravityM0.docker.test.ts`, 2026-11-28):
+Verified live against the pinned `agy` `1.5.19` (build `4821414830800896`) binary in isolated Docker Containers (`apps/environment/test/docker/antigravityM0.docker.test.ts`, removed in #325; successor coverage in `apps/environment/test/docker/antigravityProfile.docker.test.ts`, 2026-11-28):
 
 ### 4.1 Token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`)
 

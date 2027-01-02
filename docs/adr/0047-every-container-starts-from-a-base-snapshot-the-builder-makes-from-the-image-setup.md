@@ -229,6 +229,9 @@ Refines §1–§3 and the SPI-1332 refinement per
   `imageDigest` with unchanged `envKey` and CLI overrides only added or advanced, the Builder boots from
   `containerSnapshot: { id: lastGood.id }` with `entrypoint: ["sleep", "infinity"]` and installs only the delta CLI
   overrides (skipping Global mise lay-down and Image setup) before snapshotting and proving all active overrides. Any
-  failure during an incremental build automatically falls back once to a clean full rebuild from the Workspace image;
+  failure during an incremental build automatically falls back once to a clean full rebuild from the Workspace image
+  (superseded for `cli-install` by [ADR-0054](0054-cli-updates-run-in-place-via-the-base-snapshot-builder.md)'s 2026-12-29
+  refinement/#435: a `cli-install` non-zero exit or timeout fails fast without a full rebuild, and CLI staging/npm caches
+  run under `/var/tmp`);
   explicit **Rebuild** (`rebuild_base`), scheduled rebuilds, and any CLI override removal/downgrade always run a full
   rebuild from the Workspace image.

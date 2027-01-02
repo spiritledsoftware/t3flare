@@ -5,6 +5,8 @@ Status: accepted (SPI-1148, 2026-11-14; decided in SPI-1001's triage, refined by
 [`docs-archive-1:docs/steps/spi-1001-env.md`](https://github.com/spiritledsoftware/t3flare/blob/docs-archive-1/docs/steps/spi-1001-env.md). Refines
 [ADR-0032](0032-environment-settings-and-harness-settings-are-separate-entities-edited-on-one-owner-page.md).
 
+**Amended by [ADR-0035](0035-agents-change-t3flares-settings-through-the-settings-server.md)'s #366 refinement (2026-12-22):** Environment skills keep their own revision and are audited under entity `skills`, independent of the Environment settings' revision and entity (superseding §4's wording).
+
 SPI-1147 gave Durable agents a Workspace's Repo skills. The owner also wants Skills of his own in every Project,
 installed from GitHub on the Harness panel: **Environment skills**. Skills are kept by
 the Environment and fetched from GitHub: one Environment, the owner's changes only.

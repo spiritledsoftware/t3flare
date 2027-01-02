@@ -7,6 +7,8 @@ action that is no Settings change) and
 routes only). The Grace itself is
 [ADR-0043](0043-the-grace-is-an-environment-setting-and-a-deletion-wakes-the-sweep.md).
 
+**Amended by [ADR-0035](0035-agents-change-t3flares-settings-through-the-settings-server.md)'s 2026-12-09 and 2026-12-22 refinements:** t3flare's own agents use the Owner's configured Elicitation mode — `model` Pause/`resume` default, `browser` Change page, `native` form; the always-asked Purge rule and Owner-client per-client modes are unchanged.
+
 Purging a Workspace before its Grace ends, restoring a Tombstone and running the Sweep existed only as admin routes
 behind the admin token. The Owner wanted them on the Settings page, and wanted an agent to be able to ask.
 

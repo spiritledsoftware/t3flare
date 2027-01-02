@@ -1,7 +1,7 @@
 # Asks for t3code (filed 2026-11-12)
 
 For the owner to send to t3code (pingdotgg/t3code), as issues or one discussion. Each ask removes a Patch,
-a Build shim or a piece of our composition. Pinned at `v0.1.9-nightly.20261110.4478`; paths are from that tag.
+a Build shim or a piece of our composition. Filed against `v0.1.9-nightly.20261110.4478` (paths and line numbers below are from that tag unless noted; current pin at `origin/main`: `v0.1.18`, `54edf6af`).
 Context: we run t3's server core unchanged inside a Cloudflare Durable Object (workerd), with our own
 composition root and platform Layers (step 0 report: `docs-archive-1:docs/spike/step-0.md`; step 1: `docs-archive-1:docs/steps/step-1.md`).
 
@@ -74,7 +74,7 @@ Filed (as item 6 of an Ideas discussion): https://github.com/pingdotgg/t3code/di
 ## 7. Export the server's layer graph
 
 `apps/server/src/server.ts`'s layers are module-private, so our composition root
-(`apps/environment/src/t3/composition.ts`, ~760 lines) restates the graph to swap the Node platform for the
+(`apps/environment/src/t3/composition.ts`, ~1,250 lines) restates the graph to swap the Node platform for the
 Durable Object's. Every bump risks drift. **Ask:** export a `makeServerLayer(options)` (or the named pieces)
 with the platform services (file system, process spawner, PTY, HTTP server, SQL client, secret store) as
 inputs.
@@ -84,9 +84,9 @@ Filed (as item 7 of an Ideas discussion): https://github.com/pingdotgg/t3code/di
 ## 8. One "next due time" for hosts that sleep
 
 To let the Environment sleep when idle we compute the next time t3 has work due from its tables (outbox
-`available_at`, `scheduled_tasks.next_run_at`); usage-limit reset times are held in memory, not persisted, so
-we cannot wake for them. **Ask:** a service method returning the next due time across all of t3's schedulers
-(and persisted usage-limit resets), so a host can set one alarm and stop.
+`available_at`, `scheduled_tasks.next_run_at`); at `v0.1.18` usage-limit resets are persisted now on the thread projection
+(`limitRecovery`, with `getLimitRecoveryWakeAt`), but we still compute next-due from those tables. **Ask:** a service
+method returning the next due time across all of t3's schedulers, so a host can set one alarm and stop.
 
 Filed (as item 8 of an Ideas discussion): https://github.com/pingdotgg/t3code/discussions/35332
 
@@ -113,7 +113,7 @@ Filed (as item 10 of an Ideas discussion): https://github.com/pingdotgg/t3code/d
 
 A delegated task whose child runs in a linked environment (`RemoteDelegation`) cannot ask its parent agent: for a local
 child `DelegatedTaskQuestionReactor` wakes the parent on the child's `user_input` request, but it skips a task with
-no `childThreadId` (`apps/server/src/orchestration-v2/DelegatedTaskQuestionReactor.ts:36`), which is every remote
+no `childThreadId` (`apps/server/src/orchestration-v2/DelegatedTaskQuestionReactor.ts:41` at `v0.1.18`), which is every remote
 task. The desktop app does show the owner "Subagent needs input · Open question" on the parent thread (seen with
 0.1.10-nightly.20261111.4529), and the parent could answer with `t3_pending_request` and `environmentId`, but nothing
 tells it to. **Ask:** have the remote follower (`RemoteDelegation.followOnce`) notice a pending question on the remote
