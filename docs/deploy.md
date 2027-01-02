@@ -98,8 +98,9 @@ is read only when `stage === "prod"` (exporting it in `process.env` on a non-`pr
    ([`apps/environment/scripts/stage.ts`](../apps/environment/scripts/stage.ts); a Stage name is lowercase letters,
    digits and inner dashes, short enough that the Environment Worker's name, `t3flare-environment-<stage>`, fits
    Cloudflare's 54-character limit on a Worker with preview URLs;
-   [`stage-names.ts`](../apps/environment/stage-names.ts)). It builds the web client (when it is missing, or with
-   `--web`) and the two Workers, then runs alchemy, which builds and pushes the Container image, and then saves any
+   [`stage-names.ts`](../apps/environment/stage-names.ts)). It rebuilds the web client when it is missing or its
+   scripts lack the current Server version. Pass `--web` to force a rebuild. It also builds the two Workers,
+   then runs alchemy, which builds and pushes the Container image, and then saves any
    `T3FLARE_MODEL_ENDPOINT` through the Settings page's API. A Stage's secrets are kept in
    `apps/environment/.alchemy/stages/` (gitignored). A deploy replaces the Environment's code at once (connected clients
    reconnect), while Cloudflare lets the agents Worker's busy Durable Objects finish their work first, for up to five
