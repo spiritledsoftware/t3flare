@@ -12,7 +12,8 @@ import { describe, expect, it } from "vitest";
 import { resolveProviderCompatibility } from "t3/src/provider/providerCompatibility.ts";
 import manifest from "t3/src/provider/model-manifest.json" with { type: "json" };
 
-const image = path.resolve(import.meta.dirname, "../../sandbox-image/image");
+const apps = path.resolve(import.meta.dirname, "../..");
+const image = path.join(apps, "sandbox-image/image");
 
 describe("the CLI manifest", () => {
   it("matches the Dockerfile's ARGs and pi's lock", () => {
@@ -40,6 +41,23 @@ describe("the CLI manifest", () => {
     expect(fs.readFileSync(path.join(image, "t3flare-antigravity-browser"), "utf8")).toContain(`${bin}/node `);
     // ADR-0051: OpenCode's direct Console handle injector runs on the same Node.
     expect(fs.readFileSync(path.join(image, "t3flare-opencode"), "utf8")).toContain(`${bin}/node `);
+
+    // Keep the launch checks above, but catch new launchers and every occurrence in multi-command files too.
+    const sources = fs.globSync("*/src", { cwd: apps }).map((dir) => path.join(apps, dir));
+    for (const root of [image, ...sources]) {
+      for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const file = path.join(entry.parentPath, entry.name);
+        if (file === path.join(apps, "sandbox-image/src/leakscan.ts")) continue;
+        const text = fs.readFileSync(file, "utf8");
+        // Dockerfile and ports.ts also discover Node via */bin/node, which pins no version.
+        for (const [, version] of text.matchAll(/\/mise\/installs\/node\/([\w.+-]+)/g)) {
+          const name = path.relative(apps, file);
+          if (root !== image) expect.fail(`apps/${name}: import IMAGE_NODE instead of pinning Node ${version}`);
+          expect(version, `apps/${name}: use the Node version in mise.toml`).toBe(node);
+        }
+      }
+    }
   });
 
   it("matches the Dockerfile's ARGs and launchers for Antigravity (SPI-1460)", () => {
