@@ -44,7 +44,7 @@ export interface PreviewStore {
   clearProfile(profileId: string): void;
 }
 
-let ready = new WeakSet<SqlStorage>();
+const ready = new WeakSet<SqlStorage>();
 
 const ensure = (sql: SqlStorage) => {
   if (ready.has(sql)) return;
@@ -55,11 +55,6 @@ const ensure = (sql: SqlStorage) => {
     "CREATE TABLE IF NOT EXISTS t3flare_preview_profiles (profile_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (profile_id, seq))",
   );
   ready.add(sql);
-};
-
-/** For tests: forget which databases have their tables. */
-export const resetPreviewStoreForTests = (): void => {
-  ready = new WeakSet();
 };
 
 export const previewStore = (sql: SqlStorage): PreviewStore => ({

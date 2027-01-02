@@ -181,8 +181,7 @@ describe("preview browser session and download edge cases", () => {
     };
     const deps: HtmlBrowserDeps = { binding: () => binding as never, store: () => store };
     const browser = new SharedHtmlBrowser();
-    const first = await browser.connect(deps);
-    first.release();
+    await browser.connect(deps);
 
     const a = browser.connect(deps);
     const b = browser.connect(deps);
@@ -190,14 +189,12 @@ describe("preview browser session and download edge cases", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     expect(stale).toHaveLength(2);
     stale.shift()!(new Error("S1 is gone"));
-    const connectionA = await a;
+    await a;
     stale.shift()!(new Error("S1 is gone"));
-    const connectionB = await b;
+    await b;
     expect(launches).toBe(2);
     expect(opened).toEqual(["S1", "S2"]);
     expect(closed).toEqual(["S1"]);
-    connectionA.release();
-    connectionB.release();
   });
 
   it("throws on same-origin HTTP error responses when downloading from a page", async () => {

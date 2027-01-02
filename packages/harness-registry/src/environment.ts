@@ -164,9 +164,6 @@ export const DEFAULT_CHECKPOINT_MS = DEFAULT_CHECKPOINT_MINUTES * 60_000;
  */
 export const DEFAULT_COMMAND_MINUTES = 0;
 
-/** The command time limit's default in ms (0, off): used where no setting reaches (a call that carries none, a test's). */
-export const DEFAULT_COMMAND_MS = DEFAULT_COMMAND_MINUTES * 60_000;
-
 /**
  * The Container connect wait's default, in seconds (`containerConnectSeconds`, SPI-1364): computer's connect deadline.
  * 120 (SPI-1386): a large image or a slow cold start needs longer than the 60 before it.
@@ -216,9 +213,6 @@ export const TEMP_FILES_HOURS = 24;
  */
 export const ROUTER_TRACE_ENTRIES = 300;
 
-/** A Durable Object isolate's memory, in MB: Cloudflare's documented Workers limit, which descriptions state. */
-export const ISOLATE_MEMORY_MB = 128;
-
 /**
  * How long input to a new t3 Terminal waits for its shell's first prompt, in seconds (SPI-1364, SPI-1387). A value only
  * t3flare's machinery uses.
@@ -251,7 +245,7 @@ export const MAX_PREVIEW_PORTS = 8;
 /**
  * The Container ports t3flare's own servers listen on, each with what it is for: no Container preview may reach one
  * (SPI-1390's listener check, ADR-0031). computerd answers the Container's commands and files to the Workspace DO, and
- * the MCP bridge (apps/sandbox-image/src/mcp-bridge.ts, not run by the image yet) would run stdio MCP servers.
+ * the MCP bridge (not run by the image) would run stdio MCP servers.
  */
 export const RESERVED_CONTAINER_PORT_USES: Readonly<Record<number, string>> = {
   8080: "computerd, its server that runs the Container's commands and serves its files",
@@ -404,11 +398,9 @@ export const BASE_RETRY_MINUTES = 60;
  * the current Workspace image, the build's result once it ends, or the Workspace image.
  */
 export const WHILE_BUILDING = ["lastGood", "wait", "image"] as const;
-export type WhileBuilding = (typeof WHILE_BUILDING)[number];
 
 /** The same while the last good Base snapshot was made on another Workspace image (ADR-0047 §6): wait, or the image. */
 export const WHILE_BUILDING_NEW_IMAGE = ["wait", "image"] as const;
-export type WhileBuildingNewImage = (typeof WHILE_BUILDING_NEW_IMAGE)[number];
 
 /** The Environment settings a Base build reads besides the Global mise config and the Variables (ADR-0047 §9). */
 export const BASE_BUILD_SETTING_KEYS = [
@@ -611,12 +603,6 @@ export const CLIENTS_PER_KEY = 50;
  * each publish. A value only t3flare's machinery uses.
  */
 export const CONNECT_PUBLISH_LOG_KEPT = 100;
-
-/**
- * How long an MCP server's OAuth sign-in may take, from its start to the server's redirect back, in minutes; each started
- * sign-in is kept sealed this long (SPI-1366, SPI-1387). A value only t3flare's machinery uses.
- */
-export const MCP_SIGN_IN_MINUTES = 10;
 
 /**
  * A Durable agent's retries of a failed model request (SPI-1367, SPI-1387): pi-durable's own 3, waiting 2, 4 and 8 s.

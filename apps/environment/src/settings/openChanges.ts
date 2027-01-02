@@ -30,7 +30,6 @@ import {
   strikeWindowMs,
 } from "./changes.ts";
 import type { MovedKeyConflict, OutOfBandConflict } from "./scope.ts";
-import { MAX_BLOB_READS } from "../skills/checks.ts";
 
 /** A closed change's outcome, as a held call and an answerer read it. Never an authorization URL. */
 export interface ChangeOutcome {
@@ -475,22 +474,6 @@ export const closeOpenChange = (
  * client's call, which a client's own timeout (60 s or unknown, plan D12) bounds anyway.
  */
 export const APPLYING_WAIT_MS = 30_000;
-
-/** The most GitHub requests one skills install or update makes: its blobs, the commit, the tree and two limit checks. */
-const SKILLS_APPLY_READS = MAX_BLOB_READS + 4;
-
-/** The most a JS timer waits: past 2^31 - 1 ms one fires at once. */
-const TIMER_MAX_MS = 2_147_483_647;
-
-/**
- * The same wait for an own agent's call, which no client timeout cuts short: at least the longest apply, a skills
- * install or update whose every read takes the whole outside request time limit (`OUTSIDE_REQUEST_MS`, SPI-1365,
- * SPI-1387), and a margin (SPI-1201 review), so a Stop or a timeout landing meanwhile reports what the apply did. At most
- * a JS timer's longest wait. That is about 4 hours at its 30 s when every read stalls, never in practice: a shorter wait
- * would report an apply that later succeeded as failed.
- */
-export const ownApplyingWaitMs = (outsideRequestMs: number): number =>
-  Math.min(TIMER_MAX_MS, SKILLS_APPLY_READS * outsideRequestMs + 15_000);
 
 /**
  * Closes Open change `id` as `closeOpenChange` does, but when an answer is applying it (state `applying`), waits for that

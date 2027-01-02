@@ -31,9 +31,6 @@ export const trackOfVersion = (version: string): T3Track | undefined =>
 export const trackOfTag = (tag: string): T3Track | undefined =>
   tag.startsWith("v") ? trackOfVersion(tag.slice(1)) : undefined;
 
-/** The npm dist-tag t3 publishes each track's newest release under. */
-export const NPM_DIST_TAG: Readonly<Record<T3Track, string>> = { stable: "latest", nightly: "nightly" };
-
 /** The newest of `tags` on `track`, by version; undefined when none is on it. */
 export const newestOnTrack = (tags: ReadonlyArray<string>, track: T3Track): string | undefined =>
   tags

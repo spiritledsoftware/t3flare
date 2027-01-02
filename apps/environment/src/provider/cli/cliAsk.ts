@@ -71,7 +71,6 @@ export interface CliAsker {
 }
 
 const askers = new Map<string, CliAsker>();
-const withdrawals = new Map<string, AbortController>();
 
 /** Registers the live session of `thread`; the returned function unregisters it (only if still the registered one). */
 export const registerCliAsker = (thread: string, asker: CliAsker): (() => void) => {
@@ -80,9 +79,6 @@ export const registerCliAsker = (thread: string, asker: CliAsker): (() => void) 
     if (askers.get(thread) === asker) askers.delete(thread);
   };
 };
-
-/** Withdraws the card of a call whose CLI went away. */
-export const cancelCliAsk = (askId: string): void => withdrawals.get(askId)?.abort();
 
 /** A CLI thread's modes, for the relay: the call follows its own thread's (undefined when it has no live session). */
 export const cliThreadState = (
@@ -110,25 +106,19 @@ export const approveCliTool = async (input: {
     { decision: "acceptForSession", label: "Allow this tool for the rest of the session" },
     { decision: "decline", label: "Decline" },
   ];
-  const withdrawn = new AbortController();
-  withdrawals.set(input.askId, withdrawn);
-  try {
-    const answer = await asker.ask(
-      {
-        askId: input.askId,
-        summary: input.summary,
-        detail: input.detail,
-        options,
-        title: input.title,
-        park: { kind: "tool", call: input.call },
-      },
-      withdrawn.signal,
-    );
-    if (answer.parked !== undefined) return { approved: false, parked: answer.parked };
-    if (answer.reason === "withdrawn") return { approved: false, reason: "the agent went away" };
-    if (!answer.approved) return { approved: false, reason: answer.reason ?? "declined" };
-    return { approved: true, forSession: answer.forSession === true };
-  } finally {
-    withdrawals.delete(input.askId);
-  }
+  const answer = await asker.ask(
+    {
+      askId: input.askId,
+      summary: input.summary,
+      detail: input.detail,
+      options,
+      title: input.title,
+      park: { kind: "tool", call: input.call },
+    },
+    new AbortController().signal,
+  );
+  if (answer.parked !== undefined) return { approved: false, parked: answer.parked };
+  if (answer.reason === "withdrawn") return { approved: false, reason: "the agent went away" };
+  if (!answer.approved) return { approved: false, reason: answer.reason ?? "declined" };
+  return { approved: true, forSession: answer.forSession === true };
 };

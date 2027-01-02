@@ -69,10 +69,6 @@ export const environmentSkillsLink = (path: string, agent: SkillAgent, merge = f
 
 /** Claude's session files, synced (resume after the Container sleeps, M0 P5). */
 export const CLAUDE_PROJECTS = `${HARNESS_ROOT}/claude/projects`;
-/** Where OpenCode's database snapshot lives, synced (plan §7, M4). */
-export const OPENCODE_SNAPSHOT_DIR = `${HARNESS_ROOT}/opencode`;
-/** Where Antigravity's clean SQLite conversation snapshots, brain, and annotations live, synced (SPI-1463). */
-export const ANTIGRAVITY_SNAPSHOT_DIR = `${HARNESS_ROOT}/antigravity`;
 /** The Antigravity wrapper binary in the Workspace image (SPI-1460, SPI-1463). */
 export const ANTIGRAVITY_EXECUTABLE = `${CLI_BIN}/antigravity`;
 /** Relative path under the ephemeral process home where `agy` 1.5.19 reads its opaque OAuth token (M0 §4.1). */

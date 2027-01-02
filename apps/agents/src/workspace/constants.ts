@@ -54,8 +54,5 @@ export const CONTAINER_IGNORE: ReadonlyArray<string> = [
   "!/.t3flare/**",
 ];
 
-/** t3's path for Workspace `id`'s repo root. */
-export const t3PathOf = (id: string) => `/w/${id}`;
-
 /** A Workspace id: the one path segment under `/w` (ADR-0008). */
 export const WORKSPACE_ID = /^[A-Za-z0-9._-]{1,100}$/;

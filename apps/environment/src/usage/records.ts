@@ -110,7 +110,7 @@ type Row = {
   cost_usd: number;
 } & Record<string, number>;
 
-let ready = new WeakSet<SqlStorage>();
+const ready = new WeakSet<SqlStorage>();
 
 const ensure = (sql: SqlStorage) => {
   if (ready.has(sql)) return;
@@ -121,11 +121,6 @@ const ensure = (sql: SqlStorage) => {
       PRIMARY KEY (slot, agent, endpoint, model, session, priced))`,
   );
   ready.add(sql);
-};
-
-/** For tests: forget which databases have their table. */
-export const resetUsageStoreForTests = (): void => {
-  ready = new WeakSet();
 };
 
 export interface UsageStoreOptions {

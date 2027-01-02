@@ -89,6 +89,3 @@ export const scratchProjectOf = (path: string): string | undefined => {
   if (at === undefined || at.rest === "") return undefined;
   return scratches.get(at.name)?.project ?? undefined;
 };
-
-/** For tests. */
-export const clearScratches = (): void => scratches.clear();

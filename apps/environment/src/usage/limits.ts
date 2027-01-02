@@ -41,7 +41,7 @@ export interface LimitStore {
   subscribe(listener: () => void): () => void;
 }
 
-let ready = new WeakSet<SqlStorage>();
+const ready = new WeakSet<SqlStorage>();
 
 const ensure = (sql: SqlStorage) => {
   if (ready.has(sql)) return;
@@ -51,11 +51,6 @@ const ensure = (sql: SqlStorage) => {
       PRIMARY KEY (endpoint, window))`,
   );
   ready.add(sql);
-};
-
-/** For tests: forget which databases have their table. */
-export const resetLimitStoreForTests = (): void => {
-  ready = new WeakSet();
 };
 
 type Row = {

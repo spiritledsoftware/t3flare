@@ -55,50 +55,37 @@ export interface HtmlBrowserDeps {
   readonly keepAliveMs?: () => number;
 }
 
-/** The shared route-less browser: one Browser Run session, and how many renders hold a connection to it. */
+/** The shared route-less browser: one Browser Run session. */
 export class SharedHtmlBrowser {
   #session: Promise<string> | undefined;
-  #holders = 0;
 
-  async connect(deps: HtmlBrowserDeps): Promise<{ readonly socket: CdpWebSocket; readonly release: () => void }> {
+  async connect(deps: HtmlBrowserDeps): Promise<{ readonly socket: CdpWebSocket }> {
     const binding = deps.binding();
     if (binding === undefined) throw new Error("Browser Run is not bound here");
-    this.#holders++;
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      this.#holders--;
-    };
-    try {
-      for (let attempt = 0; ; attempt++) {
-        const fresh = this.#session === undefined;
-        const session = (this.#session ??= this.#acquire(binding, deps));
-        const sessionId = await session;
-        if (fresh) {
-          // The first connection is the acquire's own.
-          const socket = this.#firstSocket;
-          this.#firstSocket = undefined;
-          if (socket !== undefined) return { socket, release };
-        }
-        try {
-          const connection = await binding.connectSession(sessionId);
-          const response = await connection.webSocket.fetch("https://browser-binding.invalid", {
-            headers: { Upgrade: "websocket" },
-          });
-          const socket = (response as unknown as { webSocket: CdpWebSocket | null }).webSocket;
-          if (socket === null) throw new Error("Browser Run did not return a WebSocket");
-          socket.accept();
-          return { socket, release };
-        } catch (cause) {
-          // Browser Run closed the session (its keep-alive, a release): acquire another, once.
-          this.#forget(sessionId, session, deps);
-          if (attempt > 0) throw cause;
-        }
+    for (let attempt = 0; ; attempt++) {
+      const fresh = this.#session === undefined;
+      const session = (this.#session ??= this.#acquire(binding, deps));
+      const sessionId = await session;
+      if (fresh) {
+        // The first connection is the acquire's own.
+        const socket = this.#firstSocket;
+        this.#firstSocket = undefined;
+        if (socket !== undefined) return { socket };
       }
-    } catch (cause) {
-      release();
-      throw cause;
+      try {
+        const connection = await binding.connectSession(sessionId);
+        const response = await connection.webSocket.fetch("https://browser-binding.invalid", {
+          headers: { Upgrade: "websocket" },
+        });
+        const socket = (response as unknown as { webSocket: CdpWebSocket | null }).webSocket;
+        if (socket === null) throw new Error("Browser Run did not return a WebSocket");
+        socket.accept();
+        return { socket };
+      } catch (cause) {
+        // Browser Run closed the session (its keep-alive, a release): acquire another, once.
+        this.#forget(sessionId, session, deps);
+        if (attempt > 0) throw cause;
+      }
     }
   }
 
@@ -124,25 +111,9 @@ export class SharedHtmlBrowser {
     this.#session = undefined;
     deps.store().sessionClosed(sessionId);
   }
-
-  async close(deps: HtmlBrowserDeps): Promise<void> {
-    if (this.#holders > 0 || this.#session === undefined) return;
-    const pending = this.#session;
-    this.#session = undefined;
-    const sessionId = await pending.catch(() => undefined);
-    if (sessionId === undefined) return;
-    deps.store().sessionClosed(sessionId);
-    await deps
-      .binding()
-      ?.closeSession(sessionId)
-      .catch(() => undefined);
-  }
 }
 
 const shared = new SharedHtmlBrowser();
-
-/** Closes the shared browser now if no render holds it (Environment shutdown, tests). */
-export const closeHtmlBrowser = (deps: HtmlBrowserDeps): Promise<void> => shared.close(deps);
 
 const spawnError = (description: string, cause?: unknown) =>
   PlatformError.systemError({
@@ -189,7 +160,7 @@ export const spawnHtmlBrowser = (command: ChildProcess.StandardCommand, deps: Ht
       typeof input === "object" && input !== null && input.type === "input" ? input.stream : undefined;
     if (inputStream === undefined) return yield* spawnError("fd 3 carries no CDP stream");
 
-    const { socket, release } = yield* Effect.tryPromise({
+    const { socket } = yield* Effect.tryPromise({
       try: () => shared.connect(deps),
       catch: (cause) => spawnError("Browser Run could not start a browser", cause),
     });
@@ -215,7 +186,6 @@ export const spawnHtmlBrowser = (command: ChildProcess.StandardCommand, deps: Ht
       } catch {
         // Already closed.
       }
-      release();
       Queue.endUnsafe(output);
       Deferred.doneUnsafe(exited, Effect.succeed(code));
     };

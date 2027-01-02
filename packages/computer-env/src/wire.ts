@@ -185,11 +185,6 @@ export type EnvRequest = {
 /** What the answer to `request` holds. */
 export type EnvResponse<Operation extends HostOperation> = Awaited<ReturnType<HostOperations[Operation]>>;
 
-export const fromFileError = (error: FileError): WireError =>
-  error.path === undefined
-    ? { code: error.code, message: error.message }
-    : { code: error.code, message: error.message, path: error.path };
-
 export const toFileError = (error: WireError): FileError => new FileError(error.code, error.message, error.path);
 
 export const fromResult = <T>(result: WireResult<T>): Result<T, FileError> =>
