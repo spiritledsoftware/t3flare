@@ -116,7 +116,6 @@ export const runPair = async (io: OnboardIO, options: RunPairOptions = {}): Prom
   const deadline = now() + retryTimeoutMs;
 
   let response: AdminResponse | undefined;
-  let lastError: unknown;
   for (;;) {
     try {
       response = await prodAdminRequest(creds, "POST", "/_t3flare/pairing-token", body, fetchImpl);
@@ -130,7 +129,6 @@ export const runPair = async (io: OnboardIO, options: RunPairOptions = {}): Prom
         `Waiting for Cloudflare Access propagation on ${creds.host} (HTTP ${response.status}); retrying in ${Math.max(1, Math.round(retryIntervalMs / 1000))}s...`,
       );
     } catch (error) {
-      lastError = error;
       if (now() >= deadline) {
         throw new Error(
           `POST /_t3flare/pairing-token failed after network retries: ${error instanceof Error ? error.message : String(error)}`,
@@ -143,11 +141,6 @@ export const runPair = async (io: OnboardIO, options: RunPairOptions = {}): Prom
     await sleep(retryIntervalMs);
   }
 
-  if (!response) {
-    throw new Error(
-      `POST /_t3flare/pairing-token failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
-    );
-  }
   const payload = response.json as
     | {
         readonly id?: string;

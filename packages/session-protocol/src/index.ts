@@ -33,10 +33,6 @@ export type InteractionMode = "default" | "plan";
 export const interactionModeOf = (mode: string | null | undefined): InteractionMode =>
   mode === undefined || mode === null || mode === "default" ? "default" : "plan";
 
-/**
- * t3's MCP credential for the thread's provider session (step 3, plan section 4.1; ADR-0022): issued by t3, read by the
- * adapter, and kept by the Session in its DO storage only. Never in a Container, a push, a snapshot or a log.
- */
 /** One HTTP MCP server from t3's Settings → Tools offered to a Durable Session. */
 export type T3McpGatewayServer =
   | {
@@ -56,6 +52,10 @@ export type T3McpGatewayServer =
       readonly url: string;
     };
 
+/**
+ * t3's MCP credential for the thread's provider session (step 3, plan section 4.1; ADR-0022): issued by t3, read by the
+ * adapter, and kept by the Session in its DO storage only. Never in a Container, a push, a snapshot or a log.
+ */
 export interface T3McpCredential {
   /** `Bearer <token>`, as t3 issues it (`McpProviderSessionConfig.authorizationHeader`). */
   readonly authorization: string;

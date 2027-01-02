@@ -17,7 +17,7 @@ const mockContainer = (stdout: string, running = true): RunningContainer => ({
         stdout: new TextEncoder().encode(stdout),
         stderr: new Uint8Array(),
       }),
-    }) as unknown as ReturnType<RunningContainer["exec"]> extends Promise<infer T> ? T : never,
+    }) as unknown as Awaited<ReturnType<RunningContainer["exec"]>>,
 });
 
 describe("terminal-kill logging", () => {

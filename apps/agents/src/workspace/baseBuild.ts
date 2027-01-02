@@ -542,75 +542,56 @@ export class BaseBuild {
           ? failure.output
           : failure.output.slice(-STAGED_CLI_UPDATE_OUTPUT_BYTES),
     });
-    if (
-      isRunning(stagedBuild) &&
-      stagedBuild.stagedUpdateId !== undefined &&
-      stagedBuild.stagedOverride !== undefined
-    ) {
+    const staged = stagedBuild?.stagedOverride;
+    const common = (build: Build, updateId: string, at: number) => ({
+      updateId,
+      cli: build.stagedOverride!.cli,
+      version: build.stagedOverride!.version,
+      since: build.startedAt,
+      reason: clipText(build.reason),
+      at,
+    });
+    if (isRunning(stagedBuild) && stagedBuild.stagedUpdateId !== undefined && staged !== undefined) {
       return {
-        updateId: stagedBuild.stagedUpdateId,
-        cli: stagedBuild.stagedOverride.cli,
-        version: stagedBuild.stagedOverride.version,
+        ...common(stagedBuild, stagedBuild.stagedUpdateId, stagedBuild.phaseAt),
         state: "building",
         phase: stagedBuild.phase,
-        since: stagedBuild.startedAt,
-        reason: clipText(stagedBuild.reason),
         ...(stagedBuild.waitingForBudget === true ? { waitingForBudget: true } : {}),
         ...(stagedBuild.mode === undefined ? {} : { mode: stagedBuild.mode }),
-        at: stagedBuild.phaseAt,
       };
     }
-    if (
-      stagedResult !== undefined &&
-      stagedBuild?.stagedUpdateId === stagedResult.updateId &&
-      stagedBuild.stagedOverride !== undefined
-    ) {
+    if (stagedResult !== undefined && stagedBuild?.stagedUpdateId === stagedResult.updateId && staged !== undefined) {
+      const base = common(stagedBuild, stagedResult.updateId, stagedResult.at);
       return stagedResult.status === "ready"
         ? {
-            updateId: stagedResult.updateId,
-            cli: stagedBuild.stagedOverride.cli,
-            version: stagedBuild.stagedOverride.version,
+            ...base,
             state: "ready",
-            since: stagedBuild.startedAt,
-            reason: clipText(stagedBuild.reason),
             ...(stagedResult.snapshot === undefined ? {} : { tookMs: stagedResult.snapshot.tookMs }),
-            at: stagedResult.at,
           }
         : {
-            updateId: stagedResult.updateId,
-            cli: stagedBuild.stagedOverride.cli,
-            version: stagedBuild.stagedOverride.version,
+            ...base,
             state: "failed",
-            since: stagedBuild.startedAt,
-            reason: clipText(stagedBuild.reason),
             ...(stagedResult.failure === undefined ? {} : { failure: clipFailure(stagedResult.failure) }),
-            at: stagedResult.at,
           };
     }
-    if (stagedBuild?.stagedUpdateId !== undefined && stagedBuild.stagedOverride !== undefined) {
+    if (stagedBuild?.stagedUpdateId !== undefined && staged !== undefined) {
       if (stagedBuild.phase === "ready") {
         const endedAt = stagedBuild.endedAt ?? stagedBuild.phaseAt;
         return {
-          updateId: stagedBuild.stagedUpdateId,
-          cli: stagedBuild.stagedOverride.cli,
-          version: stagedBuild.stagedOverride.version,
+          ...common(stagedBuild, stagedBuild.stagedUpdateId, stagedBuild.stagedCommittedAt ?? endedAt),
           state: stagedBuild.stagedCommittedAt !== undefined ? "committed" : "ready",
-          since: stagedBuild.startedAt,
-          reason: clipText(stagedBuild.reason),
           tookMs: Math.max(0, endedAt - stagedBuild.startedAt),
-          at: stagedBuild.stagedCommittedAt ?? endedAt,
         };
       }
       if (stagedBuild.phase === "failed") {
         return {
-          updateId: stagedBuild.stagedUpdateId,
-          cli: stagedBuild.stagedOverride.cli,
-          version: stagedBuild.stagedOverride.version,
+          ...common(
+            stagedBuild,
+            stagedBuild.stagedUpdateId,
+            stagedBuild.failure?.at ?? stagedBuild.endedAt ?? stagedBuild.phaseAt,
+          ),
           state: "failed",
-          since: stagedBuild.startedAt,
-          reason: clipText(stagedBuild.reason),
           ...(stagedBuild.failure === undefined ? {} : { failure: clipFailure(stagedBuild.failure) }),
-          at: stagedBuild.failure?.at ?? stagedBuild.endedAt ?? stagedBuild.phaseAt,
         };
       }
     }

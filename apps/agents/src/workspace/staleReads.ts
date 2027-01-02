@@ -25,7 +25,6 @@ import {
   fileNumstat,
   filePatch,
   fileRaw,
-  latin1,
   type TreeEntry,
   typeChanged,
 } from "./gitPatch.ts";
@@ -572,8 +571,6 @@ const computeOneFile = async (shape: StaleShape, repo: RepoFacts): Promise<strin
     return sorted(rendered(changes, (change) => filePatch(change, { fullIndex: shape.fullIndex === true })));
   return sorted(rendered(changes, rawOf(shape.fullIndex === true))) + sorted(rendered(changes, fileNumstat));
 };
-
-export { latin1 };
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The read as a whole (the Workspace DO's `#stale`, with its storage as `StaleSources`)

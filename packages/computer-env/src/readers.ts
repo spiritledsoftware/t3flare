@@ -17,6 +17,7 @@ import {
   type TextLineReader,
 } from "@earendil-works/pi-durable/env";
 import { abortedResult, type Call } from "./client.ts";
+import { basename } from "./paths.ts";
 
 /** Bytes a text line reader asks for at a time. */
 const TEXT_CHUNK = 64 * 1024;
@@ -90,7 +91,7 @@ export class ComputerBinaryReader implements BinaryReader {
   }
 
   #name(): string {
-    return this.#path.slice(this.#path.lastIndexOf("/") + 1);
+    return basename(this.#path);
   }
 }
 

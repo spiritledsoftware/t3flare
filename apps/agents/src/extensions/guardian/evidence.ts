@@ -278,10 +278,6 @@ class Run {
   first = false;
 }
 
-/**
- * Reads History newest first, a page at a time, into `run`, and feeds `selection` its evidence until it is full. `until`: the entry where the read ends, not read again (a cached watermark); `after`:
- * an entry the query returns first that was already read.
- */
 /** A query's entries, newest first, a page at a time: the one page loop of every read. */
 async function* pages(
   api: Api,
@@ -298,6 +294,10 @@ async function* pages(
   return { first: query.minEntryId === undefined };
 }
 
+/**
+ * Reads History newest first, a page at a time, into `run`, and feeds `selection` its evidence until it is full. `until`: the entry where the read ends, not read again (a cached watermark); `after`:
+ * an entry the query returns first that was already read.
+ */
 const read = async (
   api: Api,
   context: ChordContext,

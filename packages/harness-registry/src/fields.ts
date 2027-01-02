@@ -161,6 +161,9 @@ export interface EnvironmentSettingEntry {
 
 const utf8 = new TextEncoder();
 
+/** `text`'s length in UTF-8 bytes. */
+export const utf8ByteLength = (text: string): number => utf8.encode(text).length;
+
 /** Why `text` cannot be a `file` field of at most `maxBytes`, or undefined. */
 const fileProblem = (text: string, maxBytes: number): string | undefined => {
   if (text.includes("\u0000")) return "contains a NUL character";

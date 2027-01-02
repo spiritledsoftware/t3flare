@@ -201,9 +201,9 @@ export const readAnswer = (
   readonly capped?: true;
   readonly usage?: Json;
 } => {
-  // The search model ran out of `max_tokens` (`SEARCH_SUMMARY_TOKENS`): its summary is cut, which the summary says.
-  const cut = record(body).stop_reason === "max_tokens";
   const answer = record(body);
+  // The search model ran out of `max_tokens` (`SEARCH_SUMMARY_TOKENS`): its summary is cut, which the summary says.
+  const cut = answer.stop_reason === "max_tokens";
   const blocks = Array.isArray(answer.content) ? answer.content.map(record) : [];
   const byUrl = new Map<string, { title?: string; url: string; published?: string; snippets: Array<string> }>();
   let failure: string | undefined;
@@ -275,7 +275,7 @@ const withRoomFor = (line: string, output: ToolOutputLimits): ToolOutputLimits =
   line === ""
     ? output
     : {
-        maxBytes: output.maxBytes - new TextEncoder().encode(line).length,
+        maxBytes: output.maxBytes - encoder.encode(line).length,
         maxLines: output.maxLines - (line.split("\n").length - 1),
       };
 

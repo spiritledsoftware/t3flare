@@ -208,14 +208,16 @@ export const lineCounts = (change: FileChange): { readonly added: number; readon
   return { added, deleted };
 };
 
+/** One file's path as Latin-1 text, git's path bytes. */
+const latin1Path = (value: string): string => latin1(new TextEncoder().encode(value));
+
 /** One file's record of `git diff --numstat -z`, as Latin-1 text. */
 export const fileNumstat = (change: FileChange): string => {
   const counts = lineCounts(change);
   const head = counts === null ? "-\t-\t" : `${counts.added}\t${counts.deleted}\t`;
-  const path = (value: string) => latin1(new TextEncoder().encode(value));
   return change.oldPath !== change.newPath && change.old !== null && change.new !== null
-    ? `${head}\0${path(change.oldPath)}\0${path(change.newPath)}\0`
-    : `${head}${path(change.newPath)}\0`;
+    ? `${head}\0${latin1Path(change.oldPath)}\0${latin1Path(change.newPath)}\0`
+    : `${head}${latin1Path(change.newPath)}\0`;
 };
 
 /**
@@ -231,8 +233,7 @@ export const fileRaw = (change: FileChange, indexed: boolean, options?: { readon
   const status = renamed ? "R100" : before === null ? "A" : after === null ? "D" : typeChanged(change) ? "T" : "M";
   // A rename's new side is a blob git found by its id, so git names it whatever the index says.
   const newOid = formatOid(after !== null && (indexed || renamed) ? after.oid : undefined, fullIndex);
-  const path = (value: string) => latin1(new TextEncoder().encode(value));
-  const paths = renamed ? `${path(change.oldPath)}\0${path(change.newPath)}` : path(change.newPath);
+  const paths = renamed ? `${latin1Path(change.oldPath)}\0${latin1Path(change.newPath)}` : latin1Path(change.newPath);
   return `:${before?.mode ?? "000000"} ${after?.mode ?? "000000"} ${formatOid(before?.oid, fullIndex)} ${newOid} ${status}\0${paths}\0`;
 };
 

@@ -6,7 +6,7 @@
 // - A stream that began with 200 may carry an error event (Anthropic's `error`, OpenAI's `error` or `response.failed`, a
 //   Completions error chunk, Mistral's `conversation.response.error`): `sseErrors` passes the stream through as it
 //   comes, piece by piece, holding only a line that opens as such an event, which it redacts and reports at its end.
-import type { EndpointApi } from "@t3flare/models/endpoints";
+import { isRecord, type EndpointApi } from "@t3flare/models/endpoints";
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 
 /**
@@ -58,9 +58,6 @@ export const relayErrorBody = (api: EndpointApi, status: number, message: string
       });
   }
 };
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** A stream event that is an error: as an error body the classifier reads, and the status it carries, if any. */
 export interface StreamError {

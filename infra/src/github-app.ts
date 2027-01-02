@@ -106,7 +106,7 @@ export const pickAvailableAppName = async (options: {
   const preferred = options.preferredName?.trim();
   if (preferred !== undefined && preferred !== "") return preferred;
 
-  const doFetch = options.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
+  const doFetch = options.fetch ?? fetch;
   const nextSuffix = options.randomSuffix ?? (() => randomBytes(2).toString("hex"));
   const maxAttempts = options.maxAttempts ?? 5;
   const login = options.login ?? "";
@@ -122,7 +122,6 @@ export const pickAvailableAppName = async (options: {
           "x-github-api-version": "2022-11-28",
         },
       });
-      if (response.status === 404) return candidate;
       if (response.status !== 200) return candidate;
     } catch {
       return candidate;
@@ -260,12 +259,12 @@ export const checkExistingGitHubApp = async (options: {
   const privateKey = options.privateKey?.trim();
   if (!appId || !privateKey) return { status: "missing" };
 
-  const doFetch = options.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
-  const now = options.now ?? (() => Date.now());
+  const doFetch = options.fetch ?? fetch;
+  const now = options.now ?? Date.now;
 
   const installed = await new GitHubApp({
     appId,
-    privateKey: options.privateKey ?? privateKey,
+    privateKey,
     fetch: doFetch,
     now,
   }).tokens();
@@ -324,8 +323,8 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => set
 export const pollForInstallation = async (options: PollInstallationOptions): Promise<PollInstallationResult> => {
   const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
-  const doFetch = options.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
-  const now = options.now ?? (() => Date.now());
+  const doFetch = options.fetch ?? fetch;
+  const now = options.now ?? Date.now;
   const sleep = options.sleep ?? defaultSleep;
   const deadline = now() + timeoutMs;
 
@@ -464,7 +463,7 @@ export type GitHubAppSetupResult = {
 export const runGitHubAppSetup = async (options: RunGitHubAppSetupOptions = {}): Promise<GitHubAppSetupResult> => {
   const devEnvPath = options.devEnvPath ?? DEFAULT_DEV_ENV_PATH;
   const log = options.log ?? (() => undefined);
-  const doFetch = options.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
+  const doFetch = options.fetch ?? fetch;
   const shouldOpenBrowser = options.openBrowser ?? !options.nonInteractive;
 
   if (!options.force) {

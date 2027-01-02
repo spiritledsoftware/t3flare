@@ -8,10 +8,9 @@
 // alarm, and given up after `KILL_ATTEMPTS` (SPI-1367, SPI-1387). A background process of a command that completed
 // is left alone.
 // @effect-diagnostics globalTimers:off globalConsole:off
-import { KILL_ATTEMPTS, KILL_RETRY_MS } from "@t3flare/harness-registry";
+import { KILL_ATTEMPTS } from "@t3flare/harness-registry";
 
 const KEY = "t3flare:running-execs";
-export { KILL_RETRY_MS };
 
 export interface RunningExecsStorage {
   get<T>(key: string): T | undefined;

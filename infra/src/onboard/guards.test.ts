@@ -9,6 +9,18 @@ import { assertPairAllowedInEnv, buildPairRequestBody, runPair } from "./pair.ts
 import { runPersonalize } from "./personalize.ts";
 import { createOnboardIO, parseGitHubRepoFromRemote, parseSafeBrowserUrl } from "./shared.ts";
 
+const tempRepo = (prefix: string): string => {
+  const repoRoot = mkdtempSync(join(tmpdir(), prefix));
+  const stagesDir = join(repoRoot, "apps/environment/.alchemy/stages");
+  mkdirSync(stagesDir, { recursive: true });
+  writeFileSync(
+    join(stagesDir, "prod.access.json"),
+    JSON.stringify({ url: "https://prod.example.workers.dev", clientId: "cid", clientSecret: "csec" }),
+  );
+  writeFileSync(join(stagesDir, "prod.env.json"), JSON.stringify({ T3FLARE_ADMIN_TOKEN: "adm" }));
+  return repoRoot;
+};
+
 describe("ci.ts Canonical repository safety guard", () => {
   it("refuses spiritledsoftware/t3flare by default and allows it only with --allow-canonical", () => {
     expect(() => assertCiRepositoryAllowed("spiritledsoftware/t3flare")).toThrow(/Refusing to run CI setup/);
@@ -45,14 +57,7 @@ describe("pair.ts strict CI refusal and payload construction", () => {
   });
 
   it("retries transient 302/401 Access propagation responses and fails fast on 403", async () => {
-    const repoRoot = mkdtempSync(join(tmpdir(), "onboard-pair-"));
-    const stagesDir = join(repoRoot, "apps/environment/.alchemy/stages");
-    mkdirSync(stagesDir, { recursive: true });
-    writeFileSync(
-      join(stagesDir, "prod.access.json"),
-      JSON.stringify({ url: "https://prod.example.workers.dev", clientId: "cid", clientSecret: "csec" }),
-    );
-    writeFileSync(join(stagesDir, "prod.env.json"), JSON.stringify({ T3FLARE_ADMIN_TOKEN: "adm" }));
+    const repoRoot = tempRepo("onboard-pair-");
 
     let stderr = "";
     const io = createOnboardIO({
@@ -122,14 +127,7 @@ describe("pair.ts strict CI refusal and payload construction", () => {
 
 describe("personalize.ts per-skill refusal handling on HTTP 200", () => {
   it("throws listing refused skills on partial or full refusal without silently reporting them installed", async () => {
-    const repoRoot = mkdtempSync(join(tmpdir(), "onboard-personalize-"));
-    const stagesDir = join(repoRoot, "apps/environment/.alchemy/stages");
-    mkdirSync(stagesDir, { recursive: true });
-    writeFileSync(
-      join(stagesDir, "prod.access.json"),
-      JSON.stringify({ url: "https://prod.example.workers.dev", clientId: "cid", clientSecret: "csec" }),
-    );
-    writeFileSync(join(stagesDir, "prod.env.json"), JSON.stringify({ T3FLARE_ADMIN_TOKEN: "adm" }));
+    const repoRoot = tempRepo("onboard-personalize-");
 
     const runWithResults = async (
       results: ReadonlyArray<{
@@ -218,18 +216,7 @@ describe("endpoint.ts presets, payload construction, and no dev.env sprawl", () 
   });
 
   it("posts directly to prod /_t3flare/settings/api/endpoints without writing the key to dev.env or echoing it", async () => {
-    const repoRoot = mkdtempSync(join(tmpdir(), "onboard-endpoint-"));
-    const stagesDir = join(repoRoot, "apps/environment/.alchemy/stages");
-    mkdirSync(stagesDir, { recursive: true });
-    writeFileSync(
-      join(stagesDir, "prod.access.json"),
-      JSON.stringify({
-        url: "https://prod.example.workers.dev",
-        clientId: "cid-1",
-        clientSecret: "csec-1",
-      }),
-    );
-    writeFileSync(join(stagesDir, "prod.env.json"), JSON.stringify({ T3FLARE_ADMIN_TOKEN: "admin-tok" }));
+    const repoRoot = tempRepo("onboard-endpoint-");
 
     const keyFile = join(repoRoot, "api.key");
     const secretKey = "sk-ant-super-secret-value-12345";

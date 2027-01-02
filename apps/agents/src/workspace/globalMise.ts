@@ -48,11 +48,9 @@ export const installMinutesOf = (launch: Pick<GlobalMiseLaunch, "installMinutes"
   launch?.installMinutes ?? ENVIRONMENT_SETTINGS.globalMiseInstallMinutes.schema.default;
 
 /** A running exec on the Container (the platform's): its output when it ends, and a kill. */
-export type GlobalMiseExec = ContainerExec;
-
 export interface GlobalMiseDeps {
   /** Starts the script on the running Container, `stdin` on its stdin; throws when the exec cannot start. */
-  readonly exec: (argv: ReadonlyArray<string>, stdin: string) => Promise<GlobalMiseExec>;
+  readonly exec: (argv: ReadonlyArray<string>, stdin: string) => Promise<ContainerExec>;
   /** The launch of the Container now running, read after its connect; undefined before any (a launch from before SPI-1150 has no text). */
   readonly launch: () => GlobalMiseLaunch | undefined;
   /** Holds the Container as a command does; the answer releases it. */

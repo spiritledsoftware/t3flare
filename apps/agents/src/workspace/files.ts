@@ -32,16 +32,16 @@ const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
 export type FileChunk = { readonly bytes: Uint8Array; readonly done: boolean } | { readonly error: string };
 
 export const fileOps = (workspace: ComputerWorkspace) => {
-  const fs = () => workspace.fs;
+  const fs = workspace.fs;
   return {
     stat: (path: string, follow = true): Promise<FsAnswer<FileStat>> =>
       run(async () => {
-        const stat = follow ? await fs().stat(path) : await fs().lstat(path);
+        const stat = follow ? await fs.stat(path) : await fs.lstat(path);
         return { kind: kindOf(stat), size: stat.size, mtimeMs: stat.mtime, mode: stat.mode };
       }),
     read: (path: string, range?: { readonly offset: number; readonly length: number }): Promise<FsAnswer<Uint8Array>> =>
       run(async () => {
-        const stream = await fs().readFile(
+        const stream = await fs.readFile(
           path,
           range === undefined ? {} : { byteOffset: range.offset, byteLength: range.length },
         );
@@ -65,28 +65,26 @@ export const fileOps = (workspace: ComputerWorkspace) => {
       options: { readonly append?: boolean; readonly exclusive?: boolean } = {},
     ): Promise<FsAnswer<null>> =>
       run(async () => {
-        await fs().mkdir(parentOf(path), { recursive: true });
+        await fs.mkdir(parentOf(path), { recursive: true });
         if (options.append === true) {
           // computer's file system has no append. Stream the file's bytes, then the new ones, back into it: computer
           // stages a streamed write's chunks and links them only once the stream ends, so the read finishes first, and
           // the file is never held whole in the isolate's memory. Bytes stay bytes, never decoded as text.
           const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
-          const before = await fs()
-            .readFile(path)
-            .catch((cause: unknown) => {
-              if (errorOf(cause).error === "ENOENT") return undefined;
-              throw cause;
-            });
-          if (before === undefined) await fs().writeFile(path, bytes);
+          const before = await fs.readFile(path).catch((cause: unknown) => {
+            if (errorOf(cause).error === "ENOENT") return undefined;
+            throw cause;
+          });
+          if (before === undefined) await fs.writeFile(path, bytes);
           else
-            await fs().writeFile(
+            await fs.writeFile(
               path,
               before.pipeThrough(
                 new TransformStream<Uint8Array, Uint8Array>({ flush: (controller) => controller.enqueue(bytes) }),
               ),
             );
         } else {
-          await fs().writeFile(path, data, options.exclusive === true ? { exclusive: true } : {});
+          await fs.writeFile(path, data, options.exclusive === true ? { exclusive: true } : {});
         }
         return null;
       }),
@@ -115,17 +113,17 @@ export const fileOps = (workspace: ComputerWorkspace) => {
         },
       });
       const wrote = await run(async () => {
-        await fs().mkdir(parentOf(to), { recursive: true });
-        await fs().writeFile(to, chunks);
+        await fs.mkdir(parentOf(to), { recursive: true });
+        await fs.writeFile(to, chunks);
         return null;
       });
       return failed ?? ("ok" in wrote ? undefined : wrote.message);
     },
     readdir: (path: string): Promise<FsAnswer<ReadonlyArray<DirEntry>>> =>
-      run(async () => (await fs().readdir(path)).map((entry) => ({ name: entry.name, kind: kindOf(entry) }))),
+      run(async () => (await fs.readdir(path)).map((entry) => ({ name: entry.name, kind: kindOf(entry) }))),
     mkdir: (path: string, recursive: boolean): Promise<FsAnswer<null>> =>
       run(async () => {
-        await fs().mkdir(path, { recursive });
+        await fs.mkdir(path, { recursive });
         return null;
       }),
     remove: (
@@ -133,12 +131,12 @@ export const fileOps = (workspace: ComputerWorkspace) => {
       options: { readonly recursive?: boolean; readonly force?: boolean },
     ): Promise<FsAnswer<null>> =>
       run(async () => {
-        await fs().rm(path, { recursive: options.recursive === true, force: options.force === true });
+        await fs.rm(path, { recursive: options.recursive === true, force: options.force === true });
         return null;
       }),
     rename: (from: string, to: string): Promise<FsAnswer<null>> =>
       run(async () => {
-        await fs().rename(from, to);
+        await fs.rename(from, to);
         return null;
       }),
     realPath: (path: string): Promise<FsAnswer<string>> =>
@@ -148,9 +146,9 @@ export const fileOps = (workspace: ComputerWorkspace) => {
         const parts = path.split("/").filter(Boolean);
         for (let i = 0; i < parts.length; i++) {
           const candidate = `${resolved}/${parts[i]}`;
-          const stat = await fs().lstat(candidate);
+          const stat = await fs.lstat(candidate);
           if (stat.isSymbolicLink) {
-            const target = await fs().readlink(candidate);
+            const target = await fs.readlink(candidate);
             const absolute = target.startsWith("/") ? target : `${resolved}/${target}`;
             resolved = absolute.replace(/\/+$/, "");
           } else resolved = candidate;
@@ -165,7 +163,7 @@ export const fileOps = (workspace: ComputerWorkspace) => {
     ): Promise<FsAnswer<ReadonlyArray<FoundEntry>>> =>
       run(async () =>
         (
-          await fs().find(directory, pattern, {
+          await fs.find(directory, pattern, {
             ...(limit === undefined ? {} : { limit }),
             exclude: ["**/.git", "**/node_modules"],
           })
@@ -185,7 +183,7 @@ export const fileOps = (workspace: ComputerWorkspace) => {
       },
     ): Promise<FsAnswer<ReadonlyArray<GrepMatch>>> =>
       run(async () =>
-        (await fs().grep(pattern, directory, options)).map((match) => ({
+        (await fs.grep(pattern, directory, options)).map((match) => ({
           path: match.path,
           line: match.line,
           text: match.text,

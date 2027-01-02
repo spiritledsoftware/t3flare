@@ -1051,47 +1051,37 @@ const namesNeed = (args: readonly Word[], context: Context): string | undefined 
   return undefined;
 };
 
-/** How many of `env`'s words are its own: options (`-u NAME` takes a value) and `NAME=value` assignments. */
-const envWords = (args: readonly Word[]): number => {
+/** How many leading words are options, stopping after each value-taking option and skipping `skip` extra (the operand). */
+const optionWords = (
+  args: readonly Word[],
+  valueOptions: ReadonlySet<string>,
+  stopAtAssignment: boolean,
+  skip: number,
+): number => {
   let at = 0;
 
   for (; at < args.length; at++) {
     const text = args[at]?.text ?? "";
 
-    if (text === "-u" || text === "--unset" || text === "-C" || text === "-S") at++;
-    else if (!(text.startsWith("-") && text !== "-") && !ASSIGNMENT.test(text)) break;
+    if (valueOptions.has(text)) at++;
+    else if (!(text.startsWith("-") && text !== "-") && !(stopAtAssignment && ASSIGNMENT.test(text))) break;
   }
 
-  return at;
+  return at + skip;
 };
+
+const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "-S"]);
+const TIMEOUT_VALUE_OPTIONS = new Set(["-s", "-k", "--signal", "--kill-after"]);
+const XARGS_VALUE_OPTIONS = new Set(["-n", "-I", "-P", "-L", "-d", "-E", "-s", "-a"]);
+
+/** How many of `env`'s words are its own: options (`-u NAME` takes a value) and `NAME=value` assignments. */
+const envWords = (args: readonly Word[]): number => optionWords(args, ENV_VALUE_OPTIONS, true, 0);
 
 /** How many of `timeout`'s words are its own: options (`-s SIGNAL`, `-k DURATION` take a value) and the duration. */
-const timeoutWords = (args: readonly Word[]): number => {
-  let at = 0;
-
-  for (; at < args.length; at++) {
-    const text = args[at]?.text ?? "";
-
-    if (["-s", "-k", "--signal", "--kill-after"].includes(text)) at++;
-    else if (!(text.startsWith("-") && text !== "-")) break;
-  }
-
-  return at + 1;
-};
+const timeoutWords = (args: readonly Word[]): number => optionWords(args, TIMEOUT_VALUE_OPTIONS, false, 1);
 
 /** How many of `xargs`'s words are its own: options, some with a value as the next word. */
-const xargsWords = (args: readonly Word[]): number => {
-  let at = 0;
-
-  for (; at < args.length; at++) {
-    const text = args[at]?.text ?? "";
-
-    if (["-n", "-I", "-P", "-L", "-d", "-E", "-s", "-a"].includes(text)) at++;
-    else if (!(text.startsWith("-") && text !== "-")) break;
-  }
-
-  return at;
-};
+const xargsWords = (args: readonly Word[]): number => optionWords(args, XARGS_VALUE_OPTIONS, false, 0);
 
 /** `find`: the commands after `-exec`, `-execdir`, `-ok`, `-okdir`, up to `;` or `+`. */
 const findNeeds = (args: readonly Word[], context: Context): string | undefined => {

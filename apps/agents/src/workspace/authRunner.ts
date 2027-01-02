@@ -357,12 +357,7 @@ export class AuthRunner {
       if (snapshotId !== undefined) {
         await this.#startFromSnapshotOrFallback(snapshotId, image);
       } else {
-        this.#deps.container.start({
-          from: { image },
-          entrypoint: ["sleep", "infinity"],
-          instance: DEFAULT_INSTANCE,
-        });
-        await this.#waitForContainerReady();
+        await this.#startFromImage(image);
       }
 
       const home = cliHomeOf(input.key);
@@ -459,6 +454,15 @@ export class AuthRunner {
     return good !== null && good.imageDigest === image ? good.id : undefined;
   }
 
+  async #startFromImage(image: string): Promise<void> {
+    this.#deps.container.start({
+      from: { image },
+      entrypoint: ["sleep", "infinity"],
+      instance: DEFAULT_INSTANCE,
+    });
+    await this.#waitForContainerReady();
+  }
+
   async #startFromSnapshotOrFallback(snapshotId: string, image: string): Promise<void> {
     const fallbackToImage = async (message: string) => {
       if (this.#deps.container.running()) {
@@ -468,12 +472,7 @@ export class AuthRunner {
         this.#reportBuilder(() => this.#deps.builder!.refused(snapshotId));
       }
       this.#log({ event: "base-snapshot-refused", snapshotId, message });
-      this.#deps.container.start({
-        from: { image },
-        entrypoint: ["sleep", "infinity"],
-        instance: DEFAULT_INSTANCE,
-      });
-      await this.#waitForContainerReady();
+      await this.#startFromImage(image);
     };
 
     try {
