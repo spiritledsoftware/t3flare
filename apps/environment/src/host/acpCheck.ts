@@ -55,15 +55,37 @@ const envReport = async (workspace: string, key: string, canary: string | undefi
     });
 };
 
-export const acpCheck = async (input: AcpCheckInput): Promise<Record<string, unknown>> => {
+let canaryQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Runs `run` with `T3FLARE_CANARY` planted in the Environment DO's process env for its whole life, serializing checks:
+ * the env is process-wide, so concurrent checks would overwrite or delete each other's canary and misattribute leaks.
+ */
+export const withProcessCanary = async <A>(canary: string | undefined, run: () => Promise<A>): Promise<A> => {
+  let release!: () => void;
+  const previous = canaryQueue;
+  canaryQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  const had = Object.prototype.hasOwnProperty.call(process.env, "T3FLARE_CANARY");
+  const prior = process.env.T3FLARE_CANARY;
+  try {
+    if (canary !== undefined) process.env.T3FLARE_CANARY = canary;
+    return await run();
+  } finally {
+    if (canary !== undefined) {
+      if (had && prior !== undefined) process.env.T3FLARE_CANARY = prior;
+      else delete process.env.T3FLARE_CANARY;
+    }
+    release();
+  }
+};
+
+export const acpCheck = (input: AcpCheckInput): Promise<Record<string, unknown>> => {
   const scope = Scope.makeUnsafe();
   const started = Date.now();
-  if (input.canary !== undefined) process.env.T3FLARE_CANARY = input.canary;
-  try {
-    return await check(input, scope, started);
-  } finally {
-    if (input.canary !== undefined) delete process.env.T3FLARE_CANARY;
-  }
+  return withProcessCanary(input.canary, () => check(input, scope, started));
 };
 
 const check = async (

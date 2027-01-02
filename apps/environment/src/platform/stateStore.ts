@@ -409,6 +409,29 @@ export const writeFile = (
   }
 };
 
+/** Writes `data` at `position`, overwriting bytes and zero-filling any gap past the old end; never truncates. */
+export const writeAt = (input: string, position: number, data: Uint8Array) => {
+  const path = normalize(input);
+  const existing = resolve(path);
+  if (existing?.kind === "dir") throw new FsError("EISDIR", "write", path);
+  if (existing === undefined) requireParentDir(path, "write");
+  if (!Number.isFinite(position) || position < 0) throw new FsError("EINVAL", "write", path);
+  const target = existing?.path ?? path;
+  const mode = existing?.mode ?? 0o644;
+  const start = Math.trunc(position);
+  if (data.byteLength === 0) {
+    if (existing === undefined) storeBytes(target, new Uint8Array(0), mode);
+    return;
+  }
+  const oldSize = existing?.kind === "file" ? existing.size : 0;
+  const current = existing?.kind === "file" ? loadBytes(target) : new Uint8Array(0);
+  const end = start + data.byteLength;
+  const next = new Uint8Array(Math.max(oldSize, end));
+  next.set(current, 0);
+  next.set(data, start);
+  storeBytes(target, next, mode);
+};
+
 export const readFile = (input: string): Uint8Array => {
   const path = normalize(input);
   const entry = resolve(path);
@@ -495,7 +518,9 @@ export const rename = (fromInput: string, toInput: string) => {
   const to = normalize(toInput);
   const entry = get(from);
   if (entry === undefined) throw new FsError("ENOENT", "rename", from);
+  if (from === "/" || to === "/") throw new FsError("EINVAL", "rename", from === "/" ? from : to);
   if (from === to) return;
+  if (entry.kind === "dir" && to.startsWith(`${from}/`)) throw new FsError("EINVAL", "rename", to);
   requireParentDir(to, "rename");
   const existing = get(to);
   if (existing?.kind === "dir" && entry.kind !== "dir") throw new FsError("EISDIR", "rename", to);

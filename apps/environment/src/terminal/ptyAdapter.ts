@@ -364,7 +364,12 @@ export class TerminalProcesses {
     // The foreground's final state in this batch is set before any of its data is delivered: t3 reacts to a setup
     // script's sentinel by asking whether the terminal is idle, and the prompt's marker follows the sentinel.
     const lastBusy = new Map<string, boolean>();
-    for (const frame of push.frames) if (frame.busy !== undefined) lastBusy.set(frame.key, frame.busy);
+    for (const frame of push.frames) {
+      if (frame.busy === undefined) continue;
+      const process = this.#byKey.get(frame.key);
+      if (process === undefined || (process.epoch !== undefined && process.epoch !== push.epoch)) continue;
+      lastBusy.set(frame.key, frame.busy);
+    }
     for (const [key, busy] of lastBusy) {
       const process = this.#byKey.get(key);
       if (process !== undefined) process.busy = busy;

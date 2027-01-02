@@ -32,6 +32,12 @@ describe("HTML converter DoS guards", () => {
     expect(() => page(bomb, "markdown")).toThrow(HtmlTooDeepError);
   });
 
+  it("keeps a space across `<br>` inside an inline span or heading, and a hard break outside", () => {
+    expect(htmlToMarkdown("<strong>a<br>b</strong>")).toBe("**a b**");
+    expect(htmlToMarkdown("<h1>a<br>b</h1>")).toBe("# a b");
+    expect(htmlToMarkdown("<p>a<br>b</p>")).toBe("a  \nb");
+  });
+
   it("fails rather than exceed the output limit on amplified quotes", () => {
     const chunk = `<p>${"x".repeat(20_000)}</p>`;
     const count = Math.ceil(MARKDOWN_MAX_OUTPUT_CHARS / 20_000) + 10;

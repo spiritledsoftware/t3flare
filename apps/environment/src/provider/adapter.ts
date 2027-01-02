@@ -613,10 +613,15 @@ export const makePiDurableAdapter = (
               }),
             ).pipe(
               Effect.tapError(() =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
                   differ.turns.delete(providerTurn.id);
                   lastPushAt.delete(providerTurn.id);
                   named.delete(providerTurn.id);
+                  if (differ.turns.size === 0) {
+                    const at = yield* DateTime.now;
+                    emitThread({ status: "idle" }, at);
+                    emitSession("ready", at);
+                  }
                 }),
               ),
             );

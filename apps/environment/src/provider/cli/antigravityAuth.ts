@@ -1484,7 +1484,7 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
           "Gemini Enterprise sign-in uses the redirect URL field instead of a pasted code.",
         );
       }
-      return yield* lock.withPermits(1)(
+      const outcome = yield* lock.withPermits(1)(
         Effect.gen(function* () {
           const flow = yield* requireFlow(ownerSessionId, input.flowId, "respond");
           if (flow.pending === undefined || flow.handle === undefined || flow.submitted) {
@@ -1504,22 +1504,33 @@ export const makeAntigravityCliAuth = Effect.fn("makeAntigravityCliAuth")(functi
           }
           flow.submitted = true;
           const handle = flow.handle;
-          yield* Effect.tryPromise({
+          const sent = yield* Effect.tryPromise({
             try: async () => {
               await handle.write(encoder.encode(`${parsed.code}\n`));
               await handle.closeStdin();
+              return true;
             },
-            catch: () => setupError("respond", "Could not send the code to Antigravity sign-in. Start sign-in again."),
-          });
+            catch: () => undefined,
+          }).pipe(Effect.orElseSucceed(() => false));
+          if (!sent) {
+            flow.submitted = false;
+            return { flow, sent: false as const };
+          }
           yield* publishFlow(flow, {
             ...flow.state,
             phase: "verifying",
             authorizationUrl: null,
             message: "Waiting for Google to finish sign-in…",
           });
-          return flow.state;
+          return { flow, sent: true as const, state: flow.state };
         }),
       );
+      if (!outcome.sent) {
+        const message = "Could not send the code to Antigravity sign-in. Start sign-in again.";
+        yield* stopFlow(outcome.flow, "failed", message);
+        return yield* setupError("respond", message);
+      }
+      return outcome.state;
     }),
 
     complete: Effect.fn("AntigravityCliAuth.complete")(function* (ownerSessionId, input) {

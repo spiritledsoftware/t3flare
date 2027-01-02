@@ -947,7 +947,6 @@ const notFound = (name: string) =>
   );
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 /**
  * Streams an in-place CLI update (`t3flare-cli-update <cli>`) so t3's `ProviderMaintenanceRunner` receives live phase
@@ -1120,10 +1119,13 @@ export const spawn = (command: ChildProcess.Command) =>
       Effect.gen(function* () {
         yield* Effect.sleep(5);
         if (stdinStarted) yield* Deferred.await(stdinDone);
-        const stdin =
-          stdinChunks.length === 0
-            ? undefined
-            : stdinChunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("");
+        let stdin: string | undefined;
+        if (stdinChunks.length > 0) {
+          const decoder = new TextDecoder();
+          let text = "";
+          for (const chunk of stdinChunks) text += decoder.decode(chunk, { stream: true });
+          stdin = text + decoder.decode();
+        }
         return yield* Effect.tryPromise({
           try: () => route(env, stdin, abandoned),
           catch: (cause) =>

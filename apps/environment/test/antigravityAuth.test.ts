@@ -1,10 +1,21 @@
 // Antigravity CLI sign-in URL and callback SSRF/origin/port/state/issuer validation.
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderAuthState } from "@t3tools/contracts/providerSetup";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
 
+import type { AuthRunnerHandle } from "../src/agents/authRunner.ts";
+import { ByteQueue } from "../src/agents/processChannel.ts";
+import type { CliSignInStore } from "../src/credentials/cliSignIn.ts";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
+  ANTIGRAVITY_LOGIN_CODE_FIELD,
   extractAntigravityBusinessAuthorizationUrl,
   extractAntigravityPersonalAuthorizationUrl,
+  makeAntigravityCliAuth,
   parseAntigravityBusinessCallbackUrl,
   parseAntigravityLoginCode,
   parseAntigravityOAuthUrl,
@@ -103,5 +114,96 @@ describe("antigravityAuth URL and callback validation", () => {
     ]) {
       expect(parseAntigravityBusinessCallbackUrl(pending, bad).ok, bad).toBe(false);
     }
+  });
+
+  it("fails the flow and rolls back submitted when sending the code to stdin fails", async () => {
+    const encoder = new TextEncoder();
+    const stdout = new ByteQueue(1024 * 1024, "wait");
+    const stderr = new ByteQueue(1024 * 1024, "drop-oldest");
+    await stdout.offer(encoder.encode(`Open ${PERSONAL_AUTH_URL} and paste the code.\n`));
+    let stopped = 0;
+    let complete!: (result: { exitCode: number; files: Record<string, string> }) => void;
+    const completed = new Promise<{ exitCode: number; files: Record<string, string> }>((resolve) => {
+      complete = resolve;
+    });
+    const handle: AuthRunnerHandle = {
+      key: "antigravity-test",
+      stdout,
+      stderr,
+      exit: new Promise(() => undefined),
+      write: async () => {
+        throw new Error("stdin closed");
+      },
+      closeStdin: async () => {
+        throw new Error("stdin closed");
+      },
+      forwardCallback: async () => ({ ok: false, error: "not supported" }),
+      signal: async () => undefined,
+      complete: () => completed,
+      stop: async () => {
+        stopped++;
+        stdout.end();
+        stderr.end();
+        complete({ exitCode: 129, files: {} });
+      },
+    };
+    const store = {
+      available: true,
+      save: async () => ({}) as never,
+      load: async () => undefined,
+      delete: () => false,
+      has: () => false,
+      status: () => ({}) as never,
+      inspect: async () => ({}) as never,
+      list: () => [],
+    } as unknown as CliSignInStore;
+    const instanceId = ProviderInstanceId.make("antigravity-test");
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const auth = yield* makeAntigravityCliAuth({
+            instanceId,
+            authMethod: "oauth-personal",
+            onSignedIn: Effect.void,
+            onSignedOut: Effect.void,
+            cliSignIns: () => store,
+            startSession: async () => handle,
+            newKey: () => "key-1",
+          });
+          const owner = "owner-1";
+          let latest: ProviderAuthState | undefined;
+          yield* auth.controller.subscribe(owner).pipe(
+            Stream.tap((state) =>
+              Effect.sync(() => {
+                latest = state;
+              }),
+            ),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          const started = yield* auth.controller.start(owner);
+          for (let attempt = 0; attempt < 100 && latest?.phase !== "waiting"; attempt++)
+            yield* Effect.sleep("5 millis");
+          expect(latest?.phase).toBe("waiting");
+          const flowId = started.flowId!;
+          const failure = yield* Effect.exit(
+            auth.controller.respond!(owner, {
+              instanceId,
+              flowId,
+              interactionId: flowId,
+              response: {
+                type: "credentials",
+                values: { [ANTIGRAVITY_LOGIN_CODE_FIELD]: "4/0A-valid_code.123~" },
+              },
+            }),
+          );
+          expect(Exit.isFailure(failure)).toBe(true);
+          for (let attempt = 0; attempt < 100 && latest?.phase !== "failed"; attempt++) yield* Effect.sleep("5 millis");
+          expect(latest?.phase).toBe("failed");
+          expect(stopped).toBeGreaterThanOrEqual(1);
+        }),
+      ).pipe(Effect.provide(SecureRandom.layerWebCrypto)),
+    );
+    expect(stderr.bytes).toBe(0);
   });
 });

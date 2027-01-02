@@ -371,4 +371,52 @@ describe("sweep compacts remaining tombstoned Workspaces", () => {
     expect(report.ok).toBe(true);
     expect(compacted).toEqual([".wt/app/first"]);
   });
+
+  it("deduplicates a deleted worktree thread stored under both worktree and project buckets", async () => {
+    const sql = t3Tables();
+    const deletedIso = new Date(NOW - 30 * DAY).toISOString();
+    sql.exec("INSERT INTO projection_projects VALUES ('p1', 'App', '/w/app', '2026-01-01', NULL, NULL)");
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', 'Gone', '${deletedIso}', NULL, '{"worktreePath":"/w/.wt/app/x"}')`,
+    );
+    const destroyed: Array<string> = [];
+    const rows: Array<WorkspaceRecord> = [];
+    bindEnvironmentServices({
+      workspaces: {
+        list: () => rows,
+        get: () => undefined,
+        setUnreferencedSince: () => undefined,
+        setState: () => undefined,
+        remove: () => undefined,
+      },
+      agents: {
+        SESSIONS: {
+          idFromName: (name: string) => name,
+          get: (name: string) => ({
+            destroy: async () => {
+              destroyed.push(name);
+            },
+          }),
+        },
+        WORKSPACES: {
+          idFromName: (name: string) => name,
+          get: () => ({ terminalState: async () => ({ keys: [] }) }),
+        },
+      },
+    } as unknown as EnvironmentServices);
+
+    const dry = await sweep(sql, { ...SWEEP_ON, dry: true }, NOW, undefined, {
+      get: () => NOW - 30 * DAY,
+      set: () => undefined,
+    });
+    expect(dry.sessions).toEqual(["t1"]);
+    expect(destroyed).toEqual([]);
+
+    const report = await sweep(sql, { ...SWEEP_ON, dry: false }, NOW, undefined, {
+      get: () => NOW - 30 * DAY,
+      set: () => undefined,
+    });
+    expect(report.sessions).toEqual(["t1"]);
+    expect(destroyed).toEqual(["thread:t1"]);
+  });
 });

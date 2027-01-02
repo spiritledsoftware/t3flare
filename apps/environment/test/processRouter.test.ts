@@ -285,4 +285,59 @@ describe("streaming CLI update spawns and kill cancellation", () => {
     expect(seenAbortedAtCall).toBe(true);
     expect(exitCode).toBe(130);
   });
+
+  it("decodes stdin with a separate flushed decoder per concurrent spawn", async () => {
+    const record = workspace("acme", "repo");
+    bindEnvironmentServices({
+      workspaces: {
+        list: () => [record],
+        resolve: (id: string) => (id === "repo" ? record : undefined),
+        get: () => undefined,
+      },
+      github: () => ({ live: () => [] }),
+      processes: { environmentEpoch: 1 },
+      agents: {
+        WORKSPACES: {
+          idFromName: (name: string) => name,
+          get: () => ({
+            git: async (input: { readonly stdin?: string }) => ({
+              ran: true,
+              exitCode: 0,
+              stdout: input.stdin ?? "",
+              stderr: "",
+              ms: 0,
+            }),
+            cancelRun: async () => undefined,
+          }),
+        },
+      },
+    } as unknown as EnvironmentServices);
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const make = () =>
+          spawn(ChildProcess.make("git", ["hash-object", "--stdin"], { cwd: "/w/repo" }) as ChildProcess.Command);
+        const first = yield* make();
+        const second = yield* make();
+        yield* Stream.run(Stream.make(new Uint8Array([0xc3])), first.stdin);
+        yield* Stream.run(Stream.make(new Uint8Array([0xa9])), second.stdin);
+        const read = (handle: typeof first) =>
+          Stream.runFold(
+            handle.stdout,
+            () => "",
+            (acc, bytes) => acc + new TextDecoder().decode(bytes),
+          );
+        const [firstOut, secondOut, firstExit, secondExit] = yield* Effect.all([
+          read(first),
+          read(second),
+          first.exitCode,
+          second.exitCode,
+        ]);
+        return { firstOut, secondOut, firstExit, secondExit };
+      }).pipe(Effect.scoped),
+    );
+    expect(result.firstExit).toBe(0);
+    expect(result.secondExit).toBe(0);
+    expect([result.firstOut, result.secondOut].sort()).toEqual(["\ufffd", "\ufffd"]);
+  });
 });

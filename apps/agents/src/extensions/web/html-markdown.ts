@@ -344,12 +344,14 @@ export const htmlToMarkdown = (html: string): string => {
     switch (name) {
       case "br":
         if (spans.length > 0 || headingDepth > 0) pendingSpace = true;
-        else if (lineOpen) {
-          emit("  \n");
-          lineOpen = false;
-        }
+        else {
+          if (lineOpen) {
+            emit("  \n");
+            lineOpen = false;
+          }
 
-        pendingSpace = false;
+          pendingSpace = false;
+        }
 
         return;
       case "hr":

@@ -44,6 +44,35 @@ describe("fileOps write with append", () => {
   });
 });
 
+describe("fileOps realPath symlink resolution", () => {
+  it("follows chained symlinks and normalizes `.` and `..` in targets", async () => {
+    const p = probe();
+    await p.write("/workspace/proj/dir/real.txt", 1);
+    await p.symlink("dir", "/workspace/proj/dirlink");
+    await p.symlink("dir/../dir/real.txt", "/workspace/proj/relative");
+    await p.symlink("relative", "/workspace/proj/chain");
+    await p.symlink("/workspace/proj/chain", "/workspace/proj/absolute");
+    expect(await p.realPath("/workspace/proj/dirlink/real.txt")).toEqual({
+      ok: "/workspace/proj/dir/real.txt",
+    });
+    expect(await p.realPath("/workspace/proj/relative")).toEqual({ ok: "/workspace/proj/dir/real.txt" });
+    expect(await p.realPath("/workspace/proj/chain")).toEqual({ ok: "/workspace/proj/dir/real.txt" });
+    expect(await p.realPath("/workspace/proj/absolute")).toEqual({ ok: "/workspace/proj/dir/real.txt" });
+  });
+
+  it("refuses a symlink loop with an error naming the hop limit", async () => {
+    const p = probe();
+    await p.symlink("loop-b", "/workspace/proj/loop-a");
+    await p.symlink("loop-a", "/workspace/proj/loop-b");
+    const answer = await p.realPath("/workspace/proj/loop-a");
+    expect("error" in answer).toBe(true);
+    if ("error" in answer) {
+      expect(answer.error).toBe("EINVAL");
+      expect(answer.message).toContain("MAX_SYMLINK_HOPS = 40");
+    }
+  });
+});
+
 describe("fileOps copyIn", () => {
   const chunk = 64 * 1024;
 
