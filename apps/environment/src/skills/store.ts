@@ -177,6 +177,34 @@ export interface SkillStoreOptions {
 
 export type SkillStore = ReturnType<typeof skillStore>;
 
+type BatchSkillState =
+  | { readonly removed: true }
+  | { readonly removed: false; readonly enabled: boolean; readonly agents: SkillAgentScope };
+
+/**
+ * Applies a batch's items sequentially against accumulated per-skill state, ignoring follow-ups on skills removed
+ * earlier in the same batch. Shared by `digestsAfter` and `write` so DB rows and persisted set hashes cannot diverge.
+ */
+const foldBatchChanges = (
+  initial: ReadonlyMap<string, Pick<EnvironmentSkillRow, "enabled" | "agents">>,
+  changes: ReadonlyArray<BatchSkillItem>,
+): Map<string, BatchSkillState> => {
+  const state = new Map<string, BatchSkillState>();
+  for (const [name, row] of initial) state.set(name, { removed: false, enabled: row.enabled, agents: row.agents });
+  for (const item of changes) {
+    const current = state.get(item.name);
+    if (current === undefined || current.removed) continue;
+    if (item.kind === "remove") {
+      state.set(item.name, { removed: true });
+    } else if (item.kind === "enable") {
+      state.set(item.name, { ...current, enabled: item.enabled });
+    } else {
+      state.set(item.name, { ...current, agents: item.agents });
+    }
+  }
+  return state;
+};
+
 /**
  * The hash of the enabled rows as they are, over the per-agent mounted view (#362): synchronous SHA-256 over the exact
  * `<path>\0<sha256>\n` format `skillSetHash` produces, so migration runs atomically inside `transactionSync` before
@@ -295,14 +323,17 @@ export const skillStore = (options: SkillStoreOptions) => {
     if (change.kind === "enable") enabled.set(change.name, change.enabled);
     if (change.kind === "scope") scopes.set(change.name, change.agents);
     if (change.kind === "batch") {
-      for (const item of change.changes) {
-        if (item.kind === "remove") {
-          enabled.delete(item.name);
-          scopes.delete(item.name);
-        } else if (item.kind === "enable") {
-          enabled.set(item.name, item.enabled);
+      const folded = foldBatchChanges(
+        new Map(rows.map((row) => [row.name, { enabled: row.enabled, agents: row.agents }])),
+        change.changes,
+      );
+      for (const [name, final] of folded) {
+        if (final.removed) {
+          enabled.delete(name);
+          scopes.delete(name);
         } else {
-          scopes.set(item.name, item.agents);
+          enabled.set(name, final.enabled);
+          scopes.set(name, final.agents);
         }
       }
     }
@@ -331,8 +362,11 @@ export const skillStore = (options: SkillStoreOptions) => {
       for (const item of change.changes) {
         if (beforeMap.has(item.name)) continue;
         const row = get(item.name);
-        if (row === undefined) missing.push(item.name);
-        else beforeMap.set(item.name, row);
+        if (row === undefined) {
+          if (!missing.includes(item.name)) missing.push(item.name);
+        } else {
+          beforeMap.set(item.name, row);
+        }
       }
       if (missing.length > 0) {
         return {
@@ -343,37 +377,38 @@ export const skillStore = (options: SkillStoreOptions) => {
               : `no Environment skills are named ${missing.join(", ")}`,
         };
       }
-      const mutating: Array<BatchSkillItem> = [];
-      for (const item of change.changes) {
-        const row = beforeMap.get(item.name)!;
-        if (item.kind === "remove") {
-          mutating.push(item);
-        } else if (item.kind === "enable") {
-          if (row.enabled !== item.enabled) mutating.push(item);
-        } else if (!sameScope(row.agents, item.agents)) {
-          mutating.push(item);
+      const folded = foldBatchChanges(beforeMap, change.changes);
+      const changed: Array<{
+        readonly name: string;
+        readonly before: EnvironmentSkillRow;
+        readonly after: BatchSkillState;
+      }> = [];
+      for (const [name, before] of beforeMap) {
+        const after = folded.get(name)!;
+        if (after.removed || after.enabled !== before.enabled || !sameScope(before.agents, after.agents)) {
+          changed.push({ name, before, after });
         }
       }
-      if (mutating.length === 0) return { ok: true, action: "unchanged", revision: revision(), hash: hash() };
-      for (const item of mutating) {
-        if (item.kind === "remove") {
-          sql.exec("DELETE FROM t3flare_env_skill_files WHERE name = ?", item.name);
-          sql.exec("DELETE FROM t3flare_env_skills WHERE name = ?", item.name);
-        } else if (item.kind === "enable") {
-          sql.exec("UPDATE t3flare_env_skills SET enabled = ? WHERE name = ?", item.enabled ? 1 : 0, item.name);
+      if (changed.length === 0) return { ok: true, action: "unchanged", revision: revision(), hash: hash() };
+      for (const { name, before, after } of changed) {
+        if (after.removed) {
+          sql.exec("DELETE FROM t3flare_env_skill_files WHERE name = ?", name);
+          sql.exec("DELETE FROM t3flare_env_skills WHERE name = ?", name);
         } else {
-          sql.exec("UPDATE t3flare_env_skills SET agents = ? WHERE name = ?", scopeToDb(item.agents), item.name);
+          if (after.enabled !== before.enabled)
+            sql.exec("UPDATE t3flare_env_skills SET enabled = ? WHERE name = ?", after.enabled ? 1 : 0, name);
+          if (!sameScope(before.agents, after.agents))
+            sql.exec("UPDATE t3flare_env_skills SET agents = ? WHERE name = ?", scopeToDb(after.agents), name);
         }
       }
-      const first = mutating[0]!;
-      const action: Extract<ChangeAnswer, { ok: true }>["action"] =
-        first.kind === "remove"
-          ? "skill-remove"
-          : first.kind === "enable"
-            ? first.enabled
-              ? "skill-enable"
-              : "skill-disable"
-            : "skill-scope";
+      const first = changed[0]!;
+      const action: Extract<ChangeAnswer, { ok: true }>["action"] = first.after.removed
+        ? "skill-remove"
+        : first.after.enabled !== first.before.enabled
+          ? first.after.enabled
+            ? "skill-enable"
+            : "skill-disable"
+          : "skill-scope";
       sql.exec(
         "INSERT INTO t3flare_env_skill_meta (key, value) VALUES ('hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         next,
@@ -389,14 +424,14 @@ export const skillStore = (options: SkillStoreOptions) => {
         String(nextRevision),
       );
       const entry: AuditEntry =
-        mutating.length === 1
+        changed.length === 1
           ? {
               ...actor,
               entity: "skills",
               at,
               action,
               target: first.name,
-              before: auditView(beforeMap.get(first.name)),
+              before: auditView(first.before),
               after: auditView(get(first.name)),
             }
           : {
@@ -404,9 +439,9 @@ export const skillStore = (options: SkillStoreOptions) => {
               entity: "skills",
               at,
               action,
-              target: mutating.map((item) => item.name).join(", "),
-              before: Object.fromEntries(mutating.map((item) => [item.name, auditView(beforeMap.get(item.name))])),
-              after: Object.fromEntries(mutating.map((item) => [item.name, auditView(get(item.name))])),
+              target: changed.map((item) => item.name).join(", "),
+              before: Object.fromEntries(changed.map((item) => [item.name, auditView(item.before)])),
+              after: Object.fromEntries(changed.map((item) => [item.name, auditView(get(item.name))])),
             };
       harness.audit(entry);
       return { ok: true, action, revision: nextRevision, hash: next };

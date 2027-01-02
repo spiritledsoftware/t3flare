@@ -176,14 +176,11 @@ const planTurnEnd = (
   notification: EffectAcpSchema.SessionNotification,
 ): EffectAcpSchema.SessionNotification => {
   const update = notification.update as { sessionUpdate: string; state?: string; stopReason?: string };
-  if (
-    !slot.planCaptured ||
-    update.sessionUpdate !== "state_update" ||
-    update.state !== "idle" ||
-    (update.stopReason !== "cancelled" && update.stopReason !== "error")
-  )
-    return notification;
-  slot.planCaptured = false;
+  if (update.sessionUpdate !== "state_update" || update.state !== "idle") return notification;
+  const pending = slot.planIdlePending;
+  slot.planIdlePending = false;
+  if (!slot.promptInFlight) slot.planCaptured = false;
+  if (!pending || (update.stopReason !== "cancelled" && update.stopReason !== "error")) return notification;
   const { error: _error, ...rest } = notification.update as unknown as Record<string, unknown>;
   return {
     ...notification,
@@ -195,6 +192,10 @@ const planTurnEnd = (
 export interface GuardSlot {
   /** A plan was handed to t3 during the running prompt: Claude's stop after the denied ExitPlanMode is the plan's end. */
   planCaptured: boolean;
+  /** Pending ACP v2 `state_update:idle` rewrite for the captured plan, consumed independently from `prompt()`. */
+  planIdlePending: boolean;
+  /** Whether `prompt()` is currently awaiting `runtime.prompt`, so `planTurnEnd` preserves `planCaptured` until it settles. */
+  promptInFlight: boolean;
   /** Direct CLI sign-in usage was already recorded from a notification for the running prompt (prevents v1 dedupe). */
   turnUsageRecorded: boolean;
   /** Resolved active model id observed over ACP (`configOptions` / `models`), so `"default"` turns still record usage. */
@@ -238,7 +239,13 @@ const readOpenCodeModelFromStartResult = (
  * - Prompt and idle-error causes are tagged with this session's `directCliSignIn` mode for accurate `promptFailure`.
  */
 export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRuntimeOptions = {}): Runtime => {
-  const slot: GuardSlot = { planCaptured: false, turnUsageRecorded: false, activeModel: undefined };
+  const slot: GuardSlot = {
+    planCaptured: false,
+    planIdlePending: false,
+    promptInFlight: false,
+    turnUsageRecorded: false,
+    activeModel: undefined,
+  };
   let planSeq = 0;
   let sessionUpdateHandler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
   const isDirect = (): boolean => options.directUsage?.active() === true;
@@ -336,7 +343,9 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
     prompt: (payload, promptOptions) =>
       Effect.gen(function* () {
         slot.planCaptured = false;
+        slot.planIdlePending = false;
         slot.turnUsageRecorded = false;
+        slot.promptInFlight = true;
         const result = yield* runtime.prompt(payload, promptOptions).pipe(
           Effect.tapError((cause) =>
             Effect.sync(() => {
@@ -344,6 +353,8 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
             }),
           ),
         );
+        const planCaptured = slot.planCaptured;
+        slot.planCaptured = false;
         if (!slot.turnUsageRecorded && options.directUsage?.active() === true) {
           const usageContext = {
             session: options.directUsage.sessionId(),
@@ -357,10 +368,17 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
           recordDirectUsage(entries);
         }
         // Review F1: denying ExitPlanMode makes Claude stop the prompt as cancelled; the plan turn ended with its plan.
-        return slot.planCaptured && result.stopReason === "cancelled"
+        return planCaptured && result.stopReason === "cancelled"
           ? { ...result, stopReason: "end_turn" as const }
           : result;
-      }),
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            slot.promptInFlight = false;
+            slot.planCaptured = false;
+          }),
+        ),
+      ),
     handleSessionUpdate: (handler) => {
       sessionUpdateHandler = handler;
       return runtime.handleSessionUpdate((notification) => {
@@ -410,6 +428,7 @@ export const guardedRuntime = (cli: AcpCli, runtime: Runtime, options: GuardedRu
               } as unknown as EffectAcpSchema.SessionNotification["update"],
             });
             slot.planCaptured = true;
+            slot.planIdlePending = true;
           }
           return yield* handler(params, context);
         }),
