@@ -8,7 +8,7 @@ Status: accepted (2026-11-19, the open-source release's design interview). Refin
 [ADR-0041](0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md), which adds the required
 `T3FLARE_T3_TRACK`.
 
-**Amended by #437 (2026-12-30):** `pnpm onboard ci` may infer `GITHUB_REPOSITORY` from the `origin` remote, refusing the Canonical repository `spiritledsoftware/t3flare` unless `--allow-canonical` is passed (refining §1). **Amended by the 2026-12-02 and 2026-12-30 refinements below** (`T3FLARE_LINEAR_SYNC` retired; `T3FLARE_DOMAIN` optional; `T3FLARE_DOMAIN_ZONE_ID` eliminated; `T3FLARE_FIXTURE_REPO` optional and not part of `ci:setup`): the table above records the original Deployment settings.
+**Amended by #437 (2026-12-30):** `pnpm onboard ci` may infer `GITHUB_REPOSITORY` from the `origin` remote, refusing the Canonical repository `spiritledsoftware/t3flare` unless `--allow-canonical` is passed (refining §1). **Amended by the 2026-12-02 and 2026-12-30 refinements below** (`T3FLARE_LINEAR_SYNC` retired; `T3FLARE_DOMAIN` optional; `T3FLARE_DOMAIN_ZONE_ID` eliminated; `T3FLARE_FIXTURE_REPO` optional and not part of `ci:setup`): the table below records the original Deployment settings.
 
 t3flare was written as one person's deployment: the Access team, the Owner's email, the workers.dev subdomain, `prod`'s
 domain and zone, the update target, the infra scripts' repository and the fixture repository were constants or
