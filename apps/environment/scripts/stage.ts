@@ -2,7 +2,7 @@
 // Deploys, tests and destroys a stage of the environment Worker, with secrets made for that stage alone.
 //
 //   node scripts/stage.ts deploy <stage> [--web] [--allow-host-change]
-//                                                      build (and the web client with --web or when missing), alchemy deploy,
+//                                                      build (including a stale or missing web client, or with --web), alchemy deploy,
 //                                                      then the stage's Model endpoint through the panel's API (SPI-1175)
 //   node scripts/stage.ts run <stage> <script> [args]  run scripts/<script>.ts against the stage, with its secrets; a
 //                                                      <script> with a path separator or a .ts suffix is a path from the cwd.
@@ -51,6 +51,7 @@ import {
 import { isDockerUnavailableError } from "./lib/dockerPreflight.ts";
 import { ANTIGRAVITY_API_KEY_VAR, MODEL_ENDPOINT_VAR, type ModelEndpointSpecResult } from "./lib/modelEndpointSpec.ts";
 import { stageScript } from "./lib/stageScript.ts";
+import { webBuildMatches } from "./lib/webBuild.ts";
 
 const here = path.resolve(import.meta.dirname, "..");
 const repoRoot = path.resolve(here, "../..");
@@ -314,7 +315,7 @@ switch (command) {
       console.error(versionProblem);
       process.exit(2);
     }
-    const needsWeb = rest.includes("--web") || !fs.existsSync(path.join(here, "dist/web/index.html"));
+    const needsWeb = rest.includes("--web") || !webBuildMatches(path.join(here, "dist/web"), serverVersion.version);
     const [webSettled, workerSettled, agentsSettled] = await Promise.allSettled([
       needsWeb ? prepareWeb(serverVersion.version) : Promise.resolve(0),
       buildWorker({ track }),
