@@ -7,6 +7,8 @@ brought Subscription sign-ins back into t3flare, so there is something to broker
 this ADR did not cover, are still minted only by the Environment DO ([ADR-0013](0013-github-access-through-a-github-app-with-per-repo-tokens.md)).
 The text of 2026-11-10 follows unchanged; the refinement says what was built.
 
+**Amended by [ADR-0051](0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md) (2026-11-28, SPI-1466/SPI-1467):** Claude Pro/Max moved from this broker to Claude Code's direct CLI sign-in (`apps/environment/src/credentials/signIn.ts`); the broker keeps ChatGPT and Copilot sign-ins, and since ADR-0051's 2027-01-01 refinement also brokers OpenCode Console/Go direct sign-ins. The refinement below is kept as written.
+
 Subscription logins carry rotating refresh tokens, which need a single writer. The Environment DO holds every Subscription credential and is the only process that refreshes; callers (intercept handlers, Session DOs) get access tokens only, cached until near expiry. t3 already ships this for ChatGPT (`CodexChatGptAuth.ts`, single-writer refresh in its secret store), so we extend it with a small broker service for other providers rather than adding a Credentials DO.
 
 Each Environment signs in itself: a rotating credential is never copied from the laptop to the cloud, because two refreshers invalidate each other.

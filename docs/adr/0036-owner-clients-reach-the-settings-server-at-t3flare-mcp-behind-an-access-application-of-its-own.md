@@ -16,6 +16,8 @@ Access application, no second one; its SPI-1200 refinement) and
 [ADR-0035](0035-agents-change-t3flares-settings-through-the-settings-server.md) §1, which left where the Owner-client
 endpoint lives to this record.
 
+**Amended by the 2026-12-09 refinement below:** `prod` is enabled; only `bump` remains in `OWNER_ENDPOINT_EXCLUDED_STAGES`.
+
 An **Owner client** (the owner's Claude Code, pi, Cursor, Codex, OpenCode on his laptop) signs in to the Settings server
 with OAuth, and Cloudflare Access issues the grant (managed OAuth). A managed-OAuth token is good for its whole Access
 application, so the endpoint cannot share the `/_t3flare` application: there the panel and the Change page admit the

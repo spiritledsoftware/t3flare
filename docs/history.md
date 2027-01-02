@@ -44,7 +44,6 @@ followed is tracked feature by feature in [`parity.md`](parity.md); each Linear 
 
 ## Deferred, each on its own trigger
 
-Hibernatable sockets (a month over 400k GB-s), spare Workspaces, PR watch by webhook, moving threads between
-Environments, native subagents inside a Durable Session (rollback and fork are done: SPI-987, SPI-997), more
-pi-durable extensions, an egress allowlist (`enableInternet: false` plus an allowlisting intercept), GitHub tokens
-through the intercept.
+Spare Workspaces, PR watch by webhook, native subagents inside a Durable Session (rollback and fork are done: SPI-987,
+SPI-997), more pi-durable extensions, an egress allowlist (`enableInternet: false` plus an allowlisting intercept),
+GitHub tokens through the intercept.

@@ -4,6 +4,8 @@ Status: accepted (2026-11-19, the open-source release's design interview). Refin
 [ADR-0037](0037-stock-clients-update-buttons-land-a-bump-the-do-dispatches-ci-which-proves-and-fast-forwards-main.md) §7
 (ruleset `main`). The contributor's side: [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 
+**Amended after #406/#431:** `ci.yml`'s required `check` fans out across `check-static`, `check-environment` and `check-agents` (split from `pnpm run check`) and aggregates them; `secrets` remains not required. The no-secrets/read-only-token model is unchanged.
+
 The Canonical repository is public and takes pull requests from anyone. It is also the Maintainer's Deployment
 repository: every push to its `main` deploys the Maintainer's `prod` (`deploy-prod.yml`, docs-only pushes aside). Before
 `ci.yml`, no workflow ran on a pull request, so nobody could see whether a change passed before it merged.

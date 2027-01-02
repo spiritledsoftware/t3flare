@@ -33,23 +33,26 @@ agent names the API it needs), and a CLI agent's thread is refused at its start,
      [Subscription sign-ins and the vendors' terms](#subscription-sign-ins-and-the-vendors-terms) first. The panel asks
      you to tick an acknowledgement before a sign-in starts. An API key is the supported path. (Claude Pro and Max
      subscriptions do not use Model endpoints — sign in directly to Claude Code via **CLI sign-in** under
-     **Settings → Providers → Claude**, [ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md).)
+     **Settings → Providers → Claude**, and OpenCode Console / OpenCode Go likewise sign in directly via **CLI
+     sign-in** under **Settings → Providers → OpenCode**, which the Environment DO brokers as a device OAuth flow and
+     which coexists with Model endpoints, [ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md).)
    - **No auth**: an endpoint that needs no key (a gateway of your own).
-3. Turn on the agents you use (t3's Settings → Providers): Pi Durable, Codex, Claude Code, OpenCode, Pi.
-4. Optionally, add Commissary's MCP tools as a direct server ([below](#commissary)).
+3. Turn on the agents you use (t3's Settings → Providers): Pi Durable, Codex, Claude Code, OpenCode, Antigravity, Pi.
+4. Optionally, add Commissary's MCP tools ([below](#commissary)).
 
 That's all: every agent's picker lists the models of the endpoints whose API it speaks, at once, and a running thread
 takes a change at its next turn. Nothing is redeployed.
 
 ### Which agent uses which endpoint
 
-| Agent            | Endpoints it runs on                                                                                                    | How                                                                                                                                                                                            |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Pi Durable**   | every endpoint, every API                                                                                               | pi-ai in its Session, the key asked of the Environment at use time                                                                                                                             |
-| **Codex**        | OpenAI Responses endpoints, and a ChatGPT sign-in                                                                       | the model relay, one Codex provider per endpoint ([ADR-0016](adr/0016-no-vendor-credential-enters-a-container-and-cli-agents-reach-the-model-proxy.md))                                        |
-| **Claude Code**  | Anthropic Messages endpoints (or its own direct **CLI sign-in** under Settings → Providers → Claude)                    | the model relay's model-routed URL for Model endpoints; direct to Anthropic for CLI sign-in ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)) |
-| **OpenCode**     | Anthropic Messages, OpenAI Responses and OpenAI-compatible Completions endpoints, and ChatGPT / GitHub Copilot sign-ins | the model relay, one OpenCode provider per endpoint                                                                                                                                            |
-| **Pi** (the CLI) | every endpoint, and ChatGPT / GitHub Copilot sign-ins                                                                   | the model relay, one pi provider per endpoint                                                                                                                                                  |
+| Agent            | Endpoints it runs on                                                                                                                                                                                                          | How                                                                                                                                                                                            |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Pi Durable**   | every endpoint, every API                                                                                                                                                                                                     | pi-ai in its Session, the key asked of the Environment at use time                                                                                                                             |
+| **Codex**        | OpenAI Responses endpoints, and a ChatGPT sign-in                                                                                                                                                                             | the model relay, one Codex provider per endpoint ([ADR-0016](adr/0016-no-vendor-credential-enters-a-container-and-cli-agents-reach-the-model-proxy.md))                                        |
+| **Claude Code**  | Anthropic Messages endpoints (or its own direct **CLI sign-in** under Settings → Providers → Claude)                                                                                                                          | the model relay's model-routed URL for Model endpoints; direct to Anthropic for CLI sign-in ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)) |
+| **OpenCode**     | Anthropic Messages, OpenAI Responses and OpenAI-compatible Completions endpoints, ChatGPT / GitHub Copilot sign-ins, or its own direct **CLI sign-in** (OpenCode Console / OpenCode Go) under Settings → Providers → OpenCode | the model relay, one OpenCode provider per endpoint; direct to OpenCode for headless sign-in                                                                                                   |
+| **Pi** (the CLI) | every endpoint, and ChatGPT / GitHub Copilot sign-ins                                                                                                                                                                         | the model relay, one pi provider per endpoint                                                                                                                                                  |
+| **Antigravity**  | its own provider auth (Google/Gemini API key or **CLI sign-in** under Settings → Providers → Antigravity), not Model endpoints                                                                                                | direct to Google, or the model relay for its API key ([ADR-0051](adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md))                                        |
 
 A CLI agent never holds an endpoint's credential: its process gets a per-process handle, which the Workers swap for the
 key or token outside the Container (ADR-0016's model relay refinements). An endpoint must list at least one model to
@@ -183,24 +186,19 @@ Nothing is read from a vendor's or Commissary's management API.
   then **narrow it before saving**: drop the dated models Commissary lists first and no longer answers, and put the
   model you want as the default first, e.g. `claude-sonnet-<version>`, `claude-haiku-<version>` on the Anthropic
   Messages endpoint.
-- **Its MCP tools**: Commissary's MCP endpoint is not built in (SPI-1160; ADR-0028's SPI-1160 refinement). Add it in the
-  Settings page's **MCP servers** as a direct server:
+- **Its MCP tools**: Commissary's MCP endpoint is not built in (SPI-1160; ADR-0028's SPI-1160 refinement). Add it in
+  T3 Code's **Settings → Tools** under the stock MCP gateway (ADR-0028's 2026-12-09 refinement):
   1. **A key.** Create a Commissary API key with a tool scope of the toolkits t3flare should see. Use a key of its own,
      not the one your model endpoints use.
-  2. **Add the server.** **Add server**: name `commissary` (its tools are then `mcp__commissary__<tool>`); URL
-     `https://<api host>/mcp`, narrowed with `?toolkits=a,b` if you like; sign-in **Header**, name `x-api-key`, value the
-     key. It is stored write-only and never enters a Container.
-  3. **Test** lists its tools.
-
-  The same from a script: `POST /_t3flare/settings/api/mcp/servers` on the t3 host, through Access with a service token
-  and the admin token, with the body `{"server": "commissary", "url": "https://<api host>/mcp", "auth": {"kind":
-  "header", "header": "x-api-key"}, "value": "<key>"}`, then `POST /_t3flare/settings/api/mcp/test` with
-  `{"server": "commissary"}`. `apps/environment/scripts/commissaryMcp.ts add` does this on a throwaway stage
-  (`T3FLARE_MCP_API_URL` and `T3FLARE_MCP_KEY` exported inline).
+  2. **Add the server.** Add a server named `commissary` (its tools are then `mcp__commissary__<tool>`); URL
+     `https://<api host>/mcp`, narrowed with `?toolkits=a,b` if you like; header `x-api-key` with the key as its value.
+     It stays in the Environment and never enters a Container.
+  3. **Check** that it lists its tools.
   - **No Commissary approval rules on it** (OD-T3): t3flare asks by each thread's mode; Commissary's rules would ask a
     second time.
   - **Classes** come from each tool's read-only hint; fix a wrong one in Commissary, or for t3flare alone in the panel.
-  - **Limits**: calls end after 240 s (Commissary's upstream cap); progress and upstream elicitation are not passed on.
+  - **Limits**: calls end after 240 s (Commissary's upstream cap); the stock MCP gateway relays responses verbatim and
+    streams progress notifications.
 
 ## The stages' Model endpoints
 
@@ -215,7 +213,7 @@ T3FLARE_MODEL_ENDPOINT='{"id":"openai","label":"OpenAI","api":"openai-responses"
 ```
 
 One endpoint speaks one API, and each CLI agent needs its own (Claude Code: Anthropic Messages; Codex: OpenAI
-Responses; OpenCode and pi: either). For every agent, as the t3 bump runs them, give a list with one of each:
+Responses; OpenCode and pi: either). For every agent, as the acceptance test runs them, give a list with one of each:
 
 ```sh
 T3FLARE_MODEL_ENDPOINT='[{"id":"anth","api":"anthropic-messages","baseUrl":"https://<host>","apiKey":"<key>","models":["claude-sonnet-<version>","claude-haiku-<version>"]},{"id":"resp","api":"openai-responses","baseUrl":"https://<host>/v1","apiKey":"<key>","models":["claude-sonnet-<version>"]}]'
@@ -228,22 +226,22 @@ The acceptance test fails by name on a CLI it is asked to run (`--codex` …) th
   panel, keeping the ids the regular expression `match` matches, when given, in the endpoint's order: name `models`
   for an endpoint whose list starts with models it does not answer.
 - The panel validates the rest as it does the owner's form: an https URL at a public host, an id that is not reserved
-  (`anthropic`, kept for the Model proxy's old selections, and `default`).
+  (`anthropic`, kept for old selections, `default`, and `cli-sign-in`).
 
 Where it comes from:
 
 - **A laptop:** `T3FLARE_MODEL_ENDPOINT` in the environment or `~/.config/t3flare/dev.env`. Without it, a stage deploys
   in the setup state and says so.
-- **CI:** the GitHub secret `T3FLARE_MODEL_ENDPOINT` on the `bump` and `prod` environments, set by
+- **CI:** the GitHub secret `T3FLARE_MODEL_ENDPOINT` on the `prod` environment only, set by
   `pnpm --filter @t3flare/infra run ci:setup` from `dev.env`. Run `ci:setup` again after changing the endpoint or
-  rotating its key. Without the secret, a deploy and the acceptance test skip the endpoint and say so, and the bump's
-  real turn fails: the stage has no model.
+  rotating its key. Without the secret, a deploy and the acceptance test skip the endpoint and say so.
 - **prod** gets each endpoint only when it has none of that id: what the owner changes in the panel stays. A removed one
   comes back at the next deploy while the secret is set; delete the secret to stop that.
 
-A setting that is set but unusable fails the deploy before the Workers are built. In CI, the workflows' first step after
-the setup (`apps/environment/scripts/mask-endpoint.ts`) masks its key and each header value on their own, and
-`bump-report.json` and the acceptance report are written with them scrubbed.
+A setting that is set but unusable fails the deploy before the Workers are built. In `deploy-prod.yml`, a step after the
+setup (`apps/environment/scripts/mask-endpoint.ts`) masks its key and each header value on their own, and the acceptance
+report is written with them scrubbed; `bump.yml` and `cli-bump.yml` scrub endpoint-like data from their reports separately
+(`keptReportJson`).
 
 ## Troubleshooting
 

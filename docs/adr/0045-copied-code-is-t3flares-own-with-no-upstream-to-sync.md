@@ -3,6 +3,8 @@
 Status: accepted (2026-11-21). Replaces OD-T10 (the MCP core vendored unchanged and synced by copying) and
 [ADR-0028](0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md) §2's "vendored" engine.
 
+**Amended by [ADR-0028](0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md)'s 2026-12-09 refinement (#337):** `packages/mcp` (`@t3flare/mcp`), `McpEngine`, `McpOAuth`, and the copied MCP engine were retired when stock t3's MCP gateway replaced the Direct MCP host; the rest of this decision (copied code is t3flare's own, with no upstream to sync) stands.
+
 Much of t3flare began as copies from the owner's other durable-pi project: the MCP core and its protocol and config
 packages, kept unchanged in `vendor/` so that a sync could be a plain copy, and many files elsewhere whose headers named
 the commit they came from. That project goes its own way now and will diverge, so t3flare no longer follows it.

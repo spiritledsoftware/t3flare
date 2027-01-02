@@ -11,3 +11,5 @@ alchemy 2.0.0-beta.85 passes a Worker's `build.input.plugins` to Rolldown on the
 ## Refinement (2026-11-21): fixed upstream
 
 alchemy has since fixed the dropped plugins (owner, 2026-11-21), so the draft issue was not filed. The pin is still 2.0.0-beta.85, so the build stays as above; revisit when the pin moves past it.
+
+**Updated:** the pin has moved to `2.0.0-beta.88` (`pnpm-workspace.yaml`, `apps/environment/package.json`), which carries the upstream `build.input.plugins` fix (`docs/upstream-fragility.md` U20); `build.ts` still bundles with `bundle: false` (`apps/environment/alchemy.run.ts`), so the build stays as above.

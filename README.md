@@ -59,7 +59,8 @@ the milestones done so far.
 - **CLI agents with real credential boundaries.** Codex, Claude Code, OpenCode, Antigravity and the pi CLI run in each
   Workspace's Container. API keys stay sealed in the Environment DO and are swapped at the Model relay outside the
   Container, while Claude Pro/Max and Antigravity OAuth sign in directly through each unmodified CLI in a short-lived
-  Auth runner Container ([ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)).
+  Auth runner Container, and OpenCode Console/Go signs in directly through the Environment DO's OAuth broker with the
+  unmodified CLI ([ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)).
 - **Browser previews, X11 Container desktop, and Container Docker.** Preview web apps in a live browser tab routed to
   the Container's `localhost` ([ADR-0031](docs/adr/0031-previews-run-in-browser-run-with-localhost-routed-to-the-threads-container.md)),
   build and test native GUI apps (Electron, Tauri, GTK, Qt) on an on-demand X11 Container desktop driven by
@@ -70,8 +71,8 @@ the milestones done so far.
   Environment over Peer links, and get phone notifications through a publish-only T3 Connect link when a cloud run
   finishes or waits on you.
 - **MCP servers, code mode and one Settings page.** Manage Model endpoints, Environment skills, Base snapshots and
-  settings behind Cloudflare Access, and wire MCP servers through stock t3's MCP gateway (`Settings → Tools`) or
-  t3flare's MCP host with code mode and tool search
+  settings behind Cloudflare Access, and wire MCP servers through stock t3's MCP gateway (`Settings → Tools`), with Pi
+  Durable's code mode and tool search over their tools
   ([ADR-0028](docs/adr/0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md)).
 
 ## How it works
@@ -85,12 +86,14 @@ each Workspace is a Durable Object with a Container it starts on demand from a c
 bindings-free MCP Worker isolates outbound third-party MCP and OAuth traffic
 ([ADR-0028](docs/adr/0028-mcp-tools-reach-agents-through-the-environments-mcp-host.md)). Every API-key model call goes
 through a Model endpoint you add, with its key held by the Environment and never inside a Container. Direct CLI sign-ins
-for Claude Code and Antigravity run unmodified CLIs through an ephemeral Auth runner Container
+for Claude Code and Antigravity run unmodified CLIs through an ephemeral Auth runner Container, and OpenCode Console/Go
+sign-in runs the unmodified CLI through an Environment DO OAuth broker
 ([ADR-0051](docs/adr/0051-antigravity-and-cli-sign-ins-run-the-unmodified-cli-direct-to-its-vendor.md)). `t3code` stays a
 pinned submodule, changed only by Layers, then Shadows, then Patches
 ([ADR-0001](docs/adr/0001-t3code-is-a-pinned-submodule-changed-by-layer-then-shadow-then-patch.md)), and automated bump
-jobs propose each new t3code or CLI release once it passes on your chosen track (`stable` or `nightly`,
-[ADR-0041](docs/adr/0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md)).
+jobs propose each new t3code release once it passes on your chosen track (`stable` or `nightly`,
+[ADR-0041](docs/adr/0041-a-deployment-follows-one-t3-track-set-as-a-deployment-setting.md)); CLI agents update in place
+through the Base Builder ([ADR-0054](docs/adr/0054-cli-updates-run-in-place-via-the-base-snapshot-builder.md)).
 
 ## Requirements
 
@@ -102,7 +105,8 @@ jobs propose each new t3code or CLI release once it passes on your chosen track 
    ([ADR-0013](docs/adr/0013-github-access-through-a-github-app-with-per-repo-tokens.md)). `pnpm onboard github-app`
    registers it under your account.
 3. **Model access**: an API key for a provider pi-ai speaks (Anthropic, OpenAI, Google, OpenRouter, or any
-   OpenAI-compatible API), a ChatGPT/Copilot subscription, or a Claude Pro/Max or Antigravity CLI sign-in. You add it
+   OpenAI-compatible API), a ChatGPT/Copilot subscription, or a Claude Pro/Max, OpenCode Console/Go or Antigravity CLI
+   sign-in. You add it
    after the first deploy via `pnpm onboard endpoint` or the Settings page; no deploy setting holds a model key.
    [`docs/model-endpoints.md`](docs/model-endpoints.md) is the guide.
 
@@ -128,7 +132,8 @@ to `main`.
 A Deployment runs the commit it was deployed from. With CI set up in your fork (`pnpm onboard ci`), sync the Canonical
 repository's `main` via GitHub's **Sync fork** button or `pnpm onboard sync`, and `deploy-prod.yml` deploys `prod`
 automatically. Without CI, pull `main` and run `pnpm onboard deploy`. Opt-in independent `bump.yml`/`land.yml`
-workflows (`--auto-bump`) also enable the stock clients' in-app Update buttons
+workflows (`--auto-bump`) also enable the stock clients' in-app **server** Update buttons; CLI agent Updates run in
+place through the Base Builder ([ADR-0054](docs/adr/0054-cli-updates-run-in-place-via-the-base-snapshot-builder.md))
 ([docs/deploy.md, Updating](docs/deploy.md#updating)).
 
 ## Cost

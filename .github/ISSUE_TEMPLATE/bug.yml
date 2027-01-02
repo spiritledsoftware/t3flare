@@ -42,7 +42,7 @@ body:
         - Deploying (stage.ts, alchemy, CI)
         - Pairing and clients
         - Pi Durable
-        - A CLI agent (Codex, Claude Code, OpenCode, Pi)
+        - A CLI agent (Codex, Claude Code, OpenCode, Antigravity, Pi)
         - Model endpoints
         - Workspaces, Containers and git
         - Settings page or Settings server

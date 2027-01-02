@@ -38,7 +38,7 @@ What moves the total:
 2. **Workers & Pages → Durable Objects**, for each namespace (`EnvironmentDO`, `SessionDO`, `WorkspaceDO`,
    `ContainerBudget`, on each deployed stage's scripts): the Requests, Duration, Rows written and Stored data graphs.
    The question is whether `EnvironmentDO` or `SessionDO` rows written come anywhere near 50 M a month.
-3. **Containers → WorkspaceContainer** (prod and bump): instance count over time, and memory and CPU use. A Container
+3. **Containers → WorkspaceContainer** (prod and any test Stage): instance count over time, and memory and CPU use. A Container
    that stays up for hours on deploy days is a terminal hold at work.
 4. **Observability → Billable Usage** from 2026-12-01, when Workers Logs is billed per GB: GB ingested against the 50 GB
    included. If it ever comes near, set a head sampling rate on the agents Worker's invocation logs first; per-push RPCs
@@ -61,7 +61,7 @@ What moves the total:
 - **`process-started`, `process-exited`, `container-stop-cli`** (agents Worker logs, step 4a): CLI
   agent processes (the key helper's `model-key` grants went at the hard cut, SPI-1176). A CLI process holds its Container while its thread is in a turn and
   for 11 minutes after (t3 releases the session at 10, Patch 0003), so an idle CLI session costs at most about
-  11 Container-minutes beyond its last turn (about $0.006). The Environment's own idle reset (60 s without a client)
+  11 Container-minutes beyond its last turn (about $0.014 at `standard-3`, about $0.006 at `cpu-1`). The Environment's own idle reset (60 s without a client)
   ends idle CLI processes earlier, at the Workspace's 90 s lapse; a full budget reclaims Containers whose CLI sessions
   sit idle.
 - **Step 4b: the image and the CLIs' weight.** Claude Code and OpenCode add about 0.3 GB to the Workspace image
@@ -85,9 +85,10 @@ What moves the total:
 - **Each Base build is a Container while it runs.** The Builder starts one at the Builder size (the Container size by
   default) for the Image setup, the Container snapshot and the start that proves it, then destroys it: priced as any Container
   for those minutes. It runs beside the Container budget unless the Owner sets it to count against it. A build starts
-  on a change to the Image setup, the Global mise config or the Variables, at each deploy whose image or settings
-  changed the key, on a Rebuild, and on the scheduled rebuild when the Owner sets one; with no Image setup and no
-  Global mise config there is nothing to build.
+  on a change to the Image setup, the Global mise config, the Variables or the CLI overrides, at each deploy whose
+  image or settings changed the key, on a Rebuild, on an in-place CLI update (ADR-0054), and on the scheduled rebuild
+  when the Owner sets one; with no Image setup, no Global mise config and no active CLI overrides there is nothing to
+  build.
 - **A Test base build (SPI-1334) costs what a Base build does:** a Container in the test Builder, at the Builder size and
   under the same budget setting, for its minutes; each Test, the Owner's or `test_base_build`'s, starts one, and a new
   test ends the one under way. Its snapshot cannot be deleted (there is no API) and no Container ever starts from it,
@@ -117,8 +118,9 @@ What moves the total:
   moderate use and $19.44 at heavy (6 GiB less, $0.009 a GiB-hour). The `durable_object`
   scheduling policy allows any custom size from 1/16 vCPU, 256 MiB and 2 GB up to your account's per-instance limits
   (8 vCPU, 24 GiB and 40 GB by default, raised on request).
-- **Hibernatable client sockets for the Environment DO (audit F5, ADR-0002)** when a month's DO duration goes over
-  400k GB-s (start the plan at about 350k). Saves $12.50 a month, at heavy use only; effort L.
+- **Hibernatable client sockets for the Environment DO (audit F5, ADR-0002)** shipped in #327 (ADR-0002's 2026-12-07
+  refinement), so there is nothing left to act on here; the cost table above reflects the pre-hibernation 2026-11-11
+  audit.
 - **Rows written** projecting above 40 M a month: look at the per-namespace split before tuning further.
 - **Terminal holds**: if idle stops still show long `ranMs` on days with terminal panels open (more than about 30% of
   Container-hours), spike not starting a re-attached terminal's Container until the first keystroke (ADR-0021).

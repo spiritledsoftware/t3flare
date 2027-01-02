@@ -21,7 +21,7 @@ What works today:
 
 - Stock T3 clients pair over a hibernatable WebSocket to a single Environment Durable Object. Threads, diffs, approvals, plan mode, worktrees, terminals, scheduled tasks, and webhooks work as stock.
 - Six built-in agents: Pi Durable (runs inside Durable Objects and survives an Environment restart mid-turn) plus Codex, Claude Code, OpenCode, Antigravity, and the pi CLI in on-demand Cloudflare Containers.
-- API keys stay sealed in the Environment DO and get swapped at a Model relay outside the Container. Claude Pro/Max and Antigravity OAuth sign in directly through each unmodified CLI in a short-lived Auth runner Container.
+- API keys stay sealed in the Environment DO and get swapped at a Model relay outside the Container. Claude Pro/Max and Antigravity OAuth sign in directly through each unmodified CLI in a short-lived Auth runner Container, and OpenCode Console / OpenCode Go signs in directly via device OAuth brokered by the Environment DO (no Auth runner Container).
 - Live browser previews routed to the Container's `localhost`, plus an on-demand X11 Container desktop (`agent-desktop` over noVNC) if an agent is building or testing an Electron/Tauri/GTK app.
 - Bidirectional Peer links between your laptop T3 Code and the cloud Environment, plus T3 Connect push notifications to your phone when a run finishes or waits on you.
 
@@ -49,7 +49,7 @@ A few architectural details that might be useful if you are building agent harne
 - **Credential boundary:** API keys stay sealed in the Environment DO and are swapped at a Model relay outside the Container. Third-party MCP and OAuth outbound traffic runs through a separate bindings-free `global_fetch_strictly_public` Worker.
 - **On-demand X11 desktop in a Container:** The Workspace image also includes Xvfb, openbox, AT-SPI, and noVNC that start lazily on first `agent-desktop` call so coding agents can build and test native GUI apps while you watch or click inside a preview tab.
 
-Full cost audit is in `docs/cost.md` (~$5.87/mo light, ~$9.85/mo moderate on `standard-3` before the hibernation savings), and all 51 architecture decisions are in `docs/adr/`. Deployed with Alchemy. Curious if anyone else has hit interesting edge cases with DO WebSocket hibernation or Container snapshot retention.
+Full cost audit is in `docs/cost.md` (~$5.87/mo light, ~$9.85/mo moderate on `standard-3` before the hibernation savings), and all 55 architecture decisions are in `docs/adr/`. Deployed with Alchemy. Curious if anyone else has hit interesting edge cases with DO WebSocket hibernation or Container snapshot retention.
 
 ---
 
@@ -60,13 +60,13 @@ Full cost audit is in `docs/cost.md` (~$5.87/mo light, ~$9.85/mo moderate on `st
 
 ### Draft
 
-Built and run `t3flare` in production using Alchemy: it deploys a self-hosted T3 Code cloud coding-agent environment to your own Cloudflare account (Workers, Durable Objects, Containers, a Workers Custom Domain, Cloudflare Access policies, zone rate limits, and an optional `ci:setup` stack that wires GitHub Actions environments and tokens).
+Built and run `t3flare` in production using Alchemy: it deploys a self-hosted T3 Code cloud coding-agent environment to your own Cloudflare account (Workers, Durable Objects, Containers, Cloudflare Access policies, plus a Workers Custom Domain and zone rate limits when `T3FLARE_DOMAIN` is set, and an optional `ci:setup` stack that wires GitHub Actions environments and tokens).
 
 Repo: https://github.com/spiritledsoftware/t3flare
 
 The nice part of using Alchemy here is that every Owner brings their own `~/.config/t3flare/dev.env` outside the source tree and deploys both throwaway test Stages and `prod` with one command (`pnpm --filter @t3flare/environment run deploy <stage>`), while keeping our custom Worker bundle uploaded unbundled (`docs/adr/0020-...`).
 
-All 51 ADRs and the Alchemy definitions (`apps/environment/alchemy.run.ts` and `infra/github.ts`) are public under MIT if anyone wants a real-world multi-Worker + Containers reference.
+All 55 ADRs and the Alchemy definitions (`apps/environment/alchemy.run.ts` and `infra/github.ts`) are public under MIT if anyone wants a real-world multi-Worker + Containers reference.
 
 ---
 
@@ -100,7 +100,7 @@ On Cloudflare's $5 Workers Paid plan with `standard-3` Containers (2 vCPU, 8 GiB
 
 **Honest caveats**
 
-It is experimental and maintained best-effort by one person (`main` is the only branch, no versioned releases). First-time deploy takes a bit of setup: you need Cloudflare Workers Paid with Containers, Cloudflare Access, a custom domain zone for `prod`, a GitHub App (automated by a setup script), and local Docker to build your own Workspace image (we never publish a prebuilt image with third-party proprietary CLIs).
+It is experimental and maintained best-effort by one person (`main` is the only branch, no versioned releases). First-time deploy takes a bit of setup: you need Cloudflare Workers Paid with Containers, Cloudflare Access, a GitHub App (automated by a setup script), and local Docker to build your own Workspace image (we never publish a prebuilt image with third-party proprietary CLIs). A custom domain is optional: `prod` defaults to `workers.dev`, and you can set `T3FLARE_DOMAIN` later.
 
 Happy to answer questions on the Durable Objects / Containers architecture, the WebSocket hibernation setup, or the cost math.
 
@@ -122,14 +122,14 @@ Repo: https://github.com/spiritledsoftware/t3flare
 
 - **Stock T3 Code clients:** Pair your web, desktop, or mobile client and get threads, diffs, approvals, plan mode, terminals, worktrees, scheduled tasks, and webhooks.
 - **Six agents in one place:** Pi Durable (runs in Durable Objects and survives restarts mid-turn) plus Claude Code, Codex, OpenCode, Antigravity, and Pi CLI in on-demand Linux Containers that stop when idle.
-- **Bring your own keys or CLI sign-ins:** API keys stay sealed in the Environment DO and are swapped at a relay outside the Container. For Claude Pro/Max and Antigravity OAuth, the unmodified CLI signs in directly through a short-lived Auth runner Container.
+- **Bring your own keys or CLI sign-ins:** API keys stay sealed in the Environment DO and are swapped at a relay outside the Container. For Claude Pro/Max and Antigravity OAuth, the unmodified CLI signs in directly through a short-lived Auth runner Container; OpenCode Console / OpenCode Go signs in directly via device OAuth brokered by the Environment DO.
 - **Zero telemetry:** Stock T3 sends PostHog analytics by default. t3flare's managed policy turns telemetry off so zero product analytics leave your Environment.
 - **Browser previews and X11 desktop:** Preview web apps running on `localhost` inside the Container, or let an agent drive an on-demand X11 desktop (Xvfb + noVNC) to build and test native GUI apps while you watch in a preview tab.
 - **Laptop link and mobile push:** Delegate tasks between your laptop T3 Code and your cloud Environment over Peer links, and get phone notifications via a publish-only T3 Connect link when a run finishes or asks a question.
 
 **Cost and requirements**
 
-Note upfront: this self-hosts inside your own Cloudflare Workers Paid account ($5/mo base), not on a bare-metal homelab box. Light-to-moderate use lands around $6 to $10/mo total because Containers only run on demand and idle WebSockets hibernate at the edge (`docs/cost.md` has the breakdown). You also need Cloudflare Access, a domain in Cloudflare for `prod`, a GitHub App (registered via a setup script), and local Docker for building the Container image.
+Note upfront: this self-hosts inside your own Cloudflare Workers Paid account ($5/mo base), not on a bare-metal homelab box. Light-to-moderate use lands around $6 to $10/mo total because Containers only run on demand and idle WebSockets hibernate at the edge (`docs/cost.md` has the breakdown). You also need Cloudflare Access, a GitHub App (registered via a setup script), and local Docker for building the Container image; a custom domain is optional (`prod` defaults to `workers.dev`).
 
 It is experimental and maintained best-effort (it is my own daily setup published so others can deploy theirs). Curious how other self-hosters here are running async coding agents right now.
 
@@ -179,11 +179,11 @@ How it works under the hood:
 - One Environment Durable Object runs `t3code`'s server on DO SQLite. Production telemetry showed a single idle browser tab burning ~11,059 GB-s/day (~332k GB-s/month), so we moved `/ws` onto Cloudflare's DO WebSocket Hibernation API with edge auto-pong for Effect RPC's 5s pings and `1012` close-on-wake so stock clients reconnect cleanly without a custom re-subscribe layer.
 - Each repo or worktree is a Workspace DO (SQLite VFS as source of truth) that starts a Cloudflare Container on demand from a cached Base snapshot and stops it when idle.
 - It runs Pi Durable (in Durable Objects, surviving Environment restarts mid-turn) alongside Codex, Claude Code, OpenCode, Antigravity, and Pi CLI in Containers.
-- API keys stay sealed in the Environment DO and are swapped at a Model relay outside the Container. For Claude Pro/Max and Antigravity OAuth (whose terms forbid third-party OAuth proxying), each unmodified CLI signs in directly through an ephemeral Auth runner Container. GitHub tokens are minted per repo via your own GitHub App, outbound third-party MCP/OAuth traffic runs through a bindings-free Worker, and stock PostHog analytics are disabled.
+- API keys stay sealed in the Environment DO and are swapped at a Model relay outside the Container. For Claude Pro/Max and Antigravity OAuth (whose terms forbid third-party OAuth proxying), each unmodified CLI signs in directly through an ephemeral Auth runner Container; OpenCode Console / OpenCode Go signs in via device OAuth brokered by the Environment DO. GitHub tokens are minted per repo via your own GitHub App, outbound third-party MCP/OAuth traffic runs through a bindings-free Worker, and stock PostHog analytics are disabled.
 - Agents can verify web apps through a Container `localhost` preview tab or drive an on-demand X11 desktop (`agent-desktop` + noVNC) for Electron/Tauri/GTK apps.
 
 Light-to-moderate Cloudflare cost lands around $5.87 to $9.85/month (`docs/cost.md`), mostly the $5 Workers Paid minimum.
 
-Honest caveats: it is experimental and maintained best-effort by one person, `main` is the only supported version, and first-time setup requires Cloudflare Workers Paid with Containers, Cloudflare Access, a GitHub App, and local Docker to build your own Workspace image. All 51 ADRs are in `docs/adr/` if you want to dig into the tradeoffs (especially keeping `t3code` as a pinned submodule modified by Layers, Shadows, and Patches rather than a fork).
+Honest caveats: it is experimental and maintained best-effort by one person, `main` is the only supported version, and first-time setup requires Cloudflare Workers Paid with Containers, Cloudflare Access, a GitHub App, and local Docker to build your own Workspace image. All 55 ADRs are in `docs/adr/` if you want to dig into the tradeoffs (especially keeping `t3code` as a pinned submodule modified by Layers, Shadows, and Patches rather than a fork).
 
 Happy to answer questions about the Durable Objects / Containers architecture, WebSocket hibernation, or credential isolation.

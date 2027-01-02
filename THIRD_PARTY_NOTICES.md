@@ -28,8 +28,7 @@ build time. This repository does not include them; each is under its own licence
 
 - Source: <https://github.com/vercel-labs/skills>, version 1.7.4
 - Licence: MIT, Copyright (c) 2026 Vercel, Inc.
-- Files: `apps/environment/src/skills/paths.ts`, ported from `findSkillMdPaths` and `PRIORITY_PREFIXES`; the test cases
-  in `apps/environment/test/skillPaths.test.ts` taken from `tests/nested-container-discovery.test.ts`.
+- Files: `apps/environment/src/skills/paths.ts`, ported from `findSkillMdPaths` and `PRIORITY_PREFIXES`.
 
 ## OpenAI Codex
 
@@ -50,8 +49,7 @@ build time. This repository does not include them; each is under its own licence
 - Source: <https://github.com/earendil-works/pi>
 - Licence: MIT, Copyright (c) 2025 Mario Zechner
 - Files:
-  - Model metadata copied from pi-ai's model catalog (`apps/agents/src/session/models.ts`,
-    `apps/agents/test/sessionSignIn.test.ts`).
+  - Model metadata copied from pi-ai's model catalog (`apps/agents/src/session/models.ts`).
   - `patches/deps/@earendil-works__pi-durable@1.5.0.patch`, a patch to `@earendil-works/pi-durable` 1.5.0.
 
 ## pi-extensions
