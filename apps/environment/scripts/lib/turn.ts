@@ -76,6 +76,9 @@ export const createThread = async (
 export const projectionOfThread = async (cookie: string, threadId: string): Promise<any> =>
   projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
 
+/** Settled run states for scripts whose threads roll back checkpoints (`p1100`, `p997`, `pbatch`). */
+export const THREAD_SETTLED: ReadonlySet<string> = new Set([...SETTLED, "rolled_back"]);
+
 /** Waits until the thread has a run of ordinal `ordinal` or later and all runs settled, answering pending requests. */
 export const settleThread = async (
   cookie: string,
@@ -85,9 +88,11 @@ export const settleThread = async (
     readonly timeoutMs?: number;
     readonly pollMs?: number;
     readonly projection?: (threadId: string) => Promise<any>;
+    readonly settled?: ReadonlySet<string>;
   } = {},
 ): Promise<any> => {
   const read = options.projection ?? ((id: string) => projectionOfThread(cookie, id));
+  const settled = options.settled ?? SETTLED;
   const started = Date.now();
   let current: any;
   const answered = new Set<string>();
@@ -106,7 +111,7 @@ export const settleThread = async (
       }).catch(() => undefined);
     }
     const runs = runsOf(current);
-    if (runs.some((run: any) => run.ordinal >= ordinal) && runs.every((run) => SETTLED.has(run.status))) return current;
+    if (runs.some((run: any) => run.ordinal >= ordinal) && runs.every((run) => settled.has(run.status))) return current;
     await sleep(options.pollMs ?? 1500);
   }
   throw new Error(`timed out: runs ${JSON.stringify(runsOf(current).map((run) => run.status))}`);

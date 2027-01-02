@@ -16,23 +16,28 @@ export const loadPatchedGitCore = async <Core>(options: {
   const vcs = path.join(t3, "apps/server/src/vcs");
   fs.mkdirSync(path.resolve(options.here, "../dist"), { recursive: true });
   const work = fs.mkdtempSync(path.resolve(options.here, "../dist", options.workPrefix));
-  fs.mkdirSync(path.join(work, path.dirname(SOURCE)), { recursive: true });
-  fs.copyFileSync(path.join(t3, SOURCE), path.join(work, SOURCE));
-  execFileSync("git", ["init", "-q", work]);
-  for (const patch of options.patches) {
-    const applied = spawnSync("git", ["apply", "--whitespace=nowarn", patch], { cwd: work, encoding: "utf8" });
-    if (applied.stderr !== "") throw new Error(`git apply ${patch}: ${applied.stderr}`);
-    if (applied.status !== 0) throw new Error(`git apply ${patch} exited ${String(applied.status)}`);
+  try {
+    fs.mkdirSync(path.join(work, path.dirname(SOURCE)), { recursive: true });
+    fs.copyFileSync(path.join(t3, SOURCE), path.join(work, SOURCE));
+    execFileSync("git", ["init", "-q", work]);
+    for (const patch of options.patches) {
+      const applied = spawnSync("git", ["apply", "--whitespace=nowarn", patch], { cwd: work, encoding: "utf8" });
+      if (applied.stderr !== "") throw new Error(`git apply ${patch}: ${applied.stderr}`);
+      if (applied.status !== 0) throw new Error(`git apply ${patch} exited ${String(applied.status)}`);
+    }
+    const file = path.join(work, SOURCE);
+    const text = fs
+      .readFileSync(file, "utf8")
+      .replace(
+        /from "(\.\.?\/[^"]+)"/g,
+        (_, specifier: string) => `from ${JSON.stringify(path.resolve(vcs, specifier))}`,
+      );
+    fs.writeFileSync(file, text);
+    if (!text.includes(options.expectText)) throw new Error(`patched core is missing ${options.expectText}`);
+    const core = ((await import(/* @vite-ignore */ file)) as { makeGitVcsDriverCore: Core }).makeGitVcsDriverCore;
+    return { work, core };
+  } catch (error) {
+    fs.rmSync(work, { recursive: true, force: true });
+    throw error;
   }
-  const file = path.join(work, SOURCE);
-  const text = fs
-    .readFileSync(file, "utf8")
-    .replace(
-      /from "(\.\.?\/[^"]+)"/g,
-      (_, specifier: string) => `from ${JSON.stringify(path.resolve(vcs, specifier))}`,
-    );
-  fs.writeFileSync(file, text);
-  if (!text.includes(options.expectText)) throw new Error(`patched core is missing ${options.expectText}`);
-  const core = ((await import(/* @vite-ignore */ file)) as { makeGitVcsDriverCore: Core }).makeGitVcsDriverCore;
-  return { work, core };
 };

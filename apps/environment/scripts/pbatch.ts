@@ -10,7 +10,7 @@ import * as path from "node:path";
 
 import { enable as enableCli, ensureProject } from "./lib/cliTurn.ts";
 import { redactSecrets } from "./lib/redact.ts";
-import { settleThread } from "./lib/turn.ts";
+import { settleThread, THREAD_SETTLED } from "./lib/turn.ts";
 import {
   admin,
   base,
@@ -90,7 +90,7 @@ await wsCall(cookie, "server.updateSettings", {
 const projection = async (threadId: string): Promise<any> =>
   projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
 const settle = (threadId: string, ordinal: number, timeoutMs = 8 * 60_000): Promise<any> =>
-  settleThread(cookie, threadId, ordinal, { timeoutMs, projection });
+  settleThread(cookie, threadId, ordinal, { timeoutMs, projection, settled: THREAD_SETTLED });
 const lastAnswer = (view: any) =>
   String(
     itemsOf(view)

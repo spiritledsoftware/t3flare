@@ -1,5 +1,5 @@
 // @effect-diagnostics globalFetch:off nodeBuiltinImport:off
-// Shared panel/admin JSON fetch client for the stage scripts: the Access service headers and admin bearer token,
+// Shared Settings page/admin JSON fetch client for the stage scripts: the Access service headers and admin bearer token,
 // a configurable path prefix, and a text fallback for non-JSON answers.
 export const accessHeaders = (): Record<string, string> => ({
   "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
@@ -12,7 +12,7 @@ export const adminHeaders = (): Record<string, string> => ({
 });
 
 export interface HarnessClientOptions {
-  /** The panel's origin; `T3FLARE_HARNESS_URL` by default. */
+  /** The Settings page's origin; `T3FLARE_HARNESS_URL` by default. */
   readonly harness?: string;
   /** Prefix prepended to every pathname. */
   readonly prefix?: string;

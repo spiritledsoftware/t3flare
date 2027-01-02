@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { enable, INSTANCE } from "./lib/acpTurn.ts";
 import { ensureProject } from "./lib/cliTurn.ts";
 import { redactSecrets } from "./lib/redact.ts";
-import { settleThread } from "./lib/turn.ts";
+import { settleThread, THREAD_SETTLED } from "./lib/turn.ts";
 import {
   dispatch,
   itemsOf,
@@ -54,7 +54,7 @@ const projection = async (threadId: string): Promise<any> =>
 
 /** Waits until the thread has a run of ordinal `ordinal` or later and all its runs have settled; every card accepted. */
 const settle = (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> =>
-  settleThread(cookie, threadId, ordinal, { timeoutMs, pollMs: 1000, projection });
+  settleThread(cookie, threadId, ordinal, { timeoutMs, pollMs: 1000, projection, settled: THREAD_SETTLED });
 
 /** The newest assistant text of the run with ordinal `ordinal` (or the newest run). */
 const answerOf = (view: any, runId?: string): string => {

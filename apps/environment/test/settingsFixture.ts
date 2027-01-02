@@ -261,7 +261,7 @@ export const settingsFixture = (options: FixtureOptions = {}) => {
 
 export type SettingsFixture = ReturnType<typeof settingsFixture>;
 
-/** The panel's write headers for the owner (Origin, Sec-Fetch-Site, the CSRF token). */
+/** The Settings page's write headers for the owner (Origin, Sec-Fetch-Site, the CSRF token). */
 export const panelHeaders = async (f: SettingsFixture) => ({
   "content-type": "application/json",
   origin: `https://${HOST}`,
