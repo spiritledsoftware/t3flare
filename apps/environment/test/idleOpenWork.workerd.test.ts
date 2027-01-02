@@ -252,7 +252,6 @@ describe("Idle.openWork partial indexes and EXISTS queries (DO SQLite)", () => {
   it("cuts DO SQLite rows read by >99.9% on 5,000 settled rows/table with covering/partial index plans for 0-open and 1-open states", async () => {
     await runInDurableObject(env.TEST_OBJECTS.getByName("idle-open-work-perf"), async (_instance, state) => {
       const rawSql = state.storage.sql as unknown as SqlStorage;
-      expect(state.storage.sql).toBe(state.storage.sql);
       state.storage.transactionSync(() => {
         createT3Tables(rawSql);
         seedSettledHistory(rawSql, SETTLED_ROWS);

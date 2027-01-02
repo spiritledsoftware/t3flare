@@ -37,6 +37,7 @@ import {
   readCliUpdateView,
 } from "../src/updates/inPlaceCliUpdate.ts";
 import type { AuditEntry } from "../src/harness/store.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { settingsFixture } from "./settingsFixture.ts";
 
 const FLOORS: CliFloors = {
@@ -45,16 +46,6 @@ const FLOORS: CliFloors = {
   antigravity: { version: "1.6.4" },
   pi: { version: "1.5.2" },
   claude: { version: "2.1.331", packageVersion: "0.112.0", sdkVersion: "0.3.331" },
-};
-
-const memoryKv = () => {
-  const map = new Map<string, unknown>();
-  return {
-    get: <T>(key: string): T | undefined => map.get(key) as T | undefined,
-    put: (key: string, value: unknown) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-    has: (key: string) => map.has(key),
-  };
 };
 
 afterEach(() => {

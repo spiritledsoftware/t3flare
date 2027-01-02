@@ -66,6 +66,34 @@ const fakeSocket = (): FakeSocket => {
   return Object.assign(state, { ws });
 };
 
+/** Stubs `WebSocketPair` and the 101 `Response` a WebSocket upgrade returns; returns the restore function. */
+const stubWebSocketPair = (client: FakeSocket, server: FakeSocket) => {
+  const originalPair = (globalThis as Record<string, unknown>).WebSocketPair;
+  const NativeResponse = globalThis.Response;
+  (globalThis as Record<string, unknown>).WebSocketPair = class {
+    0 = client.ws;
+    1 = server.ws;
+  };
+  vi.stubGlobal(
+    "Response",
+    class extends NativeResponse {
+      constructor(body?: BodyInit | null, init?: ResponseInit) {
+        if (init?.status === 101) {
+          super(null, { status: 200 });
+          Object.defineProperty(this, "status", { value: 101 });
+          return;
+        }
+        super(body, init);
+      }
+    },
+  );
+  return () => {
+    vi.unstubAllGlobals();
+    if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;
+    else (globalThis as Record<string, unknown>).WebSocketPair = originalPair;
+  };
+};
+
 const fakeCtx = () => {
   const accepted = new Map<CfWebSocket, Array<string>>();
   let autoResponse: unknown = null;
@@ -481,32 +509,14 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
     ]);
     expect(["done", "aborted"]).toContain(settled);
     await dlReader.cancel().catch(() => undefined);
-    await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+    await Effect.runPromise(Scope.close(scope, Exit.void));
   });
 
   it("releases Idle.activity.sockets when a preview stream destroys its shimmed socket", async () => {
     const socketsBefore = Idle.activity.sockets;
     const client = fakeSocket();
     const server = fakeSocket();
-    const originalPair = (globalThis as Record<string, unknown>).WebSocketPair;
-    const NativeResponse = globalThis.Response;
-    (globalThis as Record<string, unknown>).WebSocketPair = class {
-      0 = client.ws;
-      1 = server.ws;
-    };
-    vi.stubGlobal(
-      "Response",
-      class extends NativeResponse {
-        constructor(body?: BodyInit | null, init?: ResponseInit) {
-          if (init?.status === 101) {
-            super(null, { status: 200 });
-            Object.defineProperty(this, "status", { value: 101 });
-            return;
-          }
-          super(body, init);
-        }
-      },
-    );
+    const restoreGlobals = stubWebSocketPair(client, server);
     const made = DoHttpServer.make(makeHub());
     let destroyFn: (() => void) | undefined;
     const route = HttpRouter.add(
@@ -540,11 +550,9 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
       expect(Idle.activity.sockets).toBe(socketsBefore);
       expect(server.closed).toEqual({ code: 1011, reason: "slow viewer" });
     } finally {
-      vi.unstubAllGlobals();
-      if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;
-      else (globalThis as Record<string, unknown>).WebSocketPair = originalPair;
+      restoreGlobals();
       await made.http.shutdown();
-      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+      await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
 
@@ -552,25 +560,7 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
     const rpcSocketsBefore = Idle.activity.rpcSockets;
     const client = fakeSocket();
     const server = fakeSocket();
-    const originalPair = (globalThis as Record<string, unknown>).WebSocketPair;
-    const NativeResponse = globalThis.Response;
-    (globalThis as Record<string, unknown>).WebSocketPair = class {
-      0 = client.ws;
-      1 = server.ws;
-    };
-    vi.stubGlobal(
-      "Response",
-      class extends NativeResponse {
-        constructor(body?: BodyInit | null, init?: ResponseInit) {
-          if (init?.status === 101) {
-            super(null, { status: 200 });
-            Object.defineProperty(this, "status", { value: 101 });
-            return;
-          }
-          super(body, init);
-        }
-      },
-    );
+    const restoreGlobals = stubWebSocketPair(client, server);
     const revoke = await Effect.runPromise(Deferred.make<void>());
     const made = DoHttpServer.make(makeHub());
     const route = HttpRouter.add(
@@ -606,11 +596,9 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
       expect(server.closed).toEqual({ code: 1000 });
       expect(Idle.activity.rpcSockets).toBe(rpcSocketsBefore);
     } finally {
-      vi.unstubAllGlobals();
-      if (originalPair === undefined) delete (globalThis as Record<string, unknown>).WebSocketPair;
-      else (globalThis as Record<string, unknown>).WebSocketPair = originalPair;
+      restoreGlobals();
       await made.http.shutdown();
-      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+      await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
 
@@ -728,7 +716,7 @@ describe("DoHttpServer streaming, shutdown, and preview socket cleanup", () => {
       expect(closedScopes).toBe(3);
     } finally {
       await made.http.shutdown();
-      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as never));
+      await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
 });

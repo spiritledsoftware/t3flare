@@ -1,22 +1,10 @@
 // @effect-diagnostics globalDate:off
 // Step 4b: Claude Code and OpenCode turns from t3's own client protocol, shared by `scripts/cli4b.ts` (the milestones'
 // evidence) and `scripts/acceptance.ts --claude --opencode`.
-import {
-  admin,
-  dispatch,
-  endpointModelFor,
-  itemsOf,
-  mutateProject,
-  projectionOf,
-  runsOf,
-  SETTLED,
-  sendMessage,
-  sleep,
-  threadWindow,
-  uuid,
-  wsCall,
-} from "./client.ts";
-import { fixtureRepo } from "./scriptSettings.ts";
+import { admin, endpointModelFor, itemsOf, projectionOf, runsOf, threadWindow, wsCall } from "./client.ts";
+import { createThread, ensureFixtureProject, settleTurn, type TurnOptions } from "./turn.ts";
+
+export type { TurnOptions };
 
 export const INSTANCE: Readonly<
   Record<string, { readonly instanceId: string; readonly driver: string; readonly model: string }>
@@ -30,26 +18,9 @@ const projects = new Map<string, { projectId: string; root: string }>();
 export const ensureProject = async (cookie: string, id: string): Promise<{ projectId: string; root: string }> => {
   const known = projects.get(id);
   if (known !== undefined) return known;
-  const root = `/w/${id}`;
-  const cloned = (await wsCall(cookie, "sourceControl.cloneRepository", {
-    remoteUrl: `https://github.com/${fixtureRepo()}.git`,
-    destinationPath: root,
-  }).catch((error: unknown) => ({
-    error: String(error).slice(0, 300),
-  }))) as { cwd?: string; error?: string };
-  if (cloned.cwd !== root && !String(cloned.error).includes("exist"))
-    throw new Error(`clone of ${id} failed: ${cloned.error}`);
-  const projectId = uuid();
-  await mutateProject(cookie, {
-    type: "project.create",
-    commandId: uuid(),
-    projectId,
-    title: id,
-    workspaceRoot: root,
-    createWorkspaceRootIfMissing: false,
-  }).catch(() => undefined);
-  projects.set(id, { projectId, root });
-  return { projectId, root };
+  const project = await ensureFixtureProject(cookie, id, { ignoreCreateError: true });
+  projects.set(id, project);
+  return project;
 };
 
 export const enable = async (cookie: string, cli: string) =>
@@ -61,17 +32,6 @@ export const enable = async (cookie: string, cli: string) =>
       instance: { driver: INSTANCE[cli]!.driver, enabled: true },
     },
   });
-
-export interface TurnOptions {
-  readonly cli: string;
-  readonly workspace: string;
-  readonly model?: string;
-  readonly mode: string;
-  readonly plan: boolean;
-  readonly prompt: string;
-  readonly threadId?: string;
-  readonly approve?: "accept" | "decline";
-}
 
 /** One turn on a CLI thread (a new one, or `threadId`), every request answered; the projection's evidence. */
 export const cliTurn = async (cookie: string, options: TurnOptions) => {
@@ -86,46 +46,25 @@ export const cliTurn = async (cookie: string, options: TurnOptions) => {
   };
   let threadId = options.threadId;
   if (threadId === undefined) {
-    threadId = uuid();
-    await dispatch(cookie, {
-      type: "thread.create",
-      commandId: uuid(),
-      threadId,
+    threadId = await createThread(cookie, {
       projectId,
       title: `${options.cli} ${options.mode}${options.plan ? " plan" : ""}`,
       modelSelection: model,
       runtimeMode: options.mode,
       interactionMode: options.plan ? "plan" : "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
     });
   }
   const before = projectionOf(await threadWindow(cookie, threadId));
   const runsBefore = runsOf(before).length;
   const requestsBefore = new Set<string>((before?.runtimeRequests ?? []).map((r: any) => r.id));
-  await sendMessage(cookie, threadId, options.prompt, model, options.plan ? { interactionMode: "plan" } : {});
-  const answered: Array<{ id: string; at: number }> = [];
-  let projection: any;
-  while (Date.now() - started < 10 * 60_000) {
-    projection = projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
-    for (const request of (projection?.runtimeRequests ?? []).filter(
-      (r: any) => r.status === "pending" && !answered.some((a) => a.id === r.id),
-    )) {
-      answered.push({ id: request.id, at: Date.now() });
-      await dispatch(cookie, {
-        type: "runtime-request.respond",
-        commandId: uuid(),
-        threadId,
-        requestId: request.id,
-        decision: options.approve ?? "accept",
-      });
-    }
-    const runs = runsOf(projection);
-    if (runs.length > runsBefore && runs.every((run) => SETTLED.has(run.status))) break;
-    await sleep(1500);
-  }
+  const projection = await settleTurn(cookie, threadId, {
+    prompt: options.prompt,
+    model,
+    runsBefore,
+    started,
+    plan: options.plan,
+    ...(options.approve === undefined ? {} : { approve: options.approve }),
+  });
   const items = itemsOf(projection);
   const runs = runsOf(projection);
   const last = runs.at(-1) as any;

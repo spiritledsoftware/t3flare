@@ -9,34 +9,35 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { admin, base, pair, sleep, wsCall, wsFirst } from "./lib/client.ts";
+import { redactSecrets } from "./lib/redact.ts";
 import { workersDevUrl } from "./lib/scriptSettings.ts";
 
 const EVIDENCE = path.resolve(import.meta.dirname, "../../../.evidence/parity-batch-2");
 const PROBE = workersDevUrl("t3flare-probe-pbatch2");
 const PROBE_KEY = process.env.T3FLARE_PROBE_KEY ?? "";
 
-const SECRET_KEYS = /token|authorization|cookie|secret|bearer|credential|managementKey/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  if (typeof value === "string" && PROBE_KEY !== "" && value.includes(PROBE_KEY))
-    return value.replaceAll(PROBE_KEY, "[probe key]");
-  // t3flare's API keys' ids (not secret, but they name the keys): their shape only.
-  return typeof value === "string" ? value.replace(/key:[0-9a-f]{8,}/g, "key:[id]") : value;
-};
+const PBATCH2_SECRET_KEYS = /token|authorization|cookie|secret|bearer|credential|managementKey/i;
 
 const writeEvidence = (name: string, value: Record<string, unknown>) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, `${name}.json`),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), host: base.host, ...value }), null, 1)}\n`,
+    `${JSON.stringify(
+      redactSecrets(
+        { at: new Date().toISOString(), host: base.host, ...value },
+        {
+          keys: PBATCH2_SECRET_KEYS,
+          string: (text) => {
+            const withoutProbe =
+              PROBE_KEY !== "" && text.includes(PROBE_KEY) ? text.replaceAll(PROBE_KEY, "[probe key]") : text;
+            // t3flare's API keys' ids (not secret, but they name the keys): their shape only.
+            return withoutProbe.replace(/key:[0-9a-f]{8,}/g, "key:[id]");
+          },
+        },
+      ),
+      null,
+      1,
+    )}\n`,
   );
   console.log(`${name}: ${value.ok === true ? "PASS" : "FAIL"} -> .evidence/parity-batch-2/${name}.json`);
   if (value.ok !== true) process.exitCode = 1;

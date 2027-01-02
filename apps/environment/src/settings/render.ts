@@ -35,6 +35,7 @@ import { jsonTextBytes, jsonTextPrefix } from "@t3flare/session-protocol";
 import type { SkillAgentScope } from "@t3flare/skills";
 
 import { CHANGE_RECORD_BYTES } from "./changes.ts";
+import { sameVariable } from "./scope.ts";
 
 import type { ChangeItem, ChangeView, ShownSkill, ShownVariableValue } from "./types.ts";
 
@@ -213,8 +214,6 @@ export const environmentItems = (
         ((before[key] ?? []) as ReadonlyArray<Variable>).map((variable) => [variable.name, variable]),
       );
       const now = new Map(((after[key] ?? []) as ReadonlyArray<Variable>).map((variable) => [variable.name, variable]));
-      const same = (a: Variable, b: Variable) =>
-        a.secret === b.secret && a.value === b.value && a.fingerprint === b.fingerprint;
       return {
         kind: "variables",
         name: key,
@@ -223,7 +222,7 @@ export const environmentItems = (
           .map((variable) => [variable.name, shownVariable(variable)] as const),
         changed: [...now.values()].flatMap((variable) => {
           const prior = was.get(variable.name);
-          return prior === undefined || same(prior, variable)
+          return prior === undefined || sameVariable(prior, variable)
             ? []
             : [[variable.name, shownVariable(prior), shownVariable(variable)] as const];
         }),
@@ -398,8 +397,7 @@ export const lineDiff = (before: string, after: string): Array<DiffLine> => {
   return lines;
 };
 
-const shown = (value: unknown): string =>
-  typeof value === "string" ? JSON.stringify(value) : value === undefined ? "unset" : JSON.stringify(value);
+const shown = (value: unknown): string => (value === undefined ? "unset" : JSON.stringify(value));
 
 /**
  * A size as the card, the Change page and the panel show it: KiB below a MiB. Here rather than in harness/page.ts, which

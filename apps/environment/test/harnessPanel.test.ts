@@ -21,20 +21,11 @@ import { harnessStore } from "../src/harness/store.ts";
 import { readVariables } from "../src/harness/variableSeal.ts";
 import { CREDENTIALS_KEY, settingsFixture } from "./settingsFixture.ts";
 import { record, t3Tables, viewDeps } from "./fixtures/workspaces.ts";
+import { memoryKv as memory } from "./kv.fixture.ts";
 
 const HOST = "t3-admin.example.dev";
 const NOW = Date.UTC(2026, 10, 12, 10, 30);
 const owner: AccessCaller = { kind: "owner", subject: "owner-sub" };
-
-const memory = () => {
-  const map = new Map<string, unknown>();
-  return {
-    get: <T>(key: string) => map.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-    keys: () => [...map.keys()],
-  };
-};
 
 const setup = (caller: AccessCaller = owner) => {
   const kv = memory();

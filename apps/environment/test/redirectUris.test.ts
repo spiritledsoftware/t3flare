@@ -11,6 +11,7 @@ import {
   REDIRECT_URIS_APPLIED_API_PATH,
 } from "../src/harness/panel.ts";
 import { SETTINGS_OAUTH_REDIRECT_URIS } from "../src/settings/endpointLayout.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { settingsFixture } from "./settingsFixture.ts";
 import {
   REDIRECT_URIS_DEPLOY_EXPIRY_MS,
@@ -23,18 +24,6 @@ import {
 } from "../src/settings/redirectUris.ts";
 import type { ActionsClient, WorkflowRun } from "../src/updates/actions.ts";
 import { fetchLiveRedirectUris, markAppliedRedirectUris } from "../scripts/lib/redirectUrisSync.ts";
-
-const memoryKv = () => {
-  const map = new Map<string, unknown>();
-  return {
-    get: <T>(key: string): T | undefined => map.get(key) as T | undefined,
-    put: (key: string, value: unknown) => {
-      map.set(key, structuredClone(value));
-    },
-    delete: (key: string) => map.delete(key),
-    list: () => map[Symbol.iterator](),
-  };
-};
 
 describe("validateRedirectUris", () => {
   it("accepts exact https, trailing /* on https, and exact custom schemes, deduplicating in order", () => {

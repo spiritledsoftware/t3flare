@@ -4,19 +4,10 @@
 import { describe, expect, it } from "vitest";
 
 import { CredentialsKeyMissing, sealedStore } from "../src/credentials/sealed.ts";
+import { memoryKv as memory } from "./kv.fixture.ts";
 
 const KEY = "a".repeat(64);
 const OTHER = "b".repeat(64);
-
-const memory = () => {
-  const map = new Map<string, unknown>();
-  return {
-    map,
-    get: <T>(key: string) => map.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-  };
-};
 
 describe("sealedStore", () => {
   it("opens what it sealed, and keeps no plaintext", async () => {

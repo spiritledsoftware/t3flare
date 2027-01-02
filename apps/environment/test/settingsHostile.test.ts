@@ -3,14 +3,19 @@
 import { applyMcpChange } from "@t3flare/harness-registry";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { csrfToken } from "../src/harness/csrf.ts";
-import { handleHarness } from "../src/harness/panel.ts";
 import { DURABLE_AGENT, forgetDurableModes, noteDurableModes } from "../src/provider/threadCaller.ts";
 import { OFF_MESSAGE, type SettingsMcpCaller } from "../src/settings/caller.ts";
 import { scrubUrls } from "../src/settings/changes.ts";
 import { READ_ONLY_REFUSAL } from "../src/settings/server.ts";
 import { bodyOf, endpointOf, legacy, initialize, modern } from "./settingsEndpointFixture.ts";
-import { CAPPED_LIMITS, HOST, settingsFixture, type SettingsFixture, structured, textOf } from "./settingsFixture.ts";
+import {
+  CAPPED_LIMITS,
+  panelPost,
+  settingsFixture,
+  type SettingsFixture,
+  structured,
+  textOf,
+} from "./settingsFixture.ts";
 
 const OPENED_CAP = CAPPED_LIMITS.askedPerHour;
 const STRIKES = CAPPED_LIMITS.strikes;
@@ -27,23 +32,6 @@ const world = (options: Parameters<typeof settingsFixture>[0] = {}) => {
   fixture = settingsFixture(options);
   return fixture;
 };
-
-/** The panel's write headers for the owner (Origin, Sec-Fetch-Site, the CSRF token). */
-const panelHeaders = async (f: SettingsFixture) => ({
-  "content-type": "application/json",
-  origin: `https://${HOST}`,
-  "sec-fetch-site": "same-origin",
-  "x-t3flare-csrf": await csrfToken(f.store.csrfKey(), "owner-sub", f.now()),
-});
-const panelPost = async (f: SettingsFixture, path: string, body: unknown) =>
-  handleHarness(
-    new Request(`https://${HOST}/_t3flare/settings${path}`, {
-      method: "POST",
-      headers: await panelHeaders(f),
-      body: JSON.stringify(body),
-    }),
-    f.panel(),
-  );
 
 describe("hostile: an injected agent asking repeatedly is stopped by the caps", () => {
   it("one thread: a repeat of a declined change is refused, and the third decline in a row locks it out", async () => {

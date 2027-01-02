@@ -642,7 +642,7 @@ describe("thread handoff import into Cloud Environment", () => {
 
     const handoffId = "handoff-rollback-1";
     const packed = await packFromSender(senderDir, handoffId);
-    const { registry, getWs } = makeCloudHarness(originDir, cloudProjectDir);
+    const { registry } = makeCloudHarness(originDir, cloudProjectDir);
 
     // 1. Apply and then run `undo` (simulating a post-checkout ThreadImportService failure): must purge, not tombstone.
     const first = await applyUploadedBundle({
@@ -776,7 +776,6 @@ describe("thread handoff import into Cloud Environment", () => {
     expect(directCollision.exitCode).toBe(128);
     expect(directCollision.stderr).toContain("is a Tombstone");
     expect(registry.get(".wt/fixture/main")?.state).toBe("tombstoned");
-    expect(getWs(".wt/fixture/main")).toBeDefined();
   });
 
   it("never touches an unlisted or tombstoned Workspace DO and keeps ordinary passive reads passive", async () => {

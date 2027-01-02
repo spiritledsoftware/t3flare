@@ -8,6 +8,7 @@ import { EMPTY_SKILL_SET_HASH, type SkillAgentScope, skillSetHash, SKILL_AGENTS 
 import { harnessStore } from "../src/harness/store.ts";
 import type { FetchedSkill } from "../src/skills/fetch.ts";
 import { skillStore } from "../src/skills/store.ts";
+import { memoryKv } from "./kv.fixture.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
 
 const md = (name: string) => `---\nname: ${name}\ndescription: What ${name} does.\n---\nSteps.\n`;
@@ -37,12 +38,8 @@ const fetched = (name: string): FetchedSkill => {
 const make = (before?: (sql: ReturnType<typeof nodeSqlStorage>) => void) => {
   const sql = nodeSqlStorage();
   before?.(sql);
-  const kv = new Map<string, unknown>();
-  const api = {
-    get: <T>(key: string) => kv.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => void kv.set(key, value),
-  };
-  return skillStore({ sql, transactionSync: (closure) => closure(), harness: harnessStore(api), kv: api });
+  const kv = memoryKv();
+  return skillStore({ sql, transactionSync: (closure) => closure(), harness: harnessStore(kv), kv });
 };
 
 const install = (store: ReturnType<typeof make>, skill: FetchedSkill, agents: SkillAgentScope) =>
@@ -113,16 +110,12 @@ describe("the agents column (#362)", () => {
     // isolate): reopening the store still rewrites the legacy hash synchronously on first read.
     db.exec("DELETE FROM t3flare_env_skill_meta WHERE key = 'hash_version'");
     db.exec("UPDATE t3flare_env_skill_meta SET value = ? WHERE key = 'hash'", oldHash);
-    const kv = new Map<string, unknown>();
-    const api = {
-      get: <T>(key: string) => kv.get(key) as T | undefined,
-      put: <T>(key: string, value: T) => void kv.set(key, value),
-    };
+    const kv = memoryKv();
     const reopened = skillStore({
       sql: db,
       transactionSync: (closure) => closure(),
-      harness: harnessStore(api),
-      kv: api,
+      harness: harnessStore(kv),
+      kv,
     });
     expect(reopened.hash()).toBe(expected);
     const [reopenedVersion] = db.exec("SELECT value FROM t3flare_env_skill_meta WHERE key = 'hash_version'").toArray();

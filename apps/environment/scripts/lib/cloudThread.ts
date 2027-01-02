@@ -2,31 +2,22 @@
 // Step 3: an owner's thread on the stage's fixture project with the Durable agent, driven as the stock client drives it,
 // and its projection read until a condition holds (the M2–M4 scripts).
 import { dispatch, projectionOf, runsOf, SETTLED, sendMessage, sleep, threadWindow, uuid } from "./client.ts";
+import { createThread as createProtocolThread } from "./turn.ts";
 
 export const MODEL = { instanceId: "piDurable", model: "anthropic/claude-haiku-5-5" };
 
-export const createThread = async (
+export const createThread = (
   cookie: string,
   projectId: string,
   options: { readonly title: string; readonly runtimeMode?: string; readonly interactionMode?: string },
-): Promise<string> => {
-  const threadId = uuid();
-  await dispatch(cookie, {
-    type: "thread.create",
-    commandId: uuid(),
-    threadId,
+): Promise<string> =>
+  createProtocolThread(cookie, {
     projectId,
     title: options.title,
     modelSelection: MODEL,
     runtimeMode: options.runtimeMode ?? "full-access",
     interactionMode: options.interactionMode ?? "default",
-    branch: null,
-    worktreePath: null,
-    createdBy: "user",
-    creationSource: "web",
   });
-  return threadId;
-};
 
 export const say = (cookie: string, threadId: string, text: string) =>
   sendMessage(cookie, threadId, text, MODEL as never);

@@ -295,7 +295,7 @@ const answererProblem = (record: ChangeRecord, answer: AnswerInput): string | un
  * list and every door's result all read it from here.
  */
 const closeAs = (
-  deps: AnswerDeps,
+  deps: Pick<AnswerDeps, "changes" | "log" | "changeClosed">,
   record: ChangeRecord,
   from: ReadonlyArray<ChangeState>,
   state: ChangeState,
@@ -462,7 +462,7 @@ export const closeOpenChange = (
   if (record.state !== "open") return outcomeOf(record);
   const at = state === "expired" ? Math.min(deps.now(), record.expiresAt ?? deps.now()) : deps.now();
   return (
-    closeAs({ ...deps, revisionOf: () => 0, apply: async () => ({ ok: false, error: "" }) }, record, ["open"], state, {
+    closeAs(deps, record, ["open"], state, {
       at,
       ...(by === undefined ? {} : { by }),
       ...(cut === undefined ? {} : { cut }),

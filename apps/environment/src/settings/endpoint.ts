@@ -23,13 +23,15 @@
 //   toward `browser`: `native` with no form elicitation declared, and any change that needs the page (D6), are `browser`.
 //   The Change page answers every mode; the first answer wins.
 //   - `browser`: the client is sent to the page: a URL elicitation (2026 `input_required`, or a 2025-11-25
-//     `elicitation/create` on the call's stream) when it declared one, else the link in the result (`W`). The call then
-//     holds up to 45 s for the page's answer.
+//     `elicitation/create` on the call's stream) when it declared one, else the link in the result (`W`). The call
+//     returns the URL or link promptly, without holding the stream for the page's answer.
 //   - `native` (M5b, SPI-1201): a form with no fields in the client, whose `accept` applies the change. 2026: an
 //     `input_required` form answered by the retry, no hold. 2025-06-18 and 2025-11-25: `elicitation/create` on the call's
-//     stream, held until the response POST, the stream's end (which withdraws the change) or the change's expiry.
-//   - `model` (M5b): the result is Executor's Pause at once (every version), and `resume`, listed in this mode alone,
-//     answers it. A change that needs the page gets the link, never a Pause.
+//     stream, held until the response POST or the change's expiry; an SSE disconnect leaves the change open until
+//     answered or expired.
+//   - `model` (M5b): the result is Executor's Pause at once (every version), and `resume`, listed whenever writes are
+//     listed so clients do not need to reconnect across Elicitation mode switches, answers it. A change that needs the
+//     page gets the link, never a Pause.
 import {
   DO_VALUE_BYTES,
   MAX_OPEN_PER_CALLER,
@@ -41,8 +43,8 @@ import { sha256Hex } from "@t3flare/skills";
 import { canonicalJson } from "../mcp/canonical.ts";
 import { type EndpointCaller, OFF_MESSAGE, type SettingsMcpCaller } from "./caller.ts";
 import type { SettingsCallAnswer } from "./types.ts";
-import { capKeyOf, type ChangeRecord, isChangeId, isOpen, OWNER_MODES, type OwnerMode } from "./changes.ts";
-import { CLIENT_NAME_MAX, clientNameOf, type OwnerClients } from "./clients.ts";
+import { capKeyOf, type ChangeRecord, isChangeId, isOpen, type OwnerMode } from "./changes.ts";
+import { CLIENT_NAME_MAX, clientNameOf, isOwnerMode, type OwnerClients } from "./clients.ts";
 import { type ChangeOutcome, closeOrSettle, outcomeOf, waitForChange } from "./openChanges.ts";
 import {
   answerDepsOf,
@@ -244,9 +246,7 @@ export const elicitationModeOf = (url: URL): OwnerMode | null | undefined => {
   if (named.length === 0) return null;
   if (named.length > 1) return undefined;
   const [key, value] = named[0]!;
-  return key === "elicitation_mode" && (OWNER_MODES as ReadonlyArray<string>).includes(value)
-    ? (value as OwnerMode)
-    : undefined;
+  return key === "elicitation_mode" && isOwnerMode(value) ? value : undefined;
 };
 
 /** The body, or undefined past `BODY_MAX` (counted as it is read, so no length header is trusted). */

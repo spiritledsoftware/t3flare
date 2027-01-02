@@ -61,14 +61,18 @@ const fakeIo = (antigravityVersion = "1.6.0"): PinIo => ({
 
 const pinned = async (cli: "codex" | "pi" | "opencode" | "antigravity", version: string): Promise<PinFiles> => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pins-"));
-  for (const [file, text] of Object.entries(mainFiles)) {
-    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-    fs.writeFileSync(path.join(dir, file), text);
+  try {
+    for (const [file, text] of Object.entries(mainFiles)) {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), text);
+    }
+    await applyCliPin(dir, cli, version, fakeIo(version));
+    return Object.fromEntries(
+      CLI_PIN_FILES.map((file) => [file, fs.readFileSync(path.join(dir, file), "utf8")]),
+    ) as PinFiles;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-  await applyCliPin(dir, cli, version, fakeIo(version));
-  return Object.fromEntries(
-    CLI_PIN_FILES.map((file) => [file, fs.readFileSync(path.join(dir, file), "utf8")]),
-  ) as PinFiles;
 };
 
 describe("trusted CLI bump supply-chain security gate", () => {

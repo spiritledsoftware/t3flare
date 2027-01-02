@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { cliTurn, enable as enableCli, ensureProject } from "./lib/cliTurn.ts";
+import { harnessClient } from "./lib/harnessClient.ts";
 import {
   admin,
   dispatch,
@@ -40,11 +41,6 @@ const MODEL = {
   model: process.env.T3FLARE_TOOLS_MODEL ?? "default",
   options: [{ id: "thinking", value: "low" }],
 };
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
-
 if (KEY === "" || API === "" || HARNESS === "") {
   console.error(
     "commissaryMcp: run through `node scripts/stage.ts run <stage> commissaryMcp …` (T3FLARE_MCP_API_URL and T3FLARE_MCP_KEY exported, the stage's URL)",
@@ -64,26 +60,7 @@ const writeEvidence = (name: string, value: unknown) => {
 };
 
 /** The panel's JSON API, as a script calls it: the stage's Access service token and admin token. */
-const harness = async (method: string, pathname: string, body?: unknown) => {
-  const response = await fetch(new URL(pathname, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: {
-      ...accessHeaders,
-      authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  let json: any = text.slice(0, 300);
-  try {
-    json = JSON.parse(text);
-  } catch {
-    // text
-  }
-  return { status: response.status, json, text };
-};
+const harness = harnessClient({ harness: HARNESS });
 
 const rowOf = async () =>
   ((await harness("GET", "/_t3flare/settings/api/mcp")).json?.servers ?? []).find((row: any) => row.name === SERVER);

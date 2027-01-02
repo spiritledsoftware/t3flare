@@ -18,6 +18,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { ensureProject } from "./lib/cliTurn.ts";
+import { harnessClient } from "./lib/harnessClient.ts";
+import { redactSecrets } from "./lib/redact.ts";
+import { settleThread } from "./lib/turn.ts";
 import {
   admin,
   dispatch,
@@ -37,54 +40,17 @@ const SLUG = process.env.T3FLARE_P1001_MODEL ?? "anthropic/claude-sonnet-5-5";
 const DURABLE = { instanceId: "piDurable", model: SLUG, options: [] };
 const EVIDENCE = path.resolve(import.meta.dirname, "../../../.evidence/spi-1001");
 const FIXTURE = path.resolve(import.meta.dirname, "../test/fixtures/skills");
-const SETTLED = new Set(["completed", "failed", "interrupted", "cancelled"]);
-const HARNESS = process.env.T3FLARE_HARNESS_URL ?? "";
-const accessHeaders = {
-  "cf-access-client-id": process.env.T3FLARE_ACCESS_CLIENT_ID ?? "",
-  "cf-access-client-secret": process.env.T3FLARE_ACCESS_CLIENT_SECRET ?? "",
-};
-
-const SECRET_KEYS = /token|authorization|cookie|secret|handle|bearer|credential|csrf/i;
-const redact = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(redact);
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, inner]) => [
-        key,
-        SECRET_KEYS.test(key) && typeof inner === "string" ? "[redacted]" : redact(inner),
-      ]),
-    );
-  }
-  return value;
-};
 
 const writeEvidence = (name: string, value: unknown) => {
   fs.mkdirSync(EVIDENCE, { recursive: true });
   fs.writeFileSync(
     path.join(EVIDENCE, name),
-    `${JSON.stringify(redact({ at: new Date().toISOString(), model: SLUG, ...(value as object) }), null, 1)}\n`,
+    `${JSON.stringify(redactSecrets({ at: new Date().toISOString(), model: SLUG, ...(value as object) }), null, 1)}\n`,
   );
   console.log(`wrote .evidence/spi-1001/${name}`);
 };
 
-const harness = async (method: string, pathname: string, body?: unknown) => {
-  const response = await fetch(new URL(pathname, HARNESS), {
-    method,
-    redirect: "manual",
-    headers: {
-      ...accessHeaders,
-      authorization: `Bearer ${process.env.T3FLARE_ADMIN_TOKEN ?? ""}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await response.text();
-  try {
-    return { status: response.status, json: JSON.parse(text) as any };
-  } catch {
-    return { status: response.status, json: text.slice(0, 300) as any };
-  }
-};
+const harness = harnessClient();
 
 let cookie = "";
 
@@ -166,30 +132,8 @@ const composerSnapshot = async (cwd: string) => {
 const projection = async (threadId: string): Promise<any> =>
   projectionOf(await threadWindow(cookie, threadId).catch(() => undefined));
 
-const settle = async (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> => {
-  const started = Date.now();
-  let current: any;
-  const answered = new Set<string>();
-  while (Date.now() - started < timeoutMs) {
-    current = await projection(threadId);
-    for (const request of (current?.runtimeRequests ?? []).filter(
-      (r: any) => r.status === "pending" && !answered.has(r.id),
-    )) {
-      answered.add(request.id);
-      await dispatch(cookie, {
-        type: "runtime-request.respond",
-        commandId: uuid(),
-        threadId,
-        requestId: request.id,
-        decision: "accept",
-      }).catch(() => undefined);
-    }
-    const runs = runsOf(current);
-    if (runs.some((run: any) => run.ordinal >= ordinal) && runs.every((run) => SETTLED.has(run.status))) return current;
-    await sleep(1000);
-  }
-  throw new Error(`timed out: runs ${JSON.stringify(runsOf(current).map((run) => run.status))}`);
-};
+const settle = (threadId: string, ordinal: number, timeoutMs = 6 * 60_000): Promise<any> =>
+  settleThread(cookie, threadId, ordinal, { timeoutMs, pollMs: 1000, projection });
 
 const newThread = async (projectId: string, title: string) => {
   const threadId = uuid();

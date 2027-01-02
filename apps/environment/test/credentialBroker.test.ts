@@ -7,24 +7,10 @@ import { type CredentialBroker, credentialBroker } from "../src/credentials/brok
 import { chatgptSignIn } from "../src/credentials/chatgpt.ts";
 import { sealedStore } from "../src/credentials/sealed.ts";
 import { type FakeOpenAI, fakeOpenAI, gate } from "./fixtures/fakeOpenAIAuth.ts";
+import { memoryKv as memory } from "./kv.fixture.ts";
 
 const KEY = "d".repeat(64);
 const HOUR = 3_600_000;
-
-const memory = () => {
-  const map = new Map<string, unknown>();
-  let failPut: ((key: string) => boolean) | undefined;
-  return {
-    map,
-    failWhen: (test: ((key: string) => boolean) | undefined) => void (failPut = test),
-    get: <T>(key: string) => map.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => {
-      if (failPut?.(key) === true) throw new Error("storage write failed");
-      map.set(key, structuredClone(value));
-    },
-    delete: (key: string) => map.delete(key),
-  };
-};
 
 let logged: Array<string> = [];
 beforeEach(() => {

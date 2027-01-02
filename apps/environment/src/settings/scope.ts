@@ -200,7 +200,7 @@ export const redactConflictValue = (value: unknown): unknown => {
   return value;
 };
 
-const sameVariable = (a: Variable, b: Variable): boolean =>
+export const sameVariable = (a: Variable, b: Variable): boolean =>
   a.secret === b.secret && a.value === b.value && a.fingerprint === b.fingerprint;
 
 /** Touched keys and before/proposed snapshots for a validated `change_environment` call. */
@@ -357,20 +357,6 @@ export const scopeForNamedSkills = (
   }
   return { touchedKeys, beforeSnapshots, proposedSnapshots };
 };
-
-/** Touched key and before/proposed snapshot for a named skill operation (`enable`, `disable`, `remove`, `update`, `set_agents`). */
-export const scopeForNamedSkill = (
-  store: Pick<SkillStore, "get">,
-  input:
-    | { readonly op: "enable" | "disable" | "remove"; readonly name: string }
-    | { readonly op: "update"; readonly name: string; readonly commit: string }
-    | { readonly op: "set_agents"; readonly name: string; readonly agents: SkillAgentScope },
-): ChangeScope =>
-  input.op === "update"
-    ? scopeForNamedSkills(store, { op: "update", names: [input.name], commit: input.commit })
-    : input.op === "set_agents"
-      ? scopeForNamedSkills(store, { op: "set_agents", names: [input.name], agents: input.agents })
-      : scopeForNamedSkills(store, { op: input.op, names: [input.name] });
 
 /** Touched keys and before/proposed snapshots derived from a previewed `skills` ChangeItem (`install` or `update`). */
 export const scopeForSkillsItem = (

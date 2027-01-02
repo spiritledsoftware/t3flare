@@ -9,19 +9,10 @@ import {
   MAX_CLI_SIGN_IN_KEY_LENGTH,
 } from "../src/credentials/cliSignIn.ts";
 import { CredentialsKeyMissing, sealedStore } from "../src/credentials/sealed.ts";
+import { memoryKv as memory } from "./kv.fixture.ts";
 
 const KEY = "a".repeat(64);
 const OTHER_KEY = "b".repeat(64);
-
-const memory = () => {
-  const map = new Map<string, unknown>();
-  return {
-    map,
-    get: <T>(key: string) => map.get(key) as T | undefined,
-    put: <T>(key: string, value: T) => void map.set(key, structuredClone(value)),
-    delete: (key: string) => map.delete(key),
-  };
-};
 
 const toBase64 = (bytes: Uint8Array): string => {
   let binary = "";
