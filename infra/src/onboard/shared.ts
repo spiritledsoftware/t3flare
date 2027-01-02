@@ -9,7 +9,6 @@ export { DEFAULT_DEV_ENV_PATH };
 
 export const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 export const INFRA_DIR = join(REPO_ROOT, "infra");
-export const ENVIRONMENT_DIR = join(REPO_ROOT, "apps/environment");
 
 export const CANONICAL_REPO = "spiritledsoftware/t3flare";
 export const CANONICAL_GIT_URL = `https://github.com/${CANONICAL_REPO}.git`;

@@ -229,5 +229,3 @@ export const makeGitBridge = (deps: GitBridgeDeps) => {
     },
   };
 };
-
-export type GitBridge = ReturnType<typeof makeGitBridge>;

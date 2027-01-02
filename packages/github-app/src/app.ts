@@ -257,17 +257,6 @@ export const githubAppKeyProblem = async (pem: string): Promise<string | undefin
 };
 
 /**
- * The forms of the GitHub App's private key no plain value may hold: the PEM as written, and its body on one line (a
- * key pasted without its header and line breaks).
- */
-export const githubAppKeyForms = (pem: string): ReadonlyArray<string> => {
-  const text = pemText(pem);
-  const body = text.replaceAll(/-----[A-Z ]+-----|\s/g, "");
-
-  return body === "" ? [text] : [text, body];
-};
-
-/**
  * How long one request to GitHub may take when the caller gives no bound: the Environment's outside request time limit
  * (`OUTSIDE_REQUEST_SECONDS`, 30 s, @t3flare/harness-registry, which this package does not import).
  */

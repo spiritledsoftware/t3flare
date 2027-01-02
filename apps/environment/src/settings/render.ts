@@ -21,7 +21,6 @@ import {
   isSealedValue,
   isSecretField,
   mcpServersOf,
-  movedLimits,
   ownEntry,
   resolveEnvironment,
   resolveHarness,
@@ -30,7 +29,6 @@ import {
   type StoredHarness,
   type Variable,
 } from "@t3flare/harness-registry";
-import type { McpTierChange } from "@t3flare/harness-registry";
 import { jsonTextBytes, jsonTextPrefix } from "@t3flare/session-protocol";
 import type { SkillAgentScope } from "@t3flare/skills";
 
@@ -53,9 +51,6 @@ const utf8 = new TextEncoder();
 const GUARD_OFF: Readonly<Record<string, string>> = {
   guardian: "This turns off the Guardian, which reviews risky tool calls.",
 };
-
-/** The fixed line for a new server (plan D9). */
-export const HINT_TRUST_LINE = "Its tools' own read-only hints are trusted: a tool it marks read runs without a card.";
 
 const asText = (value: unknown): string =>
   typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value);
@@ -244,64 +239,6 @@ export const environmentItems = (
     }
     return { kind: "scalar", name: key, before: before[key], after: after[key] };
   });
-};
-
-/**
- * A Settings-server change's items and lines, against the stored Harness settings it changes.
- */
-export const mcpItems = (
-  stored: StoredHarness,
-  change: McpTierChange,
-): { readonly items: Array<ChangeItem>; readonly lines: Array<string> } => {
-  const servers = mcpServersOf(stored);
-  const current = ownEntry(servers, change.server);
-  const items: Array<ChangeItem> = [];
-  if (current === undefined) return { items, lines: [] };
-  if (change.enabled !== undefined && change.enabled !== current.enabled)
-    items.push({
-      kind: "scalar",
-      name: `${change.server}: switch`,
-      before: current.enabled ? "on" : "off",
-      after: change.enabled ? "on" : "off",
-    });
-  if (change.elicitationMode !== undefined && change.elicitationMode !== (current.elicitationMode ?? "model"))
-    items.push({
-      kind: "scalar",
-      name: `${change.server}: elicitation mode`,
-      before: current.elicitationMode ?? "model",
-      after: change.elicitationMode,
-    });
-  if (change.writes !== undefined && change.writes !== (current.writes ?? true)) {
-    items.push({
-      kind: "scalar",
-      name: `${change.server}: write tools`,
-      before: (current.writes ?? true) ? "on" : "off",
-      after: change.writes ? "on" : "off",
-    });
-  }
-  // The Settings server's limits (SPI-1322): one item per limit the change moves, against its value now.
-  if (change.limits !== undefined && current.kind === "settings") {
-    for (const { key, before, after } of movedLimits(stored, change.limits))
-      if (before !== undefined) items.push({ kind: "scalar", name: `${change.server}.limits.${key}`, before, after });
-  }
-  if (change.exposure !== undefined && change.exposure !== current.exposure)
-    items.push({
-      kind: "scalar",
-      name: `${change.server}: Exposure`,
-      before: current.exposure,
-      after: change.exposure,
-    });
-  for (const [tool, exposure] of Object.entries(change.toolExposure ?? {})) {
-    const before = ownEntry(current.toolExposure, tool) ?? null;
-    if (before === exposure) continue;
-    items.push({
-      kind: "scalar",
-      name: `${change.server}/${tool}: Exposure`,
-      before: before ?? `the server's (${current.exposure})`,
-      after: exposure ?? `the server's (${change.exposure ?? current.exposure})`,
-    });
-  }
-  return { items, lines: [] };
 };
 
 /** A skill as a preview finds it, before it is shown. */

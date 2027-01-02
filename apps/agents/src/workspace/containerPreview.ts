@@ -23,12 +23,6 @@ const isString = (value: unknown): value is string => typeof value === "string";
 const isNumber = (value: unknown): value is number => typeof value === "number";
 
 /**
- * How often a carried socket's stream is written to when nothing else is. A write that fails is the page gone, and a
- * stream with something unread that the page read nothing of since the last tick is a page that stopped reading.
- */
-export const CONTAINER_PREVIEW_KEEP_ALIVE_MS = 15_000;
-
-/**
  * The most of a carried socket's stream that may wait unread, a bound on the memory a page that stopped reading holds
  * between two ticks: 8 MiB, as the Workspace DO also runs the Workspace (R7). A dev server's
  * HMR messages are far smaller; a larger one ends the socket, and the page's client reconnects.

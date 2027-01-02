@@ -230,12 +230,6 @@ export const parseGlobalMiseArgs = (args: ReadonlyArray<string>): GlobalMiseArgs
   };
 };
 
-/** The arguments of a `globalMiseArgv`, read back: those after the script's name; undefined for another argv. */
-export const parseGlobalMiseArgv = (argv: ReadonlyArray<string>): GlobalMiseArgs | undefined => {
-  const at = argv.indexOf(SCRIPT_NAME);
-  return argv[2] !== GLOBAL_MISE_SCRIPT || at < 0 ? undefined : parseGlobalMiseArgs(argv.slice(at + 1));
-};
-
 /** The answer from the script's stdout (its last line), or undefined when it is not one, field by field. */
 export const parseGlobalMiseAnswer = (stdout: string): GlobalMiseAnswer | undefined => {
   let value: unknown;

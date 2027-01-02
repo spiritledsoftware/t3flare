@@ -63,19 +63,6 @@ export const parseRef = (ref: string): ParsedRef | undefined => {
 };
 
 /** A Context Window: the entries from one head marker (a Handoff or a compaction) to the next. */
-export type ContextWindow = { readonly start: number; readonly end: number };
-
-/** The Context Windows of `entries`, oldest first; a new one starts at every entry that sets the context's head. */
-export const windowsOf = (entries: ReadonlyArray<EntryRecord>): ContextWindow[] => {
-  const starts: number[] = [];
-
-  entries.forEach((entry, index) => {
-    if (index === 0 || entry.head !== undefined) starts.push(index);
-  });
-
-  return starts.map((start, index) => ({ start, end: starts[index + 1] ?? entries.length }));
-};
-
 const clip = (text: string, limit: number): string => {
   const line = text.replace(/\s+/g, " ").trim();
 

@@ -123,11 +123,6 @@ const ensure = (sql: SqlStorage) => {
   ready.add(sql);
 };
 
-/** For tests: forget which databases have their table. */
-export const resetUsageStoreForTests = (): void => {
-  ready = new WeakSet();
-};
-
 export interface UsageStoreOptions {
   /**
    * The days kept (`usageRetentionDays`, SPI-1323), read at each prune and each record, so a change applies at the next

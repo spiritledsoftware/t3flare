@@ -55,21 +55,14 @@ export interface HtmlBrowserDeps {
   readonly keepAliveMs?: () => number;
 }
 
-/** The shared route-less browser: one Browser Run session, and how many renders hold a connection to it. */
+/** The shared route-less browser: one Browser Run session. */
 export class SharedHtmlBrowser {
   #session: Promise<string> | undefined;
-  #holders = 0;
 
   async connect(deps: HtmlBrowserDeps): Promise<{ readonly socket: CdpWebSocket; readonly release: () => void }> {
     const binding = deps.binding();
     if (binding === undefined) throw new Error("Browser Run is not bound here");
-    this.#holders++;
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      this.#holders--;
-    };
+    const release = () => {};
     try {
       for (let attempt = 0; ; attempt++) {
         const fresh = this.#session === undefined;
@@ -124,25 +117,9 @@ export class SharedHtmlBrowser {
     this.#session = undefined;
     deps.store().sessionClosed(sessionId);
   }
-
-  async close(deps: HtmlBrowserDeps): Promise<void> {
-    if (this.#holders > 0 || this.#session === undefined) return;
-    const pending = this.#session;
-    this.#session = undefined;
-    const sessionId = await pending.catch(() => undefined);
-    if (sessionId === undefined) return;
-    deps.store().sessionClosed(sessionId);
-    await deps
-      .binding()
-      ?.closeSession(sessionId)
-      .catch(() => undefined);
-  }
 }
 
 const shared = new SharedHtmlBrowser();
-
-/** Closes the shared browser now if no render holds it (Environment shutdown, tests). */
-export const closeHtmlBrowser = (deps: HtmlBrowserDeps): Promise<void> => shared.close(deps);
 
 const spawnError = (description: string, cause?: unknown) =>
   PlatformError.systemError({

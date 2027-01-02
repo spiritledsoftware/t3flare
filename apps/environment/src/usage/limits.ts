@@ -53,11 +53,6 @@ const ensure = (sql: SqlStorage) => {
   ready.add(sql);
 };
 
-/** For tests: forget which databases have their table. */
-export const resetLimitStoreForTests = (): void => {
-  ready = new WeakSet();
-};
-
 type Row = {
   endpoint: string;
   window: string;

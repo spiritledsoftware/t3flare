@@ -1216,13 +1216,6 @@ export const applyOpenChange = async (
 };
 
 /**
- * What a CLI agent's held call is told when its turn parks on an Open change's card (SPI-1389): the wrapper's parked text,
- * which names the limit and says the change stays open, and the change's page.
- */
-export const parkedChangeText = (parked: string, url: string | undefined): string =>
-  url === undefined ? parked : `${parked} Its Change page: ${url}`;
-
-/**
  * Answers a parked Open change (SPI-1389) as the Owner did on its parked question, as the card would: approve or decline.
  * The outcome as the agent is told it; a change already closed (answered on its Change page first) tells that outcome.
  */

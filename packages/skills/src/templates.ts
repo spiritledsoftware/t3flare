@@ -183,15 +183,6 @@ export const templateCall = <T extends { readonly name: string }>(
   return template === undefined ? undefined : { template, args: parseCommandArgs(match?.[2] ?? "") };
 };
 
-/** `text` expanded when it starts with one of `templates`' Slash commands; undefined for other text. */
-export const expandTemplate = (
-  text: string,
-  templates: ReadonlyArray<{ readonly name: string; readonly content: string }>,
-): string | undefined => {
-  const call = templateCall(text, templates);
-  return call === undefined ? undefined : substituteArgs(call.template.content, call.args);
-};
-
 const byName = (a: { readonly name: string }, b: { readonly name: string }) =>
   a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 

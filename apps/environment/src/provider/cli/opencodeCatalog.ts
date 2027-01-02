@@ -382,25 +382,6 @@ const collectCatalogFromHandle = async (handle: AuthRunnerHandle): Promise<Reado
 };
 
 /**
- * Probes the signed-in account's enabled `opencode/*` and `opencode-go/*` models and variants in a disposable
- * Auth-runner Container and returns the mapped `ServerProviderModel[]`. Fails when zero models are returned so
- * callers preserve any warm cached catalog in DO KV.
- */
-export const probeOpenCodeCatalog = async (
-  input: OpenCodeCatalogProbeInput,
-  options: { readonly startSession?: (runnerInput: AuthRunnerRunInput) => Promise<AuthRunnerHandle> } = {},
-): Promise<ReadonlyArray<ServerProviderModel>> => {
-  const startSession = options.startSession ?? defaultStartAuthSession;
-  const runnerInput = opencodeCatalogProbeRunnerInput(input);
-  const handle = await startSession(runnerInput);
-  try {
-    return await collectCatalogFromHandle(handle);
-  } finally {
-    await handle.stop().catch(() => undefined);
-  }
-};
-
-/**
  * Scoped Effect wrapper around the Auth-runner catalog probe: binds `AuthRunnerHandle` via `Effect.acquireRelease`
  * so interruption, `Effect.timeoutOrElse`, or instance scope close always stops the disposable Auth-runner Container.
  */

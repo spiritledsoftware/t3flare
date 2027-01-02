@@ -81,9 +81,6 @@ export const registerCliAsker = (thread: string, asker: CliAsker): (() => void) 
   };
 };
 
-/** Withdraws the card of a call whose CLI went away. */
-export const cancelCliAsk = (askId: string): void => withdrawals.get(askId)?.abort();
-
 /** A CLI thread's modes, for the relay: the call follows its own thread's (undefined when it has no live session). */
 export const cliThreadState = (
   thread: string,

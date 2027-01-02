@@ -57,11 +57,6 @@ const ensure = (sql: SqlStorage) => {
   ready.add(sql);
 };
 
-/** For tests: forget which databases have their tables. */
-export const resetPreviewStoreForTests = (): void => {
-  ready = new WeakSet();
-};
-
 export const previewStore = (sql: SqlStorage): PreviewStore => ({
   sessionOpened(record) {
     ensure(sql);
