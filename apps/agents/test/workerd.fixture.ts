@@ -180,12 +180,7 @@ export class VfsProbe extends DurableObject {
     return "ok" in (await fileOps(this.#workspace).stat(path));
   }
 
-  /**
-   * Keeps a git read whose stdout is `char` repeated `count` times in the read cache over this object's SQLite, as the
-   * Workspace DO's `git()` does after a passive read: whether the put threw, and whether the same read then hits.
-   */
-  /**
-   * SPI-1360: `others` of t3's own reads kept, then a prime of `refs` into a read cache that keeps `kept` answers. Which
+  /** SPI-1360: `others` of t3's own reads kept, then a prime of `refs` into a read cache that keeps `kept` answers. Which
    * primed reads and how many of t3's survive.
    */
   async primeKeeps(
@@ -215,6 +210,10 @@ export class VfsProbe extends DurableObject {
     return { primed, othersLeft };
   }
 
+  /**
+   * Keeps a git read whose stdout is `char` repeated `count` times in the read cache over this object's SQLite, as the
+   * Workspace DO's `git()` does after a passive read: whether the put threw, and whether the same read then hits.
+   */
   async cacheRead(count: number, char = "x"): Promise<{ readonly threw: string | null; readonly cached: boolean }> {
     const cache = readCache(this.ctx.storage.sql, () => 500);
     const answer = { exitCode: 0, stdout: char.repeat(count), stderr: "" };

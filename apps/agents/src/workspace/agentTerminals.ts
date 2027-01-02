@@ -47,8 +47,6 @@ import type { Scrollback, ScrollbackStore } from "./agentScrollback.ts";
 import { agentTerminalDropped } from "./agentTerminalDropped.ts";
 import { type AppliedHold, stoppedPastHoldClause } from "./terminalHolds.ts";
 
-export { agentTerminalDropped } from "./agentTerminalDropped.ts";
-
 /** termctrl's settle poll (`terminal-tools.ts`). The quiet that settles a wait is `TERMINAL_QUIET_MS`. */
 const POLL_MS = 50;
 /**
@@ -61,11 +59,6 @@ const EXIT_FRAME_MS = 1_000;
  * Tool output limit's job tail. A request carries its Session's (`AgentTail`).
  */
 export const DEFAULT_JOB_TAIL: AgentTail = jobTailOf(DEFAULT_TOOL_OUTPUT_LIMITS);
-/**
- * The scrolled-off lines a view reads from each end when a request names none (one from before SPI-1397): termctrl's
- * `TERMINAL_SCROLLED_LINES`, so no request reads more than a result can show.
- */
-const DEFAULT_SCROLLED_LINES = TERMINAL_SCROLLED_LINES;
 /** Where a Background job's whole output is kept, in the Container. */
 export const JOB_LOG_DIR = "/tmp/t3flare-jobs";
 
@@ -732,7 +725,7 @@ export class AgentTerminals {
         if (lines.includes(null)) outputMissing = true;
         return lines.filter((line): line is string => line !== null);
       };
-      const shown = options.scrolledLines ?? DEFAULT_SCROLLED_LINES;
+      const shown = options.scrolledLines ?? TERMINAL_SCROLLED_LINES;
       const headLines = shown + entry.rows;
       if (normalTop - start <= headLines + shown) scrolledOff = kept(start, normalTop);
       else {

@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { InteractionMode, RuntimeMode } from "@t3flare/session-protocol";
 
-import { cardText } from "./cardText.ts";
+import { cardText } from "@t3flare/harness-registry";
 import { type ApprovalStore, askOwner, cutOffResult, planRefusal, STARTED_MEMO } from "./permissions.ts";
 import { descriptionFor, guidanceFor } from "./t3-guidance.ts";
 
@@ -34,9 +34,6 @@ export const T3_MCP_SERVER = "t3-code";
 /** The extension's name in the Session's registry. */
 export const T3_EXTENSION = "t3-mcp";
 export const t3ToolName = (name: string): string => `mcp__${T3_MCP_SERVER}__${name}`;
-
-/** The T3 tools a Durable agent is not offered: harness-registry's (ADR-0022). */
-export { T3_TOOL_DENYLIST } from "@t3flare/harness-registry";
 import {
   type Exposure,
   isDeniedT3Tool,
@@ -168,7 +165,7 @@ const textResult = (
 const takesKey = (tool: CatalogTool) =>
   typeof tool.inputSchema?.properties === "object" &&
   tool.inputSchema.properties !== null &&
-  "clientRequestId" in (tool.inputSchema.properties as object);
+  "clientRequestId" in tool.inputSchema.properties;
 
 /** One tool of the catalog as a pi-durable tool; its description names no denied tool (SPI-1060). */
 const toolOf = (tool: CatalogTool, host: T3McpHost): ToolRegistration => {

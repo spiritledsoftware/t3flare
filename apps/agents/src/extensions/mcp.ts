@@ -16,10 +16,10 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { CodemodeNamespace } from "@earendil-works/pi-durable/codemode";
+import { cardText } from "@t3flare/harness-registry";
 import { decideCall, serverInstructionsBlock, type ToolClass } from "@t3flare/harness-registry/mcp";
 import type { InteractionMode, RuntimeMode } from "@t3flare/session-protocol";
 
-import { cardText } from "./cardText.ts";
 import { type ApprovalStore, askOwner, cutOffResult, STARTED_MEMO } from "./permissions.ts";
 
 /** The MCP gateway view assembled by `SessionDO` (`gatewayMcpClient.ts`). */

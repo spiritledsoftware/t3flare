@@ -467,6 +467,13 @@ export class ProcessHost {
     return { ok: true, epoch: this.#deps.epoch, ...(sandbox === undefined ? {} : { sandbox }) };
   }
 
+  async #killMarked(markers: ReadonlyArray<ProcessMarker>): Promise<void> {
+    await this.#deps.kill(markers.map((marker) => marker.key));
+    if (this.#deps.cleanupHome !== undefined) {
+      await Promise.allSettled(markers.map((marker) => this.#deps.cleanupHome!(marker.key)));
+    }
+  }
+
   /** Kills every process of this Workspace started under another Environment epoch, or by an earlier instance of this object. */
   async #killOthers(environmentEpoch: number): Promise<void> {
     const stale = this.#deps
@@ -474,10 +481,7 @@ export class ProcessHost {
       .filter((marker) => marker.environmentEpoch !== environmentEpoch || !this.#procs.has(marker.key));
     if (stale.length === 0) return;
     console.log(JSON.stringify({ t3flare: "process-stale-killed", count: stale.length, environmentEpoch }));
-    await this.#deps.kill(stale.map((marker) => marker.key));
-    if (this.#deps.cleanupHome !== undefined) {
-      await Promise.allSettled(stale.map((marker) => this.#deps.cleanupHome!(marker.key)));
-    }
+    await this.#killMarked(stale);
     for (const marker of stale) {
       const proc = this.#procs.get(marker.key);
       if (proc !== undefined) this.#exited(proc, 129);
@@ -644,10 +648,7 @@ export class ProcessHost {
     const orphans = this.#deps.remembered().filter((marker) => !this.#procs.has(marker.key));
     if (orphans.length === 0) return 0;
     console.log(JSON.stringify({ t3flare: "process-orphans-killed", count: orphans.length }));
-    await this.#deps.kill(orphans.map((marker) => marker.key));
-    if (this.#deps.cleanupHome !== undefined) {
-      await Promise.allSettled(orphans.map((marker) => this.#deps.cleanupHome!(marker.key)));
-    }
+    await this.#killMarked(orphans);
     this.#save();
     return orphans.length;
   }

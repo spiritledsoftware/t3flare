@@ -64,6 +64,7 @@ import {
   DURABLE_RETRIES,
   EMPTY_HARNESS,
   extensionOf,
+  KILL_RETRY_MS,
   ownEntry,
   resolvedToolsOf,
   resolveHarness,
@@ -136,7 +137,7 @@ import {
   recordingFetch,
   sessionLimits,
 } from "./modelLimits.ts";
-import { KILL_RETRY_MS, RunningExecs } from "./runningExecs.ts";
+import { RunningExecs } from "./runningExecs.ts";
 import { FORK_PAGE_BYTES, forkPage, forkPoint, freshConversation, rewind, rollbackPlan, seed } from "./branches.ts";
 import type { WorkspaceDO } from "../workspace/WorkspaceDO.ts";
 import { liveOf, pushedEntry, turnDetail, usageOf } from "./state.ts";
@@ -680,14 +681,12 @@ export class SessionDO extends DurableObject<SessionEnv> {
       output: () => output,
       toToolPath: (text) => toToolPath(text, this.#meta()?.workspaceId ?? null),
       call: async <R extends AgentTerminalRequest>(request: R): Promise<AgentTerminalResult<R["op"]>> => {
-        const id = this.#meta()?.workspaceId;
-        if (id === undefined || id === null)
+        const workspace = this.#workspaceStub();
+        if (workspace === undefined)
           return { ok: false, error: "This thread has no Workspace, so it has no container to run a Terminal in." };
         // SAFETY: the stub's RPC typing drops `agentTerminal`'s type parameter (its answer is the union of every op's);
         // the Workspace DO's own signature ties the answer to `request.op`.
-        const answer = (await this.env.WORKSPACES.get(this.env.WORKSPACES.idFromName(id)).agentTerminal(
-          request,
-        )) as AgentTerminalResult<R["op"]>;
+        const answer = (await workspace.agentTerminal(request)) as AgentTerminalResult<R["op"]>;
         if (request.op === "start" && answer.ok) this.ctx.storage.kv.put(TERMCTRL_USED_KEY, true);
         return answer;
       },
@@ -821,18 +820,17 @@ export class SessionDO extends DurableObject<SessionEnv> {
 
   /** The thread's Workspace DO as a taker of the Environment skill set (SPI-1148); undefined without one. */
   #skillsTaker(): SkillsTaker | undefined {
-    const id = this.#meta()?.workspaceId;
-    if (id === undefined || id === null) return undefined;
     // An older Workspace DO rejects `takeEnvironmentSkills`, which is logged.
-    return this.env.WORKSPACES.get(this.env.WORKSPACES.idFromName(id));
+    return this.#workspaceStub();
   }
 
   /** The agent's environment: its Workspace's files and commands, in `cwd` (the repo by default). */
   #envAt(cwd: string | undefined): ComputerExecutionEnv | undefined {
+    const meta = this.#meta();
     const workspace = this.#workspaceStub();
-    const id = this.#meta()?.workspaceId;
+    const id = meta?.workspaceId;
     if (workspace === undefined || id === undefined || id === null) return undefined;
-    const threadId = this.#meta()?.threadId;
+    const threadId = meta?.threadId;
     return new ComputerExecutionEnv({
       workspace,
       id: `computer:${id}`,
@@ -859,9 +857,8 @@ export class SessionDO extends DurableObject<SessionEnv> {
 
   /** Kills the processes of `execIds` in the thread's Workspace Container (`WorkspaceDO.killExecs`). */
   async #killExecs(execIds: ReadonlyArray<string>): Promise<{ readonly survivors: number }> {
-    const id = this.#meta()?.workspaceId;
-    if (id === undefined || id === null) return { survivors: 0 };
-    const workspace = this.env.WORKSPACES.get(this.env.WORKSPACES.idFromName(id));
+    const workspace = this.#workspaceStub();
+    if (workspace === undefined) return { survivors: 0 };
     const answer = await workspace.killExecs(execIds);
     console.log(JSON.stringify({ t3flare: "kill-execs", count: execIds.length, ...answer }));
     return answer;

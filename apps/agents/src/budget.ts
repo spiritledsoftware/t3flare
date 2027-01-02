@@ -87,10 +87,8 @@ export class ContainerBudget extends DurableObject<BudgetEnv> {
         max,
       };
     }
-    const until = now + this.#leaseMs();
-    const next = [...others, { holder, until }];
-    this.ctx.storage.kv.put("leases", next);
-    return { ok: true, until, running: next.map((lease) => lease.holder) };
+    const next = this.#grant(holder, others, now);
+    return next;
   }
 
   /** Renews `holder`'s lease; refused when it has none (it expired and another Workspace took the room). */
@@ -101,6 +99,10 @@ export class ContainerBudget extends DurableObject<BudgetEnv> {
     if (others.length === live.length) {
       return { ok: false, reason: "no lease", running: live.map((lease) => lease.holder) };
     }
+    return this.#grant(holder, others, now);
+  }
+
+  #grant(holder: string, others: ReadonlyArray<Lease>, now: number): LeaseAnswer {
     const until = now + this.#leaseMs();
     const next = [...others, { holder, until }];
     this.ctx.storage.kv.put("leases", next);

@@ -100,9 +100,6 @@ export const VERTEX_GCP_LOCATION = /^(?:global|us|eu|[a-z]{2,16}-[a-z]{2,16}[0-9
 export const ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE =
   "Antigravity Agent Platform (agent-platform) is not supported in the Cloud Environment: agy 1.5.19 requires host Application Default Credentials (gcloud) and ignores GOOGLE_VERTEX_BASE_URL (ADR-0024, ADR-0016); switch to Gemini API key (gemini-api-key) or Gemini Enterprise (oauth-business) in Settings → Providers → Antigravity";
 
-/** Alias for `ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE` (kept for existing callers). */
-export const ANTIGRAVITY_ADC_REFUSED_MESSAGE = ANTIGRAVITY_AGENT_PLATFORM_REFUSED_MESSAGE;
-
 /** Resolves `gcpLocation` into a Vertex AI base URL, or refuses an invalid / host-injecting location. */
 export const vertexBaseUrlFor = (
   gcpLocation: string | undefined,
@@ -397,6 +394,15 @@ export const SIGN_IN_RELAY_PATHS: Readonly<Record<SignIn, ReadonlyArray<string>>
 export const signInRelayAllows = (kind: SignIn, method: string, path: string): boolean =>
   method === "POST" && SIGN_IN_RELAY_PATHS[kind].includes(path);
 
+/** `headers` with any header named `credential.name` replaced by the credential's header. */
+const withCredentialHeader = (
+  headers: Readonly<Record<string, string>>,
+  credential: { readonly name: string; readonly value: string },
+): Record<string, string> => ({
+  ...Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== credential.name)),
+  [credential.name]: credential.value,
+});
+
 /** A sign-in endpoint's target with the broker's token (`signInRequestTarget`, the Session's rule), or why not. */
 const signInRelayTarget = (endpoint: ModelEndpoint, kind: SignIn, access: RelaySignInAccess): ModelRelayTarget => {
   if (!access.ok) {
@@ -416,15 +422,12 @@ const signInRelayTarget = (endpoint: ModelEndpoint, kind: SignIn, access: RelayS
   }
   const sent = signInRequestTarget(endpoint, access);
   const credential = credentialHeaderFor(endpoint.api, kind, access.accessToken);
-  const headers = Object.fromEntries(
-    Object.entries(sent.headers).filter(([name]) => name.toLowerCase() !== credential.name),
-  );
   return {
     ok: true,
     api: endpoint.api,
     auth: kind,
     baseUrl: sent.baseUrl,
-    headers: { ...headers, [credential.name]: credential.value },
+    headers: withCredentialHeader(sent.headers, credential),
     key: access.accessToken,
   };
 };
@@ -458,15 +461,12 @@ export const relayTargetOf = (resolved: RelayResolved | undefined, endpointId: s
   }
   const credential = credentialHeaderOf(endpoint.api, apiKey);
   // The endpoint's own headers never carry a credential (validateEndpoint), so the key's header is the only one.
-  const headers = Object.fromEntries(
-    Object.entries(endpoint.headers).filter(([name]) => name.toLowerCase() !== credential.name),
-  );
   return {
     ok: true,
     api: endpoint.api,
     auth: "api-key",
     baseUrl: endpoint.baseUrl,
-    headers: { ...headers, [credential.name]: credential.value },
+    headers: withCredentialHeader(endpoint.headers, credential),
     key: apiKey,
   };
 };

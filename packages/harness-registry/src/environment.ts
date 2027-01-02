@@ -14,6 +14,7 @@ import {
   fieldProblem,
   fitPorts,
   normalizeField,
+  utf8ByteLength,
 } from "./fields.ts";
 import { DO_VALUE_BYTES, storedValueProblem } from "./storedValue.ts";
 import { fitVariables, MAX_ENV_STRING_BYTES, MAX_VARIABLES_BYTES, type Variable } from "./variables.ts";
@@ -361,7 +362,7 @@ export const MAX_SETUP_BYTES = MAX_FILE_SETTING_BYTES;
 
 /** Why `text` cannot be an Image setup (a Test base build's proposal included): past `MAX_SETUP_BYTES`; undefined when it fits. */
 export const imageSetupTooLong = (text: string): string | undefined => {
-  const bytes = new TextEncoder().encode(text).length;
+  const bytes = utf8ByteLength(text);
   return bytes > MAX_SETUP_BYTES ? `the Image setup is at most ${MAX_SETUP_BYTES} bytes, not ${bytes}` : undefined;
 };
 

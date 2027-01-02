@@ -13,7 +13,7 @@
 // - Google: every chunk's `usageMetadata`, cumulative (thoughts are counted apart from the candidates); a streamed answer
 //   without `alt=sse` is one JSON array.
 // - Mistral: the `conversation.response.done` event's usage (Conversations), or Chat Completions' shape.
-import type { EndpointApi } from "@t3flare/models/endpoints";
+import { isRecord, type EndpointApi } from "@t3flare/models/endpoints";
 import {
   isUsageAgent,
   tokenCount,
@@ -50,8 +50,7 @@ type Counts = { -readonly [K in keyof UsageTokens]: UsageTokens[K] } & { model: 
 
 type Json = Record<string, unknown>;
 
-const object = (value: unknown): Json | undefined =>
-  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : undefined;
+const object = (value: unknown): Json | undefined => (isRecord(value) ? value : undefined);
 /** A vendor's count, or undefined when it gives none (so the count it gave earlier stands). */
 const num = (value: unknown): number | undefined => (typeof value === "number" ? tokenCount(value) : undefined);
 const text = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined);

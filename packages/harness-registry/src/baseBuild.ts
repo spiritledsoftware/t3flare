@@ -184,21 +184,19 @@ const isSnapshot = (value: unknown): value is BaseSnapshot =>
   isTime(value.builtAt) &&
   isTime(value.tookMs);
 
-const isFailure = (value: unknown): value is BaseBuildFailure =>
+const isFailureWithLimits = (value: unknown, messageMax: number, outputMax: number): value is BaseBuildFailure =>
   isObject(value) &&
   isTime(value.at) &&
   (BASE_BUILD_PHASES as ReadonlyArray<unknown>).includes(value.phase) &&
   (value.exitCode === null || (typeof value.exitCode === "number" && Number.isInteger(value.exitCode))) &&
-  isText(value.message, BASE_BUILD_TEXT_CHARACTERS) &&
-  isText(value.output, MAX_OUTPUT);
+  isText(value.message, messageMax) &&
+  isText(value.output, outputMax);
+
+const isFailure = (value: unknown): value is BaseBuildFailure =>
+  isFailureWithLimits(value, BASE_BUILD_TEXT_CHARACTERS, MAX_OUTPUT);
 
 const isStagedCliFailure = (value: unknown): value is BaseBuildFailure =>
-  isObject(value) &&
-  isTime(value.at) &&
-  (BASE_BUILD_PHASES as ReadonlyArray<unknown>).includes(value.phase) &&
-  (value.exitCode === null || (typeof value.exitCode === "number" && Number.isInteger(value.exitCode))) &&
-  isText(value.message, STAGED_CLI_UPDATE_TEXT_CHARACTERS) &&
-  isText(value.output, STAGED_CLI_UPDATE_OUTPUT_BYTES);
+  isFailureWithLimits(value, STAGED_CLI_UPDATE_TEXT_CHARACTERS, STAGED_CLI_UPDATE_OUTPUT_BYTES);
 
 const isStagedCliUpdate = (value: unknown): value is StagedCliUpdateRecord =>
   isObject(value) &&
@@ -283,9 +281,7 @@ export const describeBaseBuild = (record: BaseBuildRecord): string => {
           ? "ready"
           : `ready: built ${iso(record.good.builtAt)}, ${snapshotSizeText(record.good.size)}, took ${buildDurationText(record.good.tookMs)}`;
       // A rebuild of the same settings that failed (a scheduled one): the good one stays in use.
-      return record.failure === undefined
-        ? ready
-        : `${ready}; a rebuild failed ${iso(record.failure.at)}${record.failure.exitCode === null ? "" : ` (exit ${record.failure.exitCode})`}: ${record.failure.message}`;
+      return record.failure === undefined ? ready : `${ready}; a rebuild ${failureText(record.failure)}`;
     }
     case "failed": {
       const failure = record.failure;

@@ -24,8 +24,7 @@ import {
   type Wrap,
 } from "@earendil-works/pi-durable";
 import type { ApprovalDecision, InteractionMode, PendingApproval, RuntimeMode } from "@t3flare/session-protocol";
-
-import { cardText } from "./cardText.ts";
+import { cardText } from "@t3flare/harness-registry";
 
 /** The Durable Object's synchronous key-value storage. */
 export interface ApprovalStorage {

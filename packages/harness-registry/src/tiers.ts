@@ -263,7 +263,6 @@ const mcpTier = (stored: StoredHarness, change: McpTierChange): TierVerdict => {
   const server = change.server;
   const servers = mcpServersOf(stored);
   const current = ownEntry(servers, server);
-  const isSettingsServer = current?.kind === "settings";
   // The Settings server's own entry follows the direction rule as any entry does (#364, superseding plan D5's
   // asked-in-either-direction for it): narrowing it — turning it or its writes off, hiding its tools, tightening a
   // limit — is free; widening it, and a change of its Elicitation mode, is asked.
@@ -280,9 +279,7 @@ const mcpTier = (stored: StoredHarness, change: McpTierChange): TierVerdict => {
   }
   // The Settings server's writes switch (plan D2): only its own entry has one, so every move of it is judged by
   // direction — off narrows what its callers may do, on widens it.
-  if (change.writes !== undefined && !isSettingsServer)
-    parts.push({ asked: true, reason: `${server}: has no writes switch` });
-  else if (change.writes !== undefined && change.writes !== (current.writes ?? true)) {
+  if (change.writes !== undefined && change.writes !== (current.writes ?? true)) {
     parts.push(
       change.writes
         ? { asked: true, reason: `${server}: write tools turned on` }
@@ -298,8 +295,7 @@ const mcpTier = (stored: StoredHarness, change: McpTierChange): TierVerdict => {
   // The Settings server's limits (SPI-1322): each that moves is a part under its own declared rule (#364), so
   // tightening one (lowering counts, or lengthening the strike window, lock or repeat) is free and loosening it is
   // asked; one that stays (a form posts every limit on each save) is none, so a save that moves nothing is `unchanged`.
-  if (change.limits !== undefined && !isSettingsServer) parts.push({ asked: true, reason: `${server}: has no limits` });
-  else if (change.limits !== undefined) {
+  if (change.limits !== undefined) {
     for (const { key, before, after } of movedLimits(stored, change.limits)) {
       const name = `${server}.limits.${key}`;
       const limit = ownEntry(SETTINGS_SERVER_LIMITS, key);
@@ -359,12 +355,8 @@ const toolsTier = (
   let settingsMoved = false;
   for (const move of movedServerTools(before, after)) {
     const part = moved(move);
-    settingsMoved ||= move.server === SETTINGS_SERVER;
-    parts.push(
-      move.server === SETTINGS_SERVER
-        ? { asked: true, reason: `${part.reason} (the Settings server's own entry)` }
-        : part,
-    );
+    settingsMoved = true;
+    parts.push({ asked: true, reason: `${part.reason} (the Settings server's own entry)` });
   }
   // A preset changes only an entry's Exposures.
   const exposuresOf = (server: McpServerSetting | undefined) =>

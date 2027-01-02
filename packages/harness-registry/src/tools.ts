@@ -284,22 +284,21 @@ const presetServer = (offered: ReadonlyArray<string>, name: string, server: McpS
 };
 
 /**
- * `preset` over the stored MCP servers (ADR-0042 §5): every Direct server and the Settings server's entry, the implied
- * one stored only when the preset moves it. An entry the set ignores (`mcpServersOf`) is dropped, as by any change to
- * the set (`applyMcpChange`).
+ * `preset` over the stored MCP servers (ADR-0042 §5): the Settings server's entry, the implied one stored only when
+ * the preset moves it. An entry the set ignores (`mcpServersOf`) is dropped, as by any change to the set
+ * (`applyMcpChange`).
  */
 const withPresetServers = (stored: StoredHarness, preset: OfferedPreset): StoredHarness["mcp"] => {
   const offered = OFFERED_PRESETS[preset];
-  const servers = new Map<string, McpServerSetting>();
-  for (const [name, server] of Object.entries(stored.mcp?.servers ?? {})) {
-    const kept = name === SETTINGS_SERVER && server.kind === "settings";
-    if (kept) servers.set(name, presetServer(offered, name, server));
-  }
-  if (servers.get(SETTINGS_SERVER)?.kind !== "settings") {
+  const servers: Record<string, McpServerSetting> = {};
+  const server = stored.mcp?.servers?.[SETTINGS_SERVER];
+  if (server?.kind === "settings") {
+    servers[SETTINGS_SERVER] = presetServer(offered, SETTINGS_SERVER, server);
+  } else {
     const implied = presetServer(offered, SETTINGS_SERVER, defaultSettingsServer());
-    if (implied.exposure !== defaultSettingsServer().exposure) servers.set(SETTINGS_SERVER, implied);
+    if (implied.exposure !== defaultSettingsServer().exposure) servers[SETTINGS_SERVER] = implied;
   }
-  return servers.size === 0 && stored.mcp === undefined ? undefined : { servers: Object.fromEntries(servers) };
+  return Object.keys(servers).length === 0 && stored.mcp === undefined ? undefined : { servers };
 };
 
 const exposureProblem = (name: string, value: unknown, allowed: ReadonlyArray<Exposure>): string | undefined =>

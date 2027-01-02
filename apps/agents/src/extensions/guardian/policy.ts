@@ -208,8 +208,11 @@ const matchRule = (words: ReadonlyArray<string>, rules: Readonly<PolicyEntries>)
 /** Builtins that change the directory or run shell code that may (no `cd` is proved harmless here). */
 const directoryChanges = new Set(["cd", "pushd", "popd", "source", ".", "eval"]);
 
-const safeSegment = (segment: string, rule: MatchedCommandRule | undefined, lost: boolean): boolean => {
-  const words = lexWords(segment, true);
+const safeSegment = (
+  words: Array<string> | undefined,
+  rule: MatchedCommandRule | undefined,
+  lost: boolean,
+): boolean => {
   const program = words?.[0];
   if (words === undefined || program === undefined) return false;
   if (program.includes("=") || program.includes("/") || program === "") return false;
@@ -223,8 +226,9 @@ const safeSegment = (segment: string, rule: MatchedCommandRule | undefined, lost
 const safeSegments = ({ segments }: Segments, matched: ReadonlyArray<MatchedCommandRule | undefined>): boolean => {
   let lost = false;
   for (const [index, segment] of segments.entries()) {
-    if (!safeSegment(segment, matched[index], lost)) return false;
-    if (directoryChanges.has(lexWords(segment, true)?.[0] ?? "")) lost = true;
+    const words = lexWords(segment, true);
+    if (!safeSegment(words, matched[index], lost)) return false;
+    if (directoryChanges.has(words?.[0] ?? "")) lost = true;
   }
   return true;
 };

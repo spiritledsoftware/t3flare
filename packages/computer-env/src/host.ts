@@ -27,6 +27,10 @@ import {
 /** Where open binary readers keep their hard links. */
 export const READERS_DIR = "/.computer/readers";
 
+/** `body`'s bytes, whether it is an already-read file or a stream. */
+const bytesOf = async (body: ConstructorParameters<typeof Response>[0]): Promise<Uint8Array> =>
+  new Uint8Array(await new Response(body).arrayBuffer());
+
 /** A reader link older than this belongs to a reader whose client went away without closing it. */
 const STALE_READER_MS = 60 * 60 * 1000;
 
@@ -272,7 +276,7 @@ export class WorkspaceEnvHost {
       container === undefined
         ? undefined
         : new ContainerFiles(container, {
-            read: async (path) => new Uint8Array(await new Response(await fs.readFile(path)).arrayBuffer()),
+            read: async (path) => bytesOf(await fs.readFile(path)),
             write: async (path, bytes) => {
               await ensureDirectory(fs, dirname(path));
               await fs.writeFile(path, bytes);
@@ -468,8 +472,7 @@ export class WorkspaceEnvHost {
 
     const stat = (path: string, follow: boolean): Promise<Stat> => (follow ? fs.stat(path) : fs.lstat(path));
 
-    const readAll = async (path: string): Promise<Uint8Array> =>
-      new Uint8Array(await new Response(await fs.readFile(path)).arrayBuffer());
+    const readAll = async (path: string): Promise<Uint8Array> => bytesOf(await fs.readFile(path));
 
     const readerPath = (handle: string): string => {
       if (dirname(handle) !== READERS_DIR) {
@@ -625,7 +628,7 @@ export class WorkspaceEnvHost {
 
           const stream = await fs.readFile(handle, { byteOffset: offset, byteLength: length });
 
-          return new Uint8Array(await new Response(stream).arrayBuffer());
+          return bytesOf(stream);
         }),
       scanLines: (handle, startLine, endLine) =>
         attempt(handle, async () => {

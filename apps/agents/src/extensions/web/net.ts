@@ -201,7 +201,10 @@ const checkUrl = async (transport: WebTransport, url: URL, hop: number, signal?:
   if (isLiteralAddress(url.hostname)) return;
   const addresses = await resolveHost(transport, url.hostname.replace(/\.+$/, ""), signal);
   const unsafe = addresses.find((address) => blockedAddressReason(address) !== undefined);
-  if (unsafe !== undefined) throw blocked(`host resolves to a ${blockedAddressReason(unsafe) ?? "non-public address"}`);
+  if (unsafe !== undefined) {
+    const reason = blockedAddressReason(unsafe);
+    throw blocked(`host resolves to a ${reason ?? "non-public address"}`);
+  }
 };
 
 /**

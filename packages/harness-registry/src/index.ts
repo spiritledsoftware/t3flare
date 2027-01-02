@@ -917,7 +917,7 @@ export const resolveHarness = (
           : (choice?.enabled ?? entry.default === "on");
     extensions[entry.id] = { enabled, settings };
   }
-  const settingsEntry = mcpServersOf(stored)[SETTINGS_SERVER];
+  const settingsEntry = settingsEntryOf(stored);
   const codemodeExt = extensions.codemode ?? {
     enabled: false,
     settings: { inlineBudget: 2_000, interruptBudget: DEFAULT_CODEMODE_INTERRUPT_BUDGET },
@@ -932,14 +932,10 @@ export const resolveHarness = (
       interruptBudget: codemodeExt.settings.interruptBudget as number,
     },
     toolSearch: { enabled: toolSearchExt.enabled },
-    ...(settingsEntry === undefined
-      ? {}
-      : {
-          settingsServer: {
-            exposure: settingsEntry.exposure,
-            toolExposure: settingsEntry.toolExposure ?? {},
-          },
-        }),
+    settingsServer: {
+      exposure: settingsEntry.exposure,
+      toolExposure: settingsEntry.toolExposure ?? {},
+    },
     ...tools,
   };
 };

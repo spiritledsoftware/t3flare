@@ -58,9 +58,9 @@ export const classOf = (
 /** pi's limit on a tool name. */
 export const MAX_TOOL_NAME = 64;
 
-/** `mcp__<server>__<tool>`, with every character outside `[A-Za-z0-9_-]` of the tool's name as `_`. */
+/** `mcp__<server>__<tool>`, with every character outside `[A-Za-z0-9_]` of the tool's name as `_`. */
 export const mcpToolName = (server: string, tool: string): string =>
-  `mcp__${server}__${tool.replace(/[^A-Za-z0-9_-]/g, "_").replace(/-/g, "_")}`;
+  `mcp__${server}__${tool.replace(/[^A-Za-z0-9_]/g, "_")}`;
 
 /**
  * The tool names of a server's tools by upstream name, and the tools refused: names that collide once sanitised

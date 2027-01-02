@@ -14,6 +14,7 @@ import {
 import { CLIS } from "@t3flare/sandbox-image/clis";
 import { GLOBAL_MISE_SCRIPT } from "@t3flare/sandbox-image/globalMise";
 import { IMAGE_NODE } from "@t3flare/sandbox-image/leakscan";
+import { shellWord } from "./checkpointScripts.ts";
 
 /** The Builder's work directory on its Container: on `/run`, which is tmpfs (not captured by a snapshot). */
 export const BUILDER_DIR = "/run/t3flare-builder";
@@ -82,7 +83,7 @@ export const CLI_NPM_TARGETS: CliNpmTargets = {
   },
 };
 
-const sq = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+const sq = shellWord;
 
 const versionMatchRegex = (cli: BuilderCliOverride["cli"], version: string): string => {
   const escaped = version.replaceAll(".", "\\.");

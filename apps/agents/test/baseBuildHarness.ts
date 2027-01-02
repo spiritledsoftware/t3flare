@@ -95,7 +95,7 @@ export const makeBuilderHarness = (initialSettings: {
     reports,
     setSettings: (next: typeof settings) => void (settings = next),
     setOutcome: (opts: { exitCode?: number | null; stage?: string; logTail?: string; proofPasses?: boolean }) => {
-      if ("exitCode" in opts && opts.exitCode !== undefined) runExitCode = opts.exitCode;
+      if (opts.exitCode !== undefined) runExitCode = opts.exitCode;
       if (opts.stage !== undefined) runStage = opts.stage;
       if (opts.logTail !== undefined) logTail = opts.logTail;
       if (opts.proofPasses !== undefined) proofPasses = opts.proofPasses;

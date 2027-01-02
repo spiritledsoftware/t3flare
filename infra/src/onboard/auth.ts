@@ -130,18 +130,7 @@ const readStoredCloudflareConfig = async (profileName: string): Promise<Provider
     }),
   ).catch(() => undefined);
 
-const saveOAuthProfileConfig = async (
-  profileName: string,
-  config: {
-    readonly method: "oauth";
-    readonly scopes: Array<string>;
-    readonly accountId: string;
-    readonly clientId: string | undefined;
-    readonly access: string;
-    readonly refresh: string;
-    readonly expires: number;
-  },
-): Promise<void> =>
+const saveProviderConfig = (profileName: string, config: ProviderConfig): Promise<void> =>
   runWithProfileStore(
     Effect.gen(function* () {
       const profiles = yield* ProfileStore;
@@ -154,6 +143,19 @@ const saveOAuthProfileConfig = async (
       yield* clearStoreCredentials(credentials, profileName).pipe(Effect.ignore);
     }),
   );
+
+const saveOAuthProfileConfig = (
+  profileName: string,
+  config: {
+    readonly method: "oauth";
+    readonly scopes: Array<string>;
+    readonly accountId: string;
+    readonly clientId: string | undefined;
+    readonly access: string;
+    readonly refresh: string;
+    readonly expires: number;
+  },
+): Promise<void> => saveProviderConfig(profileName, config);
 
 /**
  * Resolves valid Cloudflare credentials from env (`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`)
@@ -463,23 +465,12 @@ const storeApiTokenInAlchemyProfile = async (options: {
   readonly token: string;
   readonly accountId: string;
 }): Promise<void> =>
-  runWithProfileStore(
-    Effect.gen(function* () {
-      const profiles = yield* ProfileStore;
-      const credentials = yield* CredentialsStore;
-      const existing = yield* profiles.getProfile(options.profile);
-      if (existing === undefined) {
-        yield* profiles.createProfile(options.profile);
-      }
-      yield* profiles.setProviderConfig(options.profile, CLOUDFLARE_AUTH_PROVIDER_NAME, {
-        method: "stored",
-        credentialType: "apiToken",
-        apiToken: options.token,
-        accountId: options.accountId,
-      });
-      yield* clearStoreCredentials(credentials, options.profile).pipe(Effect.ignore);
-    }),
-  );
+  saveProviderConfig(options.profile, {
+    method: "stored",
+    credentialType: "apiToken",
+    apiToken: options.token,
+    accountId: options.accountId,
+  });
 
 export interface RunAuthOptions {
   readonly profile?: string | undefined;
@@ -503,7 +494,7 @@ export const runAuth = async (io: OnboardIO, options: RunAuthOptions = {}): Prom
   let resolved: ResolvedCloudflareAccess | undefined;
   let reusedExisting = false;
 
-  if (options.tokenFile || useStoredToken) {
+  if (useStoredToken) {
     const token = options.tokenFile
       ? await readTrimmedSecretFile(options.tokenFile, "Cloudflare API token")
       : (envToken ?? "");
