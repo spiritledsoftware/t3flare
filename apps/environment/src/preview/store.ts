@@ -44,7 +44,7 @@ export interface PreviewStore {
   clearProfile(profileId: string): void;
 }
 
-let ready = new WeakSet<SqlStorage>();
+const ready = new WeakSet<SqlStorage>();
 
 const ensure = (sql: SqlStorage) => {
   if (ready.has(sql)) return;

@@ -41,7 +41,7 @@ export interface LimitStore {
   subscribe(listener: () => void): () => void;
 }
 
-let ready = new WeakSet<SqlStorage>();
+const ready = new WeakSet<SqlStorage>();
 
 const ensure = (sql: SqlStorage) => {
   if (ready.has(sql)) return;

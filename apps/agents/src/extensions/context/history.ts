@@ -62,7 +62,6 @@ export const parseRef = (ref: string): ParsedRef | undefined => {
     : { type: "entry", conversationId, entryId: entryIdOf(match[3]!) };
 };
 
-/** A Context Window: the entries from one head marker (a Handoff or a compaction) to the next. */
 const clip = (text: string, limit: number): string => {
   const line = text.replace(/\s+/g, " ").trim();
 

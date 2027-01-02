@@ -110,7 +110,7 @@ type Row = {
   cost_usd: number;
 } & Record<string, number>;
 
-let ready = new WeakSet<SqlStorage>();
+const ready = new WeakSet<SqlStorage>();
 
 const ensure = (sql: SqlStorage) => {
   if (ready.has(sql)) return;
