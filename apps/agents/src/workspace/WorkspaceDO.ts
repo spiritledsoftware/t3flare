@@ -459,19 +459,23 @@ const TRACKED_FS_SPANS = new Set([
   "workspace.fs.symlink",
 ]);
 
+/** Chunk size for `encodeBase64Utf8`: guards `String.fromCharCode`'s argument stack against large scan payloads. */
+const BASE64_CHUNK_BYTES = 0x8000;
+
 /** Encodes UTF-8 text to base64 in chunks so large payloads never overflow `String.fromCharCode`'s call stack. */
 export const encodeBase64Utf8 = (text: string): string => {
   const bytes = new TextEncoder().encode(text);
   let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_BYTES) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + BASE64_CHUNK_BYTES));
   }
   return btoa(binary);
 };
 
 /**
- * Single periodic expiry loop shared by terminals and CLI processes: always expires every active channel, stays armed
- * until every channel is empty after a tick settles, and never skips a channel opened after the timer started.
+ * Single periodic expiry loop shared by Terminals and CLI processes: always expires both active sets, stays armed
+ * until both Terminals and CLI processes are empty after a tick settles, and never skips one opened after the timer
+ * started.
  */
 export class ExpireTimer {
   readonly #intervalMs: number;
@@ -2292,7 +2296,13 @@ export class WorkspaceDO extends ContainerHost {
         }
       });
       if (input.runId !== undefined) this.#runCancels.started(input.runId, handle);
-      const ran = await handle.result();
+      let ran: Awaited<ReturnType<typeof handle.result>>;
+      try {
+        ran = await handle.result();
+      } catch (error) {
+        if (guard !== undefined) await this.#readScanResult(guard).catch(() => undefined);
+        throw error;
+      }
       // SPI-1430: a command computer ended at its deadline names the limit behind it.
       const result = limitNoted({ ...ran, ms: ranMs() }, timed.timeoutMs, timed.limit);
       // The sync guard's scan ran after the command whatever its answer: its result is read first, so a leak it found is
@@ -3908,7 +3918,7 @@ export class WorkspaceDO extends ContainerHost {
     const held = idleStopHeld(this.#holdSources(), this.#terminalHold());
     if (!this.#stopping && this.#running === 0 && !held && this.now() - lastUse >= this.#idleMs()) {
       const usage = await this.#usage();
-      if (this.#isDestroyed()) return;
+      if (this.#isDestroyed() || this.#stopping) return;
       if (!this.containerRunning()) {
         if ((await this.ctx.storage.get<boolean>(LEASED_KEY)) === true) await this.#release();
         return;
@@ -3916,7 +3926,7 @@ export class WorkspaceDO extends ContainerHost {
       // Re-verify idle invariants after `#usage()` (which can yield up to 10 s) before ending terminals or stopping.
       const currentLastUse = this.#lastUse ?? lastUse;
       const stillHeld = idleStopHeld(this.#holdSources(), this.#terminalHold());
-      if (!this.#stopping && this.#running === 0 && !stillHeld && this.now() - currentLastUse >= this.#idleMs()) {
+      if (this.#running === 0 && !stillHeld && this.now() - currentLastUse >= this.#idleMs()) {
         const applied = this.#endTerminalsPastHolds();
         console.log(
           JSON.stringify({

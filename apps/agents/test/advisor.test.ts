@@ -13,7 +13,7 @@ const baseSettings: AdvisorSettings = {
   reviewEvery: "turn",
   thinkingLevel: "off",
   correctiveTurns: 1,
-  reviewTimeoutMs: 40,
+  reviewTimeoutMs: 120,
   maxToolRounds: 0,
   maxFindings: 4,
   maxNits: 3,
@@ -29,6 +29,14 @@ describe("AdvisorObserver.answered timeout serialization", () => {
     let totalSubmits = 0;
     let abortCalls = 0;
     let releaseWait: (() => void) | undefined;
+    let resolveEntriesEntered!: () => void;
+    const entriesEntered = new Promise<void>((resolve) => {
+      resolveEntriesEntered = resolve;
+    });
+    let releaseEntries!: () => void;
+    const entriesGate = new Promise<void>((resolve) => {
+      releaseEntries = resolve;
+    });
     let resolveSubmissionStarted!: () => void;
     const submissionStarted = new Promise<void>((resolve) => {
       resolveSubmissionStarted = resolve;
@@ -69,8 +77,9 @@ describe("AdvisorObserver.answered timeout serialization", () => {
         cwd: "/workspace/repo",
       }),
       entries: async () => {
-        // Delay before `submission.wait` so the internal timeout starts after `answered()`'s own timeout window.
-        await new Promise((resolve) => setTimeout(resolve, 25));
+        // Gate `entries()` deterministically so `answered()` starts its timeout before `submission.wait()` begins.
+        resolveEntriesEntered();
+        await entriesGate;
         return {
           items: [
             {
@@ -95,10 +104,12 @@ describe("AdvisorObserver.answered timeout serialization", () => {
       entry: async () => ({ model: [{ toolName: "bash", isError: false }] }),
     } as unknown as HookApi;
 
-    // Turn 1 starts an in-flight Review (`mode: "running"`).
+    // Turn 1 starts an in-flight Review (`mode: "running"`); wait until it enters `entries()` before calling `answered()`.
     await observer.turnDone([1 as unknown as EntryId], api, BACKGROUND_CONTEXT);
-    // Start `answered()` immediately while Review #1 is still reading entries, then wait for submission to open.
+    await entriesEntered;
     const answeredPromise = observer.answered(1 as unknown as ConversationId);
+    // Deterministically advance Review #1 into `submission.wait()` while `answered()` is already awaiting it.
+    releaseEntries();
     await submissionStarted;
     const continuation = await answeredPromise;
 
