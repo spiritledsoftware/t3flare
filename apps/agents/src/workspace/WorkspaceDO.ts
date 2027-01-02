@@ -459,6 +459,66 @@ const TRACKED_FS_SPANS = new Set([
   "workspace.fs.symlink",
 ]);
 
+/** Encodes UTF-8 text to base64 in chunks so large payloads never overflow `String.fromCharCode`'s call stack. */
+export const encodeBase64Utf8 = (text: string): string => {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+};
+
+/**
+ * Single periodic expiry loop shared by terminals and CLI processes: always expires every active channel, stays armed
+ * until every channel is empty after a tick settles, and never skips a channel opened after the timer started.
+ */
+export class ExpireTimer {
+  readonly #intervalMs: number;
+  readonly #active: () => boolean;
+  readonly #tick: () => Promise<void>;
+  #timer: ReturnType<typeof setInterval> | undefined;
+  #inFlight = false;
+
+  constructor(options: {
+    readonly intervalMs: number;
+    readonly active: () => boolean;
+    readonly tick: () => Promise<void>;
+  }) {
+    this.#intervalMs = options.intervalMs;
+    this.#active = options.active;
+    this.#tick = options.tick;
+  }
+
+  get armed(): boolean {
+    return this.#timer !== undefined;
+  }
+
+  ensure(): void {
+    if (!this.#active() || this.#timer !== undefined) return;
+    this.#timer = setInterval(() => {
+      void this.#run();
+    }, this.#intervalMs);
+  }
+
+  clear(): void {
+    if (this.#timer === undefined) return;
+    clearInterval(this.#timer);
+    this.#timer = undefined;
+  }
+
+  async #run(): Promise<void> {
+    if (this.#inFlight) return;
+    this.#inFlight = true;
+    try {
+      await this.#tick();
+    } finally {
+      this.#inFlight = false;
+    }
+    if (!this.#active()) this.clear();
+  }
+}
+
 const ContainerHost = withWorkspaceContainer(class extends DurableObject<WorkspaceEnv> {});
 
 export class WorkspaceDO extends ContainerHost {
@@ -482,6 +542,8 @@ export class WorkspaceDO extends ContainerHost {
   #hostReady: Promise<void> | undefined;
   /** Commands running now: the Container is not stopped under them. */
   #running = 0;
+  /** True while `stopContainer()` is shutting the Container down, so concurrent reclaim/alarm ticks do not double-stop. */
+  #stopping = false;
   /** VFS compaction & tombstone pruning coordinator (`vfsCompact.ts`). */
   readonly #compactor: VfsCompactor;
   /** Revision-keyed caches for `repoFileSizes` and `withinGuard`, avoiding repeated full VFS tree walks. */
@@ -507,7 +569,7 @@ export class WorkspaceDO extends ContainerHost {
   readonly #agentHost: TerminalHost;
   readonly #agentTerminals: AgentTerminals;
   readonly #terminalSync: TerminalSync;
-  #expireTimer: ReturnType<typeof setInterval> | undefined;
+  readonly #expireTimer: ExpireTimer;
   /** The CLI processes (step 4a). */
   readonly #processes: ProcessHost;
   /** SPI-1172: each CLI process's last model relay failure this turn, by process key (`modelRelayOutcome`). */
@@ -1025,6 +1087,16 @@ export class WorkspaceDO extends ContainerHost {
         }
       },
     });
+    this.#expireTimer = new ExpireTimer({
+      intervalMs: TERMINAL_EXPIRE_EVERY_MS,
+      active: () => this.#terminals.size > 0 || this.#processes.size > 0,
+      tick: async () => {
+        await Promise.all([
+          this.#terminals.size > 0 ? this.#terminals.expire().catch(() => undefined) : undefined,
+          this.#processes.size > 0 ? this.#processes.expire().catch(() => undefined) : undefined,
+        ]);
+      },
+    });
   }
 
   /**
@@ -1092,11 +1164,12 @@ export class WorkspaceDO extends ContainerHost {
     if (answer.hits.length > 0) await this.#onLeak(answer.hits);
   }
 
-  /** The scanner as a script suffix, its answer left in a file on the Container's disk (`#readScanResult`). */
-  async #scanSuffix(): Promise<string | undefined> {
+  /** The scanner as a script suffix, its answer left in a unique file on the Container's disk (`#readScanResult`). */
+  #scanSuffix(): { readonly script: string; readonly started: number; readonly resultPath: string } | undefined {
     const patterns = this.#patterns();
     if (patterns.length === 0 && CLI_AUTH_BLOCKED_FILENAMES.length === 0) return undefined;
     const started = Date.now();
+    const resultPath = `/var/lib/t3flare/last-scan-${crypto.randomUUID()}.json`;
     const argv = leakScanArgv({
       patterns,
       roots: ["/workspace"],
@@ -1105,26 +1178,44 @@ export class WorkspaceDO extends ContainerHost {
       skip: SCAN_SKIP,
       blockedFilenames: CLI_AUTH_BLOCKED_FILENAMES,
     });
-    this.#lastScan = started;
-    const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
-    return `mkdir -p /var/lib/t3flare && ${argv[0]} -e "$(printf %s '${b64(argv[2]!)}' | base64 -d)" "$(printf %s '${b64(argv[3]!)}' | base64 -d)" > /var/lib/t3flare/last-scan.json 2>/dev/null`;
+    return {
+      started,
+      resultPath,
+      script: `mkdir -p /var/lib/t3flare && ${argv[0]} -e "$(printf %s '${encodeBase64Utf8(argv[2]!)}' | base64 -d)" "$(printf %s '${encodeBase64Utf8(argv[3]!)}' | base64 -d)" > ${resultPath} 2>/dev/null`,
+    };
   }
 
-  async #readScanResult(): Promise<void> {
-    const container = this.ctx.container;
-    if (container === undefined || !container.running) return;
-    const process = await container
-      .exec(["cat", "/var/lib/t3flare/last-scan.json"], { stdout: "pipe", stderr: "ignore" })
-      .catch(() => undefined);
-    if (process === undefined) return;
-    const output = await process.output();
+  async #readScanResult(
+    scan: { readonly started: number; readonly resultPath: string },
+    readOutput?: (path: string) => Promise<ArrayBuffer | Uint8Array | undefined>,
+  ): Promise<void> {
+    let raw: ArrayBuffer | Uint8Array | undefined;
+    if (readOutput !== undefined) {
+      raw = await readOutput(scan.resultPath).catch(() => undefined);
+    } else {
+      const container = this.ctx.container;
+      if (container === undefined || !container.running) return;
+      const process = await container
+        .exec(["sh", "-c", 'cat "$1" 2>/dev/null; rm -f "$1"', "_", scan.resultPath], {
+          stdout: "pipe",
+          stderr: "ignore",
+        })
+        .catch(() => undefined);
+      if (process === undefined) return;
+      raw = (await process.output()).stdout;
+    }
+    if (raw === undefined) return;
     try {
-      // SAFETY: `last-scan.json` is the `leakscan` command's answer, which writes a `LeakScanAnswer`; one without a
+      // SAFETY: `resultPath` is the `leakscan` command's answer, which writes a `LeakScanAnswer`; one without a
       // `hits` array is the same "no answer" as unparsable output.
-      const answer = JSON.parse(new TextDecoder().decode(output.stdout)) as Partial<LeakScanAnswer> | null;
-      if (Array.isArray(answer?.hits) && answer.hits.length > 0) await this.#onLeak(answer.hits);
+      const answer = JSON.parse(new TextDecoder().decode(raw)) as Partial<LeakScanAnswer> | null;
+      if (!Array.isArray(answer?.hits)) return;
+      this.#lastScan = Math.max(this.#lastScan, scan.started);
+      if (answer.errors !== undefined)
+        console.warn(JSON.stringify({ t3flare: "leakscan-read-errors", errors: answer.errors }));
+      if (answer.hits.length > 0) await this.#onLeak(answer.hits);
     } catch {
-      // No answer: the command's scan did not run.
+      // No answer: the command's scan did not run; leave `#lastScan` unadvanced.
     }
   }
 
@@ -2071,10 +2162,16 @@ export class WorkspaceDO extends ContainerHost {
   #leaseUntil: number | undefined;
   /** Local clock timestamp when `#leaseUntil` was acquired or renewed, cleared on stop/release/eviction. */
   #leaseRenewedAt: number | undefined;
-  /** Test seam for container use/alarm scheduling; a field, not a method, so it is not part of the RPC surface. */
+  /** Test seam for container use/alarm scheduling and scan guard; a field, not a method, so it is not part of the RPC surface. */
   protected readonly containerActivity = {
     noteUse: () => this.#noteUse(),
     scheduleAlarm: (knownLastUse?: number) => this.#scheduleAlarm(knownLastUse),
+    scanSuffix: () => this.#scanSuffix(),
+    readScanResult: (
+      scan: { readonly started: number; readonly resultPath: string },
+      readOutput?: (path: string) => Promise<ArrayBuffer | Uint8Array | undefined>,
+    ) => this.#readScanResult(scan, readOutput),
+    lastScan: () => this.#lastScan,
   };
 
   /** The idle time the running Container started with (ADR-0032). */
@@ -2151,10 +2248,12 @@ export class WorkspaceDO extends ContainerHost {
       // command runs in a subshell, then the scanner, before computer reads the files.
       const guard =
         backend === CONTAINER_BACKEND && input.passive !== true && this.#processes.size > 0
-          ? await this.#scanSuffix()
+          ? this.#scanSuffix()
           : undefined;
       const body =
-        guard === undefined ? input.script : `(\n${input.script}\n)\n__t3flare_rc=$?\n${guard}\nexit $__t3flare_rc`;
+        guard === undefined
+          ? input.script
+          : `(\n${input.script}\n)\n__t3flare_rc=$?\n${guard.script}\nexit $__t3flare_rc`;
       // SPI-1148: every Container command starts with the Environment skills' lock (ADR-0033).
       const script = backend === CONTAINER_BACKEND ? containerScript(await this.#containerPatterns(), body) : body;
       if (input.onlyIfRunning === true && !this.containerRunning())
@@ -2198,7 +2297,7 @@ export class WorkspaceDO extends ContainerHost {
       const result = limitNoted({ ...ran, ms: ranMs() }, timed.timeoutMs, timed.limit);
       // The sync guard's scan ran after the command whatever its answer: its result is read first, so a leak it found is
       // flagged whatever the answer does next.
-      if (guard !== undefined) await this.#readScanResult();
+      if (guard !== undefined) await this.#readScanResult(guard);
       return {
         exitCode: result.exitCode,
         status: result.status,
@@ -3198,6 +3297,7 @@ export class WorkspaceDO extends ContainerHost {
     this.#agentHost.containerStopped();
     this.#agentTerminals.containerStopped();
     this.#processes.containerStopped();
+    this.#expireTimer.clear();
     await this.#terminals.settled().catch(() => undefined);
     if (this.ctx.container?.running === true) await this.ctx.container.destroy().catch(() => undefined);
     await this.#budget()
@@ -3327,13 +3427,7 @@ export class WorkspaceDO extends ContainerHost {
   #terminalsChanged(): void {
     if (this.#terminals.size > 0) {
       this.#terminalSync.startPushing();
-      this.#expireTimer ??= setInterval(() => {
-        void this.#terminals.expire().catch(() => undefined);
-        if (this.#terminals.size === 0 && this.#expireTimer !== undefined) {
-          clearInterval(this.#expireTimer);
-          this.#expireTimer = undefined;
-        }
-      }, TERMINAL_EXPIRE_EVERY_MS);
+      this.#expireTimer.ensure();
     }
   }
 
@@ -3403,14 +3497,7 @@ export class WorkspaceDO extends ContainerHost {
   #processesChanged(): void {
     if (this.#processes.size > 0) {
       this.#terminalSync.startPushing();
-      this.#expireTimer ??= setInterval(() => {
-        void this.#terminals.expire().catch(() => undefined);
-        void this.#processes.expire().catch(() => undefined);
-        if (this.#terminals.size === 0 && this.#processes.size === 0 && this.#expireTimer !== undefined) {
-          clearInterval(this.#expireTimer);
-          this.#expireTimer = undefined;
-        }
-      }, TERMINAL_EXPIRE_EVERY_MS);
+      this.#expireTimer.ensure();
     }
   }
 
@@ -3484,12 +3571,15 @@ export class WorkspaceDO extends ContainerHost {
     // A Builder holding a lease (`builderInBudget`) gives it back when its build ends, never to a reclaim.
     if (this.#isBuilder()) return "the Builder";
     if (this.#isAuthRunner()) return "the Auth runner";
-    if (!this.containerRunning()) return "not running";
+    if (!this.containerRunning() || this.#stopping) return "not running";
     if (reclaimBusy(this.#holdSources(), this.#terminalHold())) return "in use";
     const lastUse = (await this.#readLastUse()) ?? 0;
+    // Re-check synchronous state in case `#readLastUse()` yielded to storage.
+    if (!this.containerRunning() || this.#stopping) return "not running";
+    if (reclaimBusy(this.#holdSources(), this.#terminalHold())) return "in use";
     // SPI-1364: some protection is needed, else two Workspaces under a full budget stop each other between commands.
     const protectionSeconds = RECLAIM_PROTECTION_SECONDS;
-    if (this.#processes.size === 0 && this.now() - lastUse < protectionSeconds * 1000)
+    if (this.#processes.size === 0 && this.now() - (this.#lastUse ?? lastUse) < protectionSeconds * 1000)
       return `used in the last ${protectionSeconds} s`;
     return undefined;
   }
@@ -3512,6 +3602,10 @@ export class WorkspaceDO extends ContainerHost {
   async releaseIfIdle(): Promise<{ readonly released: boolean; readonly reason: string }> {
     const why = await this.#notReclaimable();
     if (why !== undefined) return { released: false, reason: why };
+    const usage = await this.#usage();
+    // Re-verify invariants after `#usage()` (which can yield up to 10 s) before ending terminals or stopping.
+    const whyAfter = await this.#notReclaimable();
+    if (whyAfter !== undefined) return { released: false, reason: whyAfter };
     const reclaimable = this.#processes.reclaimable();
     const applied = this.#endTerminalsPastHolds();
     console.log(
@@ -3520,7 +3614,7 @@ export class WorkspaceDO extends ContainerHost {
         workspace: this.#workspaceId() ?? null,
         processes: reclaimable.length,
         ...applied,
-        ...(await this.#usage()),
+        ...usage,
       }),
     );
     await this.stopContainer();
@@ -3704,43 +3798,49 @@ export class WorkspaceDO extends ContainerHost {
 
   /** Stops the Container now and releases its lease. */
   async stopContainer(): Promise<void> {
-    this.#preparedStart = undefined;
-    if (this.ctx.container?.running === true) {
-      // CLI processes end first (they flush their session files), then the writes not yet pulled come into the DO.
-      const stopped = await this.#processes.stopAll().catch(() => 0);
-      const pulled = await this.#terminalSync.pullNow().catch(() => -1);
-      if (pulled === -1)
-        console.warn(
-          JSON.stringify({
-            t3flare: "container-stop-pull-failed",
-            workspace: this.#workspaceId() ?? null,
-            stopped,
-          }),
-        );
-      if (stopped > 0)
-        console.log(
-          JSON.stringify({
-            t3flare: "container-stop-cli",
-            workspace: this.#workspaceId() ?? null,
-            processes: stopped,
-            pulled,
-          }),
-        );
-      await this.ctx.container.destroy();
+    this.#stopping = true;
+    try {
+      this.#preparedStart = undefined;
+      if (this.ctx.container?.running === true) {
+        // CLI processes end first (they flush their session files), then the writes not yet pulled come into the DO.
+        const stopped = await this.#processes.stopAll().catch(() => 0);
+        const pulled = await this.#terminalSync.pullNow().catch(() => -1);
+        if (pulled === -1)
+          console.warn(
+            JSON.stringify({
+              t3flare: "container-stop-pull-failed",
+              workspace: this.#workspaceId() ?? null,
+              stopped,
+            }),
+          );
+        if (stopped > 0)
+          console.log(
+            JSON.stringify({
+              t3flare: "container-stop-cli",
+              workspace: this.#workspaceId() ?? null,
+              processes: stopped,
+              pulled,
+            }),
+          );
+        await this.ctx.container.destroy();
+      }
+      this.#terminals.containerStopped();
+      this.#agentHost.containerStopped();
+      this.#agentTerminals.containerStopped();
+      this.#processes.containerStopped();
+      this.#ownerPreviewInput.containerStopped();
+      this.#expireTimer.clear();
+      this.#sandbox = undefined;
+      this.#syncedRuntime = undefined;
+      this.#skillsLockedRuntime = undefined;
+      this.#workspaceTouchedOnContainer = false;
+      this.#leaseUntil = undefined;
+      this.#leaseRenewedAt = undefined;
+      await this.#release();
+      await this.#compactor.onContainerStopped();
+    } finally {
+      this.#stopping = false;
     }
-    this.#terminals.containerStopped();
-    this.#agentHost.containerStopped();
-    this.#agentTerminals.containerStopped();
-    this.#processes.containerStopped();
-    this.#ownerPreviewInput.containerStopped();
-    this.#sandbox = undefined;
-    this.#syncedRuntime = undefined;
-    this.#skillsLockedRuntime = undefined;
-    this.#workspaceTouchedOnContainer = false;
-    this.#leaseUntil = undefined;
-    this.#leaseRenewedAt = undefined;
-    await this.#release();
-    await this.#compactor.onContainerStopped();
   }
 
   async #release(): Promise<void> {
@@ -3764,7 +3864,9 @@ export class WorkspaceDO extends ContainerHost {
     readonly ranMs: number | null;
   }> {
     const startedAt = await this.ctx.storage.get<number>(STARTED_AT_KEY);
-    const read = await this.exec({ script: USAGE_SCRIPT, passive: true, timeoutMs: 10_000 }).catch(() => undefined);
+    const read = await this.exec({ script: USAGE_SCRIPT, passive: true, onlyIfRunning: true, timeoutMs: 10_000 }).catch(
+      () => undefined,
+    );
     const number = (pattern: RegExp) => {
       const match = read === undefined ? null : pattern.exec(read.stdout);
       return match === null ? null : Number(match[1]);
@@ -3804,18 +3906,29 @@ export class WorkspaceDO extends ContainerHost {
     const storedLastUse = await this.#readLastUse();
     const lastUse = storedLastUse ?? 0;
     const held = idleStopHeld(this.#holdSources(), this.#terminalHold());
-    if (this.#running === 0 && !held && this.now() - lastUse >= this.#idleMs()) {
-      const applied = this.#endTerminalsPastHolds();
-      console.log(
-        JSON.stringify({
-          t3flare: "container-idle-stop",
-          workspace: this.ctx.id.toString(),
-          ...applied,
-          ...(await this.#usage()),
-        }),
-      );
-      await this.stopContainer();
-      return;
+    if (!this.#stopping && this.#running === 0 && !held && this.now() - lastUse >= this.#idleMs()) {
+      const usage = await this.#usage();
+      if (this.#isDestroyed()) return;
+      if (!this.containerRunning()) {
+        if ((await this.ctx.storage.get<boolean>(LEASED_KEY)) === true) await this.#release();
+        return;
+      }
+      // Re-verify idle invariants after `#usage()` (which can yield up to 10 s) before ending terminals or stopping.
+      const currentLastUse = this.#lastUse ?? lastUse;
+      const stillHeld = idleStopHeld(this.#holdSources(), this.#terminalHold());
+      if (!this.#stopping && this.#running === 0 && !stillHeld && this.now() - currentLastUse >= this.#idleMs()) {
+        const applied = this.#endTerminalsPastHolds();
+        console.log(
+          JSON.stringify({
+            t3flare: "container-idle-stop",
+            workspace: this.ctx.id.toString(),
+            ...applied,
+            ...usage,
+          }),
+        );
+        await this.stopContainer();
+        return;
+      }
     }
     this.#compactor.maybeCompactOnline();
     // A step whose exec failed, or that never ran (only passive reads connected), runs here, not awaited, whoever
@@ -3834,7 +3947,7 @@ export class WorkspaceDO extends ContainerHost {
         console.warn(JSON.stringify({ t3flare: "container-lease-lost", reason: renewed.reason }));
       }
     }
-    await this.#scheduleAlarm(storedLastUse ?? now);
+    await this.#scheduleAlarm(this.#lastUse ?? storedLastUse ?? now);
   }
 
   /** computer's Workspace RPC (`getWorkspace()`, the Worker Shell's proxy): the caller disposes the stub. */

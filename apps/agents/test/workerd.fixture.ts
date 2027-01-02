@@ -30,7 +30,15 @@ import {
   type VfsCompactResult,
 } from "../src/workspace/vfsCompact.ts";
 
-import { WorkspaceDO, type ExecInput, type ExecResult, type WorkspaceEnv } from "../src/workspace/WorkspaceDO.ts";
+import { USAGE_SCRIPT } from "../src/workspace/usageScript.ts";
+import {
+  encodeBase64Utf8,
+  ExpireTimer,
+  WorkspaceDO,
+  type ExecInput,
+  type ExecResult,
+  type WorkspaceEnv,
+} from "../src/workspace/WorkspaceDO.ts";
 
 export { ContainerBudget, WorkspaceDO };
 
@@ -1413,6 +1421,10 @@ export class StorageSpyWorkspaceDO extends WorkspaceDO {
   // Keep fake clock far ahead of wall-clock time so workerd's real alarm timer never fires mid-test.
   #clock = 4_000_000_000_000;
   #running = false;
+  #usageHook: "off" | "idle" | "activity" = "off";
+  #interceptStop = false;
+  #stopCalls = 0;
+  #usageCalls = 0;
   protected override readonly now = () => this.#clock;
   readonly #rawPut: DurableObjectStorage["put"];
   readonly #rawGetAlarm: DurableObjectStorage["getAlarm"];
@@ -1529,6 +1541,123 @@ export class StorageSpyWorkspaceDO extends WorkspaceDO {
 
   override containerRunning(): boolean {
     return this.#running;
+  }
+
+  override async exec(input: ExecInput): Promise<ExecResult> {
+    if (this.#usageHook !== "off" && input.script === USAGE_SCRIPT) {
+      this.#usageCalls++;
+      // Yield across a macrotask like a real container cgroup read, optionally simulating concurrent activity.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (this.#usageHook === "activity") {
+        await this.containerActivity.noteUse();
+      }
+      return { exitCode: 0, status: "exited", stdout: "peak 1024\nusage_usec 500\n", stderr: "", ms: 10 };
+    }
+    return super.exec(input);
+  }
+
+  override async stopContainer(): Promise<void> {
+    if (this.#interceptStop) {
+      this.#stopCalls++;
+      this.#running = false;
+      return;
+    }
+    await super.stopContainer();
+  }
+
+  configureUsageHook(mode: "off" | "idle" | "activity", interceptStop = mode !== "off"): void {
+    this.#usageHook = mode;
+    this.#interceptStop = interceptStop;
+  }
+
+  resetStopCounts(): void {
+    this.#stopCalls = 0;
+    this.#usageCalls = 0;
+  }
+
+  stopCounts(): { readonly stopCalls: number; readonly usageCalls: number } {
+    return { stopCalls: this.#stopCalls, usageCalls: this.#usageCalls };
+  }
+
+  /** Exercises real `#scanSuffix` + `#readScanResult` and chunked base64 encoding inside workerd. */
+  async testScanSuffixLifecycle(): Promise<{
+    readonly afterSuffix: number;
+    readonly afterMissing: number;
+    readonly afterInvalidJson: number;
+    readonly afterSuccess: number;
+    readonly started: number;
+    readonly largeRoundTripOk: boolean;
+  }> {
+    const scan = this.containerActivity.scanSuffix();
+    if (scan === undefined) throw new Error("expected scan suffix");
+    const afterSuffix = this.containerActivity.lastScan();
+    await this.containerActivity.readScanResult(scan, async () => undefined);
+    const afterMissing = this.containerActivity.lastScan();
+    await this.containerActivity.readScanResult(scan, async () => new TextEncoder().encode("not-json"));
+    const afterInvalidJson = this.containerActivity.lastScan();
+    await this.containerActivity.readScanResult(scan, async () =>
+      new TextEncoder().encode(JSON.stringify({ hits: [], bytes: 0, files: 0 })),
+    );
+    const afterSuccess = this.containerActivity.lastScan();
+
+    // 300 KiB multi-byte UTF-8 payload would overflow `String.fromCharCode(...bytes)`.
+    const large = "αβγδε-0123456789\n".repeat(15_000);
+    const encoded = encodeBase64Utf8(large);
+    const decoded = new TextDecoder().decode(Uint8Array.from(atob(encoded), (ch) => ch.charCodeAt(0)));
+    return {
+      afterSuffix,
+      afterMissing,
+      afterInvalidJson,
+      afterSuccess,
+      started: scan.started,
+      largeRoundTripOk: decoded === large,
+    };
+  }
+
+  /** Exercises `ExpireTimer` when terminals open first, processes join later, and terminals close first. */
+  async testExpireTimerLifecycle(): Promise<{
+    readonly terminalTicks: number;
+    readonly processTicks: number;
+    readonly armedWhileProcessesRemain: boolean;
+    readonly armedAfterAllDrain: boolean;
+    readonly rearmedAfterNewWork: boolean;
+  }> {
+    let terminals = 1;
+    let processes = 0;
+    let terminalTicks = 0;
+    let processTicks = 0;
+    const timer = new ExpireTimer({
+      intervalMs: 10,
+      active: () => terminals > 0 || processes > 0,
+      tick: async () => {
+        if (terminals > 0) terminalTicks++;
+        if (processes > 0) processTicks++;
+      },
+    });
+    // Terminal opens first and arms the timer; CLI process joins afterwards.
+    timer.ensure();
+    processes = 1;
+    timer.ensure();
+    // Terminal closes while CLI process is still active.
+    terminals = 0;
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const armedWhileProcessesRemain = timer.armed;
+    // Process drains; next tick disarms the timer.
+    processes = 0;
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    const armedAfterAllDrain = timer.armed;
+    // New work re-arms the timer cleanly.
+    processes = 1;
+    timer.ensure();
+    const rearmedAfterNewWork = timer.armed;
+    timer.clear();
+    return {
+      terminalTicks,
+      processTicks,
+      armedWhileProcessesRemain,
+      armedAfterAllDrain,
+      rearmedAfterNewWork,
+    };
   }
 
   setClock(ms: number): void {
