@@ -2,8 +2,10 @@
 // operation keeps the chunks consistent.
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
+import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vitest";
 
+import { impl as fileSystemImpl } from "../src/platform/fileSystem.ts";
 import * as store from "../src/platform/stateStore.ts";
 
 declare global {
@@ -196,6 +198,61 @@ describe("State directory", () => {
       expect(store.get("/t3/to/stale")).toBeUndefined();
       expect(store.get("/t3/from")).toBeUndefined();
       expect(rowCount(state, "t3flare_file_chunks")).toBe(2);
+    });
+  });
+
+  it("writes at a position, overwriting bytes and zero-filling past the old end", async () => {
+    await inObject("write-at", (state) => {
+      store.mkdir("/t3/pos", { recursive: true });
+      const base = bytes(store.CHUNK_BYTES + 10, 1);
+      store.writeFile("/t3/pos/f.bin", base);
+      const patch = new Uint8Array([9, 8, 7]);
+      store.writeAt("/t3/pos/f.bin", store.CHUNK_BYTES - 2, patch);
+      const expected = base.slice();
+      expected.set(patch, store.CHUNK_BYTES - 2);
+      expect(same(store.readFile("/t3/pos/f.bin"), expected)).toBe(true);
+      const start = expected.byteLength + 4;
+      store.writeAt("/t3/pos/f.bin", start, new Uint8Array([5, 6]));
+      const extended = new Uint8Array(start + 2);
+      extended.set(expected);
+      extended.set([5, 6], start);
+      expect(same(store.readFile("/t3/pos/f.bin"), extended)).toBe(true);
+      store.writeAt("/t3/pos/new.bin", 0, new Uint8Array([1, 2, 3]));
+      expect(store.readFile("/t3/pos/new.bin")).toEqual(new Uint8Array([1, 2, 3]));
+      expect(rowCount(state, "t3flare_file_chunks")).toBe(2);
+    });
+  });
+
+  it("fileSystem.open honors seek position for write and writeAll and advances it", async () => {
+    await inObject("fs-open", async () => {
+      store.mkdir("/t3/open", { recursive: true });
+      const text = new TextEncoder();
+      store.writeFile("/t3/open/f.txt", text.encode("abcdef"));
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* fileSystemImpl.open!("/t3/open/f.txt", { flag: "r+" });
+            expect(yield* file.seek(2n, "start")).toBe(2n);
+            expect(yield* file.write(text.encode("XY"))).toBe(2);
+            expect(new TextDecoder().decode(store.readFile("/t3/open/f.txt"))).toBe("abXYef");
+            yield* file.writeAll(text.encode("ZZ"));
+            expect(new TextDecoder().decode(store.readFile("/t3/open/f.txt"))).toBe("abXYZZ");
+            yield* file.seek(0n, "start");
+            yield* file.writeAll(text.encode("QR"));
+            yield* file.writeAll(text.encode("ST"));
+            expect(new TextDecoder().decode(store.readFile("/t3/open/f.txt"))).toBe("QRSTZZ");
+          }),
+        ),
+      );
+    });
+  });
+
+  it("rejects renaming root or moving a directory into itself", async () => {
+    await inObject("rename-bounds", () => {
+      store.mkdir("/t3/dir/sub", { recursive: true });
+      expect(() => store.rename("/", "/t3/elsewhere")).toThrow(expect.objectContaining({ code: "EINVAL" }));
+      expect(() => store.rename("/t3/dir", "/t3/dir/sub/child")).toThrow(expect.objectContaining({ code: "EINVAL" }));
+      expect(store.get("/t3/dir/sub")?.kind).toBe("dir");
     });
   });
 

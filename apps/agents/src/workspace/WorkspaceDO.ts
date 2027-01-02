@@ -2245,6 +2245,7 @@ export class WorkspaceDO extends ContainerHost {
     if (backend === CONTAINER_BACKEND && input.passive !== true)
       await this.#restartForSubmodules().catch(() => undefined);
     this.#running++;
+    let commandStarted = false;
     try {
       await this.#ready();
       // The patterns this command's Container starts with, or started with (`containerOnly.ts`).
@@ -2262,6 +2263,7 @@ export class WorkspaceDO extends ContainerHost {
       const script = backend === CONTAINER_BACKEND ? containerScript(await this.#containerPatterns(), body) : body;
       if (input.onlyIfRunning === true && !this.containerRunning())
         return { exitCode: -1, status: "not-running", stdout: "", stderr: "", ms: Date.now() - started };
+      commandStarted = true;
       const timed: TimedBy =
         input.timeoutMs === undefined ? this.#commandLimit() : { timeoutMs: input.timeoutMs, limit: input.limit };
       const trackContainerConnect = backend === CONTAINER_BACKEND;
@@ -2317,7 +2319,7 @@ export class WorkspaceDO extends ContainerHost {
       };
     } finally {
       this.#running--;
-      if (backend === CONTAINER_BACKEND && input.passive !== true) {
+      if (commandStarted && backend === CONTAINER_BACKEND && input.passive !== true) {
         this.#lastCommandAt = this.now();
         const now = await this.#noteUse();
         await this.#scheduleAlarm(now);

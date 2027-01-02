@@ -70,6 +70,16 @@ describe("WorkspaceDO race and scan invariants (#446)", () => {
     expect((await alarmWs.stopCounts()).stopCalls).toBe(1);
   });
 
+  it("does not record command use, persist last-use, or set an alarm when onlyIfRunning answers not-running", async () => {
+    const ws = spy(`only-if-running-${crypto.randomUUID()}`);
+    await ws.setClock(BASE_CLOCK);
+    const outcome = await ws.testExecOnlyIfRunning();
+    expect(outcome).toMatchObject({ status: "not-running", exitCode: -1 });
+    expect(outcome.lastUse).toBe(outcome.seeded);
+    expect(outcome.lastUsePuts).toBe(0);
+    expect(outcome.setAlarm).toBe(0);
+  });
+
   it("keeps expiring CLI processes after a terminal opened first and closed, then disarms and re-arms cleanly", async () => {
     const ws = spy(`expire-timer-${crypto.randomUUID()}`);
     const result = await ws.testExpireTimerLifecycle();

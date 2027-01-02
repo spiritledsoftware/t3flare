@@ -127,6 +127,32 @@ describe("ProcessChannel wire protocol", () => {
     expect(await process.exit).toBe(129);
   });
 
+  it("delivers a blocked offer's chunk to a taker that arrives while the producer resumes", async () => {
+    const queue = new ByteQueue(4, "wait");
+    await queue.offer(encoder.encode("aaaa"));
+    let offered = false;
+    const pending = queue.offer(encoder.encode("bbbb")).then(() => {
+      offered = true;
+    });
+    const first = queue.take();
+    const second = queue.take();
+    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("deadlock")), 1000));
+    expect(await Promise.race([first, timeout])).toEqual(encoder.encode("aaaa"));
+    expect(await Promise.race([second, timeout])).toEqual(encoder.encode("bbbb"));
+    await Promise.race([pending, timeout]);
+    expect(offered).toBe(true);
+  });
+
+  it("forgets a process's thread entry so a reused key cannot see the old thread", async () => {
+    const ws = fakeWorkspace();
+    const processes = channel(ws);
+    const first = await processes.start({ ...start, key: "same-key", thread: "thread-old" });
+    expect(processes.ownerOf("same-key")).toEqual({ workspace: "demo", thread: "thread-old" });
+    first.finish(0);
+    await processes.start({ cli: start.cli, cwd: start.cwd, argv: start.argv, env: start.env, key: "same-key" });
+    expect(processes.ownerOf("same-key")).toEqual({ workspace: "demo", thread: undefined });
+  });
+
   it("holds the Workspace's push while stdout is full, and never lets stderr stall it", async () => {
     const queue = new ByteQueue(10, "wait");
     await queue.offer(encoder.encode("12345678"));

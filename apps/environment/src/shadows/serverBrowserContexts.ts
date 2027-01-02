@@ -197,11 +197,11 @@ const loadPlaywright = async (): Promise<Playwright> =>
   (await import("@cloudflare/playwright")) as unknown as Playwright;
 
 /** The bytes of `url` as `page` may read them (its cookies, its origin's rules), at most TRANSFER_MAX_BYTES. */
-const fetchFromPage = async (page: Page, url: string): Promise<Uint8Array> => {
+export const fetchFromPage = async (page: Page, url: string): Promise<Uint8Array> => {
   const answer = await page.evaluate(
     async ({ target, max }) => {
       const response = await fetch(target, { credentials: "include" });
-      if (!response.ok && response.type !== "basic") throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const buffer = new Uint8Array(await response.arrayBuffer());
       if (buffer.byteLength > max) throw new Error("too large");
       let binary = "";

@@ -53,28 +53,39 @@ export const platformContainer = (ctx: DurableObjectState): BuilderContainer => 
       else container().start({ ...base, containerSnapshot: { id: from.snapshot } });
     },
     exec: async (argv, { stdin, env, timeoutMs }) => {
-      const process = await container().exec([...argv], {
-        stdout: "pipe",
-        stderr: "pipe",
-        ...(stdin === undefined ? {} : { stdin: "pipe" as const }),
-        ...(env === undefined ? {} : { env: { ...env } }),
-      });
-      if (stdin !== undefined) {
-        const writer = process.stdin?.getWriter();
-        await writer?.write(utf8.encode(stdin));
-        await writer?.close();
-      }
       let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const [output, exitCode] = await Promise.race([
-          Promise.all([process.output(), process.exitCode.catch(() => null)]),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`the exec ran past ${timeoutMs} ms`)), timeoutMs);
-          }),
-        ]);
+      let timedOut = false;
+      let live: { kill(signal: number): unknown } | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`the exec ran past ${timeoutMs} ms`));
+        }, timeoutMs);
+      });
+      const run = async () => {
+        const child = await container().exec([...argv], {
+          stdout: "pipe",
+          stderr: "pipe",
+          ...(stdin === undefined ? {} : { stdin: "pipe" as const }),
+          ...(env === undefined ? {} : { env: { ...env } }),
+        });
+        live = child;
+        if (timedOut) {
+          child.kill(9);
+          throw new Error(`the exec ran past ${timeoutMs} ms`);
+        }
+        if (stdin !== undefined) {
+          const writer = child.stdin?.getWriter();
+          await writer?.write(utf8.encode(stdin));
+          await writer?.close();
+        }
+        const [output, exitCode] = await Promise.all([child.output(), child.exitCode.catch(() => null)]);
         return { exitCode, stdout: new TextDecoder().decode(output.stdout) };
+      };
+      try {
+        return await Promise.race([run(), timeout]);
       } catch (error) {
-        process.kill(9);
+        live?.kill(9);
         throw error;
       } finally {
         clearTimeout(timer);

@@ -122,6 +122,17 @@ describe("splitWith and materializeCtes", () => {
   it("declines CTEs with column lists", () => {
     expect(materializeCtes(seeded(), "WITH a(x) AS (SELECT 1) SELECT * FROM a")).toBeNull();
   });
+
+  it("substitutes CTE references only outside string literals and comments", () => {
+    const sql = seeded();
+    const query = `WITH chosen AS (SELECT id, kind, 'FROM chosen' AS literal FROM items WHERE id <= 3)
+      SELECT c.id, c.literal, 'JOIN chosen' AS other, (SELECT COUNT(*) FROM chosen) AS n, /* FROM chosen */ 'ok' AS note
+      FROM chosen c -- JOIN chosen
+      ORDER BY c.id`;
+    const fallback = materializeCtes(sql, query);
+    expect(fallback).not.toBeNull();
+    expect(Array.from(fallback!.raw())).toEqual(rows(sql, query));
+  });
 });
 
 describe("splitLongCharClassGlobs and rewriteLongAccentGlobs", () => {

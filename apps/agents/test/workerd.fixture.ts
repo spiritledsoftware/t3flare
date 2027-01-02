@@ -188,6 +188,11 @@ export class VfsProbe extends DurableObject {
     return "ok" in (await fileOps(this.#workspace).stat(path));
   }
 
+  async realPath(path: string): ReturnType<ReturnType<typeof fileOps>["realPath"]> {
+    await this.#workspace.ready();
+    return fileOps(this.#workspace).realPath(path);
+  }
+
   /** SPI-1360: `others` of t3's own reads kept, then a prime of `refs` into a read cache that keeps `kept` answers. Which
    * primed reads and how many of t3's survive.
    */
@@ -1686,6 +1691,25 @@ export class StorageSpyWorkspaceDO extends WorkspaceDO {
 
   counts(): WorkspaceStorageCounts {
     return { ...this.#counts };
+  }
+
+  async testExecOnlyIfRunning(): Promise<{
+    readonly status: string;
+    readonly exitCode: number;
+    readonly seeded: number;
+    readonly lastUse: number | undefined;
+    readonly lastUsePuts: number;
+    readonly setAlarm: number;
+  }> {
+    const seeded = this.#clock - 1_000;
+    await this.#rawPut("t3flare:container-last-use", seeded);
+    this.#running = false;
+    this.resetCounts();
+    const result = await this.exec({ script: "true", onlyIfRunning: true });
+    const lastUsePuts = this.#counts.lastUsePuts;
+    const setAlarm = this.#counts.setAlarm;
+    const lastUse = (await this.ctx.storage.get("t3flare:container-last-use")) as number | undefined;
+    return { status: result.status, exitCode: result.exitCode, seeded, lastUse, lastUsePuts, setAlarm };
   }
 
   async simulateUse(): Promise<number> {

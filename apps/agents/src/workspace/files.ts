@@ -28,6 +28,12 @@ const kindOf = (entry: { readonly isDirectory: boolean; readonly isSymbolicLink:
 
 const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
 
+/**
+ * The most symlink expansions `realPath` follows for one path. A generous guard against symlink loops (POSIX
+ * `SYMLOOP_MAX` is typically 40): a loop is refused with a clear error naming this limit and its value.
+ */
+const MAX_SYMLINK_HOPS = 40;
+
 /** A slice of a file one Workspace DO reads for another's copy: its bytes, and whether it is the last; or the error. */
 export type FileChunk = { readonly bytes: Uint8Array; readonly done: boolean } | { readonly error: string };
 
@@ -141,17 +147,35 @@ export const fileOps = (workspace: ComputerWorkspace) => {
       }),
     realPath: (path: string): Promise<FsAnswer<string>> =>
       run(async () => {
-        // Resolve symlinks one segment at a time, inside the Workspace.
+        // Resolve symlinks one segment at a time, inside the Workspace, following chains and normalizing `.`/`..`.
         let resolved = "";
-        const parts = path.split("/").filter(Boolean);
-        for (let i = 0; i < parts.length; i++) {
-          const candidate = `${resolved}/${parts[i]}`;
+        let hops = 0;
+        const pending = path.split("/").filter(Boolean);
+        while (pending.length > 0) {
+          const part = pending.shift()!;
+          if (part === ".") continue;
+          if (part === "..") {
+            resolved = resolved.slice(0, resolved.lastIndexOf("/"));
+            continue;
+          }
+          const candidate = `${resolved}/${part}`;
           const stat = await fs.lstat(candidate);
-          if (stat.isSymbolicLink) {
-            const target = await fs.readlink(candidate);
-            const absolute = target.startsWith("/") ? target : `${resolved}/${target}`;
-            resolved = absolute.replace(/\/+$/, "");
-          } else resolved = candidate;
+          if (!stat.isSymbolicLink) {
+            resolved = candidate;
+            continue;
+          }
+          hops++;
+          if (hops > MAX_SYMLINK_HOPS) {
+            const error = new Error(
+              `EINVAL: too many levels of symbolic links resolving '${path}' (MAX_SYMLINK_HOPS = ${MAX_SYMLINK_HOPS})`,
+            );
+            (error as { code?: string }).code = "EINVAL";
+            throw error;
+          }
+          const target = await fs.readlink(candidate);
+          const targetParts = target.split("/").filter(Boolean);
+          if (target.startsWith("/")) resolved = "";
+          pending.unshift(...targetParts);
         }
         return resolved === "" ? "/" : resolved;
       }),

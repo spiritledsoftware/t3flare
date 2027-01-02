@@ -350,17 +350,31 @@ export const materializeCtes = (target: SqlStorage, query: string): Rows | null 
     const params: Array<string> = [];
     let out = text;
     for (const cte of data) {
-      out = out.replace(
-        new RegExp(`\\b(FROM|JOIN)(\\s+)${cte.name}\\b(\\s*)([A-Za-z_]*)`, "gi"),
-        (_m, keyword: string, space: string, space2: string, next: string) => {
-          params.push(cte.json);
-          const columns = cte.columns.map((c, k) => `json_extract(value, '$[${k}]') AS "${c}"`).join(", ");
-          const aliased = next !== "" && !NOT_ALIAS.has(next.toUpperCase());
-          const explicit = next.toUpperCase() === "AS";
-          const alias = aliased || explicit ? "" : ` AS ${cte.name}`;
-          return `${keyword}${space}(SELECT ${columns} FROM json_each(?${params.length}))${alias}${space2}${next}`;
-        },
-      );
+      const escaped = cte.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const reference = new RegExp(`\\b(FROM|JOIN)(\\s+)${escaped}\\b(\\s*)([A-Za-z_]*)`, "iy");
+      let rewritten = "";
+      let copied = 0;
+      for (let i = 0; i < out.length; i++) {
+        const skip = skipQuotedOrComment(out, i);
+        if (skip !== -1) {
+          i = skip;
+          continue;
+        }
+        reference.lastIndex = i;
+        const match = reference.exec(out);
+        if (match === null) continue;
+        params.push(cte.json);
+        const columns = cte.columns.map((c, k) => `json_extract(value, '$[${k}]') AS "${c}"`).join(", ");
+        const next = match[4]!;
+        const aliased = next !== "" && !NOT_ALIAS.has(next.toUpperCase());
+        const explicit = next.toUpperCase() === "AS";
+        const alias = aliased || explicit ? "" : ` AS ${cte.name}`;
+        rewritten += out.slice(copied, i);
+        rewritten += `${match[1]}${match[2]}(SELECT ${columns} FROM json_each(?${params.length}))${alias}${match[3]}${next}`;
+        copied = i + match[0].length;
+        i = copied - 1;
+      }
+      if (copied > 0) out = rewritten + out.slice(copied);
     }
     return { sql: out, params };
   };

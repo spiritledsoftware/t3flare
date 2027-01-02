@@ -82,7 +82,19 @@ const open: FileSystem.FileSystem["open"] = (path, options) =>
       yield* attempt("open", path, () =>
         store.writeFile(path, new Uint8Array(0), { append: flag.startsWith("a"), exclusive: flag.includes("x") }),
       );
+    const append = flag.startsWith("a");
     let position = 0n;
+    const writeAt = (buffer: Uint8Array): number => {
+      if (append) {
+        const size = store.resolve(path)?.size ?? 0;
+        store.writeFile(path, buffer, { append: true });
+        position = BigInt(size + buffer.byteLength);
+        return buffer.byteLength;
+      }
+      store.writeAt(path, Number(position), buffer);
+      position += BigInt(buffer.byteLength);
+      return buffer.byteLength;
+    };
     const file: FileSystem.File = {
       [FileSystem.FileTypeId]: FileSystem.FileTypeId,
       stat: Effect.map(entryOf("stat", path, true), info),
@@ -105,13 +117,11 @@ const open: FileSystem.FileSystem["open"] = (path, options) =>
           return bytes.byteLength === 0 ? Option.none() : Option.some(bytes);
         }),
       truncate: (length) => attempt("truncate", path, () => store.truncate(path, Number(length ?? 0))),
-      write: (buffer) =>
+      write: (buffer) => attempt("write", path, () => writeAt(buffer)),
+      writeAll: (buffer) =>
         attempt("write", path, () => {
-          store.writeFile(path, buffer, { append: true });
-          position += BigInt(buffer.byteLength);
-          return buffer.byteLength;
+          writeAt(buffer);
         }),
-      writeAll: (buffer) => attempt("write", path, () => store.writeFile(path, buffer, { append: true })),
     } as FileSystem.File;
     return file;
   });

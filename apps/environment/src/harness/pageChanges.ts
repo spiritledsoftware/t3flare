@@ -288,7 +288,14 @@ export const CHANGES_SCRIPT = `
             return;
           }
           if (answer.json && typeof answer.json.authorizationUrl === "string") {
-            const target = new URL(answer.json.authorizationUrl);
+            let target;
+            try {
+              target = new URL(answer.json.authorizationUrl);
+            } catch {
+              notify("err", "The sign-in URL is invalid; not opened.");
+              setCardBusy(card, false, null);
+              return;
+            }
             if (target.protocol !== "https:") {
               notify("err", "The sign-in URL is not https; not opened.");
               setCardBusy(card, false, null);

@@ -56,7 +56,7 @@ export interface HtmlBrowserDeps {
 }
 
 /** The shared route-less browser: one Browser Run session, and how many renders hold a connection to it. */
-class SharedHtmlBrowser {
+export class SharedHtmlBrowser {
   #session: Promise<string> | undefined;
   #holders = 0;
 
@@ -73,8 +73,8 @@ class SharedHtmlBrowser {
     try {
       for (let attempt = 0; ; attempt++) {
         const fresh = this.#session === undefined;
-        this.#session ??= this.#acquire(binding, deps);
-        const sessionId = await this.#session;
+        const session = (this.#session ??= this.#acquire(binding, deps));
+        const sessionId = await session;
         if (fresh) {
           // The first connection is the acquire's own.
           const socket = this.#firstSocket;
@@ -92,7 +92,7 @@ class SharedHtmlBrowser {
           return { socket, release };
         } catch (cause) {
           // Browser Run closed the session (its keep-alive, a release): acquire another, once.
-          this.#forget(sessionId, deps);
+          this.#forget(sessionId, session, deps);
           if (attempt > 0) throw cause;
         }
       }
@@ -119,7 +119,8 @@ class SharedHtmlBrowser {
     }
   }
 
-  #forget(sessionId: string, deps: HtmlBrowserDeps): void {
+  #forget(sessionId: string, session: Promise<string>, deps: HtmlBrowserDeps): void {
+    if (this.#session !== session) return;
     this.#session = undefined;
     deps.store().sessionClosed(sessionId);
   }

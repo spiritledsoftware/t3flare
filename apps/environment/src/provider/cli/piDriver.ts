@@ -14,6 +14,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { buildServerProvider } from "@t3tools/provider-core/server/snapshotProbe";
@@ -57,6 +58,12 @@ const decodeSettings = Schema.decodeSync(PiSettings);
 
 /** pi's extension's notice when t3's MCP is absent: t3flare withholds it on purpose (OD-3, review F10). */
 export const MCP_UNAVAILABLE_NOTICE = "t3-code MCP unavailable";
+
+/** Whether an adapter event is pi's t3-code MCP-unavailable notice (never user or assistant text). */
+export const isMcpUnavailableNotice = (event: ProviderAdapter.ProviderAdapterEvent): boolean =>
+  event.type === "turn_item.updated" &&
+  event.turnItem.type === "system_notice" &&
+  event.turnItem.message.includes(MCP_UNAVAILABLE_NOTICE);
 
 export type PiCliDriverEnv =
   | ChildProcessSpawner.ChildProcessSpawner
@@ -198,7 +205,7 @@ export const PiCliDriver: ProviderDriver<PiSettings, PiCliDriverEnv> = {
       }),
       orchestrationAdapter: wrapCliAdapter(adapter, {
         sessions,
-        dropEvent: (event) => JSON.stringify(event).includes(MCP_UNAVAILABLE_NOTICE),
+        dropEvent: isMcpUnavailableNotice,
       }),
       textGeneration: makePiDurableTextGeneration(),
     } satisfies ProviderInstance;

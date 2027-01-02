@@ -85,16 +85,17 @@ export class ByteQueue {
   /** Adds a chunk; with "wait", resolves once there is room for it. */
   async offer(chunk: Uint8Array): Promise<void> {
     if (this.#ended) return;
-    const taker = this.#takers.shift();
-    if (taker !== undefined) {
-      taker(chunk);
-      return;
-    }
-    if (this.#mode === "wait") {
-      while (this.#bytes > 0 && this.#bytes + chunk.byteLength > this.#limit && !this.#ended)
-        await new Promise<void>((resolve) => this.#room.push(resolve));
+    for (;;) {
       if (this.#ended) return;
+      const taker = this.#takers.shift();
+      if (taker !== undefined) {
+        taker(chunk);
+        return;
+      }
+      if (this.#mode !== "wait" || this.#bytes === 0 || this.#bytes + chunk.byteLength <= this.#limit) break;
+      await new Promise<void>((resolve) => this.#room.push(resolve));
     }
+    if (this.#ended) return;
     this.#chunks.push(chunk);
     this.#bytes += chunk.byteLength;
     if (this.#mode === "drop-oldest") {
@@ -447,6 +448,7 @@ export class ProcessChannel {
   forget(process: ChannelProcess): void {
     this.#byKey.delete(process.key);
     this.#byPid.delete(process.pid);
+    this.#threads.delete(process.key);
   }
 
   /** Ends every process (the Environment is going away): the Workspaces kill them when their reads (heartbeats) lapse otherwise. */

@@ -649,7 +649,10 @@ export const sweep = async (
   // ADR-0008: the Sessions of threads deleted more than the Grace ago go too, whether or not their Workspace does; with
   // purging off, none (ADR-0043 §4).
   const purgedIds = new Set(purged.flatMap((p) => p.sessionsDestroyed));
+  const seenDeletedThreads = new Set<string>();
   for (const thread of purging && !cut ? [...references.deletedThreads.values()].flat() : []) {
+    if (seenDeletedThreads.has(thread.threadId)) continue;
+    seenDeletedThreads.add(thread.threadId);
     if (purgedIds.has(thread.threadId) || sweptSessions?.has(thread.threadId) === true) continue;
     const due = purgeDue({ kind: "session", deletedAt: thread.deletedAt }, grace);
     if (due === null) continue;

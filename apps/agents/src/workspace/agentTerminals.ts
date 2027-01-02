@@ -523,15 +523,24 @@ export class AgentTerminals {
       logPath === undefined
         ? request.command
         : `mkdir -p ${JOB_LOG_DIR} && set -o pipefail && { ${request.command}\n} 2>&1 | tee -a ${quote(logPath)}`;
-    await this.#deps.host.open({
-      key: marker,
-      t3Path: this.#deps.repo,
-      cwd: request.cwd,
-      cols: request.cols,
-      rows: request.rows,
-      env: this.#deps.env,
-      command,
-    });
+    try {
+      await this.#deps.host.open({
+        key: marker,
+        t3Path: this.#deps.repo,
+        cwd: request.cwd,
+        cols: request.cols,
+        rows: request.rows,
+        env: this.#deps.env,
+        command,
+      });
+    } catch (error) {
+      this.#entries.delete(keyOf(request.owner, id));
+      this.#byMarker.delete(marker);
+      term.dispose();
+      entry.term = null;
+      entry.scrollback.drop();
+      throw error;
+    }
     return { entry: this.#info(entry) };
   }
 

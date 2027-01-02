@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
 import { containerPreviewPortOf } from "../src/preview/browserRun.ts";
 import { type Lookups, normalizeConfiguredUrls, serversOf } from "../src/preview/portDiscovery.ts";
 import { type PreviewNavigation, previewNavigation } from "../src/preview/previewRoutes.ts";
+import { type HtmlBrowserDeps, SharedHtmlBrowser } from "../src/preview/htmlBrowser.ts";
+import type { PreviewStore } from "../src/preview/store.ts";
 import * as Shadow from "../src/shadows/serverBrowserContexts.ts";
 import * as Stock from "t3/src/preview/ServerBrowserContexts.ts";
 
@@ -136,5 +138,87 @@ describe("the ServerBrowserContexts Shadow (U59)", () => {
         ].includes(name),
     );
     expect(methods(Shadow.ServerBrowserContexts.prototype)).toEqual(expect.arrayContaining(stock));
+  });
+});
+
+describe("preview browser session and download edge cases", () => {
+  it("forgets only the stale session that failed, not a newer shared session", async () => {
+    const socket = () => ({
+      accept: () => undefined,
+      send: () => undefined,
+      close: () => undefined,
+      addEventListener: () => undefined,
+    });
+    const connection = (sessionId: string) => ({
+      sessionId,
+      webSocket: { fetch: async () => ({ webSocket: socket() }) },
+    });
+    const stale: Array<(error: Error) => void> = [];
+    let launches = 0;
+    const binding = {
+      launch: async () => connection(`S${++launches}`),
+      connectSession: async (sessionId: string) => {
+        if (sessionId === "S1") {
+          await new Promise<void>((_, reject) => {
+            stale.push(reject);
+          });
+        }
+        return {
+          webSocket: { fetch: async () => ({ webSocket: socket() }) },
+        };
+      },
+      closeSession: async () => undefined,
+    };
+    const opened: Array<string> = [];
+    const closed: Array<string> = [];
+    const store: PreviewStore = {
+      sessionOpened: (record) => void opened.push(record.id),
+      sessionClosed: (id) => void closed.push(id),
+      sessions: () => [],
+      profile: () => undefined,
+      saveProfile: () => undefined,
+      clearProfile: () => undefined,
+    };
+    const deps: HtmlBrowserDeps = { binding: () => binding as never, store: () => store };
+    const browser = new SharedHtmlBrowser();
+    const first = await browser.connect(deps);
+    first.release();
+
+    const a = browser.connect(deps);
+    const b = browser.connect(deps);
+    for (let attempt = 0; attempt < 20 && stale.length < 2; attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(stale).toHaveLength(2);
+    stale.shift()!(new Error("S1 is gone"));
+    const connectionA = await a;
+    stale.shift()!(new Error("S1 is gone"));
+    const connectionB = await b;
+    expect(launches).toBe(2);
+    expect(opened).toEqual(["S1", "S2"]);
+    expect(closed).toEqual(["S1"]);
+    connectionA.release();
+    connectionB.release();
+  });
+
+  it("throws on same-origin HTTP error responses when downloading from a page", async () => {
+    const originalFetch = globalThis.fetch;
+    const page = {
+      evaluate: async (fn: (arg: unknown) => Promise<unknown>, arg: unknown) => fn(arg),
+    } as never;
+    const response = (status: number, ok: boolean, body: string) => ({
+      ok,
+      status,
+      type: "basic",
+      arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+    });
+    try {
+      globalThis.fetch = (async () => response(404, false, "not found")) as unknown as typeof fetch;
+      await expect(Shadow.fetchFromPage(page, "https://example.test/missing")).rejects.toThrow("HTTP 404");
+      globalThis.fetch = (async () => response(200, true, "ok")) as unknown as typeof fetch;
+      const bytes = await Shadow.fetchFromPage(page, "https://example.test/file");
+      expect(new TextDecoder().decode(bytes)).toBe("ok");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
